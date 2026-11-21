@@ -17,6 +17,28 @@ A provider does two things:
 
 `examples/provider/hello.mjs` is a whole provider in one file.
 
+## Bringing in an app you already have
+
+An app that runs on its own, with its own API and maybe a web page, can
+come into peek without changing how it runs. Its plugin is a relay: peek
+starts it, and it passes on what the browser asks to the app's API. It:
+
+- **finds the app,** at an address the app writes down as it starts, or a
+  plugin setting;
+- **passes on only what its page needs.** The app's API may do far more than
+  what anyone who can open the page should be able to do. On a view-only
+  machine (`PEEK_VIEW_ONLY=1`) it passes on only what reads;
+- **serves the app's own page,** written to its data folder for peek to
+  serve. The page can't reach the app directly, so it sends its requests on
+  its socket and the relay answers them. A small change to how the page
+  makes requests is all it needs, and the app still serves it as before;
+- **draws a card from the app's status,** with buttons for the few things
+  worth doing from the list of machines.
+
+[couch's plugin](https://github.com/peculiarnewbie/couch/tree/main/apps/peek-plugin)
+does this for a TV remote, in under 300 lines of Rust. Its README goes
+through each part.
+
 The parts marked **provisional** have one user so far (`power`) and may
 change when a second provider uses them.
 
@@ -28,8 +50,8 @@ peek provider list
 peek provider remove jobs
 ```
 
-Restart peek after a change. A name is up to 32 lowercase letters, digits
-and dashes.
+A running peek starts and stops providers to match, without a restart. A
+name is up to 32 lowercase letters, digits and dashes.
 
 - peek starts the command when it starts, and again whenever it exits
   (after a second, then ever more slowly while it keeps exiting).
