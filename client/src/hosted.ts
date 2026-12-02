@@ -321,7 +321,10 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   if (!r.ok) throw new Error(`${info.name} refused to pair (HTTP ${r.status}).`);
   const res = await r.json();
   const machine: Machine = { id: res.id, name: res.name || info.name, host, token: res.token, added: Date.now() };
-  setMachines([...list.filter(m => m.id !== machine.id), machine]);
+  // Also whatever was paired at this address before: a machine whose id has
+  // changed since (reinstalled, or now run as the service) would otherwise
+  // stay listed, and its page would keep using the old token.
+  setMachines([...list.filter(m => m.id !== machine.id && m.host !== host), machine]);
   probeGen++;
   setReach(s => { s[machine.id] = 'up'; });
   return machine;

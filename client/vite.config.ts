@@ -17,10 +17,12 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 //   Bun) never needs them.
 
 // Headers for the hosted site on Cloudflare (Workers static assets read
-// `_headers`). Sockets and requests may only go to Tailscale HTTPS names.
+// `_headers`). Sockets and requests may only go to Tailscale HTTPS names, on
+// any port: without `:*` a source matches port 443 only, which shuts out a
+// machine paired with `peek pair --serve-port 8443`.
 const NEXT = process.env.PEEK_CHANNEL === 'next';
 const HOSTED_HEADERS = `/*
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.ts.net wss://*.ts.net; frame-src https://*.ts.net; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.ts.net:* wss://*.ts.net:*; frame-src https://*.ts.net:*; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Permissions-Policy: camera=(self), microphone=(), geolocation=()
