@@ -324,7 +324,11 @@ pub const SERVE_PORTS: [u16; 3] = [443, 8443, 10000];
 
 /// What Tailscale Serve should pass to a peek listening here.
 pub fn serve_target(bind: IpAddr, port: u16) -> String {
-    let ip = if bind.is_unspecified() || bind.is_loopback() { IpAddr::from([127, 0, 0, 1]) } else { bind };
+    let ip = if bind.is_unspecified() {
+        if bind.is_ipv6() { IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]) } else { IpAddr::from([127, 0, 0, 1]) }
+    } else {
+        bind
+    };
     format!("http://{}", SocketAddr::new(ip, port))
 }
 
@@ -356,7 +360,13 @@ pub fn serve_on(status: &serde_json::Value, host: &str, port: u16, target: &str)
     if let Some(handlers) = web.as_object() {
         let proxy = |h: &serde_json::Value| h["Proxy"].as_str().unwrap_or("").trim_end_matches('/').to_string();
         return match handlers.get("/").map(proxy) {
-            Some(p) if p == target || p == target.replace("127.0.0.1", "localhost") => Serve::Peek,
+            Some(p)
+                if p == target
+                    || p == target.replace("127.0.0.1", "localhost")
+                    || p == target.replace("[::1]", "localhost") =>
+            {
+                Serve::Peek
+            }
             Some(p) if !p.is_empty() => Serve::Other(p),
             _ => Serve::Other(format!("{} path(s)", handlers.len())),
         };
@@ -526,5 +536,10 @@ mod tests {
         let tcp = serde_json::json!({ "TCP": { "10000": { "TCPForward": "127.0.0.1:22" } } });
         assert_eq!(serve_on(&tcp, host, 10000, &target), Serve::Other("a TCP forward".into()));
         assert_eq!(peek_port(&serde_json::Value::Null, host, &target), None);
+        // IPv6 loopback and unspecified bind keep IPv6 loopback as the Serve target.
+        assert_eq!(serve_target("::1".parse().unwrap(), 9182), "http://[::1]:9182");
+        assert_eq!(serve_target("::".parse().unwrap(), 9182), "http://[::1]:9182");
+        assert_eq!(serve_target("127.0.0.1".parse().unwrap(), 9182), "http://127.0.0.1:9182");
+        assert_eq!(serve_on(&status, host, 8443, "http://[::1]:9182"), Serve::Peek);
     }
 }

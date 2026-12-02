@@ -62,7 +62,9 @@ function setMachines(next: Machine[]) {
 // path here follows it.
 const SCREEN = '/screen/';
 export const PLUGINS_PATH = '/plugins';
-const slug = (m: Machine) => m.host.split(/[.:]/)[0].toLowerCase();
+const baseSlug = (m: Machine) => m.host.split(/[.:]/)[0].toLowerCase();
+const slug = (m: Machine) =>
+  list.filter(o => baseSlug(o) === baseSlug(m)).length > 1 ? m.id : baseSlug(m);
 export const screenPath = (m: Machine) => SCREEN + slug(m);
 // The favorite machine: what the app icon's "Favorite" shortcut (long-press
 // the icon) opens, at `/?favorite`. Without one, the shortcut opens the list.
@@ -91,6 +93,8 @@ const screenParts = () => {
   if (!path().startsWith(SCREEN)) return [];
   try { return decodeURIComponent(path().slice(SCREEN.length)).split('/').filter(Boolean); } catch { return []; }
 };
+/** Whether the current route is a machine screen route. */
+export const onScreenPage = () => path().startsWith(SCREEN);
 /** The machine this page shows, or null on the list. */
 export const current = () => {
   const name = screenParts()[0]?.toLowerCase();
@@ -104,6 +108,13 @@ export const openMachine = (m: Machine) => navigate(screenPath(m));
 export const home = () => navigate('/');
 /** Whether the list shows every machine's plugins instead of the machines. */
 export const onPluginsPage = () => path() === PLUGINS_PATH;
+
+/** A host the user was sent back to `/` to pair again (after auth failure). */
+export const [repairHost, setRepairHost] = createSignal<string | null>(null);
+export function requestRepair(host: string) {
+  setRepairHost(host);
+  navigate('/');
+}
 
 export function forget(id: string) {
   setMachines(list.filter(m => m.id !== id));
@@ -131,8 +142,20 @@ export const BLOCKED_HELP = 'This browser is blocking the site from reaching dev
   'icon left of the address, allow "Local network access", and reload.';
 
 // ---- reachability ----
-export type Reach = 'checking' | 'up' | 'down';
+export type Reach = 'checking' | 'up' | 'down' | 'stopped' | 'changed';
 export const [reach, setReach] = createStore<Record<string, Reach>>({});
+
+export type ProbeErrorKind = 'timeout' | 'peek_stopped' | 'wrong_service' | 'http' | 'network';
+
+export class ProbeError extends Error {
+  readonly kind: ProbeErrorKind;
+  readonly status?: number;
+  constructor(kind: ProbeErrorKind, message: string, status?: number) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+  }
+}
 
 export interface About {
   id: string; name: string; protocol: number; providers?: ProviderAbout[];
@@ -153,31 +176,70 @@ export function learn(m: Machine, a: About) {
 }
 
 export async function about(host: string, ms = 5000): Promise<About> {
-  const r = await fetch(`https://${host}/.well-known/peek`, { cache: 'no-store', signal: AbortSignal.timeout(ms) });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.json();
+  let r: Response;
+  try {
+    r = await fetch(`https://${host}/.well-known/peek`, { cache: 'no-store', signal: AbortSignal.timeout(ms) });
+  } catch (e) {
+    const name = (e as { name?: string })?.name;
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      throw new ProbeError('timeout', `Timed out reaching ${host}`);
+    }
+    throw new ProbeError('network', `Cannot reach ${host}`);
+  }
+  if (r.status === 502 || r.status === 503 || r.status === 504) {
+    throw new ProbeError('peek_stopped', `HTTP ${r.status}`, r.status);
+  }
+  if (r.status === 404) {
+    throw new ProbeError('wrong_service', `HTTP 404`, 404);
+  }
+  if (!r.ok) {
+    throw new ProbeError('http', `HTTP ${r.status}`, r.status);
+  }
+  let data: unknown;
+  try {
+    data = await r.json();
+  } catch {
+    throw new ProbeError('wrong_service', 'Non-JSON response');
+  }
+  const info = data as Partial<About>;
+  if (!info || typeof info.id !== 'string' || typeof info.protocol !== 'number') {
+    throw new ProbeError('wrong_service', 'Unexpected response');
+  }
+  return info as About;
 }
+
+/** Monotonic generation so stale probes never overwrite newer probes or fresh pairings. */
+let probeGen = 0;
 
 /** Whether each machine answers, for the dots in the list, and then what
  *  the ones that do have to show on the cards. */
 export function probeAll() {
+  const gen = ++probeGen;
   const probes = machines().map(m => {
     if (!reach[m.id]) setReach(s => { s[m.id] = 'checking'; });
     return about(m.host, 4000)
       .then(a => {
-        if (a.id !== m.id) throw new Error('another machine answers there');
+        if (gen !== probeGen) return;
+        if (a.id !== m.id) {
+          setReach(s => { s[m.id] = 'changed'; });
+          dropCards(m.id);
+          return;
+        }
         setReach(s => { s[m.id] = 'up'; });
         learn(m, a);
         void refreshPlugins(m);
       })
-      .catch(() => {
-        setReach(s => { s[m.id] = 'down'; });
+      .catch(e => {
+        if (gen !== probeGen) return;
+        const kind = e instanceof ProbeError ? e.kind : 'network';
+        setReach(s => { s[m.id] = kind === 'peek_stopped' ? 'stopped' : 'down'; });
         dropCards(m.id);
       });
   });
   // Once it is known of every machine: a provider is told which of the
   // others are there, and "not yet known" would read as "away".
   Promise.all(probes).then(() => {
+    if (gen !== probeGen) return;
     for (const m of machines()) if (reach[m.id] === 'up') refreshCards(m);
   });
 }
@@ -215,11 +277,28 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   try {
     // Long enough for Tailscale to fetch the machine's certificate on its first HTTPS request.
     info = await about(host, 20000);
-  } catch {
+  } catch (e) {
+    if (e instanceof ProbeError) {
+      if (e.kind === 'peek_stopped') {
+        throw new Error(`Tailscale reached ${host}, but peek is not running there (HTTP ${e.status}). ` +
+          'Start peek on that machine (or run `peek install`) and try again.');
+      }
+      if (e.kind === 'wrong_service') {
+        throw new Error(`${host} answered, but peek is not running on that address. ` +
+          'Check which port `peek pair` set up on the machine.');
+      }
+      if (e.kind === 'timeout') {
+        throw new Error(`Timed out reaching ${host}. Check that Tailscale is connected on this device ` +
+          'and that no VPN or DNS setting is blocking *.ts.net.');
+      }
+      if (e.kind === 'http') {
+        throw new Error(`${host} answered with HTTP ${e.status}.`);
+      }
+    }
     if (localAccess() === 'denied') throw new Error(BLOCKED_HELP);
-    throw new Error(`Cannot reach ${host}. Check that Tailscale is connected on this device, and that the ` +
-      'machine runs peek and `peek pair` worked there. If the browser asks to access devices on your ' +
-      'local network, allow it.');
+    throw new Error(`Cannot reach ${host}. Check that Tailscale is connected on this device (and no VPN ` +
+      'or ad-blocker is blocking *.ts.net), that peek is running there, and that `peek pair` worked. ' +
+      'If the browser asks to access devices on your local network, allow it.');
   }
   let r: Response;
   try {
@@ -243,6 +322,7 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   const res = await r.json();
   const machine: Machine = { id: res.id, name: res.name || info.name, host, token: res.token, added: Date.now() };
   setMachines([...list.filter(m => m.id !== machine.id), machine]);
+  probeGen++;
   setReach(s => { s[machine.id] = 'up'; });
   return machine;
 }

@@ -24,7 +24,16 @@ export function learnHostName() {
     .catch(() => {});
 }
 
-/** Trade `code` for a token and start again with it. Returns why it failed, or ''. */
+/** Hooks wired by connection.ts so pairing transitions the socket state cleanly
+ *  without a circular import. */
+export const pairHooks = {
+  /** Called before starting a `#code=` pairing attempt, to stop any active socket or retry loop. */
+  start: () => {},
+  /** Called once a new token is saved. */
+  done: (_token: string) => { location.reload(); },
+};
+
+/** Trade `code` for a token and connect with it. Returns why it failed, or ''. */
 export async function pairHere(code: string): Promise<string> {
   let r: Response;
   try {
@@ -42,7 +51,7 @@ export async function pairHere(code: string): Promise<string> {
   if (!r.ok) return `${hostName()} refused to pair (HTTP ${r.status}).`;
   const { token } = await r.json();
   store.set('token', token);
-  location.reload();
+  pairHooks.done(token);
   return '';
 }
 
@@ -55,6 +64,8 @@ export function codeInUrl(): string {
 export function pairFromHash() {
   const code = codeInUrl();
   history.replaceState(null, '', location.pathname);
+  pairHooks.start();
+  setPairError('');
   setMessage('Pairing…');
   void pairHere(code).then(why => {
     if (!why) return;

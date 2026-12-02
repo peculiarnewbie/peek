@@ -884,12 +884,13 @@ pub fn pairing_offer(shared: &Shared) -> serde_json::Value {
         Err(e) => return serde_json::json!({ "error": e.to_string() }),
     };
     let name = pairing::machine_name();
-    let host = pairing::tailscale_name().map(|host| {
-        // 443 unless Serve passes this peek on another port only.
-        let status = pairing::tailscale_cmd().and_then(|ts| pairing::serve_status(ts).ok()).unwrap_or_default();
-        let port = pairing::peek_port(&status, &host, &shared.serve_target).unwrap_or(443);
-        pairing::serve_host(&host, port)
+    let ts_name = pairing::tailscale_name();
+    let host = ts_name.as_deref().and_then(|host| {
+        let status = pairing::tailscale_cmd().and_then(|ts| pairing::serve_status(ts).ok())?;
+        let port = pairing::peek_port(&status, host, &shared.serve_target)?;
+        Some(pairing::serve_host(host, port))
     });
+    let serve_unset = ts_name.is_some() && host.is_none();
     let link = match (shared.web.first(), &host) {
         (Some(web), Some(host)) => Some(pairing::pair_link(web, host, &name, &code)),
         _ => None,
@@ -913,6 +914,7 @@ pub fn pairing_offer(shared: &Shared) -> serde_json::Value {
         "link": link,
         "own": own,
         "lan": lan,
+        "serve_unset": serve_unset,
         "tailscale_only": shared.token.is_none(),
     })
 }

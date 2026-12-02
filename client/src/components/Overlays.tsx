@@ -40,7 +40,9 @@ export function PairPrompt() {
     setBusy(true);
     setPairError('');
     const why = await pairHere(code());
-    if (why) { setPairError(why); setBusy(false); }
+    setBusy(false);
+    if (why) setPairError(why);
+    else setCode('');
   };
   createEffect(pairing, p => { if (p) learnHostName(); });
   return (

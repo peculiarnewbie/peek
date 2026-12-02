@@ -13,6 +13,8 @@ export interface PairOffer {
   link: string | null;
   /** The same code on the client this machine serves itself. */
   own?: string | null;
+  /** Tailscale is up, but Tailscale Serve is not forwarding to this peek yet. */
+  serve_unset?: boolean;
   error?: string;
 }
 
@@ -39,8 +41,12 @@ export function PairDevice() {
           return (
             <Show when={!o.error} fallback={<p class="err">{o.error}</p>}>
               <Show when={o.link ?? o.own} fallback={
-                <p class="hint">Tailscale is not running on {o.name}, so other devices cannot reach it through the
-                  peek site. Code: <code>{o.code}</code></p>
+                <p class="hint">
+                  {o.serve_unset
+                    ? `Tailscale Serve is not set up on ${o.name} yet, so other devices cannot reach it through the peek site. Run \`peek pair\` there once to set it up.`
+                    : `Tailscale is not running on ${o.name}, so other devices cannot reach it through the peek site.`}{' '}
+                  Code: <code>{o.code}</code>
+                </p>
               }>
                 <div class="qr" innerHTML={renderSVG((o.link ?? o.own)!, { border: 2 })} />
                 <Show when={o.link} fallback={<p class="hint">Scan it on the other device, or open <code>{o.own}</code> there.</p>}>

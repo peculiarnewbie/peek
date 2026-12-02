@@ -2,10 +2,10 @@
 // at `/screen/<name>` (HostedScreen.tsx); the toolbar's back button (or the
 // browser's) returns here. Beside it, `/plugins` has every machine's plugins
 // (Plugins.tsx). Loaded only in the browser: the server renders Intro.tsx.
-import { createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
 import {
   BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pagePath, pair,
-  parseLink, PLUGINS_PATH, probeAll, reach, screenPath, setFavorite, updateMachine, type Machine,
+  parseLink, PLUGINS_PATH, probeAll, reach, repairHost, screenPath, setFavorite, setRepairHost, updateMachine, type Machine,
 } from '../hosted';
 import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
 import { checkUpdate, upgrade, updating } from '../update';
@@ -43,21 +43,35 @@ async function submit(host: string, code: string) {
 /** Opened through a pairing link: pair straight away. */
 export function pairFromUrl() {
   const link = parseLink(location.href);
-  navigate('/', true);   // the code is spent either way; keep it out of history
-  if (!link) return;
+  if (!link) {
+    navigate('/', true);
+    return;
+  }
+  // Keep the one-time code out of history without leaving `/pair` (leaving to
+  // `/` while `machines()` is still empty would unmount this page for Welcome
+  // and hide any pairing error).
+  history.replaceState(null, '', '/pair');
   setHostField(link.host);
   setCodeField(link.code);
-  submit(link.host, link.code);
+  setAdding(true);
+  void submit(link.host, link.code);
 }
 
-const STATUS = { up: 'Online', down: 'Offline', checking: 'Checking…' } as const;
+const STATUS = {
+  up: 'Online',
+  down: 'Offline',
+  stopped: 'peek stopped',
+  changed: 'Host changed · pair again',
+  checking: 'Checking…',
+} as const;
 const baseFor = (m: Machine) => `https://${m.host}`;
 const upgradeMachine = (m: Machine) => upgrade(baseFor(m), m.token, a => learn(m, a));
 
 function Card(props: { m: Machine }) {
   const state = () => reach[props.m.id] ?? 'checking';
+  const down = () => state() !== 'up' && state() !== 'checking';
   return (
-    <div class={['dcard', { down: state() === 'down' }]}>
+    <div class={['dcard', { down: down() }]}>
       <a class="dopen" href={screenPath(props.m)} onClick={e => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;   // new tab still works
         e.preventDefault();
@@ -66,7 +80,7 @@ function Card(props: { m: Machine }) {
         <span class="dicon"><Icon name="monitor" /></span>
         <span class="dname" title={props.m.name}>{props.m.name}</span>
         <span class="dhost">{props.m.host}</span>
-        <span class="dstate"><span class={['mdot', { up: state() === 'up', down: state() === 'down' }]} />
+        <span class="dstate"><span class={['mdot', { up: state() === 'up', down: down() }]} />
           {STATUS[state()]}</span>
       </a>
       <CardViews m={props.m} />
@@ -187,7 +201,10 @@ function CardPlugins(props: { m: Machine }) {
   };
   const working = () => !!changing[`${props.m.id}/${picked()}`];
   // Away: what it had when last seen, faded, and saying when that was.
-  const asOf = () => reach[props.m.id] === 'down' && props.m.plugins ? ago(props.m.plugins.at) : null;
+  const asOf = () => {
+    const r = reach[props.m.id];
+    return r && r !== 'up' && r !== 'checking' && props.m.plugins ? ago(props.m.plugins.at) : null;
+  };
   return (
     <Show when={items().length}>
       <div class={['dplugins', { stale: !!asOf() }]}>
@@ -248,6 +265,14 @@ export function MachinesPage(props: { plugins?: boolean }) {
     const timer = setInterval(probeAll, 10000);
     return () => clearInterval(timer);
   });
+  createEffect(repairHost, host => {
+    if (!host) return;
+    setHostField(host);
+    setCodeField('');
+    setError('');
+    setAdding(true);
+    setRepairHost(null);
+  });
   const showForm = () => adding() || machines().length === 0;
   const onPlugins = () => !!props.plugins && machines().length > 0;
   return (
@@ -285,7 +310,11 @@ export function MachinesPage(props: { plugins?: boolean }) {
             onHost={onHostInput} onCode={setCodeField}
             onSubmit={() => { if (!busy()) submit(hostField(), codeField()); }}
             onScan={() => { setError(''); setScanning(true); }}
-            onCancel={() => { setAdding(false); setError(''); }} />
+            onCancel={() => {
+              setAdding(false);
+              setError('');
+              if (location.pathname === '/pair') navigate('/', true);
+            }} />
         </Show>
         <Show when={scanning()}>
           <QrScan onClose={() => setScanning(false)} onLink={(host, code) => {

@@ -639,7 +639,11 @@ fn local_request(args: &Args, method: &str, path: &str, body: &str) -> Result<(u
 
 /// Where a peek started with these flags listens, as seen from this machine.
 fn local_addr(args: &Args) -> SocketAddr {
-    let ip = if args.bind.is_unspecified() { IpAddr::from([127, 0, 0, 1]) } else { args.bind };
+    let ip = if args.bind.is_unspecified() {
+        if args.bind.is_ipv6() { IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]) } else { IpAddr::from([127, 0, 0, 1]) }
+    } else {
+        args.bind
+    };
     SocketAddr::new(ip, args.port)
 }
 
@@ -835,8 +839,13 @@ fn print_offer(offer: &serde_json::Value) -> Result<(), String> {
         });
     };
     if own.is_none() {
-        println!("Tailscale is not running here, so this pairs a browser on this network with {name}'s own page.");
-        println!("The hosted client reaches machines through Tailscale: start it, then run `peek pair` again for that.\n");
+        if offer["serve_unset"].as_bool() == Some(true) {
+            println!("Tailscale Serve is not forwarding to this peek yet, so this pairs a browser on this network with {name}'s own page.");
+            println!("Run `peek pair` with the same --bind/--port flags as peek to set up Tailscale Serve for the hosted client.\n");
+        } else {
+            println!("Tailscale is not running here, so this pairs a browser on this network with {name}'s own page.");
+            println!("The hosted client reaches machines through Tailscale: start it, then run `peek pair` again for that.\n");
+        }
     }
     println!("Pair a browser with {name}:\n\n  {link}\n");
     // Into a pipe or a file, the code would be a block of noise.

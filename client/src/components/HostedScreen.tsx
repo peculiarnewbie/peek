@@ -6,7 +6,7 @@ import { App } from '../App';
 import { showSettings } from '../actions';
 import { boot } from '../boot';
 import { connect, disconnect, onFirstFrame } from '../connection';
-import { about, current, learn, navigate } from '../hosted';
+import { about, current, learn, navigate, onScreenPage } from '../hosted';
 import { focusScreen } from '../screen';
 import { setMessage } from '../state';
 
@@ -23,9 +23,11 @@ export function HostedScreen() {
   createEffect(shownId, id => untrack(() => {
     disconnect();
     if (!id) {
-      // Not (or no longer) a paired machine: back to the list.
+      // Not (or no longer) a paired machine: back to the list, unless we are
+      // already navigating away from `/screen/` (`onBeforeLoad` updates `path`
+      // before this component unmounts).
       setMessage('');
-      navigate('/', true);
+      if (onScreenPage()) navigate('/', true);
       return;
     }
     const m = current()!;

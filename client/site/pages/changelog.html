@@ -14,6 +14,11 @@
     high-FPS video cannot stall on full-quality refine frames, fragmented video regions coalesce into fewer JPEG
     rectangles, congested links adapt pipeline depth and moving quality from excess queueing delay, and soft tiles
     sharpen in about 100 ms once still (with tiny typing and hover updates staying sharp immediately).</li>
+  <li><strong>Clearer connection and pairing states:</strong> pairing and machine status now distinguish a stopped
+    peek behind Tailscale Serve (HTTP 502–504), a wrong service on that port, timeouts, and a changed host identity;
+    first-time <code>/pair</code> links keep errors visible; switching machines resets reconnect state cleanly and
+    ignores stale sockets; and browser-generated pairing codes no longer assume port 443 when Tailscale Serve is not
+    configured.</li>
 </ul>
 
 <h2 id="0.4.1"><a href="#0.4.1">0.4.1</a><span class="date">22 November 2026</span></h2>

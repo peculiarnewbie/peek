@@ -6,11 +6,11 @@ import {
 } from './state';
 import { countIn, countOut, first, ping, S, tick } from './stats';
 import { cv, ctx, resizeScreen } from './screen';
-import { BLOCKED_HELP, current, HOSTED, localAccess } from './hosted';
+import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
 import { dropPages, fromProvider } from './views';
 import type { PairOffer } from './components/PairDevice';
-import { codeInUrl, pairFromHash, setPairing } from './pair-here';
+import { codeInUrl, pairFromHash, pairHooks, setPairError, setPairing } from './pair-here';
 
 /** Must match the host's wire format version. */
 const PROTOCOL = 4;
@@ -18,6 +18,19 @@ const PROTOCOL = 4;
 const CLOSE_BAD_ORIGIN = 4401;
 const CLOSE_BAD_TOKEN = 4403;
 const CLOSE_OUTDATED = 4426;
+
+export type ConnectionState =
+  | { kind: 'idle' }
+  | { kind: 'pairing' }
+  | { kind: 'connecting'; url: string }
+  | { kind: 'open'; url: string }
+  | { kind: 'reconnecting'; attempt: number; delayMs: number }
+  | { kind: 'auth_failed' }
+  | { kind: 'origin_rejected' }
+  | { kind: 'outdated' };
+
+let connState: ConnectionState = { kind: 'idle' };
+export function connectionState(): ConnectionState { return connState; }
 
 // Access token: arrives once in the URL fragment, then lives in localStorage.
 // A host started with --no-token needs none, so connecting without one is fine.
@@ -29,13 +42,35 @@ function takeToken() {
   if (t) { store.set('token', t); history.replaceState(null, '', location.pathname); }
   return t;
 }
-const token = HOSTED || SCREEN_PLUGIN ? '' : takeToken() || store.get('token') || '';
+let token = HOSTED || SCREEN_PLUGIN ? '' : takeToken() || store.get('token') || '';
 // Entering the full URL in a tab that already shows this page only changes the
 // fragment, which does not reload the page, so pick the token up here.
-if (!HOSTED && !SCREEN_PLUGIN) addEventListener('hashchange', () => {
-  if (codeInUrl()) pairFromHash();
-  else if (takeToken()) location.reload();
-});
+if (!HOSTED && !SCREEN_PLUGIN) {
+  pairHooks.start = () => {
+    disconnect();
+    connState = { kind: 'pairing' };
+  };
+  pairHooks.done = next => {
+    token = next;
+    setPairing('');
+    setPairError('');
+    setMessage('Connecting…');
+    connect();
+  };
+  addEventListener('hashchange', () => {
+    if (codeInUrl()) pairFromHash();
+    else {
+      const next = takeToken();
+      if (next) {
+        token = next;
+        setPairing('');
+        setPairError('');
+        setMessage('Connecting…');
+        connect();
+      }
+    }
+  });
+}
 
 /** Where the socket goes: the host that served this page, or the chosen machine. */
 function target(): { url: string; token: string; name: string } | null {
@@ -110,13 +145,26 @@ export function sendBinary(kind: number, body: Uint8Array) {
   ws.send(msg);
 }
 
-/** Drop the connection (to switch machines), without reconnecting. */
-export function disconnect() {
+/** Detach and close the active socket, and cancel any pending reconnect timer. */
+function closeSocket() {
   clearTimeout(retryTimer);
+  retryTimer = undefined;
   const sock = ws;
   ws = null;
+  if (sock) {
+    sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
+    if (sock.readyState === WebSocket.CONNECTING || sock.readyState === WebSocket.OPEN) sock.close();
+  }
+}
+
+/** Drop the connection (to switch machines), without reconnecting. */
+export function disconnect() {
+  closeSocket();
+  connState = { kind: 'idle' };
+  retry = 250;
+  failures = 0;
+  firstFrameFrom = null;
   firstFrameDrawn = undefined;
-  sock?.close();
   setLive(false);
   setBlocked(false);
   dropPages();
@@ -125,9 +173,13 @@ export function disconnect() {
 }
 
 export function connect() {
-  clearTimeout(retryTimer);
+  closeSocket();
   const t = target();
-  if (!t) { setMessage(''); return; }
+  if (!t) {
+    connState = { kind: 'idle' };
+    setMessage('');
+    return;
+  }
   const q = new URLSearchParams({
     v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(cfg.scale), fps: String(cfg.fps),
     soft: cfg.soft ? '1' : '0', lossless: cfg.lossless ? '1' : '0', mon: String(cfg.mon), vis: active() ? '1' : '0',
@@ -135,12 +187,14 @@ export function connect() {
   if (SCREEN_PLUGIN) { q.delete('token'); q.set('ticket', t.token); }
   firstFrameFrom = active() ? performance.now() : null;
   fromPageLoad = startup;
+  connState = { kind: 'connecting', url: t.url };
   const sock = ws = new WebSocket(`${t.url}?${q}`);
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();
   sock.binaryType = 'arraybuffer';
   sock.onopen = () => {
-    if (sock !== ws) return;
+    if (ws !== sock) return;
+    connState = { kind: 'open', url: t.url };
     retry = 250;
     failures = 0;
     setMessage('');
@@ -152,7 +206,7 @@ export function connect() {
     send({ t: 'clipimg', on: wantImages() });
   };
   sock.onmessage = e => {
-    if (sock !== ws) return;
+    if (ws !== sock) return;
     if (typeof e.data === 'string') {
       countIn(e.data.length);
       onJson(JSON.parse(e.data));
@@ -178,27 +232,36 @@ export function connect() {
     setBlocked(false);
     dropPages();
     if (e.code === CLOSE_BAD_TOKEN) {
+      connState = { kind: 'auth_failed' };
       if (SCREEN_PLUGIN) {
         setMessage('Authorization expired. Reopening…');
         if (parent !== window) parent.postMessage({ t: 'renew-ticket' }, '*');
         return;
       }
       if (HOSTED) {
-        setMessage(`This browser is no longer paired with ${t.name}. Run \`peek pair\` there to pair it again.`, RETRY);
+        const m = current();
+        setMessage(
+          `This browser is no longer paired with ${t.name}. Run \`peek pair\` there to pair it again.`,
+          m ? { label: 'Pair again', run: () => { disconnect(); requestRepair(m.host); } } : RETRY,
+        );
         return;
       }
+      const hadToken = !!token;
+      token = '';
       store.set('token', '');
       setMessage('');
-      setPairing(token ? 'wrong' : 'needed');
+      setPairing(hadToken ? 'wrong' : 'needed');
       return;
     }
     if (e.code === CLOSE_BAD_ORIGIN) {
+      connState = { kind: 'origin_rejected' };
       setMessage(HOSTED
         ? `${t.name} does not accept this site. Start peek there with --web ${location.origin}.`
         : 'The host refused this address. Open it by its IP address or Tailscale name.', RETRY);
       return;
     }
     if (e.code === CLOSE_OUTDATED) {
+      connState = { kind: 'outdated' };
       // The host was upgraded while this tab was open. Reload once to pick up
       // its new client; if that does not help, say so instead of looping.
       if (Date.now() - Number(sessionStorage.getItem('peek-reloaded') || 0) > 10000) {
@@ -214,11 +277,13 @@ export function connect() {
       return;
     }
     failures++;
+    const delay = retry;
+    connState = { kind: 'reconnecting', attempt: failures, delayMs: delay };
     setMessage(failures <= 2 ? 'Reconnecting…'
       : !HOSTED ? `Cannot reach ${location.host}. Retrying… (Is peek running there, and this device on its network?)`
       : localAccess() === 'denied' ? BLOCKED_HELP
       : `Cannot reach ${t.name}. Retrying… (Is Tailscale connected on this device?)`);
-    retryTimer = setTimeout(connect, retry);
+    retryTimer = setTimeout(connect, delay);
     retry = Math.min(retry * 2, 3000);
   };
 }
