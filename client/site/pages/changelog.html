@@ -7,25 +7,34 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
-<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h2 id="0.4.3"><a href="#0.4.3">0.4.3</a><span class="date">2 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>
   <li><strong>On-screen keyboard on desktop:</strong> the toolbar now includes a <strong>Keyboard</strong> toggle on
     non-touch browsers to open the same on-screen PC keyboard and text bar used on mobile as a fallback.</li>
 </ul>
+<h3>Changed</h3>
+<ul>
+  <li><strong>Clearer connection and pairing states:</strong> pairing and machine status now distinguish a stopped
+    peek behind Tailscale Serve (HTTP 502–504), a wrong service on that port, timeouts, and a changed host identity;
+    first-time <code>/pair</code> links keep errors visible; switching machines resets reconnect state cleanly and
+    ignores stale sockets; and browser-generated pairing codes no longer assume port 443 when Tailscale Serve is not
+    configured.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+  <li>The hosted site can reach machines served by Tailscale Serve on a port other than 443
+    (<code>peek pair --serve-port</code>), and pairing again with a machine whose identity changed (reinstalled, or
+    now run as the service) replaces its old entry instead of listing it twice.</li>
+</ul>
 
-<h2 id="0.4.2"><a href="#0.4.2">0.4.2</a><span class="date">22 November 2026</span><span class="latest">Latest</span></h2>
+<h2 id="0.4.2"><a href="#0.4.2">0.4.2</a><span class="date">22 November 2026</span></h2>
 <h3>Changed</h3>
 <ul>
   <li><strong>Smoother video and faster soft-motion restore:</strong> live motion now takes priority over sharpening so
     high-FPS video cannot stall on full-quality refine frames, fragmented video regions coalesce into fewer JPEG
     rectangles, congested links adapt pipeline depth and moving quality from excess queueing delay, and soft tiles
     sharpen in about 100 ms once still (with tiny typing and hover updates staying sharp immediately).</li>
-  <li><strong>Clearer connection and pairing states:</strong> pairing and machine status now distinguish a stopped
-    peek behind Tailscale Serve (HTTP 502–504), a wrong service on that port, timeouts, and a changed host identity;
-    first-time <code>/pair</code> links keep errors visible; switching machines resets reconnect state cleanly and
-    ignores stale sockets; and browser-generated pairing codes no longer assume port 443 when Tailscale Serve is not
-    configured.</li>
 </ul>
 
 <h2 id="0.4.1"><a href="#0.4.1">0.4.1</a><span class="date">22 November 2026</span></h2>
