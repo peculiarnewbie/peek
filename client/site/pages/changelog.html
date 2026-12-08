@@ -7,6 +7,16 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
+<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h3>New</h3>
+<ul>
+  <li><strong>Screen viewer events for plugins, and the <code>screen-blank</code> plugin:</strong> a plugin can ask
+    for <code>"events": ["screen"]</code> to hear when someone starts or stops viewing the screen. The new
+    <code>examples/provider/screen-blank</code> plugin uses it on a Niri laptop: it keeps the backlight off while
+    you view, turns the built-in display back on as you connect (also with the lid closed), and turns it off again
+    once nobody is viewing.</li>
+</ul>
+
 <h2 id="0.4.3"><a href="#0.4.3">0.4.3</a><span class="date">2 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>
