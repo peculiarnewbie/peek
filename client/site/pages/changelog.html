@@ -10,6 +10,11 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>Fixed</h3>
 <ul>
+  <li><strong>Better bandwidth backoff on tight or jittery links:</strong> under sustained queueing (50–100 ms excess
+    delay) or congestion, moving frames can now step down to quarter resolution (and q20 at maximum backoff) on a full
+    canvas without resizing it—cutting bandwidth ~3× even when already on Lowest + Soft—and recovery holds back off
+    exponentially (up to 16 s) when stepping back up keeps re-triggering congestion, instead of oscillating into
+    freezes every 1.5 s.</li>
   <li><strong>Smoother 60 fps streaming on Windows (especially with games):</strong> the capture loop now requests a 1 ms
     Windows wait timer while a viewer is connected (and opts out of Windows 11 timer-resolution throttling for
     windowless/service hosts), keeps frame-rate pacing aligned with capture start so fast frames are not deferred and

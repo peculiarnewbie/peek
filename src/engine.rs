@@ -44,8 +44,16 @@ const CLEAR_EXCESS: Duration = Duration::from_millis(50);
 const SEVERE_EXCESS: Duration = Duration::from_millis(250);
 /// Consecutive congested acks needed before shrinking in-flight / quality.
 const CONGESTED_STREAK: u8 = 2;
+/// Consecutive burst acks with sustained queueing (`CLEAR_EXCESS..CONGESTED_EXCESS`)
+/// before stepping moving quality down proactively, before queues drop packets.
+const MODERATE_STREAK: u8 = 4;
 /// Healthy time required before stepping backed-off moving quality back up.
 const BACKOFF_RECOVER: Duration = Duration::from_millis(1500);
+/// Ceiling on recovery hold when stepping back up repeatedly re-triggers congestion.
+const BACKOFF_RECOVER_MAX: Duration = Duration::from_secs(16);
+/// Window after a recovery within which another congestion event counts as
+/// flapping (doubling the recovery hold), and healthy time at backoff 0 to reset it.
+const BACKOFF_FLAP_WINDOW: Duration = Duration::from_secs(10);
 /// Minimum frame size considered a bandwidth burst for quality backoff and
 /// throughput samples.
 const LARGE_FRAME_BYTES: usize = 12 * 1024;
@@ -742,11 +750,21 @@ struct Session {
     min_rtt: MinRtt,
     /// Consecutive acks above `CONGESTED_EXCESS` before backing off.
     slow_acks: u8,
+    /// Consecutive burst acks in `CLEAR_EXCESS..CONGESTED_EXCESS` before
+    /// stepping down proactively.
+    moderate_acks: u8,
     /// Temporary quality reduction steps applied only to `Pass::Moving` under
     /// sustained queueing delay; recovers gradually once ACKs are clean.
     quality_backoff: u8,
     /// When ACKs last became consistently clean while backed off.
     clear_since: Option<Instant>,
+    /// Current clean hold required before stepping `quality_backoff` back up;
+    /// doubles up to `BACKOFF_RECOVER_MAX` when recovery flaps back into congestion.
+    recover_hold: Duration,
+    /// When `quality_backoff` last stepped down (for flap detection).
+    last_recover_at: Option<Instant>,
+    /// When the session last became clean at `quality_backoff == 0`.
+    healthy_since: Option<Instant>,
     /// When the last ack above `CONGESTED_EXCESS` arrived.
     last_congested_ack: Option<Instant>,
     /// When the last acknowledged frame finished arriving.
@@ -797,8 +815,12 @@ impl Session {
             congested: false,
             min_rtt: MinRtt::default(),
             slow_acks: 0,
+            moderate_acks: 0,
             quality_backoff: 0,
             clear_since: None,
+            recover_hold: BACKOFF_RECOVER,
+            last_recover_at: None,
+            healthy_since: None,
             last_congested_ack: None,
             last_ack_at: None,
             bw_bps: None,
@@ -951,11 +973,17 @@ impl Session {
             }
             Pass::Moving => {
                 // Under congestion, motion also goes out soft, whatever the
-                // view asked for.
+                // view asked for. At maximum backoff when already at quarter
+                // resolution (`scale = 2` or `Lowest + soft`), step JPEG down
+                // one last notch to q20 to keep frames flowing on tight links.
                 let quality = self.view.quality.backoff(self.quality_backoff);
                 let auto_soft = self.quality_backoff >= 2 || (quality == Quality::Lowest && self.quality_backoff >= 1);
                 let soft = (self.view.soft || auto_soft) && !small_update;
-                (quality.moving(), if soft { FLAG_SOFT } else { 0 })
+                let extra_low = soft
+                    && self.quality_backoff >= self.max_backoff()
+                    && (self.view.scale >= 2 || (self.view.quality == Quality::Lowest && self.view.soft));
+                let q = if extra_low { 20 } else { quality.moving() };
+                (q, if soft { FLAG_SOFT } else { 0 })
             }
         };
         // Soft motion is the cheaper way to send what keeps changing; the
@@ -967,6 +995,20 @@ impl Session {
             flags |= FLAG_LOSSLESS;
         }
         (quality, flags)
+    }
+
+    /// JPEG downscale factor for a frame. At the bottom of congestion backoff
+    /// (or step 1 when already on `Lowest + soft`), moving frames drop to
+    /// quarter resolution (`factor = 4`, ~3x smaller than half) and stretch
+    /// onto the existing canvas without resizing it.
+    fn encode_factor(&self, pass: Pass, flags: u8) -> usize {
+        let base = if flags & FLAG_SOFT != 0 { self.view.scale * 2 } else { self.view.scale };
+        if pass != Pass::Moving || flags & FLAG_SOFT == 0 {
+            return base;
+        }
+        let quarter = self.quality_backoff >= self.max_backoff()
+            || (self.view.quality == Quality::Lowest && self.view.soft && self.quality_backoff >= 1);
+        if quarter { (base * 2).min(4) } else { base }
     }
 
     fn record_sent(&mut self, seq: u32, at: Instant, bytes: usize, pass: Pass) {
@@ -997,15 +1039,34 @@ impl Session {
         self.note_ack(seq, now);
     }
 
+    /// Step moving quality down under congestion, doubling the recovery hold
+    /// if a recent step back up quickly re-triggered congestion.
+    fn step_backoff(&mut self, now: Instant) {
+        if self.last_recover_at.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_FLAP_WINDOW) {
+            self.recover_hold = (self.recover_hold * 2).min(BACKOFF_RECOVER_MAX);
+            self.last_recover_at = None;
+        }
+        self.healthy_since = None;
+        if self.quality_backoff < self.max_backoff() {
+            self.quality_backoff += 1;
+        }
+    }
+
     /// No ack for `STALL`: forget what is in flight and back off as far as
     /// possible, as for severe congestion.
     fn stalled(&mut self, now: Instant) {
         self.acked = self.seq;
         self.inflight_bytes = 0;
         self.congested = true;
+        if self.last_recover_at.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_FLAP_WINDOW) {
+            self.recover_hold = (self.recover_hold * 2).min(BACKOFF_RECOVER_MAX);
+            self.last_recover_at = None;
+        }
         self.quality_backoff = self.max_backoff();
         self.slow_acks = 0;
+        self.moderate_acks = 0;
         self.clear_since = None;
+        self.healthy_since = None;
         self.last_congested_ack = Some(now);
     }
 
@@ -1037,17 +1098,19 @@ impl Session {
 
         let Some(baseline) = baseline else { return };
         let excess = rtt.saturating_sub(baseline);
+        let slow_on_link = self.bw_bps.is_some_and(|bw| sent.bytes as f64 / bw > SLOW_WIRE.as_secs_f64());
+        let burst = sent.pass != Pass::Fresh && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
         if excess >= CONGESTED_EXCESS {
             self.clear_since = None;
+            self.healthy_since = None;
+            self.moderate_acks = 0;
             self.last_congested_ack = Some(now);
             let severe = excess >= SEVERE_EXCESS;
             self.slow_acks = self.slow_acks.saturating_add(if severe { CONGESTED_STREAK } else { 1 });
             if self.slow_acks >= CONGESTED_STREAK {
                 self.congested = true;
-                let slow_on_link = self.bw_bps.is_some_and(|bw| sent.bytes as f64 / bw > SLOW_WIRE.as_secs_f64());
-                let burst = sent.pass != Pass::Fresh && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
                 if burst && self.quality_backoff < self.max_backoff() {
-                    self.quality_backoff += 1;
+                    self.step_backoff(now);
                     self.slow_acks = 0;
                 }
             }
@@ -1062,16 +1125,34 @@ impl Session {
         }
         self.slow_acks = 0;
         if excess <= CLEAR_EXCESS {
+            self.moderate_acks = 0;
             self.congested = false;
             if self.quality_backoff > 0 {
+                self.healthy_since = None;
                 let since = *self.clear_since.get_or_insert(now);
-                if now.duration_since(since) >= BACKOFF_RECOVER {
+                if now.duration_since(since) >= self.recover_hold {
                     self.quality_backoff -= 1;
+                    self.last_recover_at = Some(now);
                     self.clear_since = (self.quality_backoff > 0).then_some(now);
+                }
+            } else {
+                let since = *self.healthy_since.get_or_insert(now);
+                if now.duration_since(since) >= BACKOFF_FLAP_WINDOW {
+                    self.recover_hold = BACKOFF_RECOVER;
                 }
             }
         } else {
             self.clear_since = None;
+            self.healthy_since = None;
+            // Sustained moderate queueing (50..100 ms): step moving quality down
+            // before the router queue fills into packet drops and TCP RTO stalls.
+            if burst && self.quality_backoff < self.max_backoff() {
+                self.moderate_acks = self.moderate_acks.saturating_add(1);
+                if self.moderate_acks >= MODERATE_STREAK {
+                    self.moderate_acks = 0;
+                    self.step_backoff(now);
+                }
+            }
         }
     }
 
@@ -1104,10 +1185,11 @@ impl Session {
         };
         let dirty_count = tiles.iter().filter(|&&t| t).count();
         let (quality, flags) = self.frame_params(pass, dirty_count, tiles.len());
+        let factor = self.encode_factor(pass, flags);
         let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
 
         self.seq = self.seq.wrapping_add(1);
-        let frame = frame_message(screen, &tiles, self.view.scale, quality, flags, self.seq, copy.map(|c| c.0));
+        let frame = frame_message_with_factor(screen, &tiles, self.view.scale, factor, quality, flags, self.seq, copy.map(|c| c.0));
         if let (Some((c, dx, dy)), Some(lossy)) = (copy, before) {
             self.tiles.carry(&c, dx, dy, &frame.drawn, &lossy, now, screen.width, screen.height);
         }
@@ -1728,10 +1810,25 @@ struct Frame {
 /// in order: lossless pieces come first, with their photo-like tiles painted
 /// flat, and JPEG rectangles over those tiles after. With `copy`, FLAG_COPY
 /// is set and the copy, in canvas pixels, comes before the rectangles.
+#[cfg(test)]
 fn frame_message(screen: &Screen, tiles: &[bool], scale: usize, quality: u8, flags: u8, seq: u32, copy: Option<CopyRect>) -> Frame {
+    let factor = if flags & FLAG_SOFT != 0 { scale * 2 } else { scale };
+    frame_message_with_factor(screen, tiles, scale, factor, quality, flags, seq, copy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_message_with_factor(
+    screen: &Screen,
+    tiles: &[bool],
+    scale: usize,
+    factor: usize,
+    quality: u8,
+    flags: u8,
+    seq: u32,
+    copy: Option<CopyRect>,
+) -> Frame {
     let flags = if copy.is_some() { flags | FLAG_COPY } else { flags };
     let full_chroma = flags & FLAG_FULL_CHROMA != 0;
-    let factor = if flags & FLAG_SOFT != 0 { scale * 2 } else { scale };
     let jpeg_only = flags & FLAG_LOSSLESS == 0;
     let rects = merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only);
     let mut covered = vec![false; tiles.len()];
@@ -2135,8 +2232,14 @@ impl Engine {
                     let v = &self.sessions[i].view;
                     let resend = |v: &View| (v.mon, v.quality, v.scale, v.lossless);
                     if resend(v) != resend(&before) {
-                        self.sessions[i].quality_backoff = 0;
-                        self.sessions[i].clear_since = None;
+                        let s = &mut self.sessions[i];
+                        s.quality_backoff = 0;
+                        s.slow_acks = 0;
+                        s.moderate_acks = 0;
+                        s.clear_since = None;
+                        s.recover_hold = BACKOFF_RECOVER;
+                        s.last_recover_at = None;
+                        s.healthy_since = None;
                         self.hello(i); // clamps the monitor index and forces a full resend
                         let mon = self.sessions[i].mon;
                         let was_watching = (was_visible && mon == prev_mon)
@@ -3790,5 +3893,78 @@ mod tests {
         }
         samples.sort();
         assert!(samples[2] < Duration::from_millis(10), "median 2 ms wait took {:?}", samples[2]);
+    }
+
+    #[test]
+    fn severe_congestion_drops_moving_frames_to_quarter_res_on_full_canvas() {
+        let t0 = Instant::now();
+        let total = 30 * 17;
+        let large = 300;
+        let mut s = session(Quality::Lowest, true, t0);
+        // Healthy Lowest + soft: half resolution (factor 2) at q30.
+        let (q, flags) = s.frame_params(Pass::Moving, large, total);
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 2));
+
+        // Step 1 on Lowest + soft already drops to quarter resolution (factor 4),
+        // keeping the full-res canvas and refining back to full when still.
+        s.quality_backoff = 1;
+        let (q, flags) = s.frame_params(Pass::Moving, large, total);
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 4));
+        // Tiny updates (typing) still stay sharp (factor 1).
+        let (q_small, flags_small) = s.frame_params(Pass::Moving, 4, total);
+        assert_eq!((q_small, flags_small, s.encode_factor(Pass::Moving, flags_small)), (30, FLAG_LOSSLESS, 1));
+        // Step 2 on Lowest + soft drops JPEG quality to 20 at quarter resolution.
+        s.quality_backoff = 2;
+        let (q, flags) = s.frame_params(Pass::Moving, large, total);
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (20, FLAG_SOFT, 4));
+
+        // Verify the encoded JPEG is quarter-sized while the destination rect stays full canvas.
+        let sc = screen(128, 128);
+        let msg = frame_message_with_factor(&sc, &sc.changed, 1, 4, 30, FLAG_SOFT, 1, None).msg;
+        assert_eq!(u16::from_le_bytes([msg[5], msg[6]]), 128, "canvas width stays full");
+        assert_eq!(u16::from_le_bytes([msg[HEADER + 4], msg[HEADER + 5]]), 128, "dest rect stays full");
+        assert_eq!(jpeg_size(&msg[HEADER + 12..]), (32, 32), "JPEG is quarter-sized");
+    }
+
+    #[test]
+    fn sustained_moderate_queueing_backs_off_and_flapping_lengthens_recovery_hold() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let big = 40 * 1024;
+        let mut s = session(Quality::Lowest, true, t0);
+        // 10 ms baseline RTT.
+        round_trip(&mut s, at(0), 10, 2000, Pass::Moving);
+
+        // 3 frames with 70 ms excess (inside 50..100 ms band) do not back off yet;
+        // the 4th consecutive queued frame steps moving quality down proactively.
+        for n in 1..=3 {
+            round_trip(&mut s, at(n * 100), 80, big, Pass::Moving);
+            assert_eq!(s.quality_backoff, 0, "frame {n}");
+        }
+        round_trip(&mut s, at(400), 80, big, Pass::Moving);
+        assert_eq!(s.quality_backoff, 1);
+        assert_eq!(s.recover_hold, BACKOFF_RECOVER);
+
+        // Clean for 1.5 s: recovers to 0.
+        round_trip(&mut s, at(600), 15, big, Pass::Moving);
+        round_trip(&mut s, at(2200), 15, big, Pass::Moving);
+        assert_eq!(s.quality_backoff, 0);
+
+        // Immediately hitting congestion again within BACKOFF_FLAP_WINDOW doubles recover_hold.
+        round_trip(&mut s, at(2500), 300, big, Pass::Moving);
+        assert_eq!(s.quality_backoff, 1);
+        assert_eq!(s.recover_hold, BACKOFF_RECOVER * 2);
+
+        // 1.5 s clean is no longer enough to step back up; 3 s is.
+        round_trip(&mut s, at(3000), 15, big, Pass::Moving);
+        round_trip(&mut s, at(4600), 15, big, Pass::Moving);
+        assert_eq!(s.quality_backoff, 1, "still holding to prevent sawtooth flapping");
+        round_trip(&mut s, at(6100), 15, big, Pass::Moving);
+        assert_eq!(s.quality_backoff, 0);
+
+        // Sustained healthy operation resets recover_hold back to BACKOFF_RECOVER.
+        round_trip(&mut s, at(6200), 15, big, Pass::Moving);
+        round_trip(&mut s, at(17_000), 15, big, Pass::Moving);
+        assert_eq!(s.recover_hold, BACKOFF_RECOVER);
     }
 }
