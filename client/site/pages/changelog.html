@@ -7,6 +7,16 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
+<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h3>Fixed</h3>
+<ul>
+  <li><strong>Smoother 60 fps streaming on Windows (especially with games):</strong> the capture loop now requests a 1 ms
+    Windows wait timer while a viewer is connected (and opts out of Windows 11 timer-resolution throttling for
+    windowless/service hosts), keeps frame-rate pacing aligned with capture start so fast frames are not deferred and
+    double-captured, prioritizes the desktop capture copy on the GPU, and caps worker threads so encoding does not
+    compete with a running game across every CPU core.</li>
+</ul>
+
 <h2 id="0.4.4"><a href="#0.4.4">0.4.4</a><span class="date">9 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>

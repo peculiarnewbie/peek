@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -17,7 +18,10 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
+    SetProcessInformation,
 };
 use windows::core::{HSTRING, w};
 use windows::Win32::UI::HiDpi::{
@@ -33,9 +37,43 @@ pub use capture::{Capture, keep_device};
 
 /// One-time process setup. Must run before anything asks for screen metrics,
 /// otherwise Windows reports scaled coordinates instead of physical pixels.
+/// Also opt out of Windows 11 timer-resolution throttling for windowless
+/// processes, so `HighResTimer` takes effect while streaming.
 pub fn init() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const throttling).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Keeps the Windows wait timer at 1 ms resolution for its lifetime, instead
+/// of the default 15.625 ms tick. Held only while a client is watching so an
+/// idle host does not raise system timer frequency.
+pub struct HighResTimer(bool);
+
+impl HighResTimer {
+    pub fn new() -> Self {
+        Self(unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR)
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
     }
 }
 

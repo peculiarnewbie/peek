@@ -106,6 +106,10 @@ const RETRY: Duration = Duration::from_millis(300);
 const MAX_RECTS: usize = 48;
 /// Tall rectangles are split into pieces this high and encoded in parallel.
 const CHUNK_ROWS: usize = 256;
+/// Maximum worker threads for tile diffing and parallel JPEG/WebP encoding.
+/// Enough for full-screen chunks without waking dozens of threads on high-core
+/// machines and competing with foreground games.
+const MAX_ENCODE_THREADS: usize = 6;
 /// Scroll detection looks no further unless at least this many tiles
 /// changed (on one sampled row each), over at least `SCROLL_MIN_ROWS` tile
 /// rows: typing, a blinking cursor or a hover costs one sparse probe.
@@ -881,9 +885,26 @@ impl Session {
         self.visible && (self.dims == (0, 0) || self.send_ready_at().is_none_or(|at| at <= now))
     }
 
+    fn moving_interval(&self) -> Option<Duration> {
+        (self.view.fps > 0).then(|| Duration::from_secs_f64(1.0 / self.view.fps as f64))
+    }
+
     fn moving_ready_at(&self) -> Option<Instant> {
-        self.last_moving.filter(|_| self.view.fps > 0)
-            .map(|last| last + Duration::from_secs_f64(1.0 / self.view.fps as f64))
+        self.last_moving.zip(self.moving_interval()).map(|(last, interval)| last + interval)
+    }
+
+    /// Record when a moving frame was paced: on the steady cadence slot when
+    /// one just came due, or else anchored at capture time (`since`, if recent)
+    /// so `moving_ready_at` stays aligned with `last_capture` and does not
+    /// reject the next scheduled capture when diffing runs faster.
+    fn note_moving(&mut self, now: Instant, since: Option<Instant>) {
+        self.last_moving = Some(match self.moving_interval() {
+            Some(interval) => {
+                let anchor = since.filter(|&at| now.saturating_duration_since(at) < interval).unwrap_or(now);
+                pace_slot(self.last_moving, interval, now, anchor)
+            }
+            None => now,
+        });
     }
 
     /// Wait at least `REFINE_AFTER` (100 ms, or 250 ms while congested), or
@@ -1807,7 +1828,22 @@ fn capture_interval(host: Duration, caps: impl Iterator<Item = u32>) -> Duration
         .max(host)
 }
 
+/// Advance a periodic anchor by `interval` when `now` landed within one
+/// interval after the due slot, so small timer overshoots do not accumulate
+/// into frame-rate drift; otherwise reset to `fallback` (first frame, after
+/// idle or a stall, or an early wake) so we never burst to catch up.
+fn pace_slot(prev: Option<Instant>, interval: Duration, now: Instant, fallback: Instant) -> Instant {
+    match prev.map(|last| last + interval) {
+        Some(slot) if slot <= now && now.duration_since(slot) < interval => slot,
+        _ => fallback,
+    }
+}
+
 pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_ENCODE_THREADS);
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
+    }
     let mut e = Engine {
         cap: Capture::new(),
         screens: HashMap::new(),
@@ -1823,6 +1859,8 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
         failing: false,
         stats: Stats::default(),
     };
+    #[cfg(windows)]
+    let mut high_res_timer: Option<platform::HighResTimer> = None;
     #[cfg(target_os = "linux")]
     e.cap.set_wakeup(e.shared.engine.wakeup.clone());
     e.publish_monitors();
@@ -1835,6 +1873,10 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
             e.handle(cmd);
         }
         if !e.sessions.iter().any(|s| s.visible) {
+            #[cfg(windows)]
+            {
+                high_res_timer = None;
+            }
             let cmd = match rx.recv_timeout(IDLE_RELEASE) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
@@ -1850,6 +1892,10 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
             };
             e.handle(cmd);
             continue;
+        }
+        #[cfg(windows)]
+        if high_res_timer.is_none() {
+            high_res_timer = Some(platform::HighResTimer::new());
         }
 
         let mut now = Instant::now();
@@ -2109,7 +2155,7 @@ impl Engine {
         self.wanted.sort_unstable();
         self.wanted.dedup();
 
-        let mut captured_frame = false;
+        let mut first_captured: Option<Instant> = None;
         for (n, &mon) in self.wanted.iter().enumerate() {
             let timeout = if n == 0 { timeout } else { Duration::ZERO };
             // Look for scrolls only for a client that can use them.
@@ -2119,11 +2165,10 @@ impl Engine {
             match self.cap.acquire(mon, timeout, |px| screen.update(px, detect)) {
                 Ok(true) => {
                     let now = Instant::now();
-                    captured_frame = true;
                     self.stats.capture += self.cap.last_cost;
                     // The image is as of just before it was copied off the GPU.
                     let captured = now.checked_sub(self.cap.last_cost).unwrap_or(now);
-                    self.last_capture = Some(captured);
+                    first_captured.get_or_insert(captured);
                     if self.failing {
                         self.failing = false;
                         crate::log!("capture recovered");
@@ -2155,7 +2200,12 @@ impl Engine {
                 }
             }
         }
-        captured_frame
+        if let Some(captured) = first_captured {
+            self.last_capture = Some(pace_slot(self.last_capture, self.capture_interval(), captured, captured));
+            true
+        } else {
+            false
+        }
     }
 
     fn poll_input(&mut self, now: Instant, captured: bool) {
@@ -2232,7 +2282,7 @@ impl Engine {
         s.record_sent(s.seq, done, msg.len(), pass);
         s.note_tile_bytes(msg.len(), sharp_tiles);
         if pass == Pass::Moving {
-            s.last_moving = Some(now);
+            s.note_moving(now, since);
             if dirty_count * 2 > total {
                 s.last_large_motion = Some(now);
             }
@@ -3660,5 +3710,85 @@ mod tests {
         assert_eq!(flat(&painted(64, 64, |x, y| if y % 16 < 2 { [x as u8, y as u8, 0] } else { [255; 3] })), vec![true]);
         // A dark gradient dithered with four levels of noise: few colours, but no text.
         assert_eq!(flat(&painted(64, 64, |x, y| [20, 10, 40 + (noise(x, y)[0] % 4)])), vec![false]);
+    }
+
+    #[test]
+    fn pace_slot_holds_cadence_without_drift_or_catchup_bursts() {
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let iv = Duration::from_micros(16_667);
+
+        // First frame anchors at capture time.
+        let mut last = pace_slot(None, iv, at(0), at(0));
+        assert_eq!(last, at(0));
+
+        // Small OS wakeup overshoots (+1 ms each frame) do not accumulate drift.
+        last = pace_slot(Some(last), iv, at(17_667), at(17_667));
+        assert_eq!(last, at(16_667));
+        last = pace_slot(Some(last), iv, at(34_334), at(34_334));
+        assert_eq!(last, at(33_334));
+
+        // After idle or a long stall (>= 1 interval late), reset without bursting.
+        let stalled = pace_slot(Some(last), iv, at(500_000), at(500_000));
+        assert_eq!(stalled, at(500_000));
+
+        // An early wake before the slot never pushes the anchor into the future.
+        let early = pace_slot(Some(at(500_000)), iv, at(508_000), at(508_000));
+        assert_eq!(early, at(508_000));
+    }
+
+    #[test]
+    fn moving_cadence_stays_aligned_with_capture_start_and_honours_lower_fps() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let iv = Duration::from_secs_f64(1.0 / 60.0);
+
+        // 60 fps session: frame 1 captures at t=0, diff ends at t=4 ms.
+        let mut s = session(Quality::Lowest, true, t0);
+        let mut last_cap = pace_slot(None, iv, at(0), at(0));
+        s.note_moving(at(4), Some(at(0)));
+        assert_eq!(s.moving_ready_at(), Some(last_cap + iv));
+
+        // Frame 2 captures right on schedule (t=17 ms) and diffs faster (1 ms -> t=18 ms).
+        // Previously last_moving=t+4 made moving_ready_at=20.67 ms > 18 ms and dropped it!
+        let cap2 = last_cap + iv;
+        last_cap = pace_slot(Some(last_cap), iv, cap2, cap2);
+        let flush2 = cap2 + Duration::from_millis(1);
+        assert!(s.moving_ready_at().is_none_or(|ready| ready <= flush2));
+        s.note_moving(flush2, Some(cap2));
+        assert_eq!(s.moving_ready_at(), Some(last_cap + iv));
+
+        // Slower 30 fps session flushing a backlog from 17 ms ago at t=34 ms
+        // advances to its 33.3 ms slot rather than backdating to t=17 ms.
+        let mut slow = session(Quality::Lowest, true, t0);
+        slow.view.fps = 30;
+        let iv30 = Duration::from_secs_f64(1.0 / 30.0);
+        slow.note_moving(at(3), Some(at(0)));
+        slow.note_moving(at(34), Some(at(17)));
+        assert_eq!(slow.last_moving, Some(t0 + iv30));
+        assert!(slow.moving_ready_at().unwrap() > at(65));
+
+        // A very stale backlog (> 1 interval old) resets to `now`, never allowing
+        // an immediate second moving frame.
+        slow.note_moving(at(200), Some(at(17)));
+        assert_eq!(slow.last_moving, Some(at(200)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_high_res_timer_avoids_15ms_sleep_quantum() {
+        platform::init();
+        let _guard = platform::HighResTimer::new();
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        // Warm up once, then check median of short waits stays well under 15 ms.
+        let _ = rx.recv_timeout(Duration::from_millis(1));
+        let mut samples = [Duration::ZERO; 5];
+        for s in &mut samples {
+            let start = Instant::now();
+            let _ = rx.recv_timeout(Duration::from_millis(2));
+            *s = start.elapsed();
+        }
+        samples.sort();
+        assert!(samples[2] < Duration::from_millis(10), "median 2 ms wait took {:?}", samples[2]);
     }
 }

@@ -17,8 +17,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 use windows::Win32::Graphics::Gdi::{
@@ -294,6 +295,11 @@ fn open(out: &Output) -> windows::core::Result<Duplication> {
             Some(&mut context),
         )?;
         let device = device.unwrap();
+        // Prioritize our tiny desktop copy over a 3D game's render queue
+        // (succeeds when elevated or running as the SYSTEM service).
+        if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+            let _ = dxgi.SetGPUThreadPriority(7);
+        }
         let created = (began.elapsed(), private_bytes() - memory);
         let dup = out.output.DuplicateOutput(&device)?;
         let duplicate = began.elapsed() - created.0;
@@ -340,7 +346,8 @@ unsafe fn next_image(dup: &IDXGIOutputDuplication, wait: Duration) -> windows::c
     unsafe {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        match dup.AcquireNextFrame(wait.as_millis() as u32, &mut info, &mut resource) {
+        let wait_ms = if wait.is_zero() { 0 } else { wait.as_millis().clamp(1, u32::MAX as u128) as u32 };
+        match dup.AcquireNextFrame(wait_ms, &mut info, &mut resource) {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
             Err(e) => return Err(e),
