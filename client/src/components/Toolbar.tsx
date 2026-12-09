@@ -43,10 +43,17 @@ export function Toolbar() {
           </button>
         </Show>
         {/* The machine's apps with a page of their own (Frame.tsx); plugins are under Settings. */}
-        <For each={appPages()}>{p =>
-          <button class="tb text" tabindex={-1} title={`${p}: its page on this machine`} aria-pressed={framed() === p ? 'true' : 'false'}
-            onClick={() => openPage(p)}><span>{p}</span></button>
-        }</For>
+        {/* They scroll sideways when there are more than the bar has room for. */}
+        <Show when={appPages().length}>
+          <div class="pages">
+            <For each={appPages()}>{p =>
+              <button class="tb text" tabindex={-1} title={`${p}: its page on this machine`} aria-pressed={framed() === p ? 'true' : 'false'}
+                onClick={e => { e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' }); openPage(p); }}>
+                <span>{p}</span>
+              </button>
+            }</For>
+          </div>
+        </Show>
         {/* Labels as well as text: a narrow screen shows the icons only. */}
         <button id="b-sleep" class="tb" tabindex={-1} onClick={() => setSleep(!sleeping())}
           aria-label={sleeping() ? 'Resume' : 'Pause'}

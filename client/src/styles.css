@@ -34,14 +34,23 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 
 /* ---- toolbar ---- */
 #bar { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 3;
-  display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 999px; }
+  display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 999px;
+  max-width: calc(100vw - 16px); box-sizing: border-box; }
 /* Invisible hover margin: reaches the top edge of the window, and is wide
    enough to find while the bar is only a dot. */
 #bar::before { content: ""; position: absolute; z-index: -1; top: -20px; bottom: -16px; left: 50%;
   width: max(calc(100% + 40px), 220px); transform: translateX(-50%); }
 #bar:not(:hover):not(.open) { opacity: .6; }
 #bar:not(:hover):not(.open) .more { display: none; }
-.more { display: flex; align-items: center; gap: 2px; }
+.more { display: flex; align-items: center; gap: 2px; min-width: 0; }
+#status, .more > :not(.pages) { flex: none; }
+/* The machine's app pages: only these give way when the bar is wider than the
+   window, scrolling sideways, faded at the edges to show there is more. */
+.pages { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none;
+  touch-action: pan-x; overscroll-behavior: contain; padding: 0 6px;
+  mask-image: linear-gradient(to right, transparent, #000 6px, #000 calc(100% - 6px), transparent); }
+.pages::-webkit-scrollbar { display: none; }
+.pages .tb { flex: none; }
 #status { display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 8px; color: var(--ink-2);
   white-space: nowrap; }
 #bar:not(:hover):not(.open) #status { padding: 4px; }
