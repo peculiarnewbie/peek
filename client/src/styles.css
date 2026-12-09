@@ -265,7 +265,8 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 /* Beside the status, so the name has the card's whole width. */
 .dforget { position: absolute; top: 56px; right: 8px; opacity: 0; }
 /* What providers ask to be shown (components/View.tsx): on a card, and in the stats panel. */
-.dviews { display: grid; gap: 8px; padding: 0 16px 14px; }
+.dviews { display: grid; gap: 8px; padding: 0 16px 14px; transition: opacity .15s; }
+.dviews.stale { opacity: .65; }
 .vtext { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink-2); -webkit-user-select: text; user-select: text; }
 .vtext.quiet { color: var(--muted); }
 .vtext.wrong { color: #f08a6b; }
@@ -325,6 +326,8 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 .dfix > span { flex: 1; }
 
 .phead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.phead-right { display: flex; align-items: center; gap: 10px; flex: none; }
+.pbusy { white-space: nowrap; }
 .phead .hint { margin: 4px 0 0; max-width: 480px; }
 .pmiss { margin: 10px 2px 0; }
 .psw { position: relative; width: 30px; height: 17px; flex: none; border-radius: 999px; background: #3a3a37; vertical-align: middle; }
@@ -373,7 +376,7 @@ td > .pbtn:first-child { margin-top: 0; }
 .pchip:hover { color: var(--ink); border-color: rgba(255, 255, 255, .24); }
 .pchip.on { background: rgba(12, 163, 12, .12); border-color: rgba(12, 163, 12, .35); color: var(--ink); }
 .pchip.off { border-style: dashed; color: var(--muted); }
-.pchip.away, .pchip.unknown, .pchip.stale { color: var(--muted); opacity: .7; }
+.pchip.away, .pchip.checking, .pchip.unknown, .pchip.stale { color: var(--muted); opacity: .7; }
 .pchip.absent { border-style: dotted; color: #66665f; }
 @media (max-width: 560px) {
   .phead { flex-direction: column; }

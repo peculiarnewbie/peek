@@ -49,21 +49,28 @@ function useTicket(name: Accessor<string | null>) {
   const renew = () => setRevision(n => n + 1);
   let failures = 0;
   let previous = '';
+  let wasLive = false;
   // Only a change of page or machine opens it again, not a change in what is
   // kept about the machine (its providers, say).
   const target = createMemo(() => {
     const p = name(), m = machine();
     return p && m ? { p, ...m } : null;
   }, { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
-  createEffect(() => ({ t: target(), connected: live(), revision: revision() }), ({ t, connected }) => {
-    if (!t) { setSrc(null); setError(''); return; }
-    // The host may have restarted and lost its in-memory tickets. Restate
-    // authorization after the main socket reconnects, without a manual reload.
+  // Start fetching the ticket right away without waiting for the screen socket.
+  // If the socket later reconnects after dropping (e.g. a pre-0.4.0 host lost
+  // in-memory tickets on restart, or the first fetch failed while starting),
+  // request a fresh ticket automatically.
+  createEffect(live, connected => {
     if (!connected) return;
+    if (untrack(target) && (wasLive || !untrack(src))) renew();
+    if (untrack(target)) wasLive = true;
+  });
+  createEffect(() => ({ t: target(), revision: revision() }), ({ t }) => {
+    if (!t) { setSrc(null); setError(''); previous = ''; wasLive = false; return; }
     setError('');
     const { p, ...m } = t;
     const identity = `${m.base}/${p}`;
-    if (identity !== previous) { previous = identity; failures = 0; setSrc(null); }
+    if (identity !== previous) { previous = identity; failures = 0; wasLive = untrack(live); setSrc(null); }
     const ctl = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     fetch(`${m.base}/api/frame/${encodeURIComponent(p)}`, {
@@ -109,14 +116,26 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void }) {
     addEventListener('message', onMessage);
     return () => removeEventListener('message', onMessage);
   });
-  function sendTheme() {
+  function onFrameLoad() {
     const css = getComputedStyle(document.documentElement);
     const vars = Object.fromEntries(THEME.map(k => [k, css.getPropertyValue(k).trim()]));
     // Only to the machine's origin: if the frame went elsewhere, it gets nothing.
     frame.contentWindow?.postMessage({ t: 'theme', vars }, props.src.origin);
+    if (props.name === PLUGINS && HOSTED) {
+      const m = current();
+      if (m?.plugins) {
+        frame.contentWindow?.postMessage({
+          t: 'preview',
+          machine: m.name,
+          items: m.plugins.items,
+          view_only: m.plugins.viewOnly,
+          remote_install: m.plugins.remoteInstall,
+        }, props.src.origin);
+      }
+    }
   }
   return <iframe ref={frame} src={props.src.url} sandbox={SANDBOX} allow={ALLOW}
-    referrerpolicy="no-referrer" title={`${props.name} from ${props.src.machine}`} onLoad={sendTheme} />;
+    referrerpolicy="no-referrer" title={`${props.name} from ${props.src.machine}`} onLoad={onFrameLoad} />;
 }
 
 /** The panel over the screen. */

@@ -9,7 +9,7 @@ import {
 } from '../hosted';
 import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
 import { checkUpdate, upgrade, updating } from '../update';
-import { cardError, cardItems, press, pressing } from '../views';
+import { cardError, cardItems, cardStale, press, pressing } from '../views';
 import { Icon } from './Icons';
 import { AddForm, Foot, Header, Intro } from './Intro';
 import { canScan, QrScan } from './QrScan';
@@ -173,11 +173,12 @@ function FleetUpdates() {
 /** What the machines' providers ask to be shown on this card (views.ts). */
 function CardViews(props: { m: Machine }) {
   const shown = () => cardItems(props.m);
+  const allStale = () => shown().length > 0 && shown().every(cardStale);
   return (
     <Show when={shown().length || cardError[props.m.id]}>
-      <div class="dviews">
+      <div class={['dviews', { stale: allStale() }]}>
         <For each={shown()} keyed={false}>{s => (
-          <ItemView item={s().item} disabled={pressing[props.m.id]} onPress={() => press(props.m, s())} />
+          <ItemView item={s().item} disabled={pressing[props.m.id] || cardStale(s())} onPress={() => press(props.m, s())} />
         )}</For>
         <Show when={cardError[props.m.id]}>{why => <p class="vtext wrong">{why()}</p>}</Show>
       </div>

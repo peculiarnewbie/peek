@@ -5,7 +5,7 @@
 // own. Nothing about the machines leaves this browser.
 import { createSignal } from 'solid-js';
 import { createStore } from 'solid-js';
-import { refreshPlugins, type PluginList } from './plugins';
+import { clearPendingPlugins, refreshPlugins, type PluginList } from './plugins';
 import { dropCards, onAgain, refreshCards, type ProviderAbout } from './views';
 import { cleanHost } from './links';
 import { siteRouter } from './site-router';
@@ -118,6 +118,8 @@ export function requestRepair(host: string) {
 
 export function forget(id: string) {
   setMachines(list.filter(m => m.id !== id));
+  dropCards(id);
+  clearPendingPlugins(id);
   if (favorite() === id) setFavorite(null);
 }
 
@@ -163,7 +165,7 @@ export interface About {
 }
 
 /** A machine's providers and version as it says them now, kept if they changed. */
-export function learn(m: Machine, a: About) {
+export function learn(m: Machine, a: About): Machine {
   const providers = (Array.isArray(a.providers) ? a.providers : []).filter(p => p && typeof p.name === 'string');
   if (JSON.stringify(providers) !== JSON.stringify(m.providers ?? [])) {
     updateMachine(m.id, { providers });
@@ -173,6 +175,7 @@ export function learn(m: Machine, a: About) {
   const version = typeof a.version === 'string' ? a.version : undefined;
   const update = typeof a.update === 'string' ? a.update : null;
   if (version !== m.version || update !== (m.update ?? null)) updateMachine(m.id, { version, update });
+  return list.find(o => o.id === m.id) ?? m;
 }
 
 export async function about(host: string, ms = 5000): Promise<About> {
@@ -223,24 +226,29 @@ export function probeAll() {
         if (a.id !== m.id) {
           setReach(s => { s[m.id] = 'changed'; });
           dropCards(m.id);
+          clearPendingPlugins(m.id);
           return;
         }
         setReach(s => { s[m.id] = 'up'; });
-        learn(m, a);
-        void refreshPlugins(m);
+        const fresh = learn(m, a);
+        void refreshPlugins(fresh);
+        // Providers that do not need peer reachability refresh right away
+        // instead of waiting on any offline machine's probe timeout.
+        refreshCards(fresh, 'local');
       })
       .catch(e => {
         if (gen !== probeGen) return;
         const kind = e instanceof ProbeError ? e.kind : 'network';
         setReach(s => { s[m.id] = kind === 'peek_stopped' ? 'stopped' : 'down'; });
         dropCards(m.id);
+        clearPendingPlugins(m.id);
       });
   });
-  // Once it is known of every machine: a provider is told which of the
-  // others are there, and "not yet known" would read as "away".
+  // Once it is known of every machine: providers that take `peers` are told
+  // which of the others are there, and "not yet known" would read as "away".
   Promise.all(probes).then(() => {
     if (gen !== probeGen) return;
-    for (const m of machines()) if (reach[m.id] === 'up') refreshCards(m);
+    for (const m of machines()) if (reach[m.id] === 'up') refreshCards(m, 'peers');
   });
 }
 // A provider with something under way has every machine looked at again.
@@ -324,6 +332,10 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   // Also whatever was paired at this address before: a machine whose id has
   // changed since (reinstalled, or now run as the service) would otherwise
   // stay listed, and its page would keep using the old token.
+  for (const old of list) if (old.host === host && old.id !== machine.id) {
+    dropCards(old.id);
+    clearPendingPlugins(old.id);
+  }
   setMachines([...list.filter(m => m.id !== machine.id && m.host !== host), machine]);
   probeGen++;
   setReach(s => { s[machine.id] = 'up'; });

@@ -815,8 +815,16 @@ async fn frame_ws(
     upgrade.on_upgrade(move |socket| frame_client(socket, shared, link))
 }
 
-/// The plugins page's socket: each request answered in turn, here.
+/// The plugins page's socket: pushes the current list immediately on connect,
+/// then answers each request in turn.
 async fn plugins_client(mut socket: WebSocket, shared: Arc<Shared>) {
+    let plugins = shared.plugins.clone();
+    let initial = tokio::task::spawn_blocking(move || plugins.answer(&serde_json::json!({ "t": "list" })))
+        .await
+        .unwrap_or_default();
+    if socket.send(Message::Text(initial.to_string().into())).await.is_err() {
+        return;
+    }
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, socket.next()).await {
         match msg {
             Message::Text(text) => {

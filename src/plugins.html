@@ -42,6 +42,8 @@
 
   h2 { font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 26px 0 8px 2px; }
   .group { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  #groups { transition: opacity .15s; }
+  #groups.preview { opacity: .65; }
   .empty { padding: 22px 18px; color: var(--muted); text-align: center; }
   .empty b { display: block; color: var(--ink-2); font-weight: 500; margin-bottom: 2px; }
 
@@ -187,11 +189,10 @@ const hue = name => HUES[[...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >
 const avatar = name => el('div', { class: 'avatar', style: `background: hsl(${hue(name)} 45% 38%)` }, name[0] || '?');
 
 // ---- the machine ----
-let ws, nextRef = 1, data = null, busy = null;
+let ws, nextRef = 1, data = null, preview = false, busy = null;
 const waiting = new Map();
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/plugins/ws?ticket=${ticket}`);
-  ws.onopen = () => refresh();
   ws.onclose = e => {
     // Never replay a management action after losing its answer.
     for (const done of waiting.values()) done({ t: 'error', why: 'Connection lost. Check the current state before retrying.' });
@@ -201,7 +202,7 @@ function connect() {
   };
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.t === 'list') { data = m; draw(); return; }
+    if (m.t === 'list') { preview = false; data = m; draw(); return; }
     const done = waiting.get(m.ref); waiting.delete(m.ref); done?.(m);
   };
 }
@@ -221,7 +222,7 @@ async function act(m, done) {
   refresh();
   return r;
 }
-setInterval(() => { if (!busy) refresh(); }, 3000);
+setInterval(() => { if (!busy && !preview) refresh(); }, 3000);
 
 let toastTimer;
 function toast(text) {
@@ -242,8 +243,9 @@ let groupsBuilt = false;
 
 function draw() {
   if (!data) return;
-  const canAct = !data.view_only, canChange = canAct && data.remote_install;
-  $('sub').textContent = `What ${data.machine || 'this machine'} runs beside its screen.`;
+  const canAct = !preview && !data.view_only, canChange = canAct && data.remote_install;
+  $('sub').textContent = `What ${data.machine || 'this machine'} runs beside its screen.${preview ? ' Connecting…' : ''}`;
+  $('groups').classList.toggle('preview', preview);
   $('add').hidden = !canChange;
   $('banner').replaceChildren(...(data.view_only
     ? [banner('This machine is view-only.', 'Plugins can be looked at here, not changed.')]
@@ -253,7 +255,7 @@ function draw() {
   // Not under the typing; and a row is built again only when what it shows
   // changed, so a button is not swapped out from under a click.
   if ([...drafts.values()].some(d => d.focused)) return;
-  const shared = JSON.stringify([busy, canAct, canChange]);
+  const shared = JSON.stringify([busy, canAct, canChange, preview]);
   const rowOf = it => {
     const key = JSON.stringify([it, shared, open.has(it.name), openLogs.has(it.name), confirming.has(it.name), purging.has(it.name),
       rowErrors.get(it.name) ?? null, drafts.get(it.name) ?? null]);
@@ -313,16 +315,17 @@ function stateOf(it) {
   const s = it.status;
   if (it.fixed) return ['on', 'Always on'];
   if (!it.on) return ['', 'Off'];
+  if (preview) return ['', 'On'];
   if (s?.running) return ['on', 'Running'];
   if (s?.ended && s.ended !== 'stopped') return ['bad', 'Stopped'];
   return ['', 'Starting…'];
 }
 
 function row(it, canAct, canChange) {
-  const isOpen = open.has(it.name) && !it.fixed;
+  const isOpen = open.has(it.name) && !it.fixed && !preview;
   const [cls, label] = stateOf(it);
   const toggle = e => { e.stopPropagation(); act({ t: 'on', name: it.name, on: !it.on }, `${it.name} turned ${it.on ? 'off' : 'on'}`); };
-  const main = el('div', { class: 'main', onclick: () => { if (it.fixed) return; isOpen ? open.delete(it.name) : open.add(it.name); draw(); } },
+  const main = el('div', { class: 'main', onclick: () => { if (it.fixed || preview) return; isOpen ? open.delete(it.name) : open.add(it.name); draw(); } },
     avatar(it.name),
     el('div', { class: 'what' },
       el('div', { class: 'name' }, it.name, it.kind === 'a command' ? el('span', { class: 'tag' }, 'command') : null),
@@ -529,11 +532,24 @@ function openAdd(updating = null) {
 }
 $('add').onclick = () => openAdd();
 
-// The client's colours, if it sends them.
+// The client's colours, and any cached plugin summary while the live socket connects.
 addEventListener('message', e => {
-  if (e.source !== parent || e.data?.t !== 'theme') return;
-  const vars = e.data.vars || {}, mine = { '--bg': '--page', '--ink': '--ink', '--ink-2': '--ink-2', '--muted': '--muted', '--accent': '--s1', '--sans': '--sans' };
-  for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
+  if (e.source !== parent) return;
+  if (e.data?.t === 'theme') {
+    const vars = e.data.vars || {}, mine = { '--bg': '--page', '--ink': '--ink', '--ink-2': '--ink-2', '--muted': '--muted', '--accent': '--s1', '--sans': '--sans' };
+    for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
+  } else if (e.data?.t === 'preview' && !data && Array.isArray(e.data.items)) {
+    preview = true;
+    data = {
+      t: 'list',
+      machine: typeof e.data.machine === 'string' ? e.data.machine : '',
+      view_only: !!e.data.view_only,
+      remote_install: !!e.data.remote_install,
+      items: e.data.items,
+      kept_data: [],
+    };
+    draw();
+  }
 });
 connect();
 </script>

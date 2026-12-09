@@ -8,21 +8,29 @@ import { createMemo, For, onSettled, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import { machines, navigate, pagePath, reach, type Machine } from '../hosted';
 import {
-  ago, changing, columns, fetchTo, layout, offers, OWN, pluginError, pluginState, portable, refreshAllPlugins, setLayout,
-  setPluginError, turn, type Column, type Offer, type PluginItem,
+  ago, changing, clearPendingPlugins, columns, fetchTo, layout, offers, OWN, pluginError, pluginState, portable,
+  refreshAllPlugins, setLayout, setPluginError, turn, type Column, type Offer, type PluginItem,
 } from '../plugins';
 
 const openPlugins = (m: Machine) => navigate(pagePath(m, 'plugins'));
 const itemOf = (m: Machine, name: string) => m.plugins?.items.find(i => i.name === name);
 const busy = (m: Machine, name: string) => !!changing[`${m.id}/${name}`];
-const away = (m: Machine) => reach[m.id] === 'down';
+const stateOf = (m: Machine) => reach[m.id] ?? 'checking';
+const checking = (m: Machine) => stateOf(m) === 'checking';
+const away = (m: Machine) => { const r = stateOf(m); return r !== 'up' && r !== 'checking'; };
+const awayLabel = (m: Machine) =>
+  ({ down: 'Offline', stopped: 'peek stopped', changed: 'Host changed' } as Record<string, string>)[stateOf(m)] ?? 'Offline';
 const sourceWord = (c: Column) => c.kind === OWN ? 'built in' : c.kind === 'a command' ? 'command'
   : !c.latest?.from ? 'plugin' : c.latest.from.startsWith('https://') ? 'git' : portable(c.latest.from) ? 'npm' : 'folder';
 
 /** Why a machine has nothing to show, if it has not. */
 function emptyWhy(m: Machine): string | null {
   if (pluginState[m.id] === 'old') return 'Update peek there to see its plugins here';
-  if (!m.plugins) return reach[m.id] === 'down' ? 'Offline' : pluginState[m.id] === 'loading' ? 'Asking…' : 'Not known yet';
+  if (!m.plugins) {
+    if (away(m)) return awayLabel(m);
+    if (checking(m)) return 'Checking…';
+    return pluginState[m.id] === 'loading' ? 'Asking…' : 'Not known yet';
+  }
   return null;
 }
 
@@ -74,9 +82,10 @@ function Grid() {
             <tr class={{ away: away(m) }}>
               <td class="pm">
                 <button class="pmname" tabindex={-1} title={`${m.name}'s Plugins page`} onClick={() => openPlugins(m)}>
-                  <span class={['mdot', { up: reach[m.id] === 'up', down: away(m) }]} />{m.name}
+                  <span class={['mdot', { up: stateOf(m) === 'up', down: away(m) }]} />{m.name}
                 </button>
-                <span class="pmnote">{emptyWhy(m) ?? (away(m) ? `Offline · as of ${ago(m.plugins!.at)}`
+                <span class="pmnote">{emptyWhy(m) ?? (away(m) ? `${awayLabel(m)} · as of ${ago(m.plugins!.at)}`
+                  : checking(m) ? 'Checking…'
                   : m.plugins!.viewOnly ? 'View-only' : !m.plugins!.remoteInstall ? 'Installs only on the machine' : '')}</span>
               </td>
               <Show when={!emptyWhy(m)} fallback={<td class="pnone" colspan={columns().length}>—</td>}>
@@ -92,7 +101,7 @@ function Grid() {
                         </Show>
                       }>
                         {i => <>
-                          <Switch on={i().on} stale={away(m)} busy={busy(m, c.name)}
+                          <Switch on={i().on} stale={away(m) || checking(m)} busy={busy(m, c.name)}
                             disabled={!can().some(o => o.t === 'toggle')}
                             title={`${c.name} on ${m.name}: ${i().on ? 'on' : 'off'}`}
                             onToggle={() => void turn(m, c.name, !i().on)} />
@@ -117,19 +126,35 @@ function Grid() {
 // ---- one row per plugin ----
 
 function Chip(props: { m: Machine; item?: PluginItem }) {
-  // Offline, a machine still shows what it had when last seen, marked so.
-  const state = () => !props.m.plugins ? (away(props.m) ? 'away' : 'unknown') : !props.item ? 'absent' : props.item.on ? 'on' : 'off';
+  // Away or still checking: show what it had when last seen, marked so.
+  const state = () => !props.m.plugins
+    ? (away(props.m) ? 'away' : checking(props.m) ? 'checking' : 'unknown')
+    : !props.item ? 'absent' : props.item.on ? 'on' : 'off';
   const asOf = () => away(props.m) && props.m.plugins ? ago(props.m.plugins.at) : null;
-  const words = () => ({ away: 'offline', unknown: 'not known', absent: 'not installed', off: 'off', on: asOf() ? 'on' : '' })[state()];
+  const stale = () => !!asOf() || (checking(props.m) && !!props.m.plugins);
+  const words = () => ({
+    away: awayLabel(props.m).toLowerCase(),
+    checking: 'checking…',
+    unknown: 'not known',
+    absent: 'not installed',
+    off: 'off',
+    on: stale() ? 'on' : '',
+  })[state()];
+  const title = () => asOf()
+    ? `${props.m.name} is ${awayLabel(props.m).toLowerCase()}: this is as of ${asOf()}. Opens its Plugins page`
+    : checking(props.m) && props.m.plugins
+      ? `Checking ${props.m.name}… (as of ${ago(props.m.plugins.at)}). Opens its Plugins page`
+      : `${props.m.name}'s Plugins page`;
   return (
-    <button class={['pchip', { [state()]: true, stale: !!asOf() }]} tabindex={-1}
-      title={asOf() ? `${props.m.name} is offline: this is as of ${asOf()}. Opens its Plugins page` : `${props.m.name}'s Plugins page`}
+    <button class={['pchip', { [state()]: true, stale: stale() }]} tabindex={-1}
+      title={title()}
       onClick={() => openPlugins(props.m)}>
-      <Show when={state() === 'on' && !asOf()}><span class="mdot up" /></Show>
+      <Show when={state() === 'on' && !stale()}><span class="mdot up" /></Show>
       {props.m.name}
       <Show when={words()}>{w => <span> · {w()}</span>}</Show>
       <Show when={props.item?.kind !== OWN && props.item?.version}>{v => <span> · {v()}</span>}</Show>
-      <Show when={asOf()}>{a => <span> · offline, as of {a()}</span>}</Show>
+      <Show when={asOf()}>{a => <span> · {awayLabel(props.m).toLowerCase()}, as of {a()}</span>}</Show>
+      <Show when={!asOf() && checking(props.m) && props.m.plugins}><span> · checking…</span></Show>
     </button>
   );
 }
@@ -183,16 +208,26 @@ function ByPlugin() {
 }
 
 export function PluginsOverview() {
-  onSettled(() => { setPluginError(''); refreshAllPlugins(true); });
-  const unknown = createMemo(() => machines().filter(m => emptyWhy(m) && reach[m.id] !== 'down'));
+  onSettled(() => {
+    setPluginError('');
+    refreshAllPlugins(true);
+    return () => clearPendingPlugins();
+  });
+  const unknown = createMemo(() => machines().filter(m => emptyWhy(m) && !away(m)));
+  const refreshing = createMemo(() => machines().some(m => checking(m) || pluginState[m.id] === 'loading'));
   return (
     <section class="plugins">
       <div class="phead">
         <p class="hint">Plugins on every machine. A machine's name opens its own Plugins page, for settings and
           for installing something new.</p>
-        <div class="dtabs pseg" role="tablist">
-          <button class="tb" tabindex={-1} aria-pressed={layout() === 'plugin' ? 'true' : 'false'} onClick={() => setLayout('plugin')}>By plugin</button>
-          <button class="tb" tabindex={-1} aria-pressed={layout() === 'grid' ? 'true' : 'false'} onClick={() => setLayout('grid')}>Grid</button>
+        <div class="phead-right">
+          <Show when={columns().length && refreshing()}>
+            <span class="vtext quiet busy pbusy" role="status">Refreshing…</span>
+          </Show>
+          <div class="dtabs pseg" role="tablist">
+            <button class="tb" tabindex={-1} aria-pressed={layout() === 'plugin' ? 'true' : 'false'} onClick={() => setLayout('plugin')}>By plugin</button>
+            <button class="tb" tabindex={-1} aria-pressed={layout() === 'grid' ? 'true' : 'false'} onClick={() => setLayout('grid')}>Grid</button>
+          </div>
         </div>
       </div>
       <Show when={pluginError()}><p class="err banner">{pluginError()}</p></Show>

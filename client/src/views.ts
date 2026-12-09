@@ -22,6 +22,7 @@ import { createSignal } from 'solid-js';
 //   machine that sent it.
 import { createStore, reconcile } from 'solid-js';
 import { machines, reach, updateMachine, type Machine } from './hosted';
+import { store } from './util';
 
 /** A line of text: plain, quieter (`hint`), or something that went wrong. */
 export interface TextItem { kind: 'text'; text: string; tone?: 'hint' | 'error'; busy?: boolean; about?: string }
@@ -113,8 +114,36 @@ function peersOf(m: Machine, provider: ProviderAbout) {
 
 // ---- cards ----
 
-/** Each machine's card views, by provider. Gone when the machine is. */
-const [cards, setCards] = createStore<Record<string, Record<string, View>>>({});
+const CARDS_KEY = 'cards';
+
+function loadCards(): Record<string, Record<string, View>> {
+  try {
+    const raw = JSON.parse(store.get(CARDS_KEY) ?? '{}');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, Record<string, View>> = {};
+    for (const [id, views] of Object.entries(raw as Record<string, unknown>)) {
+      if (!views || typeof views !== 'object' || Array.isArray(views)) continue;
+      const byProvider: Record<string, View> = {};
+      for (const [provider, view] of Object.entries(views as Record<string, unknown>)) {
+        const cleaned = clean(view);
+        if (cleaned.items.length) byProvider[provider] = cleaned;
+      }
+      if (Object.keys(byProvider).length) out[id] = byProvider;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+let cachedCards = loadCards();
+function saveCards() {
+  try { store.set(CARDS_KEY, JSON.stringify(cachedCards)); } catch {}
+}
+
+/** Each machine's card views, by provider. Hydrated from the last session so
+ *  cards show immediately, and dropped when a machine is confirmed away. */
+const [cards, setCards] = createStore<Record<string, Record<string, View>>>(loadCards());
+/** Card views refreshed from the machine in this session (`<machine id>/<provider>`). */
+const [liveCards, setLiveCards] = createStore<Record<string, boolean | undefined>>({});
 /** What went wrong with the last button pressed on a machine's card. */
 export const [cardError, setCardError] = createStore<Record<string, string | undefined>>({});
 /** A button pressed on a machine's card is still being answered. */
@@ -132,6 +161,16 @@ function again(seconds: number | null | undefined) {
   againTimer = setTimeout(() => refresh(), Math.max(1, Math.min(seconds, 60)) * 1000);
 }
 
+function dropProviderCard(machineId: string, provider: string) {
+  setCards(s => { if (s[machineId]) delete s[machineId][provider]; });
+  setLiveCards(s => { delete s[`${machineId}/${provider}`]; });
+  if (cachedCards[machineId]) {
+    delete cachedCards[machineId][provider];
+    if (!Object.keys(cachedCards[machineId]).length) delete cachedCards[machineId];
+    saveCards();
+  }
+}
+
 function keep(m: Machine, provider: string, answer: Answer) {
   const view = clean(answer.view);
   setCards(s => {
@@ -139,6 +178,14 @@ function keep(m: Machine, provider: string, answer: Answer) {
     if (views[provider]) reconcile(view)(views[provider]);
     else views[provider] = view;
   });
+  setLiveCards(s => { s[`${m.id}/${provider}`] = true; });
+  if (view.items.length) {
+    (cachedCards[m.id] ??= {})[provider] = view;
+  } else if (cachedCards[m.id]) {
+    delete cachedCards[m.id][provider];
+    if (!Object.keys(cachedCards[m.id]).length) delete cachedCards[m.id];
+  }
+  saveCards();
   if (answer.record !== undefined) {
     const now = machines().find(x => x.id === m.id);
     if (now && JSON.stringify(now.records?.[provider]) !== JSON.stringify(answer.record)) {
@@ -150,21 +197,44 @@ function keep(m: Machine, provider: string, answer: Answer) {
   again(answer.again);
 }
 
-/** Ask a machine that is up for its card views. */
-export function refreshCards(m: Machine) {
-  for (const p of withPlace(m, 'card')) {
+/** Ask a machine that is up for its card views: `local` providers right away,
+ *  `peers` providers once every machine's reachability is known. */
+export function refreshCards(m: Machine, scope: 'all' | 'local' | 'peers' = 'all') {
+  const providers = withPlace(m, 'card');
+  if (m.providers !== undefined) {
+    const active = new Set(providers.map(p => p.name));
+    for (const name of Object.keys(cachedCards[m.id] ?? {})) {
+      if (!active.has(name)) dropProviderCard(m.id, name);
+    }
+  }
+  for (const p of providers) {
+    if (scope === 'local' && p.peers) continue;
+    if (scope === 'peers' && !p.peers) continue;
     ask(m, p.name, { t: 'view', place: 'card', peers: peersOf(m, p) }, 6000)
       .then(answer => keep(m, p.name, answer))
-      .catch(() => { setCards(s => { if (s[m.id]) delete s[m.id][p.name]; }); });
+      .catch(() => dropProviderCard(m.id, p.name));
   }
 }
 
 /** A machine went away: what it had on the cards goes with it. */
 export function dropCards(id: string) {
   setCards(s => { delete s[id]; });
+  setLiveCards(s => {
+    const prefix = `${id}/`;
+    for (const k of Object.keys(s)) if (k.startsWith(prefix)) delete s[k];
+  });
+  if (id in cachedCards) {
+    delete cachedCards[id];
+    saveCards();
+  }
 }
 
 export interface Shown { item: Item; from: Machine; provider: string }
+
+/** Whether a card item is cached from a previous session or from a machine not yet up. */
+export function cardStale(shown: Shown): boolean {
+  return reach[shown.from.id] !== 'up' || !liveCards[`${shown.from.id}/${shown.provider}`];
+}
 
 /** What a machine's card shows: its own providers' items while it is up,
  *  and what the others' say about it (from the first that says anything). */

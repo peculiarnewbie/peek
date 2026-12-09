@@ -68,16 +68,18 @@ async function post(m: Machine, body: object, ms = 15000): Promise<Record<string
 }
 
 /** Ask a machine for its plugins: if what it last said is a minute old, or
- *  `force`. */
+ *  `force` (or queued while its probe was still in flight). */
 export async function refreshPlugins(m: Machine, force = false) {
+  const current = machines().find(o => o.id === m.id) ?? m;
+  const queued = pendingForce.delete(current.id);
   // (A plain set: the store's 'loading' is read only after the update lands,
   // and probeAll can ask twice in a row.)
-  if (asking.has(m.id)) return;
-  if (!force && m.plugins && Date.now() - m.plugins.at < 60_000) return;
-  asking.add(m.id);
-  setPluginState(s => { s[m.id] = 'loading'; });
+  if (asking.has(current.id)) return;
+  if (!force && !queued && current.plugins && Date.now() - current.plugins.at < 60_000) return;
+  asking.add(current.id);
+  setPluginState(s => { s[current.id] = 'loading'; });
   try {
-    const a = await post(m, { t: 'list' }, 8000);
+    const a = await post(current, { t: 'list' }, 8000);
     const items = (Array.isArray(a.items) ? a.items : [])
       .filter((i): i is PluginItem => !!i && typeof i.name === 'string' && i.name !== 'screen')
       .map(i => ({
@@ -86,22 +88,33 @@ export async function refreshPlugins(m: Machine, force = false) {
         from: typeof i.from === 'string' ? i.from : null,
         missing: Array.isArray(i.missing) ? i.missing.map(String) : [],
       }));
-    const fresh = machines().find(o => o.id === m.id);
-    if (fresh) updateMachine(m.id, { plugins: { items, remoteInstall: !!a.remote_install, viewOnly: !!a.view_only, at: Date.now() } });
-    setPluginState(s => { delete s[m.id]; });
+    const fresh = machines().find(o => o.id === current.id);
+    if (fresh) updateMachine(current.id, { plugins: { items, remoteInstall: !!a.remote_install, viewOnly: !!a.view_only, at: Date.now() } });
+    setPluginState(s => { delete s[current.id]; });
   } catch (e) {
     // A machine that answers its address but not this is a peek from
     // before 0.3.1. (Without CORS headers, a 404 reads as a network error.)
-    const old = reach[m.id] === 'up' && e instanceof TypeError;
-    setPluginState(s => { if (old) s[m.id] = 'old'; else delete s[m.id]; });
+    const old = reach[current.id] === 'up' && e instanceof TypeError;
+    setPluginState(s => { if (old) s[current.id] = 'old'; else delete s[current.id]; });
   } finally {
-    asking.delete(m.id);
+    asking.delete(current.id);
   }
 }
 const asking = new Set<string>();
+/** Machines queued for a forced plugin refresh once `probeAll` confirms they are up. */
+const pendingForce = new Set<string>();
+
+export function clearPendingPlugins(id?: string) {
+  if (id) pendingForce.delete(id);
+  else pendingForce.clear();
+}
 
 export function refreshAllPlugins(force = false) {
-  for (const m of machines()) if (reach[m.id] === 'up') void refreshPlugins(m, force);
+  for (const m of machines()) {
+    const r = reach[m.id];
+    if (r === 'up') void refreshPlugins(m, force);
+    else if (force && (!r || r === 'checking')) pendingForce.add(m.id);
+  }
 }
 
 /** After a change: the plugins again, and the providers (for cards and pages). */
