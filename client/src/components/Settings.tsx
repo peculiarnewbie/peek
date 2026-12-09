@@ -30,7 +30,7 @@ const CONTROLS: Control[] = [
   { key: 'quality', label: 'Quality',
     options: () => [['lowest', 'Lowest'], ['low', 'Low'], ['med', 'Medium'], ['high', 'High']],
     value: () => `JPEG ${QUALITY[cfg.quality][0]} → ${QUALITY[cfg.quality][1]}` },
-  { key: 'scale', label: 'Resolution', options: () => [['auto', 'Auto'], [1, 'Full'], [2, 'Half']],
+  { key: 'scale', label: 'Resolution', options: () => [['auto', 'Auto'], [2, 'Half'], [1, 'Full']],
     value: () => {
       const m = monitors()[cfg.mon];
       // Auto: what the host is sending now.

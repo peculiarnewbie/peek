@@ -215,6 +215,9 @@ pub struct View {
     pub quality: Quality,
     /// 1 = full resolution, 2 = half.
     pub scale: usize,
+    /// Client chose Auto resolution: allow adaptive quarter-res / q20 motion
+    /// under congestion rather than holding explicit Full/Half sharpness.
+    pub auto_scale: bool,
     /// Frames per second at most; 0 = as fast as the host captures.
     pub fps: u32,
     /// Send changing regions at half this resolution; they are re-sent at
@@ -234,6 +237,7 @@ pub struct ViewChange {
     pub mon: Option<usize>,
     pub quality: Option<Quality>,
     pub scale: Option<usize>,
+    pub auto_scale: Option<bool>,
     pub fps: Option<u32>,
     pub soft: Option<bool>,
     pub lossless: Option<bool>,
@@ -973,13 +977,13 @@ impl Session {
             }
             Pass::Moving => {
                 // Under congestion, motion also goes out soft, whatever the
-                // view asked for. At maximum backoff when already at quarter
-                // resolution (`scale = 2` or `Lowest + soft`), step JPEG down
-                // one last notch to q20 to keep frames flowing on tight links.
+                // view asked for. In Auto resolution, step JPEG down one last
+                // notch to q20 at maximum backoff once already at quarter-res.
                 let quality = self.view.quality.backoff(self.quality_backoff);
                 let auto_soft = self.quality_backoff >= 2 || (quality == Quality::Lowest && self.quality_backoff >= 1);
                 let soft = (self.view.soft || auto_soft) && !small_update;
-                let extra_low = soft
+                let extra_low = self.view.auto_scale
+                    && soft
                     && self.quality_backoff >= self.max_backoff()
                     && (self.view.scale >= 2 || (self.view.quality == Quality::Lowest && self.view.soft));
                 let q = if extra_low { 20 } else { quality.moving() };
@@ -997,13 +1001,13 @@ impl Session {
         (quality, flags)
     }
 
-    /// JPEG downscale factor for a frame. At the bottom of congestion backoff
-    /// (or step 1 when already on `Lowest + soft`), moving frames drop to
-    /// quarter resolution (`factor = 4`, ~3x smaller than half) and stretch
-    /// onto the existing canvas without resizing it.
+    /// JPEG downscale factor for a frame. In Auto resolution, severe congestion
+    /// (or step 1 when already on `Lowest + soft`) drops moving frames to
+    /// quarter resolution (`factor = 4`, ~3x smaller than half) and stretches
+    /// them onto the existing canvas; explicit Full/Half keep their sharpness.
     fn encode_factor(&self, pass: Pass, flags: u8) -> usize {
         let base = if flags & FLAG_SOFT != 0 { self.view.scale * 2 } else { self.view.scale };
-        if pass != Pass::Moving || flags & FLAG_SOFT == 0 {
+        if !self.view.auto_scale || pass != Pass::Moving || flags & FLAG_SOFT == 0 {
             return base;
         }
         let quarter = self.quality_backoff >= self.max_backoff()
@@ -2222,6 +2226,7 @@ impl Engine {
                     v.mon = change.mon.unwrap_or(v.mon);
                     v.quality = change.quality.unwrap_or(v.quality);
                     v.scale = change.scale.unwrap_or(v.scale);
+                    v.auto_scale = change.auto_scale.unwrap_or(v.auto_scale);
                     v.fps = change.fps.unwrap_or(v.fps);
                     v.soft = change.soft.unwrap_or(v.soft);
                     v.lossless = change.lossless.unwrap_or(v.lossless);
@@ -2231,7 +2236,8 @@ impl Engine {
                     }
                     let v = &self.sessions[i].view;
                     let resend = |v: &View| (v.mon, v.quality, v.scale, v.lossless);
-                    if resend(v) != resend(&before) {
+                    let reset_backoff = resend(v) != resend(&before) || v.auto_scale != before.auto_scale;
+                    if reset_backoff {
                         let s = &mut self.sessions[i];
                         s.quality_backoff = 0;
                         s.slow_acks = 0;
@@ -2240,6 +2246,8 @@ impl Engine {
                         s.recover_hold = BACKOFF_RECOVER;
                         s.last_recover_at = None;
                         s.healthy_since = None;
+                    }
+                    if resend(&self.sessions[i].view) != resend(&before) {
                         self.hello(i); // clamps the monitor index and forces a full resend
                         let mon = self.sessions[i].mon;
                         let was_watching = (was_visible && mon == prev_mon)
@@ -2722,7 +2730,7 @@ mod tests {
     }
 
     fn session(quality: Quality, soft: bool, t0: Instant) -> Session {
-        let view = View { mon: 0, quality, scale: 1, fps: 60, soft, lossless: true, copy: false };
+        let view = View { mon: 0, quality, scale: 1, auto_scale: false, fps: 60, soft, lossless: true, copy: false };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -3592,7 +3600,7 @@ mod tests {
     }
 
     fn copy_session(t0: Instant, scale: usize, lossless: bool) -> Session {
-        let view = View { mon: 0, quality: Quality::Med, scale, fps: 0, soft: false, lossless, copy: true };
+        let view = View { mon: 0, quality: Quality::Med, scale, auto_scale: false, fps: 0, soft: false, lossless, copy: true };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -3896,16 +3904,26 @@ mod tests {
     }
 
     #[test]
-    fn severe_congestion_drops_moving_frames_to_quarter_res_on_full_canvas() {
+    fn severe_congestion_drops_moving_frames_to_quarter_res_only_in_auto_mode() {
         let t0 = Instant::now();
         let total = 30 * 17;
         let large = 300;
         let mut s = session(Quality::Lowest, true, t0);
-        // Healthy Lowest + soft: half resolution (factor 2) at q30.
+        // Explicit Full (auto_scale = false) holds half-res (factor 2) and q30
+        // even under congestion so users choosing Full keep sharpness.
+        for backoff in 0..=2 {
+            s.quality_backoff = backoff;
+            let (q, flags) = s.frame_params(Pass::Moving, large, total);
+            assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 2), "explicit Full backoff {backoff}");
+        }
+
+        // Auto resolution (auto_scale = true): healthy stays at half-res (factor 2).
+        s.view.auto_scale = true;
+        s.quality_backoff = 0;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
         assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 2));
 
-        // Step 1 on Lowest + soft already drops to quarter resolution (factor 4),
+        // Step 1 on Auto + Lowest + soft drops to quarter resolution (factor 4),
         // keeping the full-res canvas and refining back to full when still.
         s.quality_backoff = 1;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
@@ -3913,7 +3931,7 @@ mod tests {
         // Tiny updates (typing) still stay sharp (factor 1).
         let (q_small, flags_small) = s.frame_params(Pass::Moving, 4, total);
         assert_eq!((q_small, flags_small, s.encode_factor(Pass::Moving, flags_small)), (30, FLAG_LOSSLESS, 1));
-        // Step 2 on Lowest + soft drops JPEG quality to 20 at quarter resolution.
+        // Step 2 on Auto + Lowest + soft drops JPEG quality to 20 at quarter resolution.
         s.quality_backoff = 2;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
         assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (20, FLAG_SOFT, 4));

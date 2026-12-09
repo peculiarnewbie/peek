@@ -159,7 +159,8 @@ function scaleSent(scale: 1 | 2) {
 export function sendCfg(c: Cfg) {
   const scale = wireScale(c);
   // `copy`: this client does FLAG_COPY (see drawFrame).
-  if (send({ t: 'cfg', q: c.quality, scale, mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true })) scaleSent(scale);
+  // `auto`: Resolution is Auto, allowing adaptive quarter-res backoff under congestion.
+  if (send({ t: 'cfg', q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true })) scaleSent(scale);
 }
 
 // With 'auto', ask again as the window, the zoom or the monitor changes, but
@@ -172,7 +173,7 @@ function checkScale(now = false, mon?: Monitor) {
   const want = wireScale(cfg, mon);
   if (want === lastScale) return;
   if (!now) scaleTimer = setTimeout(() => checkScale(true), 250);
-  else if (send({ t: 'cfg', scale: want })) scaleSent(want);
+  else if (send({ t: 'cfg', scale: want, auto: true })) scaleSent(want);
 }
 onViewChange(() => checkScale());
 addEventListener('resize', () => checkScale());
@@ -230,8 +231,9 @@ export function connect() {
   const scale = wireScale();
   scaleSent(scale);
   const q = new URLSearchParams({
-    v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(scale), fps: String(cfg.fps),
-    soft: cfg.soft ? '1' : '0', lossless: cfg.lossless ? '1' : '0', mon: String(cfg.mon), vis: active() ? '1' : '0',
+    v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(scale), auto: cfg.scale === 'auto' ? '1' : '0',
+    fps: String(cfg.fps), soft: cfg.soft ? '1' : '0', lossless: cfg.lossless ? '1' : '0', mon: String(cfg.mon),
+    vis: active() ? '1' : '0',
     // Scrolled content may come as a copy within the canvas (FLAG_COPY).
     copy: '1',
   });

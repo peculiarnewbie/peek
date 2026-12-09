@@ -123,6 +123,7 @@ enum ClientMsg {
         mon: Option<usize>,
         q: Option<String>,
         scale: Option<usize>,
+        auto: Option<bool>,
         fps: Option<u32>,
         soft: Option<bool>,
         lossless: Option<bool>,
@@ -215,6 +216,7 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
             mon,
             quality: query.get("q").and_then(|q| Quality::parse(q)).unwrap_or(Quality::Med),
             scale: scale(param(query, "scale")).unwrap_or(1),
+            auto_scale: query.get("auto").is_some_and(|v| v == "1"),
             fps: fps(param(query, "fps")).unwrap_or(0),
             soft: query.get("soft").is_some_and(|v| v == "1"),
             lossless: query.get("lossless").is_some_and(|v| v == "1"),
@@ -281,7 +283,7 @@ impl Session {
                 self.remember("img", flag(on));
                 self.want_images(shared);
             }
-            ClientMsg::Configure { mon: m, q, scale: s, fps: f, soft, lossless, copy } => {
+            ClientMsg::Configure { mon: m, q, scale: s, auto, fps: f, soft, lossless, copy } => {
                 self.mon = m.unwrap_or(self.mon);
                 // As `open` reads them: only values it would accept.
                 if let Some(m) = m {
@@ -292,6 +294,9 @@ impl Session {
                 }
                 if let Some(s) = scale(s) {
                     self.remember("scale", s.to_string());
+                }
+                if let Some(auto) = auto {
+                    self.remember("auto", flag(auto));
                 }
                 if let Some(f) = fps(f) {
                     self.remember("fps", f.to_string());
@@ -309,6 +314,7 @@ impl Session {
                     mon: m,
                     quality: q.as_deref().and_then(Quality::parse),
                     scale: scale(s),
+                    auto_scale: auto,
                     fps: fps(f),
                     soft,
                     lossless,
@@ -663,12 +669,12 @@ mod tests {
         assert!(session.changed().is_none(), "input and acks change nothing about how it opens");
 
         session.message(&s, r#"{"t":"vis","v":true}"#);
-        session.message(&s, r#"{"t":"cfg","q":"high","scale":2,"fps":30,"soft":true,"lossless":false,"mon":1}"#);
+        session.message(&s, r#"{"t":"cfg","q":"high","scale":2,"auto":true,"fps":30,"soft":true,"lossless":false,"mon":1}"#);
         // Values `open` would refuse are not kept.
         session.message(&s, r#"{"t":"cfg","q":"best","scale":3}"#);
         let now = session.changed().expect("the view changed").clone();
         let has = |key: &str| now.get(key).map(String::as_str);
-        assert_eq!((has("vis"), has("q"), has("scale")), (Some("1"), Some("high"), Some("2")));
+        assert_eq!((has("vis"), has("q"), has("scale"), has("auto")), (Some("1"), Some("high"), Some("2"), Some("1")));
         assert_eq!((has("fps"), has("soft"), has("lossless"), has("mon")), (Some("30"), Some("1"), Some("0"), Some("1")));
         assert!(session.changed().is_none(), "told once");
         session.close(&s);

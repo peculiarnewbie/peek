@@ -10,8 +10,8 @@ export type Quality = keyof typeof QUALITY;
 export const FPS_STEPS = [60, 30, 15, 10];
 
 /** Full or half resolution, or 'auto': half where the window shows the
- *  screen much smaller than it is (screen.ts, effectiveScale). The host only
- *  ever hears 1 or 2. */
+ *  screen much smaller than it is (screen.ts, effectiveScale), plus adaptive
+ *  quarter-res motion under congestion on the host (`auto` flag). */
 export type Scale = 'auto' | 1 | 2;
 
 export interface Cfg {
