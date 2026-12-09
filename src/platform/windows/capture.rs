@@ -30,7 +30,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::Interface;
 
-use crate::platform::{DamageRect, Monitor, Pixels};
+use crate::platform::{DamageRect, Monitor, MoveRect, Pixels};
 
 /// How long to wait for a new duplication's first real image before falling
 /// back to a plain screenshot. The first frame Windows returns carries no
@@ -68,6 +68,8 @@ struct Duplication {
     /// Byte storage aligned for both DXGI metadata structures.
     metadata: Vec<u32>,
     damage: Vec<DamageRect>,
+    /// What DXGI says moved in the last frame, for scroll detection.
+    moves: Vec<MoveRect>,
     /// No image has been read from this duplication yet.
     fresh: bool,
     /// How starting this duplication went, logged with its first image.
@@ -302,6 +304,7 @@ fn open(out: &Output) -> windows::core::Result<Duplication> {
             staging: None,
             metadata: Vec::new(),
             damage: Vec::new(),
+            moves: Vec::new(),
             fresh: true,
             startup: Some(Startup { began, device: Some(created), duplicate }),
         })
@@ -387,6 +390,7 @@ fn read_damage(
         }
         let move_count = moves.len();
         d.damage.extend(moves.iter().filter_map(|m| clamp(m.DestinationRect)));
+        d.moves.extend(moves.iter().filter_map(|m| clamp_move(m, width, height)));
 
         dup.GetFrameDirtyRects(size, ptr.cast(), &mut used).ok()?;
         let dirty = metadata_slice::<RECT>(&d.metadata, size, used)?;
@@ -398,6 +402,27 @@ fn read_damage(
     let area: u64 = d.damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
     let screen_area = u64::from(width) * u64::from(height);
     (!d.damage.is_empty() && area < screen_area.div_ceil(2)).then_some(())
+}
+
+/// A move with both its source and destination trimmed to the screen.
+fn clamp_move(m: &DXGI_OUTDUPL_MOVE_RECT, width: u32, height: u32) -> Option<MoveRect> {
+    let (width, height) = (i64::from(width), i64::from(height));
+    let r = m.DestinationRect;
+    let (dx, dy) = (i64::from(r.left), i64::from(r.top));
+    let (sx, sy) = (i64::from(m.SourcePoint.x), i64::from(m.SourcePoint.y));
+    let (w, h) = (i64::from(r.right) - dx, i64::from(r.bottom) - dy);
+    // Offsets within the rectangle where both it and its source are on screen.
+    let (left, right) = (0.max(-dx).max(-sx), w.min(width - dx).min(width - sx));
+    let (top, bottom) = (0.max(-dy).max(-sy), h.min(height - dy).min(height - sy));
+    let (w, h) = (right - left, bottom - top);
+    (w > 0 && h > 0).then(|| MoveRect {
+        src_x: (sx + left) as usize,
+        src_y: (sy + top) as usize,
+        dst_x: (dx + left) as usize,
+        dst_y: (dy + top) as usize,
+        w: w as usize,
+        h: h as usize,
+    })
 }
 
 /// The initialized prefix returned by the matching DXGI metadata call.
@@ -465,6 +490,7 @@ unsafe fn grab(
             d.staging = Some((staging.unwrap(), desc.Width, desc.Height));
         }
         d.damage.clear();
+        d.moves.clear();
         let partial = reusable && !d.fresh && out.unrotated && info.TotalMetadataBufferSize > 0
             && read_damage(d, &dup, info.TotalMetadataBufferSize, desc.Width, desc.Height).is_some();
         let staging = &d.staging.as_ref().unwrap().0;
@@ -490,7 +516,12 @@ unsafe fn grab(
             mapped.pData as *const u8,
             stride * (height - 1) + width * 4,
         );
-        f(Pixels { damage: partial.then_some(d.damage.as_slice()), ..Pixels::bgra(width, height, stride, data) });
+        // Moves stay useful when the frame is read whole: a big scroll is.
+        f(Pixels {
+            damage: partial.then_some(d.damage.as_slice()),
+            moves: (!d.moves.is_empty()).then_some(d.moves.as_slice()),
+            ..Pixels::bgra(width, height, stride, data)
+        });
         d.context.Unmap(staging, 0);
         d.fresh = false;
         if let Some(s) = d.startup.take() {

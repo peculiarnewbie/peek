@@ -126,6 +126,7 @@ enum ClientMsg {
         fps: Option<u32>,
         soft: Option<bool>,
         lossless: Option<bool>,
+        copy: Option<bool>,
     },
     #[serde(rename = "m")]
     Move { x: f64, y: f64 },
@@ -217,6 +218,8 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
             fps: fps(param(query, "fps")).unwrap_or(0),
             soft: query.get("soft").is_some_and(|v| v == "1"),
             lossless: query.get("lossless").is_some_and(|v| v == "1"),
+            // Older clients never ask, so never get FLAG_COPY.
+            copy: query.get("copy").is_some_and(|v| v == "1"),
         },
         visible: query.get("vis").is_none_or(|v| v != "0"),
     });
@@ -278,7 +281,7 @@ impl Session {
                 self.remember("img", flag(on));
                 self.want_images(shared);
             }
-            ClientMsg::Configure { mon: m, q, scale: s, fps: f, soft, lossless } => {
+            ClientMsg::Configure { mon: m, q, scale: s, fps: f, soft, lossless, copy } => {
                 self.mon = m.unwrap_or(self.mon);
                 // As `open` reads them: only values it would accept.
                 if let Some(m) = m {
@@ -299,6 +302,9 @@ impl Session {
                 if let Some(lossless) = lossless {
                     self.remember("lossless", flag(lossless));
                 }
+                if let Some(copy) = copy {
+                    self.remember("copy", flag(copy));
+                }
                 let change = ViewChange {
                     mon: m,
                     quality: q.as_deref().and_then(Quality::parse),
@@ -306,6 +312,7 @@ impl Session {
                     fps: fps(f),
                     soft,
                     lossless,
+                    copy,
                 };
                 let _ = shared.engine.send(Cmd::Configure { id, change });
             }

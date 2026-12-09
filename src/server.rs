@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -46,6 +46,15 @@ pub const MAX_CLIPBOARD_IMAGE: usize = 8 << 20;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// A client silent for this long is gone; its held keys must be released.
 const DEAD_AFTER: Duration = Duration::from_secs(15);
+/// First byte of the screen's binary message carrying an image copied on the
+/// host, as PNG (`BIN_OUT_CLIPBOARD_PNG` in screen.rs).
+const BIN_OUT_CLIPBOARD_PNG: u8 = 2;
+/// How long an image copied on the host waits at `/api/clip/{id}`.
+const CLIP_OFFER_TTL: Duration = Duration::from_secs(60);
+/// At most this many such images wait at once, and at most this many bytes
+/// in all; the oldest go first.
+const CLIP_OFFERS_MAX: usize = 8;
+const CLIP_OFFERS_MAX_BYTES: usize = 4 * MAX_CLIPBOARD_IMAGE;
 
 pub struct Shared {
     /// None: no token, and only Tailscale connections are accepted.
@@ -68,6 +77,47 @@ pub struct Shared {
     /// The host ignores what clients do: nothing that acts is passed on.
     pub view_only: bool,
     pub next_id: AtomicU64,
+    /// Images copied on the host, waiting for a client that asked for them
+    /// out of band (`clipurl=1`) to fetch them, so a big PNG does not hold
+    /// up the screen's socket.
+    pub clip_offers: ClipOffers,
+}
+
+/// One-time downloads of images copied on the host, by an unguessable id.
+#[derive(Default)]
+pub struct ClipOffers(Mutex<Vec<(String, Vec<u8>, Instant)>>);
+
+impl ClipOffers {
+    /// Keeps `png` for one fetch; None if no id could be made.
+    fn put(&self, png: Vec<u8>) -> Option<String> {
+        self.put_at(png, Instant::now())
+    }
+
+    fn put_at(&self, png: Vec<u8>, now: Instant) -> Option<String> {
+        let id = pairing::random_hex(16).ok()?;
+        let mut offers = self.0.lock().unwrap();
+        offers.retain(|(_, _, at)| now.duration_since(*at) < CLIP_OFFER_TTL);
+        offers.push((id.clone(), png, now));
+        // Oldest first, so drop from the front until within bounds.
+        while offers.len() > CLIP_OFFERS_MAX
+            || (offers.len() > 1 && offers.iter().map(|(_, png, _)| png.len()).sum::<usize>() > CLIP_OFFERS_MAX_BYTES)
+        {
+            offers.remove(0);
+        }
+        Some(id)
+    }
+
+    /// The image under `id`, once, unless it has expired.
+    fn take(&self, id: &str) -> Option<Vec<u8>> {
+        self.take_at(id, Instant::now())
+    }
+
+    fn take_at(&self, id: &str, now: Instant) -> Option<Vec<u8>> {
+        let mut offers = self.0.lock().unwrap();
+        offers.retain(|(_, _, at)| now.duration_since(*at) < CLIP_OFFER_TTL);
+        let i = offers.iter().position(|(key, _, _)| key == id)?;
+        Some(offers.remove(i).1)
+    }
 }
 
 /// Where the engine, input and the clipboard are.
@@ -97,6 +147,7 @@ pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Resul
         .route("/api/frame/{name}", post(frame_ticket).options(preflight))
         .route("/api/frame/{name}/ws", get(frame_ws))
         .route("/api/frame/{name}/file/{id}", get(frame_file))
+        .route("/api/clip/{id}", get(clip_image).options(preflight))
         .route("/p/_sdk.js", get(page_sdk))
         .route("/p/{name}/", get(page_index))
         .route("/p/{name}/{*path}", get(page_file))
@@ -725,6 +776,20 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// An image copied on the host, fetched once by the client it was offered to
+/// (`clipimg` on its socket). The id is the secret, as with `frame_file`.
+async fn clip_image(State(shared): State<Arc<Shared>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let mut h = cors(&shared, &headers);
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    match shared.clip_offers.take(&id) {
+        Some(png) => {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            (StatusCode::OK, h, png).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, h, "This image is fetched or expired.").into_response(),
+    }
+}
+
 /// A file a provider offered (`Link::offer`), streamed once as a download:
 /// the browser's own download manager takes it from there, however big.
 async fn frame_file(State(shared): State<Arc<Shared>>, Path((name, id)): Path<(String, String)>) -> Response {
@@ -1150,6 +1215,9 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         return;
     }
 
+    // The client fetches images copied on the host over HTTP rather than in
+    // the socket, where a big one would hold up the frames behind it.
+    let clip_url = query.get("clipurl").is_some_and(|v| v == "1");
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
     if query.get("vis").is_none_or(|v| v != "0") {
         shared.plugins.set_screen_visible(id, true);
@@ -1171,12 +1239,20 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     }
 
     let (mut sink, mut stream) = socket.split();
+    let clips = shared.clone();
     let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING_EVERY);
         loop {
             let msg = tokio::select! {
                 out = rx.recv() => match out {
                     Some(Out::Text(text)) => Message::Text(text.into()),
+                    Some(Out::Binary(mut bytes)) if clip_url && bytes.len() > 1 && bytes[0] == BIN_OUT_CLIPBOARD_PNG => {
+                        bytes.remove(0);
+                        match clips.clip_offers.put(bytes) {
+                            Some(id) => Message::Text(serde_json::json!({ "t": "clipimg", "id": id }).to_string().into()),
+                            None => continue,
+                        }
+                    }
                     Some(Out::Binary(bytes)) => Message::Binary(bytes.into()),
                     None => break,
                 },
@@ -1460,6 +1536,7 @@ mod tests {
             plugins: crate::plugins::Plugins::start(crate::plugins::Catalog::new(dir.clone(), vec![]), true),
             view_only: true,
             next_id: AtomicU64::new(1),
+            clip_offers: ClipOffers::default(),
         });
         let state = State(shared.clone());
         let mut web = HeaderMap::new();
@@ -1501,6 +1578,67 @@ mod tests {
         let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["why"], "no such channel");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clip_images_are_fetched_once() {
+        let dir = std::env::temp_dir().join(format!("peek-clip-{}", pairing::random_hex(6).unwrap()));
+        let listen: SocketAddr = "127.0.0.1:9182".parse().unwrap();
+        let shared = Arc::new(Shared {
+            token: Some("test-token".into()),
+            web: vec!["https://peek.example.com".into()],
+            serve_target: pairing::serve_target(listen.ip(), listen.port()),
+            listen,
+            pairing: Pairing::load(&dir).unwrap(),
+            screen: Screen::Provider(Link::new("screen")),
+            plugins: crate::plugins::Plugins::start(crate::plugins::Catalog::new(dir.clone(), vec![]), true),
+            view_only: true,
+            next_id: AtomicU64::new(1),
+            clip_offers: ClipOffers::default(),
+        });
+        let state = State(shared.clone());
+        let mut web = HeaderMap::new();
+        web.insert(header::ORIGIN, HeaderValue::from_static("https://peek.example.com"));
+
+        let id = shared.clip_offers.put(b"\x89PNG fake".to_vec()).unwrap();
+        assert_eq!(id.len(), 32);
+        let res = clip_image(state.clone(), Path(id.clone()), web.clone()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://peek.example.com");
+        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"\x89PNG fake");
+        // Once only, and nothing under an id never given.
+        let res = clip_image(state.clone(), Path(id), web.clone()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://peek.example.com");
+        let res = clip_image(state.clone(), Path("0".repeat(32)), web).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Expired after a minute.
+        let offers = ClipOffers::default();
+        let start = Instant::now();
+        let id = offers.put_at(vec![1], start).unwrap();
+        assert_eq!(offers.take_at(&id, start + CLIP_OFFER_TTL), None);
+        let id = offers.put_at(vec![1], start).unwrap();
+        assert_eq!(offers.take_at(&id, start + CLIP_OFFER_TTL - Duration::from_secs(1)), Some(vec![1]));
+
+        // At most CLIP_OFFERS_MAX wait; the oldest go first.
+        let ids: Vec<String> = (0..CLIP_OFFERS_MAX + 2).map(|i| offers.put_at(vec![i as u8], start).unwrap()).collect();
+        assert_eq!(offers.0.lock().unwrap().len(), CLIP_OFFERS_MAX);
+        assert_eq!(offers.take_at(&ids[0], start), None);
+        assert_eq!(offers.take_at(&ids[1], start), None);
+        assert_eq!(offers.take_at(&ids[2], start), Some(vec![2]));
+
+        // And at most CLIP_OFFERS_MAX_BYTES in all.
+        let offers = ClipOffers::default();
+        let big = |b: u8| vec![b; MAX_CLIPBOARD_IMAGE];
+        let ids: Vec<String> = (0..5).map(|i| offers.put_at(big(i), start).unwrap()).collect();
+        assert_eq!(offers.0.lock().unwrap().len(), 4);
+        assert_eq!(offers.take_at(&ids[0], start), None);
+        assert_eq!(offers.take_at(&ids[4], start).map(|png| png[0]), Some(4));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -20,27 +21,68 @@ use jpeg_encoder::{
 };
 use rayon::prelude::*;
 
-use crate::platform::{self, Capture, Pixels};
+use crate::platform::{self, Capture, DamageRect, Pixels};
 use crate::screen::{Shared, Sink};
 use crate::webp;
 
 /// Tile edge in pixels. A multiple of 16 so JPEG blocks line up at the seams.
 pub const TILE: usize = 64;
-/// Frames sent but not yet drawn by the client. Bounds latency on slow links.
+/// Frames sent but not yet drawn by the client while large frames are in
+/// flight. Bounds latency on slow links.
 const MAX_INFLIGHT: u32 = 2;
+/// Frames in flight allowed on a healthy link while what is in flight is
+/// small (typing, hovers), so high-RTT links do not stutter in 2-frame bursts.
+const MAX_INFLIGHT_SMALL: u32 = 4;
+/// In-flight bytes below which `MAX_INFLIGHT_SMALL` applies.
+const SMALL_INFLIGHT_BYTES: usize = 32 * 1024;
 /// Excess send-to-ack delay above the session's baseline RTT that signals TCP
 /// queueing (drops to 1 in-flight frame and steps down moving JPEG quality)
 /// and the threshold where the pipe is clear again.
 const CONGESTED_EXCESS: Duration = Duration::from_millis(100);
 const CLEAR_EXCESS: Duration = Duration::from_millis(50);
+/// Excess delay that counts as a whole congested streak on its own.
+const SEVERE_EXCESS: Duration = Duration::from_millis(250);
 /// Consecutive congested acks needed before shrinking in-flight / quality.
 const CONGESTED_STREAK: u8 = 2;
 /// Healthy time required before stepping backed-off moving quality back up.
 const BACKOFF_RECOVER: Duration = Duration::from_millis(1500);
-/// Minimum moving frame size considered a bandwidth burst for quality backoff.
-const LARGE_FRAME_BYTES: usize = 32 * 1024;
+/// Minimum frame size considered a bandwidth burst for quality backoff and
+/// throughput samples.
+const LARGE_FRAME_BYTES: usize = 12 * 1024;
+/// Frames this small can slip through a queue of large ones, so their clean
+/// acks say nothing about whether the queue has drained.
+const TINY_FRAME_BYTES: usize = 8 * 1024;
+/// Without congested acks for this long, tiny frames' clean acks count again.
+const CLEAN_HOLD: Duration = Duration::from_millis(400);
+/// A frame expected to take this long on the wire at the measured
+/// throughput counts as a bandwidth burst whatever its size.
+const SLOW_WIRE: Duration = Duration::from_millis(50);
+/// Wire times below this are too short to measure throughput from; such
+/// samples may only raise the estimate.
+const BW_MIN_WIRE: Duration = Duration::from_millis(5);
+/// Weight of a new sample in the throughput and bytes-per-tile averages.
+const EWMA_GAIN: f64 = 0.25;
+/// The baseline RTT is the minimum over two buckets of this length, so it
+/// follows a client that roams onto a slower path.
+const MIN_RTT_BUCKET: Duration = Duration::from_secs(10);
+/// Sent frames remembered for ack bookkeeping (a power of two).
+const SENT_RING: usize = 8;
 /// Stillness needed before blurry regions are re-sent sharply.
 const REFINE_AFTER: Duration = Duration::from_millis(100);
+/// The same while the link is congested, so brief pauses in motion do not
+/// fire refine frames into a full pipe.
+const REFINE_AFTER_CONGESTED: Duration = Duration::from_millis(250);
+/// Throughput (bytes/s) from which a healthy link sharpens in one frame.
+const FAST_LINK_BPS: f64 = 10_000_000.0;
+/// Otherwise a refine frame is sized to about this much wire time, within
+/// these bounds.
+const REFINE_WIRE_SECS: f64 = 0.07;
+const REFINE_MIN_BYTES: f64 = 24_000.0;
+const REFINE_MAX_BYTES: f64 = 200_000.0;
+/// Sharp bytes per tile assumed before any sharp frame has been sent.
+const DEFAULT_TILE_BYTES: f64 = 1800.0;
+/// Fewest tiles a refine chunk takes.
+const MIN_REFINE_TILES: usize = 16;
 /// Hold off sharpening background tiles while full-screen motion (video,
 /// full-screen scroll) is actively arriving, so Refine never causes mid-video
 /// dips yet still snaps sharp right after pausing.
@@ -54,14 +96,37 @@ const INPUT_POLL: Duration = Duration::from_millis(33);
 /// With nobody watching for this long, capture resources are released.
 const IDLE_RELEASE: Duration = Duration::from_secs(5);
 /// A client that has not acknowledged anything for this long is assumed to
-/// have lost an ack rather than to still be drawing.
-const STALL: Duration = Duration::from_secs(2);
+/// have lost an ack rather than to still be drawing. Clients ack every frame,
+/// even one they failed to decode, so this means a badly stalled link and is
+/// treated as severe congestion.
+const STALL: Duration = Duration::from_secs(8);
 /// Pause between attempts while capture is failing (lock screen, UAC prompt).
 const RETRY: Duration = Duration::from_millis(300);
 /// Past this many rectangles per frame, fall back to coarser ones.
 const MAX_RECTS: usize = 48;
 /// Tall rectangles are split into pieces this high and encoded in parallel.
 const CHUNK_ROWS: usize = 256;
+/// Scroll detection looks no further unless at least this many tiles
+/// changed (on one sampled row each), over at least `SCROLL_MIN_ROWS` tile
+/// rows: typing, a blinking cursor or a hover costs one sparse probe.
+const SCROLL_MIN_TILES: usize = 16;
+const SCROLL_MIN_ROWS: usize = 4;
+/// A move the OS reports is checked only from this many pixels up.
+const SCROLL_MIN_MOVE_AREA: usize = 16 * TILE * TILE;
+/// Smallest vertical scroll looked for by the probe.
+const SCROLL_MIN_DY: usize = 8;
+/// Rows of the new picture whose earlier place the probe looks for, and the
+/// pixels sampled across each.
+const SCROLL_PROBE_ROWS: usize = 12;
+const SCROLL_PROBE_SAMPLES: usize = 64;
+/// A sampled row found in more places than this says nothing.
+const SCROLL_MAX_MATCHES: usize = 4;
+/// Rows that must agree on the same distance.
+const SCROLL_MIN_VOTES: u32 = 2;
+/// A copy is sent only if it saves at least this many changed tiles, and
+/// at least this share (in percent) of those changed in its region.
+const SCROLL_MIN_COPIED: usize = 12;
+const SCROLL_MIN_SHARE: usize = 35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
@@ -146,6 +211,9 @@ pub struct View {
     /// Send text and flat UI losslessly (WebP), so it needs no sharp
     /// re-send; photo-like regions still go out as JPEG.
     pub lossless: bool,
+    /// The client can copy part of its canvas to elsewhere in it
+    /// (`FLAG_COPY`), so scrolled content need not be sent again.
+    pub copy: bool,
 }
 
 /// A partial update to a [`View`]; `None` keeps the current value.
@@ -157,6 +225,7 @@ pub struct ViewChange {
     pub fps: Option<u32>,
     pub soft: Option<bool>,
     pub lossless: Option<bool>,
+    pub copy: Option<bool>,
 }
 
 pub enum Cmd {
@@ -165,6 +234,71 @@ pub enum Cmd {
     Ack { id: u64, seq: u32 },
     Visible { id: u64, visible: bool },
     Configure { id: u64, change: ViewChange },
+}
+
+/// Part of the screen that moved since the previous capture: the pixels at
+/// `dst` were at `src`, in screen pixels. `dst` is on tile boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyRect {
+    src_x: usize,
+    src_y: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+}
+
+impl CopyRect {
+    /// The tiles `dst` covers (it is tile-aligned, clipped to the screen).
+    fn dst_tiles(&self) -> TileRect {
+        TileRect {
+            c0: self.dst_x / TILE,
+            r0: self.dst_y / TILE,
+            c1: (self.dst_x + self.w).div_ceil(TILE),
+            r1: (self.dst_y + self.h).div_ceil(TILE),
+        }
+    }
+
+    /// Whether a canvas shrunk by `scale` can do this copy pixel for pixel:
+    /// both corners on whole canvas pixels, and a size that divides evenly,
+    /// unless both ends lie on the same odd screen edge.
+    fn fits(&self, scale: usize, width: usize, height: usize) -> bool {
+        scale == 1
+            || ([self.src_x, self.src_y, self.dst_x, self.dst_y].iter().all(|v| v.is_multiple_of(scale))
+                && (self.w.is_multiple_of(scale) || (self.dst_x + self.w == width && self.src_x + self.w == width))
+                && (self.h.is_multiple_of(scale) || (self.dst_y + self.h == height && self.src_y + self.h == height)))
+    }
+}
+
+/// A scroll found in the last capture.
+struct ScreenScroll {
+    copy: CopyRect,
+    /// `dst = src + (dx, dy)`.
+    dx: isize,
+    dy: isize,
+    /// Tiles still to draw once `copy` is done: those that changed, outside
+    /// `copy`'s destination, and every tile inside it the copy does not
+    /// reproduce exactly (a fixed header, a scrollbar), changed or not, as
+    /// the copy drew over it.
+    residual: Vec<bool>,
+}
+
+/// A candidate scroll, checked against the previous picture.
+struct ScrollCandidate {
+    dx: isize,
+    dy: isize,
+    region: TileRect,
+    /// Tiles in `region` whose new pixels are exactly the old ones at
+    /// `(x - dx, y - dy)`.
+    matched: Vec<bool>,
+}
+
+/// Screen generations are unique across `Screen`s, so a session never
+/// mistakes a new screen's for an old one's.
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_gen() -> u64 {
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The latest image of one monitor, plus which tiles the last capture changed.
@@ -176,15 +310,21 @@ struct Screen {
     rows: usize,
     buf: Vec<u8>,
     changed: Vec<bool>,
+    /// Advances with every capture that changes something.
+    generation: u64,
+    /// What the last capture scrolled, if anything and if looked for.
+    scroll: Option<ScreenScroll>,
 }
 
 impl Screen {
-    /// Fold a captured frame into the buffer, recording changed tiles.
-    fn update(&mut self, px: Pixels<'_>) {
+    /// Fold a captured frame into the buffer, recording changed tiles. With
+    /// `detect_scroll`, also look for a scroll (see [`ScreenScroll`]).
+    fn update(&mut self, px: Pixels<'_>, detect_scroll: bool) {
         let stride = px.width * 4;
         if stride == 0 || px.height == 0 {
             return;
         }
+        self.scroll = None;
         if (px.width, px.height) != (self.width, self.height) {
             self.width = px.width;
             self.height = px.height;
@@ -192,6 +332,7 @@ impl Screen {
             self.rows = px.height.div_ceil(TILE);
             self.changed.resize(self.cols * self.rows, true);
             self.changed.fill(true);
+            self.generation = next_gen();
             let len = stride * px.height;
             self.buf.clear();
             if !px.y_invert && !px.swap_rb && px.stride == stride {
@@ -205,33 +346,51 @@ impl Screen {
             return;
         }
 
+        // Read-only against the old picture, before it is overwritten.
+        let candidate = if detect_scroll { self.find_scroll(&px) } else { None };
         let damage = px.damage.filter(|rects| !rects.is_empty());
         if let Some(rects) = damage {
             self.changed.fill(false);
-            for r in rects {
-                let right = r.right().min(px.width);
-                let bottom = r.bottom().min(px.height);
-                if r.x >= right || r.y >= bottom {
-                    continue;
-                }
-                for y in r.y..bottom {
-                    let src = source_row(&px, y);
-                    let dst = &mut self.buf[y * stride..][..stride];
-                    let flags = &mut self.changed[y / TILE * self.cols..][..self.cols];
-                    for (col, flag) in flags.iter_mut().enumerate().take(right.div_ceil(TILE)).skip(r.x / TILE) {
-                        let start = r.x.max(col * TILE) * 4;
-                        let end = right.min((col + 1) * TILE) * 4;
-                        diff_pixels(&mut dst[start..end], &src[start..end], flag, px.swap_rb);
-                    }
-                }
+            for &r in rects {
+                self.diff_rect(&px, r);
             }
+        } else {
+            self.diff_all(&px);
+        }
+        if let Some(c) = candidate {
+            self.scroll = self.accept_scroll(&px, c, damage.is_some());
+        }
+        if self.changed.contains(&true) {
+            self.generation = next_gen();
+        }
+    }
+
+    /// Compare and copy the pixels of `r`, flagging the tiles that changed.
+    fn diff_rect(&mut self, px: &Pixels<'_>, r: DamageRect) {
+        let stride = px.width * 4;
+        let right = r.right().min(px.width);
+        let bottom = r.bottom().min(px.height);
+        if r.x >= right || r.y >= bottom {
             return;
         }
+        for y in r.y..bottom {
+            let src = source_row(px, y);
+            let dst = &mut self.buf[y * stride..][..stride];
+            let flags = &mut self.changed[y / TILE * self.cols..][..self.cols];
+            for (col, flag) in flags.iter_mut().enumerate().take(right.div_ceil(TILE)).skip(r.x / TILE) {
+                let start = r.x.max(col * TILE) * 4;
+                let end = right.min((col + 1) * TILE) * 4;
+                diff_pixels(&mut dst[start..end], &src[start..end], flag, px.swap_rb);
+            }
+        }
+    }
 
+    fn diff_all(&mut self, px: &Pixels<'_>) {
+        let stride = px.width * 4;
         let diff_band = |(band, (dst, flags)): (usize, (&mut [u8], &mut [bool]))| {
             flags.fill(false);
             for (row, dst) in dst.chunks_exact_mut(stride).enumerate() {
-                let src = source_row(&px, band * TILE + row);
+                let src = source_row(px, band * TILE + row);
                 for ((dst, src), flag) in dst.chunks_mut(TILE * 4).zip(src.chunks(TILE * 4)).zip(&mut *flags) {
                     diff_pixels(dst, src, flag, px.swap_rb);
                 }
@@ -248,6 +407,222 @@ impl Screen {
                 .enumerate()
                 .for_each(diff_band);
         }
+    }
+
+    /// The pixel box of tile `(tx, ty)`, clipped to the screen.
+    fn tile_box(&self, tx: usize, ty: usize) -> Rect {
+        let (x, y) = (tx * TILE, ty * TILE);
+        Rect { x, y, w: TILE.min(self.width - x), h: TILE.min(self.height - y) }
+    }
+
+    /// A scroll worth checking, from the OS's move rectangles or from a
+    /// sparse probe for a vertical one, checked tile by tile.
+    fn find_scroll(&self, px: &Pixels<'_>) -> Option<ScrollCandidate> {
+        let (dx, dy, region) = self.reported_move(px).or_else(|| self.probe_vertical(px))?;
+        let matched = self.match_tiles(px, dx, dy, region);
+        Some(ScrollCandidate { dx, dy, region, matched })
+    }
+
+    /// The largest move the OS reported, if big enough.
+    fn reported_move(&self, px: &Pixels<'_>) -> Option<(isize, isize, TileRect)> {
+        let m = px.moves?.iter()
+            .filter(|m| {
+                m.w * m.h >= SCROLL_MIN_MOVE_AREA
+                    && (m.src_x, m.src_y) != (m.dst_x, m.dst_y)
+                    && m.src_x + m.w <= self.width && m.dst_x + m.w <= self.width
+                    && m.src_y + m.h <= self.height && m.dst_y + m.h <= self.height
+            })
+            .max_by_key(|m| m.w * m.h)?;
+        let region = TileRect {
+            c0: m.dst_x / TILE,
+            r0: m.dst_y / TILE,
+            c1: (m.dst_x + m.w).div_ceil(TILE),
+            r1: (m.dst_y + m.h).div_ceil(TILE),
+        };
+        Some((m.dst_x as isize - m.src_x as isize, m.dst_y as isize - m.src_y as isize, region))
+    }
+
+    /// Look for a vertical scroll: first which tiles changed, on one row
+    /// each, and only if that is a large block, the distance most sampled
+    /// rows of the new picture moved from the old.
+    fn probe_vertical(&self, px: &Pixels<'_>) -> Option<(isize, isize, TileRect)> {
+        let stride = self.width * 4;
+        // With damage, only damaged tiles can have changed: too few, and
+        // nothing is read at all.
+        let damaged = px.damage.filter(|rects| !rects.is_empty()).map(|rects| {
+            let mut tiles = vec![false; self.cols * self.rows];
+            for r in rects {
+                let (right, bottom) = (r.right().min(self.width), r.bottom().min(self.height));
+                if r.x >= right || r.y >= bottom {
+                    continue;
+                }
+                for ty in r.y / TILE..bottom.div_ceil(TILE) {
+                    tiles[ty * self.cols + r.x / TILE..ty * self.cols + right.div_ceil(TILE)].fill(true);
+                }
+            }
+            tiles
+        });
+        if damaged.as_ref().is_some_and(|d| d.iter().filter(|&&t| t).count() < SCROLL_MIN_TILES) {
+            return None;
+        }
+        let mut count = 0;
+        let mut bbox: Option<TileRect> = None;
+        for ty in 0..self.rows {
+            let y = (ty * TILE + TILE / 2).min(self.height - 1);
+            let new = source_row(px, y);
+            let old = &self.buf[y * stride..][..stride];
+            for tx in 0..self.cols {
+                if damaged.as_ref().is_some_and(|d| !d[ty * self.cols + tx]) {
+                    continue;
+                }
+                let span = tx * TILE * 4..((tx + 1) * TILE).min(self.width) * 4;
+                if !same_pixels(&old[span.clone()], &new[span], px.swap_rb) {
+                    count += 1;
+                    let tile = TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 };
+                    bbox = Some(bbox.map_or(tile, |b| b.union(tile)));
+                }
+            }
+        }
+        let bbox = bbox.filter(|b| count >= SCROLL_MIN_TILES && b.r1 - b.r0 >= SCROLL_MIN_ROWS)?;
+        let dy = self.vertical_distance(px, bbox.to_pixels(self.width, self.height))?;
+        Some((0, dy, bbox))
+    }
+
+    /// The distance rows of the new picture in `area` moved vertically from
+    /// the old: a few rows of the new picture are sampled across a central
+    /// window, looked for among the old rows (most fail on the first pixel
+    /// or two), and the distances that compare equal whole are voted on.
+    fn vertical_distance(&self, px: &Pixels<'_>, area: Rect) -> Option<isize> {
+        let stride = self.width * 4;
+        // A central window: a fixed sidebar or gutter at the edges of the
+        // changed area would keep whole rows from matching.
+        let (wx, ww) = if area.w >= 4 * TILE { (area.x + area.w / 4, area.w / 2) } else { (area.x, area.w) };
+        let n = SCROLL_PROBE_SAMPLES.min(ww);
+        let xs: Vec<usize> = (0..n).map(|i| wx + i * ww / n).collect();
+        let sample_new = |y: usize| -> Vec<u32> {
+            let row = source_row(px, y);
+            xs.iter().map(|&x| {
+                let p = &row[x * 4..x * 4 + 4];
+                if px.swap_rb { u32::from_le_bytes([p[2], p[1], p[0], 0]) } else { u32::from_le_bytes([p[0], p[1], p[2], 0]) }
+            }).collect()
+        };
+        // Rows of the new picture with something on them, near evenly
+        // spaced spots: rows all of one colour match anywhere.
+        let mut probes: Vec<(usize, Vec<u32>, Vec<usize>)> = Vec::with_capacity(SCROLL_PROBE_ROWS);
+        for i in 0..SCROLL_PROBE_ROWS {
+            let start = area.y + (2 * i + 1) * area.h / (2 * SCROLL_PROBE_ROWS);
+            let end = (start + TILE / 4).min(area.y + area.h);
+            if let Some((y, samples)) = (start..end).map(|y| (y, sample_new(y))).find(|(_, v)| v.iter().any(|&p| p != v[0])) {
+                probes.push((y, samples, Vec::new()));
+            }
+        }
+        if probes.is_empty() {
+            return None;
+        }
+        let max_dy = area.h * 3 / 4;
+        for from in area.y..area.y + area.h {
+            let old = &self.buf[from * stride..][..stride];
+            let old_at = |x: usize| u32::from_le_bytes(old[x * 4..x * 4 + 4].try_into().unwrap()) & RGB_MASK;
+            for (y, samples, found) in &mut probes {
+                let d = from.abs_diff(*y);
+                if d < SCROLL_MIN_DY || d > max_dy || found.len() > SCROLL_MAX_MATCHES {
+                    continue;
+                }
+                if xs.iter().zip(samples.iter()).all(|(&x, &v)| old_at(x) == v) {
+                    found.push(from);
+                }
+            }
+        }
+        let mut votes: Vec<(isize, u32)> = Vec::new();
+        // A row found in many places says nothing.
+        for (y, _, found) in probes.iter().filter(|p| p.2.len() <= SCROLL_MAX_MATCHES) {
+            let new_row = &source_row(px, *y)[wx * 4..(wx + ww) * 4];
+            for &from in found {
+                if same_pixels(&self.buf[from * stride + wx * 4..][..ww * 4], new_row, px.swap_rb) {
+                    let dy = *y as isize - from as isize;
+                    match votes.iter_mut().find(|(d, _)| *d == dy) {
+                        Some((_, n)) => *n += 1,
+                        None => votes.push((dy, 1)),
+                    }
+                }
+            }
+        }
+        votes.into_iter().filter(|&(_, n)| n >= SCROLL_MIN_VOTES).max_by_key(|&(_, n)| n).map(|(dy, _)| dy)
+    }
+
+    /// Which tiles of `region` are, pixel for pixel, the old picture moved
+    /// by `(dx, dy)`. Tiles whose source is off screen never are.
+    fn match_tiles(&self, px: &Pixels<'_>, dx: isize, dy: isize, region: TileRect) -> Vec<bool> {
+        let stride = self.width * 4;
+        let region_cols = region.c1 - region.c0;
+        let check = |i: usize| {
+            let b = self.tile_box(region.c0 + i % region_cols, region.r0 + i / region_cols);
+            let (sx, sy) = (b.x as isize - dx, b.y as isize - dy);
+            if sx < 0 || sy < 0 || sx as usize + b.w > self.width || sy as usize + b.h > self.height {
+                return false;
+            }
+            let (sx, sy) = (sx as usize, sy as usize);
+            (0..b.h).all(|r| {
+                let new = &source_row(px, b.y + r)[b.x * 4..(b.x + b.w) * 4];
+                same_pixels(&self.buf[(sy + r) * stride + sx * 4..][..b.w * 4], new, px.swap_rb)
+            })
+        };
+        let found: Vec<bool> = if region.area() >= 32 {
+            (0..region.area()).into_par_iter().map(check).collect()
+        } else {
+            (0..region.area()).map(check).collect()
+        };
+        let mut matched = vec![false; self.cols * self.rows];
+        for (i, m) in found.into_iter().enumerate() {
+            matched[(region.r0 + i / region_cols) * self.cols + region.c0 + i % region_cols] = m;
+        }
+        matched
+    }
+
+    /// Once `changed` is known: the copy, if it saves enough, and what is
+    /// left to draw after it.
+    fn accept_scroll(&mut self, px: &Pixels<'_>, c: ScrollCandidate, damaged: bool) -> Option<ScreenScroll> {
+        let mut saved = 0;
+        let mut changed = 0;
+        let mut bbox: Option<TileRect> = None;
+        for ty in c.region.r0..c.region.r1 {
+            for tx in c.region.c0..c.region.c1 {
+                let t = ty * self.cols + tx;
+                changed += usize::from(self.changed[t]);
+                if self.changed[t] && c.matched[t] {
+                    saved += 1;
+                    let tile = TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 };
+                    bbox = Some(bbox.map_or(tile, |b| b.union(tile)));
+                }
+            }
+        }
+        if saved < SCROLL_MIN_COPIED || saved * 100 < changed * SCROLL_MIN_SHARE {
+            return None;
+        }
+        let dst = bbox?.to_pixels(self.width, self.height);
+        let copy = CopyRect {
+            src_x: (dst.x as isize - c.dx) as usize,
+            src_y: (dst.y as isize - c.dy) as usize,
+            dst_x: dst.x,
+            dst_y: dst.y,
+            w: dst.w,
+            h: dst.h,
+        };
+        // Only damaged pixels were read into the buffer, but matching read
+        // the whole new picture there; read in the rest of the destination
+        // too, so the buffer is what the client will show.
+        if damaged {
+            self.diff_rect(px, DamageRect { x: dst.x, y: dst.y, w: dst.w, h: dst.h });
+        }
+        let inside = copy.dst_tiles();
+        let residual = (0..self.changed.len())
+            .map(|t| {
+                let (tx, ty) = (t % self.cols, t / self.cols);
+                let copied = (inside.c0..inside.c1).contains(&tx) && (inside.r0..inside.r1).contains(&ty);
+                if copied { !c.matched[t] } else { self.changed[t] }
+            })
+            .collect();
+        Some(ScreenScroll { copy, dx: c.dx, dy: c.dy, residual })
     }
 }
 
@@ -268,6 +643,17 @@ fn copy_pixels(dst: &mut [u8], src: &[u8], swap_rb: bool) {
     }
 }
 
+/// Whether two runs of pixels are the same colours (`new` as captured).
+fn same_pixels(old: &[u8], new: &[u8], swap_rb: bool) -> bool {
+    if swap_rb {
+        old.as_chunks::<4>().0.iter().zip(new.as_chunks::<4>().0).all(|(o, n)| [o[0], o[1], o[2]] == [n[2], n[1], n[0]])
+    } else {
+        let difference = old.as_chunks::<4>().0.iter().zip(new.as_chunks::<4>().0)
+            .fold(0, |bits, (&o, &n)| bits | (u32::from_le_bytes(o) ^ u32::from_le_bytes(n)));
+        difference & RGB_MASK == 0
+    }
+}
+
 fn diff_pixels(dst: &mut [u8], src: &[u8], changed: &mut bool, swap_rb: bool) {
     let different = if swap_rb {
         dst.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0)
@@ -283,6 +669,49 @@ fn diff_pixels(dst: &mut [u8], src: &[u8], changed: &mut bool, swap_rb: bool) {
         copy_pixels(dst, src, swap_rb);
         *changed = true;
     }
+}
+
+/// A frame sent and not yet known to be acknowledged.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    seq: u32,
+    at: Instant,
+    bytes: usize,
+    pass: Pass,
+}
+
+/// The lowest RTT over the last one to two `MIN_RTT_BUCKET`s: the path's
+/// baseline, forgetting a faster path the client has roamed away from.
+#[derive(Clone, Copy, Debug, Default)]
+struct MinRtt {
+    current: Option<Duration>,
+    previous: Option<Duration>,
+    since: Option<Instant>,
+}
+
+impl MinRtt {
+    fn get(&self) -> Option<Duration> {
+        match (self.current, self.previous) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn update(&mut self, rtt: Duration, now: Instant) {
+        let since = *self.since.get_or_insert(now);
+        let age = now.saturating_duration_since(since);
+        if age >= MIN_RTT_BUCKET * 2 {
+            *self = Self { since: Some(now), ..Self::default() };
+        } else if age >= MIN_RTT_BUCKET {
+            self.previous = self.current.take();
+            self.since = Some(now);
+        }
+        self.current = Some(self.current.map_or(rtt, |c| c.min(rtt)));
+    }
+}
+
+fn ewma(old: Option<f64>, sample: f64) -> f64 {
+    old.map_or(sample, |old| old + EWMA_GAIN * (sample - old))
 }
 
 struct Session {
@@ -301,10 +730,12 @@ struct Session {
     pending_since: Option<Instant>,
     seq: u32,
     acked: u32,
-    /// Dynamic in-flight frame limit (2 normally, 1 while congested to avoid TCP queue bloat).
-    max_inflight: u32,
-    /// Lowest send-to-ack round-trip seen in this session (baseline RTT).
-    min_rtt: Option<Duration>,
+    /// Bytes of the frames sent but not yet acknowledged.
+    inflight_bytes: usize,
+    /// Acks are arriving late: 1 frame in flight, slower refines.
+    congested: bool,
+    /// Baseline send-to-ack round trip.
+    min_rtt: MinRtt,
     /// Consecutive acks above `CONGESTED_EXCESS` before backing off.
     slow_acks: u8,
     /// Temporary quality reduction steps applied only to `Pass::Moving` under
@@ -312,24 +743,138 @@ struct Session {
     quality_backoff: u8,
     /// When ACKs last became consistently clean while backed off.
     clear_since: Option<Instant>,
-    /// Send metadata of recent frames (`seq`, sent time, large moving burst),
-    /// indexed by `seq & 3`, for excess-delay congestion pacing.
-    sent_at: [Option<(u32, Instant, bool)>; 4],
+    /// When the last ack above `CONGESTED_EXCESS` arrived.
+    last_congested_ack: Option<Instant>,
+    /// When the last acknowledged frame finished arriving.
+    last_ack_at: Option<Instant>,
+    /// Smoothed delivery throughput in bytes per second, once measured.
+    bw_bps: Option<f64>,
+    /// Smoothed bytes per tile of sharp (fresh and refine) frames.
+    tile_bytes: Option<f64>,
+    /// Recent frames, indexed by `seq % SENT_RING`.
+    sent_at: [Option<Sent>; SENT_RING],
     last_send: Instant,
     last_moving: Option<Instant>,
     /// When the last full-screen (>50% tiles) moving frame was sent.
     last_large_motion: Option<Instant>,
     cursor: &'static str,
     blocked: bool,
+    /// The screen generation the client's canvas shows once it has drawn
+    /// every frame sent so far (lossy tiles aside); None when unknown.
+    canvas_gen: Option<u64>,
+    /// A scroll to send as a copy with the next moving frame.
+    pending_copy: Option<PendingCopy>,
+}
+
+/// A copy waiting for the next moving frame, with what to send instead if
+/// it cannot go out as it is.
+struct PendingCopy {
+    copy: CopyRect,
+    dx: isize,
+    dy: isize,
+    /// The tiles the capture changed, for when the copy is dropped.
+    fallback: Vec<bool>,
 }
 
 impl Session {
+    fn new(id: u64, tx: Sink, view: View, visible: bool, now: Instant) -> Self {
+        Self {
+            id,
+            tx,
+            view,
+            mon: 0,
+            visible,
+            dims: (0, 0),
+            tiles: Tiles::default(),
+            pending_since: None,
+            seq: 0,
+            acked: 0,
+            inflight_bytes: 0,
+            congested: false,
+            min_rtt: MinRtt::default(),
+            slow_acks: 0,
+            quality_backoff: 0,
+            clear_since: None,
+            last_congested_ack: None,
+            last_ack_at: None,
+            bw_bps: None,
+            tile_bytes: None,
+            sent_at: [None; SENT_RING],
+            last_send: now,
+            last_moving: None,
+            last_large_motion: None,
+            cursor: "",
+            blocked: false,
+            canvas_gen: None,
+            pending_copy: None,
+        }
+    }
+
+    /// Take in a capture that changed `screen` from generation `prev_gen`:
+    /// as a copy plus what is left, when this client's canvas is known to
+    /// show exactly `prev_gen` and can do the copy, or else as changed tiles.
+    fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
+        let had_copy = self.cancel_copy();
+        let scroll = screen.scroll.as_ref().filter(|sc| {
+            self.view.copy
+                && !had_copy
+                && self.dims == (screen.width, screen.height)
+                && self.canvas_gen == Some(prev_gen)
+                && !self.tiles.dirty.contains(&true)
+                && sc.copy.fits(self.view.scale, screen.width, screen.height)
+        });
+        match scroll {
+            Some(sc) => {
+                self.tiles.dirty.copy_from_slice(&sc.residual);
+                self.pending_copy = Some(PendingCopy { copy: sc.copy, dx: sc.dx, dy: sc.dy, fallback: screen.changed.clone() });
+            }
+            None => {
+                for (d, c) in self.tiles.dirty.iter_mut().zip(&screen.changed) {
+                    *d |= *c;
+                }
+            }
+        }
+    }
+
+    /// Drop a copy not yet sent; its changes go out as tiles instead.
+    fn cancel_copy(&mut self) -> bool {
+        let Some(p) = self.pending_copy.take() else { return false };
+        for (d, f) in self.tiles.dirty.iter_mut().zip(&p.fallback) {
+            *d |= *f;
+        }
+        true
+    }
+
+    /// Something for a moving frame to send.
+    fn has_motion(&self) -> bool {
+        self.pending_copy.is_some() || self.tiles.dirty.contains(&true)
+    }
+
     fn in_flight(&self) -> u32 {
         self.seq.wrapping_sub(self.acked)
     }
 
+    /// One frame in flight while congested; on a healthy link up to
+    /// `MAX_INFLIGHT_SMALL` small frames, or `MAX_INFLIGHT` once what is in
+    /// flight is large.
+    fn max_inflight(&self) -> u32 {
+        if self.congested || self.quality_backoff > 0 {
+            1
+        } else if self.inflight_bytes < SMALL_INFLIGHT_BYTES {
+            MAX_INFLIGHT_SMALL
+        } else {
+            MAX_INFLIGHT
+        }
+    }
+
+    /// How far moving quality may be backed off: at least two steps, so
+    /// every preset can reach soft motion under congestion.
+    fn max_backoff(&self) -> u8 {
+        (self.view.quality.level() + 1).max(2)
+    }
+
     fn send_ready_at(&self) -> Option<Instant> {
-        (self.in_flight() >= self.max_inflight).then_some(self.last_send + STALL)
+        (self.in_flight() >= self.max_inflight()).then_some(self.last_send + STALL)
     }
 
     fn can_capture(&self, now: Instant) -> bool {
@@ -341,69 +886,233 @@ impl Session {
             .map(|last| last + Duration::from_secs_f64(1.0 / self.view.fps as f64))
     }
 
-    /// Wait at least `REFINE_AFTER` (100 ms), or two frame intervals when the
-    /// client explicitly capped FPS low (e.g. 10 fps -> 200 ms) so motion does
-    /// not prematurely refine between slow frames.
+    /// Wait at least `REFINE_AFTER` (100 ms, or 250 ms while congested), or
+    /// two frame intervals when the client explicitly capped FPS low (e.g.
+    /// 10 fps -> 200 ms) so motion does not prematurely refine between slow
+    /// frames.
     fn refine_after(&self) -> Duration {
+        let base = if self.congested || self.quality_backoff > 0 { REFINE_AFTER_CONGESTED } else { REFINE_AFTER };
         if self.view.fps == 0 {
-            return REFINE_AFTER;
+            return base;
         }
         let two_frames = Duration::from_secs_f64(2.0 / self.view.fps as f64);
-        REFINE_AFTER.max(two_frames)
+        base.max(two_frames)
+    }
+
+    /// Most tiles one refine frame may sharpen. Unlimited on a fast, healthy
+    /// link; otherwise about `REFINE_WIRE_SECS` of wire time, so a big refine
+    /// never holds up the next interaction for long.
+    fn refine_budget(&self) -> usize {
+        let healthy = !self.congested && self.quality_backoff == 0;
+        if healthy && self.bw_bps.is_none_or(|bw| bw >= FAST_LINK_BPS) {
+            return usize::MAX;
+        }
+        let target = self.bw_bps.map_or(REFINE_MIN_BYTES, |bw| (bw * REFINE_WIRE_SECS).clamp(REFINE_MIN_BYTES, REFINE_MAX_BYTES));
+        let per_tile = self.tile_bytes.unwrap_or(DEFAULT_TILE_BYTES).max(1.0);
+        ((target / per_tile) as usize).max(MIN_REFINE_TILES)
     }
 
     fn large_motion_hold_until(&self) -> Option<Instant> {
         self.last_large_motion.map(|at| at + LARGE_MOTION_REFINE_HOLD.max(self.refine_after()))
     }
 
-    fn record_sent(&mut self, seq: u32, at: Instant, large_moving: bool) {
-        self.sent_at[(seq as usize) & 3] = Some((seq, at, large_moving));
+    /// JPEG quality and frame flags for a frame of `dirty` of `total` tiles.
+    fn frame_params(&self, pass: Pass, dirty: usize, total: usize) -> (u8, u8) {
+        // Tiny updates (typing, menus, hovers) stay crisp immediately even in
+        // soft mode, while large motion (video, full-screen scroll) skips WebP
+        // during the moving pass and refines losslessly once still.
+        let small_update = dirty <= 16 && dirty * 20 <= total;
+        let large_motion = dirty * 4 > total;
+        let (quality, mut flags) = match pass {
+            Pass::Fresh | Pass::Refine => {
+                let (quality, full_chroma) = self.view.quality.still();
+                (quality, FLAG_REFINE | if full_chroma { FLAG_FULL_CHROMA } else { 0 })
+            }
+            Pass::Moving => {
+                // Under congestion, motion also goes out soft, whatever the
+                // view asked for.
+                let quality = self.view.quality.backoff(self.quality_backoff);
+                let auto_soft = self.quality_backoff >= 2 || (quality == Quality::Lowest && self.quality_backoff >= 1);
+                let soft = (self.view.soft || auto_soft) && !small_update;
+                (quality.moving(), if soft { FLAG_SOFT } else { 0 })
+            }
+        };
+        // Soft motion is the cheaper way to send what keeps changing; the
+        // lossless re-send follows once it stops. Large motion, and any
+        // non-tiny motion under congestion, also uses JPEG while moving and
+        // refines losslessly once still.
+        let defer = pass == Pass::Moving && (large_motion || (self.quality_backoff >= 1 && !small_update));
+        if self.view.lossless && flags & FLAG_SOFT == 0 && !defer {
+            flags |= FLAG_LOSSLESS;
+        }
+        (quality, flags)
+    }
+
+    fn record_sent(&mut self, seq: u32, at: Instant, bytes: usize, pass: Pass) {
+        self.sent_at[seq as usize % SENT_RING] = Some(Sent { seq, at, bytes, pass });
+        self.inflight_bytes += bytes;
+    }
+
+    /// Fold a sharp frame's size into the bytes-per-tile average.
+    fn note_tile_bytes(&mut self, bytes: usize, tiles: usize) {
+        if tiles > 0 {
+            self.tile_bytes = Some(ewma(self.tile_bytes, bytes as f64 / tiles as f64));
+        }
+    }
+
+    /// The client drew everything up to `seq` (acks are cumulative).
+    fn ack(&mut self, seq: u32, now: Instant) {
+        let covered = seq.wrapping_sub(self.acked).min(SENT_RING as u32);
+        for k in 0..covered {
+            let s = seq.wrapping_sub(k);
+            if let Some(sent) = self.sent_at[s as usize % SENT_RING].filter(|sent| sent.seq == s) {
+                self.inflight_bytes = self.inflight_bytes.saturating_sub(sent.bytes);
+            }
+        }
+        self.acked = seq;
+        if self.in_flight() == 0 {
+            self.inflight_bytes = 0;
+        }
+        self.note_ack(seq, now);
+    }
+
+    /// No ack for `STALL`: forget what is in flight and back off as far as
+    /// possible, as for severe congestion.
+    fn stalled(&mut self, now: Instant) {
+        self.acked = self.seq;
+        self.inflight_bytes = 0;
+        self.congested = true;
+        self.quality_backoff = self.max_backoff();
+        self.slow_acks = 0;
+        self.clear_since = None;
+        self.last_congested_ack = Some(now);
     }
 
     fn note_ack(&mut self, seq: u32, now: Instant) {
-        if let Some((s, at, large_moving)) = self.sent_at[(seq as usize) & 3]
-            && s == seq
-        {
-            let rtt = now.duration_since(at);
-            let min_rtt = match self.min_rtt {
-                Some(min) if min <= rtt => min,
-                _ => {
-                    self.min_rtt = Some(rtt);
-                    rtt
-                }
-            };
-            let excess = rtt.saturating_sub(min_rtt);
-            if excess >= CONGESTED_EXCESS {
-                self.clear_since = None;
-                self.slow_acks = self.slow_acks.saturating_add(1);
-                if self.slow_acks >= CONGESTED_STREAK {
-                    self.max_inflight = 1;
-                    if large_moving && self.quality_backoff < self.view.quality.level() {
-                        self.quality_backoff += 1;
-                        self.slow_acks = 0;
-                    }
-                }
-            } else {
-                self.slow_acks = 0;
-                if excess <= CLEAR_EXCESS {
-                    self.max_inflight = MAX_INFLIGHT;
-                    if self.quality_backoff > 0 {
-                        let since = *self.clear_since.get_or_insert(now);
-                        if now.duration_since(since) >= BACKOFF_RECOVER {
-                            self.quality_backoff -= 1;
-                            self.clear_since = (self.quality_backoff > 0).then_some(now);
-                        }
-                    }
-                } else {
-                    self.clear_since = None;
-                }
+        let Some(sent) = self.sent_at[seq as usize % SENT_RING].filter(|sent| sent.seq == seq) else {
+            return;
+        };
+        let rtt = now.saturating_duration_since(sent.at);
+        // A fresh picture is the biggest frame there is; its RTT is mostly
+        // serialization and would hide later queueing if taken as baseline.
+        if sent.pass != Pass::Fresh {
+            self.min_rtt.update(rtt, now);
+        }
+        let baseline = self.min_rtt.get();
+
+        // Delivery throughput: this frame's bytes arrived once the previous
+        // frame had, and no sooner than one baseline RTT after sending.
+        let start = (sent.at + baseline.unwrap_or_default()).max(self.last_ack_at.unwrap_or(sent.at));
+        self.last_ack_at = Some(now);
+        if sent.bytes >= LARGE_FRAME_BYTES {
+            let wire = now.saturating_duration_since(start);
+            let sample = sent.bytes as f64 / wire.max(BW_MIN_WIRE).as_secs_f64();
+            // Too short to time: it shows the link is at least this fast.
+            let floor_only = wire < BW_MIN_WIRE && self.bw_bps.is_some_and(|bw| bw >= sample);
+            if !floor_only {
+                self.bw_bps = Some(ewma(self.bw_bps, sample));
             }
         }
+
+        let Some(baseline) = baseline else { return };
+        let excess = rtt.saturating_sub(baseline);
+        if excess >= CONGESTED_EXCESS {
+            self.clear_since = None;
+            self.last_congested_ack = Some(now);
+            let severe = excess >= SEVERE_EXCESS;
+            self.slow_acks = self.slow_acks.saturating_add(if severe { CONGESTED_STREAK } else { 1 });
+            if self.slow_acks >= CONGESTED_STREAK {
+                self.congested = true;
+                let slow_on_link = self.bw_bps.is_some_and(|bw| sent.bytes as f64 / bw > SLOW_WIRE.as_secs_f64());
+                let burst = sent.pass != Pass::Fresh && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
+                if burst && self.quality_backoff < self.max_backoff() {
+                    self.quality_backoff += 1;
+                    self.slow_acks = 0;
+                }
+            }
+            return;
+        }
+        // A tiny frame can slip past a queue of large ones; its clean ack
+        // only counts once nothing has been congested for a while.
+        if sent.bytes < TINY_FRAME_BYTES
+            && self.last_congested_ack.is_some_and(|at| now.saturating_duration_since(at) < CLEAN_HOLD)
+        {
+            return;
+        }
+        self.slow_acks = 0;
+        if excess <= CLEAR_EXCESS {
+            self.congested = false;
+            if self.quality_backoff > 0 {
+                let since = *self.clear_since.get_or_insert(now);
+                if now.duration_since(since) >= BACKOFF_RECOVER {
+                    self.quality_backoff -= 1;
+                    self.clear_since = (self.quality_backoff > 0).then_some(now);
+                }
+            }
+        } else {
+            self.clear_since = None;
+        }
+    }
+
+    /// The next frame this client is owed of `screen`, if any, with its
+    /// tile state updated as though it were sent.
+    fn next_frame(&mut self, screen: &Screen, now: Instant) -> Option<Built> {
+        let fresh = self.dims != (screen.width, screen.height);
+        if fresh {
+            self.dims = (screen.width, screen.height);
+            self.tiles.reset(screen.cols * screen.rows, screen.cols, now);
+            self.pending_copy = None;
+        }
+
+        let moving_ready = self.moving_ready_at().is_none_or(|at| at <= now);
+        let copy = self.pending_copy.as_ref().map(|p| (p.copy, p.dx, p.dy));
+        // A pending copy goes out with the next moving frame, even one with
+        // nothing else in it, and nothing may change the canvas before it.
+        let (tiles, pass, before) = if copy.is_some() {
+            if !moving_ready {
+                return None;
+            }
+            let before = self.tiles.lossy.clone();
+            (self.tiles.take_moving(now), Pass::Moving, Some(before))
+        } else {
+            let refine_ready = self.in_flight() == 0 && self.large_motion_hold_until().is_none_or(|at| at <= now);
+            let refine_after = self.refine_after();
+            let max_tiles = self.refine_budget();
+            let (tiles, pass) = self.tiles.next(now, fresh, moving_ready, refine_ready, refine_after, max_tiles)?;
+            (tiles, pass, None)
+        };
+        let dirty_count = tiles.iter().filter(|&&t| t).count();
+        let (quality, flags) = self.frame_params(pass, dirty_count, tiles.len());
+        let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
+
+        self.seq = self.seq.wrapping_add(1);
+        let frame = frame_message(screen, &tiles, self.view.scale, quality, flags, self.seq, copy.map(|c| c.0));
+        if let (Some((c, dx, dy)), Some(lossy)) = (copy, before) {
+            self.tiles.carry(&c, dx, dy, &frame.drawn, &lossy, now, screen.width, screen.height);
+        }
+        self.tiles.sent(&frame.drawn, &frame.exact, pass == Pass::Moving, now);
+        if pass != Pass::Refine {
+            // Everything this client lacked is on its way.
+            self.canvas_gen = Some(screen.generation);
+            self.pending_copy = None;
+        }
+        Some(Built { frame, pass, dirty_count, total: tiles.len(), since })
     }
 
     fn send_text(&self, text: String) {
         (self.tx)(Out::Text(text));
     }
+}
+
+/// A frame built for a session (`Session::next_frame`).
+struct Built {
+    frame: Frame,
+    pass: Pass,
+    /// Tiles asked for, of `total`.
+    dirty_count: usize,
+    total: usize,
+    /// When the oldest change in it was captured.
+    since: Option<Instant>,
 }
 
 /// What one client has of each tile, and so what it should be sent next.
@@ -415,6 +1124,8 @@ struct Tiles {
     lossy: Vec<bool>,
     /// When each tile last went out as a moving update.
     changed_at: Vec<Instant>,
+    /// Tiles per row.
+    cols: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,10 +1139,11 @@ enum Pass {
 }
 
 impl Tiles {
-    fn reset(&mut self, count: usize, now: Instant) {
+    fn reset(&mut self, count: usize, cols: usize, now: Instant) {
         self.dirty = vec![true; count];
         self.lossy = vec![false; count];
         self.changed_at = vec![now; count];
+        self.cols = cols;
     }
 
     fn refine_deadlines(&self, refine_after: Duration) -> impl Iterator<Item = (usize, Instant)> + '_ {
@@ -442,7 +1154,9 @@ impl Tiles {
 
     /// Pick the next frame's tiles. Live motion always takes priority over
     /// sharpening, and sharpening only runs when `refine_ready` (pipe idle)
-    /// so heavy motion never triggers a large-refine congestion spiral.
+    /// so heavy motion never triggers a large-refine congestion spiral. A
+    /// refine takes whole tile rows, top first, up to about `max_tiles`; the
+    /// rest wait for later refines, which motion can still preempt.
     fn next(
         &mut self,
         now: Instant,
@@ -450,6 +1164,7 @@ impl Tiles {
         moving_ready: bool,
         refine_ready: bool,
         refine_after: Duration,
+        max_tiles: usize,
     ) -> Option<(Vec<bool>, Pass)> {
         if fresh {
             self.lossy.fill(false);
@@ -457,35 +1172,85 @@ impl Tiles {
             return Some((std::mem::replace(&mut self.dirty, blank), Pass::Fresh));
         }
         if moving_ready && self.dirty.contains(&true) {
-            for t in 0..self.dirty.len() {
-                if self.dirty[t] {
-                    self.lossy[t] = true;
+            return Some((self.take_moving(now), Pass::Moving));
+        }
+        if refine_ready {
+            let ready: Vec<usize> =
+                self.refine_deadlines(refine_after).filter(|&(_, at)| at <= now).map(|(t, _)| t).collect();
+            if ready.is_empty() {
+                return None;
+            }
+            let mut settled = vec![false; self.dirty.len()];
+            let take = if ready.len() <= max_tiles { ready.len() } else { self.rows_within(&ready, max_tiles) };
+            for &t in &ready[..take] {
+                settled[t] = true;
+                self.lossy[t] = false;
+            }
+            return Some((settled, Pass::Refine));
+        }
+        None
+    }
+
+    /// Every dirty tile, for a moving frame.
+    fn take_moving(&mut self, now: Instant) -> Vec<bool> {
+        for t in 0..self.dirty.len() {
+            if self.dirty[t] {
+                self.lossy[t] = true;
+                self.changed_at[t] = now;
+            }
+        }
+        let blank = vec![false; self.dirty.len()];
+        std::mem::replace(&mut self.dirty, blank)
+    }
+
+    /// Tiles `copy` reproduces (inside its destination, not drawn by the
+    /// frame: not in `drawn`) take on the quality of where they came from,
+    /// as it was before the frame (`lossy`): blurry if any tile they overlap
+    /// there was, timestamped at `now` so sharpening waits until scrolling stops.
+    #[allow(clippy::too_many_arguments)]
+    fn carry(&mut self, copy: &CopyRect, dx: isize, dy: isize, drawn: &[bool], lossy: &[bool], now: Instant, width: usize, height: usize) {
+        let cols = self.cols;
+        let inside = copy.dst_tiles();
+        for ty in inside.r0..inside.r1 {
+            for tx in inside.c0..inside.c1 {
+                let t = ty * cols + tx;
+                if drawn[t] {
+                    continue;
+                }
+                let (x, y) = (tx * TILE, ty * TILE);
+                let (w, h) = (TILE.min(width - x), TILE.min(height - y));
+                let (sx, sy) = ((x as isize - dx) as usize, (y as isize - dy) as usize);
+                let mut blurry = false;
+                'src: for sty in sy / TILE..=(sy + h - 1) / TILE {
+                    for stx in sx / TILE..=(sx + w - 1) / TILE {
+                        if lossy[sty * cols + stx] {
+                            blurry = true;
+                            break 'src;
+                        }
+                    }
+                }
+                self.lossy[t] = blurry;
+                if blurry {
                     self.changed_at[t] = now;
                 }
             }
-            let blank = vec![false; self.dirty.len()];
-            return Some((std::mem::replace(&mut self.dirty, blank), Pass::Moving));
         }
-        if refine_ready {
-            let settled = {
-                let mut ready = self.refine_deadlines(refine_after).filter(|&(_, at)| at <= now);
-                ready.next().map(|(first, _)| {
-                    let mut settled = vec![false; self.dirty.len()];
-                    settled[first] = true;
-                    for (t, _) in ready {
-                        settled[t] = true;
-                    }
-                    settled
-                })
-            };
-            if let Some(settled) = settled {
-                for (lossy, &refined) in self.lossy.iter_mut().zip(&settled) {
-                    *lossy &= !refined;
-                }
-                return Some((settled, Pass::Refine));
+    }
+
+    /// How many of `ready` (ascending tile indices) make up whole rows of at
+    /// most `max_tiles` tiles, or the first row if that alone is more.
+    fn rows_within(&self, ready: &[usize], max_tiles: usize) -> usize {
+        let cols = self.cols.max(1);
+        let mut taken = 0;
+        while taken < ready.len() {
+            let row = ready[taken] / cols;
+            let end = ready[taken..].iter().position(|&t| t / cols != row).map_or(ready.len(), |n| taken + n);
+            if taken > 0 && end > max_tiles {
+                break;
             }
+            taken = end;
         }
-        None
+        taken
     }
 
     /// Record what a frame drew (see [`Frame`]): drawn tiles now have that
@@ -916,6 +1681,10 @@ const FLAG_SOFT: u8 = 4;
 /// Frame flag: each rectangle carries a format byte (0 JPEG, 1 lossless
 /// WebP) between its position and its length.
 const FLAG_LOSSLESS: u8 = 8;
+/// Frame flag: before the rectangles, a u16 count of copies within the
+/// canvas, each u16 source x, y, destination x, y, width, height, done in
+/// order before anything is drawn. Only for a client that asked (`copy=1`).
+const FLAG_COPY: u8 = 16;
 
 /// One frame message, and what it does to the client's picture.
 struct Frame {
@@ -936,8 +1705,10 @@ struct Frame {
 /// a u8 format (0 JPEG, 1 WebP), then u32 length and the image bytes. A JPEG
 /// may be smaller than w x h; it is stretched to fit. Rectangles are drawn
 /// in order: lossless pieces come first, with their photo-like tiles painted
-/// flat, and JPEG rectangles over those tiles after.
-fn frame_message(screen: &Screen, tiles: &[bool], scale: usize, quality: u8, flags: u8, seq: u32) -> Frame {
+/// flat, and JPEG rectangles over those tiles after. With `copy`, FLAG_COPY
+/// is set and the copy, in canvas pixels, comes before the rectangles.
+fn frame_message(screen: &Screen, tiles: &[bool], scale: usize, quality: u8, flags: u8, seq: u32, copy: Option<CopyRect>) -> Frame {
+    let flags = if copy.is_some() { flags | FLAG_COPY } else { flags };
     let full_chroma = flags & FLAG_FULL_CHROMA != 0;
     let factor = if flags & FLAG_SOFT != 0 { scale * 2 } else { scale };
     let jpeg_only = flags & FLAG_LOSSLESS == 0;
@@ -982,6 +1753,13 @@ fn frame_message(screen: &Screen, tiles: &[bool], scale: usize, quality: u8, fla
     msg.extend_from_slice(&0u32.to_le_bytes());
     msg.push(quality);
     msg.push(flags);
+    if let Some(c) = copy {
+        msg.extend_from_slice(&1u16.to_le_bytes());
+        let canvas = [c.src_x / scale, c.src_y / scale, c.dst_x / scale, c.dst_y / scale, c.w.div_ceil(scale), c.h.div_ceil(scale)];
+        for v in canvas {
+            msg.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+    }
     for (r, webp, data) in &parts {
         for v in [r.x, r.y, r.w, r.h] {
             msg.extend_from_slice(&(v as u16).to_le_bytes());
@@ -1166,8 +1944,9 @@ impl Engine {
             let pending = if s.dims != (screen.width, screen.height) {
                 now
             } else {
-                let moving = s.tiles.dirty.contains(&true).then(|| s.moving_ready_at().unwrap_or(now));
-                let refine = (s.in_flight() == 0)
+                let moving = s.has_motion().then(|| s.moving_ready_at().unwrap_or(now));
+                // A pending copy needs the canvas as it is: no refine first.
+                let refine = (s.in_flight() == 0 && s.pending_copy.is_none())
                     .then(|| {
                         let due = s.tiles.refine_deadlines(s.refine_after()).map(|(_, at)| at).min()?;
                         Some(s.large_motion_hold_until().map_or(due, |hold| due.max(hold)))
@@ -1212,6 +1991,8 @@ impl Engine {
         s.mon = s.view.mon.min(monitors.len().saturating_sub(1));
         s.dims = (0, 0);
         s.pending_since = None;
+        s.canvas_gen = None;
+        s.pending_copy = None;
         let list: Vec<_> = monitors
             .iter()
             .map(|m| serde_json::json!({ "w": m.width, "h": m.height }))
@@ -1248,29 +2029,7 @@ impl Engine {
         match cmd {
             Cmd::Add { id, tx, view, visible } => {
                 let now = Instant::now();
-                self.sessions.push(Session {
-                    id,
-                    tx,
-                    view,
-                    mon: 0,
-                    visible,
-                    dims: (0, 0),
-                    tiles: Tiles::default(),
-                    pending_since: None,
-                    seq: 0,
-                    acked: 0,
-                    max_inflight: MAX_INFLIGHT,
-                    min_rtt: None,
-                    slow_acks: 0,
-                    quality_backoff: 0,
-                    clear_since: None,
-                    sent_at: [None; 4],
-                    last_send: now,
-                    last_moving: None,
-                    last_large_motion: None,
-                    cursor: "",
-                    blocked: false,
-                });
+                self.sessions.push(Session::new(id, tx, view, visible, now));
                 let i = self.sessions.len() - 1;
                 self.hello(i);
                 let mon = self.sessions[i].mon;
@@ -1285,15 +2044,14 @@ impl Engine {
                     // Acks can only move forward (seq wraps after 4 billion frames).
                     let mut unblocked = false;
                     if (seq.wrapping_sub(s.acked) as i32) > 0 && (s.seq.wrapping_sub(seq) as i32) >= 0 {
-                        let was_blocked = s.in_flight() >= s.max_inflight;
-                        s.acked = seq;
-                        s.note_ack(seq, now);
-                        unblocked = s.visible && was_blocked && s.in_flight() < s.max_inflight;
+                        let was_blocked = s.in_flight() >= s.max_inflight();
+                        s.ack(seq, now);
+                        unblocked = s.visible && was_blocked && s.in_flight() < s.max_inflight();
                         self.poll_capture |= unblocked;
                     }
                     // If this client was backed up (so capture was paused), let the
                     // loop poll live capture first rather than refining stale tiles.
-                    if !unblocked && self.sessions[i].tiles.dirty.contains(&true) {
+                    if !unblocked && self.sessions[i].has_motion() {
                         self.flush(i, now);
                     }
                 }
@@ -1324,6 +2082,11 @@ impl Engine {
                     v.fps = change.fps.unwrap_or(v.fps);
                     v.soft = change.soft.unwrap_or(v.soft);
                     v.lossless = change.lossless.unwrap_or(v.lossless);
+                    v.copy = change.copy.unwrap_or(v.copy);
+                    if !v.copy {
+                        self.sessions[i].cancel_copy();
+                    }
+                    let v = &self.sessions[i].view;
                     let resend = |v: &View| (v.mon, v.quality, v.scale, v.lossless);
                     if resend(v) != resend(&before) {
                         self.sessions[i].quality_backoff = 0;
@@ -1349,8 +2112,11 @@ impl Engine {
         let mut captured_frame = false;
         for (n, &mon) in self.wanted.iter().enumerate() {
             let timeout = if n == 0 { timeout } else { Duration::ZERO };
+            // Look for scrolls only for a client that can use them.
+            let detect = self.sessions.iter().any(|s| s.mon == mon && s.visible && s.view.copy);
             let screen = self.screens.entry(mon).or_default();
-            match self.cap.acquire(mon, timeout, |px| screen.update(px)) {
+            let prev_gen = screen.generation;
+            match self.cap.acquire(mon, timeout, |px| screen.update(px, detect)) {
                 Ok(true) => {
                     let now = Instant::now();
                     captured_frame = true;
@@ -1365,9 +2131,7 @@ impl Engine {
                     if screen.changed.contains(&true) {
                         for s in self.sessions.iter_mut().filter(|s| s.mon == mon) {
                             if s.dims == (screen.width, screen.height) {
-                                for (d, c) in s.tiles.dirty.iter_mut().zip(&screen.changed) {
-                                    *d |= *c;
-                                }
+                                s.note_capture(screen, prev_gen);
                             }
                             if s.visible {
                                 s.pending_since.get_or_insert(captured);
@@ -1452,48 +2216,11 @@ impl Engine {
             if at > now {
                 return None;
             }
-            s.acked = s.seq;
+            s.stalled(now);
         }
-        let fresh = s.dims != (screen.width, screen.height);
-        if fresh {
-            s.dims = (screen.width, screen.height);
-            s.tiles.reset(screen.cols * screen.rows, now);
-        }
-
-        let moving_ready = s.moving_ready_at().is_none_or(|at| at <= now);
-        let refine_ready = s.in_flight() == 0 && s.large_motion_hold_until().is_none_or(|at| at <= now);
-        let refine_after = s.refine_after();
-        let (tiles, pass) = s.tiles.next(now, fresh, moving_ready, refine_ready, refine_after)?;
-        let dirty_count = tiles.iter().filter(|&&t| t).count();
-        let total_tiles = tiles.len();
-        // Tiny updates (typing, menus, hovers) stay crisp immediately even in
-        // soft mode, while large motion (video, full-screen scroll) skips WebP
-        // during the moving pass and refines losslessly once still.
-        let small_update = dirty_count <= 16 && dirty_count * 20 <= total_tiles;
-        let large_motion = dirty_count * 4 > total_tiles;
-        let sharp = || {
-            let (quality, full_chroma) = s.view.quality.still();
-            (quality, FLAG_REFINE | if full_chroma { FLAG_FULL_CHROMA } else { 0 })
-        };
-        let ((quality, mut flags), since) = match pass {
-            Pass::Fresh => (sharp(), s.pending_since.take()),
-            Pass::Refine => (sharp(), None),
-            Pass::Moving => {
-                let flags = if s.view.soft && !small_update { FLAG_SOFT } else { 0 };
-                ((s.view.quality.backoff(s.quality_backoff).moving(), flags), s.pending_since.take())
-            }
-        };
-        // Soft motion is the cheaper way to send what keeps changing; the
-        // lossless re-send follows once it stops. Large non-soft motion also
-        // uses JPEG while moving and refines losslessly once still.
-        if s.view.lossless && flags & FLAG_SOFT == 0 && !(pass == Pass::Moving && large_motion) {
-            flags |= FLAG_LOSSLESS;
-        }
-
-        s.seq = s.seq.wrapping_add(1);
         let started = Instant::now();
-        let frame = frame_message(screen, &tiles, s.view.scale, quality, flags, s.seq);
-        s.tiles.sent(&frame.drawn, &frame.exact, pass == Pass::Moving, now);
+        let Built { frame, pass, dirty_count, total, since } = s.next_frame(screen, now)?;
+        let sharp_tiles = if pass == Pass::Moving { 0 } else { frame.drawn.iter().filter(|&&d| d).count() };
         let mut msg = frame.msg;
         let done = Instant::now();
         let host = done.duration_since(since.unwrap_or(started).min(started));
@@ -1502,10 +2229,11 @@ impl Engine {
         self.stats.frames += 1;
         self.stats.bytes += msg.len();
         s.last_send = done;
-        s.record_sent(s.seq, done, pass == Pass::Moving && msg.len() >= LARGE_FRAME_BYTES);
+        s.record_sent(s.seq, done, msg.len(), pass);
+        s.note_tile_bytes(msg.len(), sharp_tiles);
         if pass == Pass::Moving {
             s.last_moving = Some(now);
-            if dirty_count * 2 > total_tiles {
+            if dirty_count * 2 > total {
                 s.last_large_motion = Some(now);
             }
         }
@@ -1544,7 +2272,7 @@ mod tests {
     fn screen(width: usize, height: usize) -> Screen {
         let mut s = Screen::default();
         let data = vec![0u8; width * height * 4];
-        s.update(Pixels::bgra(width, height, width * 4, &data));
+        s.update(Pixels::bgra(width, height, width * 4, &data), false);
         s
     }
 
@@ -1568,10 +2296,10 @@ mod tests {
         let mut s = screen(200, 100);
         let stride = 200 * 4 + 32; // padded rows, as GPUs like to hand out
         let data = frame(100, stride, &[(70, 10), (199, 99)]);
-        s.update(Pixels::bgra(200, 100, stride, &data));
+        s.update(Pixels::bgra(200, 100, stride, &data), false);
         let flagged: Vec<usize> = (0..8).filter(|&i| s.changed[i]).collect();
         assert_eq!(flagged, vec![1, 7]); // tile (1,0) and the partial tile (3,1)
-        s.update(Pixels::bgra(200, 100, stride, &data));
+        s.update(Pixels::bgra(200, 100, stride, &data), false);
         assert!(s.changed.iter().all(|&c| !c), "identical frame changes nothing");
         assert_eq!(s.buf[10 * 800 + 70 * 4], 200);
     }
@@ -1591,18 +2319,18 @@ mod tests {
         fn pixels(data: &[u8], width: usize, height: usize, stride: usize) -> Pixels<'_> {
             Pixels { y_invert: true, swap_rb: true, ..Pixels::bgra(width, height, stride, data) }
         }
-        s.update(pixels(&data, width, height, stride));
+        s.update(pixels(&data, width, height, stride), false);
         assert!(!s.changed.contains(&true));
 
         data[66 * 4] = 42;
-        s.update(pixels(&data, width, height, stride));
+        s.update(pixels(&data, width, height, stride), false);
         assert_eq!(s.changed.iter().position(|&changed| changed), Some(9));
         assert_eq!(s.changed.iter().filter(|&&changed| changed).count(), 1);
         let at = ((height - 1) * width + 66) * 4;
         assert_eq!(&s.buf[at..at + 3], &[66, 0, 42]);
 
         let mut fresh = Screen::default();
-        fresh.update(pixels(&data, width, height, stride));
+        fresh.update(pixels(&data, width, height, stride), false);
         assert!(fresh.changed.iter().all(|&changed| changed));
         assert_eq!(&fresh.buf[at..at + 3], &[66, 0, 42]);
     }
@@ -1619,7 +2347,7 @@ mod tests {
             DamageRect { x: 129, y: 64, w: 20, h: 20 },
             DamageRect { x: 200, y: 100, w: 20, h: 20 },
         ];
-        s.update(Pixels { damage: Some(&damage), ..Pixels::bgra(130, 65, stride, &data) });
+        s.update(Pixels { damage: Some(&damage), ..Pixels::bgra(130, 65, stride, &data) }, false);
         assert_eq!(s.changed, [true, false, false, false, true, true]);
         assert_eq!(s.buf[63 * stride + 62 * 4], 0);
         assert_eq!(s.buf[63 * stride + 63 * 4], 200);
@@ -1628,7 +2356,7 @@ mod tests {
         for px in alpha.chunks_exact_mut(4) {
             px[3] = 255;
         }
-        s.update(Pixels::bgra(130, 65, stride, &alpha));
+        s.update(Pixels::bgra(130, 65, stride, &alpha), false);
         assert!(!s.changed.contains(&true));
     }
 
@@ -1676,8 +2404,8 @@ mod tests {
     fn frame_message_layout() {
         let mut s = screen(200, 150);
         let data = frame(150, 800, &[(5, 5)]);
-        s.update(Pixels::bgra(200, 150, 800, &data));
-        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 70, FLAG_REFINE, 7);
+        s.update(Pixels::bgra(200, 150, 800, &data), false);
+        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 70, FLAG_REFINE, 7, None);
         assert!(exact.is_empty(), "nothing is lossless without the flag");
         assert_eq!(msg[0], 1);
         assert_eq!(u32::from_le_bytes(msg[1..5].try_into().unwrap()), 7);
@@ -1695,18 +2423,18 @@ mod tests {
         assert_eq!(jpeg_size(&msg[HEADER + 12..]), (64, 64));
 
         // half resolution: same tile, half the size
-        let half = frame_message(&s, &s.changed, 2, 70, 0, 8).msg;
+        let half = frame_message(&s, &s.changed, 2, 70, 0, 8, None).msg;
         assert_eq!(u16::from_le_bytes(half[5..7].try_into().unwrap()), 100);
         assert_eq!((0..4).map(|i| at(&half, i)).collect::<Vec<_>>(), vec![0, 0, 32, 32]);
         assert_eq!(jpeg_size(&half[HEADER + 12..]), (32, 32));
 
         // soft: drawn at full size, encoded at half
-        let soft = frame_message(&s, &s.changed, 1, 70, FLAG_SOFT, 9).msg;
+        let soft = frame_message(&s, &s.changed, 1, 70, FLAG_SOFT, 9, None).msg;
         assert_eq!((0..4).map(|i| at(&soft, i)).collect::<Vec<_>>(), vec![0, 0, 64, 64]);
         assert_eq!(jpeg_size(&soft[HEADER + 12..]), (32, 32));
 
         // soft at half resolution: drawn at half, encoded at a quarter
-        let both = frame_message(&s, &s.changed, 2, 70, FLAG_SOFT, 10).msg;
+        let both = frame_message(&s, &s.changed, 2, 70, FLAG_SOFT, 10, None).msg;
         assert_eq!((0..4).map(|i| at(&both, i)).collect::<Vec<_>>(), vec![0, 0, 32, 32]);
         assert_eq!(jpeg_size(&both[HEADER + 12..]), (16, 16));
     }
@@ -1719,7 +2447,7 @@ mod tests {
         platform::init();
         let mut cap = Capture::new();
         let mut s = Screen::default();
-        assert!(cap.acquire(0, Duration::ZERO, |px| s.update(px)).unwrap());
+        assert!(cap.acquire(0, Duration::ZERO, |px| s.update(px, false)).unwrap());
         let all = vec![true; s.cols * s.rows];
         println!("{}x{} screen, whole screen changed:", s.width, s.height);
         let heads = ["moving", "moving, soft", "sharp", "moving, lossless", "sharp, lossless"];
@@ -1737,7 +2465,7 @@ mod tests {
                     (still_q, still_flags | FLAG_LOSSLESS),
                 ] {
                     let t = Instant::now();
-                    let n = frame_message(&s, &all, scale, quality, flags, 1).msg.len();
+                    let n = frame_message(&s, &all, scale, quality, flags, 1, None).msg.len();
                     cells.push(format!("{:>9.0} KB {:>4.1} ms", n as f64 / 1024.0, t.elapsed().as_secs_f64() * 1e3));
                 }
                 let res = if scale == 1 { "full" } else { "half" };
@@ -1752,41 +2480,41 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let on = |v: &[bool]| (0..v.len()).filter(|&i| v[i]).collect::<Vec<_>>();
         let mut tiles = Tiles::default();
-        tiles.reset(4, t0);
+        tiles.reset(4, 2, t0);
 
-        let (sent, pass) = tiles.next(at(0), true, true, true, REFINE_AFTER).unwrap();
+        let (sent, pass) = tiles.next(at(0), true, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![0, 1, 2, 3], Pass::Fresh));
-        assert!(tiles.next(at(1), false, true, true, REFINE_AFTER).is_none(), "a fresh picture is already sharp");
+        assert!(tiles.next(at(1), false, true, true, REFINE_AFTER, usize::MAX).is_none(), "a fresh picture is already sharp");
 
         // A scroll changes everything, then a spinner keeps animating tile 3.
         tiles.dirty = vec![true; 4];
-        let (sent, pass) = tiles.next(at(10), false, true, true, REFINE_AFTER).unwrap();
+        let (sent, pass) = tiles.next(at(10), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![0, 1, 2, 3], Pass::Moving));
         for ms in (30..100).step_by(20) {
             tiles.dirty[3] = true;
-            let (sent, pass) = tiles.next(at(ms), false, true, true, REFINE_AFTER).unwrap();
+            let (sent, pass) = tiles.next(at(ms), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
             assert_eq!((on(&sent), pass), (vec![3], Pass::Moving), "at {ms} ms");
         }
         // While moving is ready, live motion takes priority over refining.
         tiles.dirty[3] = true;
-        let (sent, pass) = tiles.next(at(120), false, true, true, REFINE_AFTER).unwrap();
+        let (sent, pass) = tiles.next(at(120), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![3], Pass::Moving));
         // Once moving is not pending (or between frames) and the pipe is idle,
         // settled tiles 0-2 sharpen even while tile 3 keeps moving.
         tiles.dirty[3] = true;
-        assert!(tiles.next(at(120), false, false, false, REFINE_AFTER).is_none(), "no refine while frames are in flight");
-        let (sent, pass) = tiles.next(at(120), false, false, true, REFINE_AFTER).unwrap();
+        assert!(tiles.next(at(120), false, false, false, REFINE_AFTER, usize::MAX).is_none(), "no refine while frames are in flight");
+        let (sent, pass) = tiles.next(at(120), false, false, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![0, 1, 2], Pass::Refine));
         // The spinner's update waits for its moving-frame deadline.
-        assert!(tiles.next(at(120), false, false, true, REFINE_AFTER).is_none());
-        let (sent, pass) = tiles.next(at(121), false, true, true, REFINE_AFTER).unwrap();
+        assert!(tiles.next(at(120), false, false, true, REFINE_AFTER, usize::MAX).is_none());
+        let (sent, pass) = tiles.next(at(121), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![3], Pass::Moving));
 
         // Once the spinner stops, its tile is sharpened after REFINE_AFTER too.
-        assert!(tiles.next(at(180), false, true, true, REFINE_AFTER).is_none());
-        let (sent, pass) = tiles.next(at(230), false, true, true, REFINE_AFTER).unwrap();
+        assert!(tiles.next(at(180), false, true, true, REFINE_AFTER, usize::MAX).is_none());
+        let (sent, pass) = tiles.next(at(230), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![3], Pass::Refine));
-        assert!(tiles.next(at(500), false, true, true, REFINE_AFTER).is_none());
+        assert!(tiles.next(at(500), false, true, true, REFINE_AFTER, usize::MAX).is_none());
     }
 
     #[test]
@@ -1795,20 +2523,20 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let s = screen(1920, 256);
         let mut tiles = Tiles::default();
-        tiles.reset(s.cols * s.rows, t0);
-        tiles.next(at(0), true, true, true, REFINE_AFTER);
+        tiles.reset(s.cols * s.rows, s.cols, t0);
+        tiles.next(at(0), true, true, true, REFINE_AFTER, usize::MAX);
         // A checkerboard of changed tiles: coarse + coalesced merging covers
         // the whole strip as one rectangle instead of 4 separate strips.
         let (col, row) = (|t: usize| t % s.cols, |t: usize| t / s.cols);
         tiles.dirty = (0..s.cols * s.rows).map(|t| (col(t) + row(t)) % 2 == 0).collect();
-        let (sent, pass) = tiles.next(at(10), false, true, true, REFINE_AFTER).unwrap();
+        let (sent, pass) = tiles.next(at(10), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!(pass, Pass::Moving);
-        let frame = frame_message(&s, &sent, 1, 70, 0, 1);
+        let frame = frame_message(&s, &sent, 1, 70, 0, 1, None);
         let drawn = vec![true; s.cols * s.rows];
         assert_eq!(frame.drawn, drawn);
         tiles.sent(&frame.drawn, &frame.exact, true, at(10));
         // Once still and idle, everything drawn blurry is re-sent sharp.
-        assert_eq!(tiles.next(at(150), false, true, true, REFINE_AFTER), Some((drawn, Pass::Refine)));
+        assert_eq!(tiles.next(at(150), false, true, true, REFINE_AFTER, usize::MAX), Some((drawn, Pass::Refine)));
     }
 
     #[test]
@@ -1840,119 +2568,419 @@ mod tests {
         assert_eq!(sparse_merged.len(), 2);
     }
 
+    fn session(quality: Quality, soft: bool, t0: Instant) -> Session {
+        let view = View { mon: 0, quality, scale: 1, fps: 60, soft, lossless: true, copy: false };
+        Session::new(1, Arc::new(|_| {}), view, true, t0)
+    }
+
+    /// Send a frame of `bytes` at `at`, as `flush_once` records it.
+    fn send(s: &mut Session, at: Instant, bytes: usize, pass: Pass) {
+        s.seq = s.seq.wrapping_add(1);
+        s.last_send = at;
+        s.record_sent(s.seq, at, bytes, pass);
+    }
+
+    /// Send one frame and have it acknowledged `rtt` later.
+    fn round_trip(s: &mut Session, at: Instant, rtt: u64, bytes: usize, pass: Pass) {
+        send(s, at, bytes, pass);
+        s.ack(s.seq, at + Duration::from_millis(rtt));
+    }
+
     #[test]
     fn inflight_cap_and_quality_backoff_use_excess_delay_and_recover() {
         let t0 = Instant::now();
-        let mut s = Session {
-            id: 1,
-            tx: Arc::new(|_| {}),
-            view: View { mon: 0, quality: Quality::Med, scale: 1, fps: 60, soft: true, lossless: true },
-            mon: 0,
-            visible: true,
-            dims: (0, 0),
-            tiles: Tiles::default(),
-            pending_since: None,
-            seq: 1,
-            acked: 0,
-            max_inflight: MAX_INFLIGHT,
-            min_rtt: None,
-            slow_acks: 0,
-            quality_backoff: 0,
-            clear_since: None,
-            sent_at: [None; 4],
-            last_send: t0,
-            last_moving: None,
-            last_large_motion: None,
-            cursor: "",
-            blocked: false,
-        };
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let big = 40 * 1024;
+        let mut s = session(Quality::Med, true, t0);
         assert_eq!(s.refine_after(), Duration::from_millis(100));
         s.view.fps = 10;
         assert_eq!(s.refine_after(), Duration::from_millis(200));
 
         // Establish a 20 ms baseline RTT.
-        s.record_sent(1, t0, false);
-        s.note_ack(1, t0 + Duration::from_millis(20));
-        assert_eq!(s.min_rtt, Some(Duration::from_millis(20)));
-        assert_eq!(s.max_inflight, MAX_INFLIGHT);
+        round_trip(&mut s, at(0), 20, 2000, Pass::Moving);
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(20)));
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
         assert_eq!(s.quality_backoff, 0);
 
         // One congested blip does not shrink the pipeline or quality.
-        s.record_sent(2, t0 + Duration::from_millis(100), true);
-        s.note_ack(2, t0 + Duration::from_millis(250)); // 150 ms RTT, 130 ms excess
-        assert_eq!(s.max_inflight, MAX_INFLIGHT);
+        round_trip(&mut s, at(100), 150, big, Pass::Moving); // 130 ms excess
+        assert!(!s.congested);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
         assert_eq!(s.quality_backoff, 0);
 
-        // Second consecutive congested large moving frame shrinks in-flight to 1
-        // and steps moving quality down one level (Med -> Low).
-        s.record_sent(3, t0 + Duration::from_millis(300), true);
-        s.note_ack(3, t0 + Duration::from_millis(450));
-        assert_eq!(s.max_inflight, 1);
+        // A second congested large moving frame shrinks in-flight to 1, steps
+        // moving quality down (Med -> Low) and waits longer before refining.
+        round_trip(&mut s, at(300), 150, big, Pass::Moving);
+        assert!(s.congested);
+        assert_eq!(s.max_inflight(), 1);
         assert_eq!(s.quality_backoff, 1);
         assert_eq!(s.view.quality.backoff(s.quality_backoff), Quality::Low);
+        assert_eq!(s.refine_after(), Duration::from_millis(250));
+        s.view.fps = 2;
+        assert_eq!(s.refine_after(), Duration::from_millis(1000), "the 2-frame floor still applies");
+        s.view.fps = 10;
 
-        // Two more congested large frames step down again (Low -> Lowest), clamped at Lowest.
-        s.record_sent(4, t0 + Duration::from_millis(500), true);
-        s.note_ack(4, t0 + Duration::from_millis(650));
-        s.record_sent(5, t0 + Duration::from_millis(700), true);
-        s.note_ack(5, t0 + Duration::from_millis(850));
+        // Two more step down again (Low -> Lowest).
+        round_trip(&mut s, at(500), 150, big, Pass::Moving);
+        round_trip(&mut s, at(700), 150, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 2);
         assert_eq!(s.view.quality.backoff(s.quality_backoff), Quality::Lowest);
 
         // Hysteresis band (50..100 ms excess) holds steady without pumping.
-        s.record_sent(6, t0 + Duration::from_millis(900), true);
-        s.note_ack(6, t0 + Duration::from_millis(995)); // 95 ms RTT, 75 ms excess
-        assert_eq!(s.max_inflight, 1);
+        round_trip(&mut s, at(900), 95, big, Pass::Moving); // 75 ms excess
+        assert!(s.congested);
         assert_eq!(s.quality_backoff, 2);
 
-        // Clean ack restores full pipeline immediately and starts quality recovery timer.
-        s.record_sent(7, t0 + Duration::from_millis(1000), true);
-        s.note_ack(7, t0 + Duration::from_millis(1040)); // 40 ms RTT, 20 ms excess
-        assert_eq!(s.max_inflight, MAX_INFLIGHT);
+        // A clean ack clears congestion and starts the recovery timer, but the
+        // pipeline stays at one frame while quality is still backed off.
+        round_trip(&mut s, at(1000), 40, big, Pass::Moving); // 20 ms excess
+        assert!(!s.congested);
         assert_eq!(s.quality_backoff, 2);
+        assert_eq!(s.max_inflight(), 1);
 
         // Sustained clean acks step moving quality back up after BACKOFF_RECOVER.
-        s.record_sent(8, t0 + Duration::from_millis(2600), true);
-        s.note_ack(8, t0 + Duration::from_millis(2640));
+        round_trip(&mut s, at(2600), 40, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 1);
-        s.record_sent(9, t0 + Duration::from_millis(4200), true);
-        s.note_ack(9, t0 + Duration::from_millis(4240));
+        round_trip(&mut s, at(4200), 40, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 0);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
+        assert_eq!(s.refine_after(), Duration::from_millis(200));
 
-        // Fast high-RTT long-distance link (180 ms baseline, 200 ms under load -> 20 ms excess)
-        // must never trigger congestion backoff.
-        let mut far = Session {
-            id: 2,
-            tx: Arc::new(|_| {}),
-            view: View { mon: 0, quality: Quality::High, scale: 1, fps: 60, soft: false, lossless: true },
-            mon: 0,
-            visible: true,
-            dims: (0, 0),
-            tiles: Tiles::default(),
-            pending_since: None,
-            seq: 1,
-            acked: 0,
-            max_inflight: MAX_INFLIGHT,
-            min_rtt: None,
-            slow_acks: 0,
-            quality_backoff: 0,
-            clear_since: None,
-            sent_at: [None; 4],
-            last_send: t0,
-            last_moving: None,
-            last_large_motion: None,
-            cursor: "",
-            blocked: false,
-        };
-        far.record_sent(1, t0, false);
-        far.note_ack(1, t0 + Duration::from_millis(180));
-        for seq in 2..=6 {
-            let start = t0 + Duration::from_millis(seq as u64 * 250);
-            far.record_sent(seq, start, true);
-            far.note_ack(seq, start + Duration::from_millis(200));
+        // A fast high-RTT long-distance link (180 ms baseline, 200 ms under
+        // load -> 20 ms excess) never triggers congestion backoff.
+        let mut far = session(Quality::High, false, t0);
+        round_trip(&mut far, at(0), 180, 2000, Pass::Moving);
+        for n in 1..=5 {
+            round_trip(&mut far, at(n * 250), 200, big, Pass::Moving);
         }
-        assert_eq!(far.max_inflight, MAX_INFLIGHT);
+        assert!(!far.congested);
         assert_eq!(far.quality_backoff, 0);
+        assert_eq!(far.max_inflight(), MAX_INFLIGHT_SMALL);
+    }
+
+    #[test]
+    fn one_severely_late_frame_backs_off_at_once_and_small_ones_count_on_slow_links() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::High, false, t0);
+        round_trip(&mut s, at(0), 30, 2000, Pass::Moving);
+        // 300 ms excess on a single 14 KB frame: no need to wait for a streak.
+        round_trip(&mut s, at(100), 330, 14 * 1024, Pass::Moving);
+        assert!(s.congested);
+        assert_eq!(s.quality_backoff, 1);
+
+        // On a link measured at 100 KB/s, a 10 KB frame takes ~100 ms of
+        // wire time, so it counts as a burst too.
+        let mut slow = session(Quality::High, false, t0);
+        round_trip(&mut slow, at(0), 30, 2000, Pass::Moving);
+        slow.bw_bps = Some(100_000.0);
+        round_trip(&mut slow, at(100), 330, 10 * 1024, Pass::Moving);
+        assert_eq!(slow.quality_backoff, 1);
+        // Without a throughput estimate, the same frame only marks congestion.
+        let mut unknown = session(Quality::High, false, t0);
+        round_trip(&mut unknown, at(0), 30, 2000, Pass::Moving);
+        round_trip(&mut unknown, at(100), 330, 10 * 1024, Pass::Moving);
+        assert!(unknown.congested);
+        assert_eq!(unknown.quality_backoff, 0);
+    }
+
+    #[test]
+    fn tiny_frames_slipping_through_do_not_clear_congestion() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let big = 64 * 1024;
+        let mut s = session(Quality::Med, false, t0);
+        round_trip(&mut s, at(0), 20, 2000, Pass::Moving);
+
+        // A congested large frame, then a typing echo that got through fast:
+        // the streak survives and the next large frame completes it.
+        round_trip(&mut s, at(100), 150, big, Pass::Moving);
+        assert_eq!(s.slow_acks, 1);
+        round_trip(&mut s, at(260), 25, 1500, Pass::Moving);
+        assert_eq!(s.slow_acks, 1, "a tiny clean ack does not reset the streak");
+        round_trip(&mut s, at(300), 150, big, Pass::Moving);
+        assert!(s.congested);
+        assert_eq!(s.quality_backoff, 1);
+
+        // More quick tiny acks right after neither clear congestion nor
+        // start quality recovery.
+        s.quality_backoff = 0;
+        for ms in [460, 500, 600, 700] {
+            round_trip(&mut s, at(ms), 22, 1500, Pass::Moving);
+            assert!(s.congested, "at {ms} ms");
+            assert_eq!(s.max_inflight(), 1);
+        }
+        // 400 ms after the last congested ack, tiny frames count again.
+        round_trip(&mut s, at(860), 22, 1500, Pass::Moving);
+        assert!(!s.congested);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
+
+        // A clean ack of a non-tiny frame clears congestion straight away.
+        round_trip(&mut s, at(1000), 150, big, Pass::Moving);
+        round_trip(&mut s, at(1200), 150, big, Pass::Moving);
+        assert!(s.congested);
+        round_trip(&mut s, at(1400), 30, 20 * 1024, Pass::Moving);
+        assert!(!s.congested);
+    }
+
+    #[test]
+    fn baseline_rtt_follows_a_client_that_roams_to_a_slower_path() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        // On the LAN: 2 ms.
+        round_trip(&mut s, at(0), 2, 2000, Pass::Moving);
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(2)));
+        // Roamed to a relay: 120 ms. That looks like queueing at first...
+        let mut ms = 1000;
+        while ms < 5000 {
+            round_trip(&mut s, at(ms), 120, 20 * 1024, Pass::Moving);
+            ms += 500;
+        }
+        assert!(s.congested);
+        assert_eq!(s.quality_backoff, s.max_backoff());
+        // ...until the LAN samples age out of the window, after which the
+        // link is clean again and quality recovers.
+        while ms < 30_000 {
+            round_trip(&mut s, at(ms), 120, 20 * 1024, Pass::Moving);
+            ms += 500;
+        }
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(120)));
+        assert!(!s.congested);
+        assert_eq!(s.quality_backoff, 0);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
+
+        // A faster path is taken up at once.
+        round_trip(&mut s, at(30_500), 3, 2000, Pass::Moving);
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn a_big_fresh_frame_neither_sets_the_baseline_nor_backs_off() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::High, false, t0);
+        // 500 KB first picture over ~3 Mbps: 1.3 s.
+        round_trip(&mut s, at(0), 1300, 500_000, Pass::Fresh);
+        assert_eq!(s.min_rtt.get(), None);
+        assert!(!s.congested);
+        let bw = s.bw_bps.unwrap();
+        assert!((350_000.0..400_000.0).contains(&bw), "{bw}");
+        // Small frames then set a 30 ms baseline, against which later large
+        // frames show the link's real delay.
+        round_trip(&mut s, at(1400), 30, 2000, Pass::Moving);
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(30)));
+        round_trip(&mut s, at(1500), 330, 100_000, Pass::Moving);
+        assert!(s.congested);
+        let bw = s.bw_bps.unwrap();
+        assert!((330_000.0..380_000.0).contains(&bw), "{bw}");
+    }
+
+    #[test]
+    fn stall_backs_off_fully_and_clears_what_was_in_flight() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        s.dims = (1920, 1080);
+        round_trip(&mut s, at(0), 20, 2000, Pass::Moving);
+        send(&mut s, at(100), 60_000, Pass::Moving);
+        send(&mut s, at(120), 60_000, Pass::Moving);
+        assert_eq!(s.inflight_bytes, 120_000);
+        assert_eq!(s.send_ready_at(), Some(at(120) + Duration::from_secs(8)));
+        assert!(!s.can_capture(at(5000)), "2 s without acks is no longer a stall");
+        assert!(s.can_capture(at(8120)));
+
+        s.stalled(at(8120));
+        assert_eq!((s.in_flight(), s.inflight_bytes), (0, 0));
+        assert!(s.congested);
+        assert_eq!(s.quality_backoff, s.max_backoff());
+        assert_eq!(s.max_inflight(), 1);
+        assert_eq!(s.refine_after(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn small_frames_pipeline_deeper_on_a_healthy_link() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // 150 ms baseline (WAN / Tailscale relay).
+        let mut s = session(Quality::Med, false, t0);
+        round_trip(&mut s, at(0), 150, 2000, Pass::Moving);
+
+        // Typing: up to 4 small frames in flight.
+        for n in 1..=3 {
+            send(&mut s, at(200 + n * 16), 2000, Pass::Moving);
+            assert!(s.send_ready_at().is_none(), "{n} in flight");
+        }
+        send(&mut s, at(264), 2000, Pass::Moving);
+        assert_eq!(s.in_flight(), 4);
+        assert!(s.send_ready_at().is_some());
+        // A cumulative ack releases every frame it covers.
+        s.ack(s.seq.wrapping_sub(1), at(400));
+        assert_eq!((s.in_flight(), s.inflight_bytes), (1, 2000));
+        s.ack(s.seq, at(420));
+        assert_eq!((s.in_flight(), s.inflight_bytes), (0, 0));
+
+        // Large frames: at most 2 in flight.
+        send(&mut s, at(500), 40_000, Pass::Moving);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT);
+        assert!(s.send_ready_at().is_none());
+        send(&mut s, at(516), 2000, Pass::Moving);
+        assert!(s.send_ready_at().is_some());
+        s.ack(s.seq, at(700));
+        assert_eq!(s.inflight_bytes, 0);
+
+        // Congested: one frame, however small.
+        s.congested = true;
+        send(&mut s, at(800), 1000, Pass::Moving);
+        assert_eq!(s.max_inflight(), 1);
+        assert!(s.send_ready_at().is_some());
+    }
+
+    #[test]
+    fn congestion_defers_lossless_and_softens_motion() {
+        let t0 = Instant::now();
+        let total = 30 * 17;
+        let pane = 100; // a scrolling pane: ~20% of the screen
+        let mut s = session(Quality::Med, false, t0);
+        let (sharp, sharp_flags) = (90, FLAG_REFINE | FLAG_FULL_CHROMA | FLAG_LOSSLESS);
+
+        // Healthy: a pane under 25% scrolls losslessly.
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (70, FLAG_LOSSLESS));
+        // Large motion stays JPEG as before.
+        assert_eq!(s.frame_params(Pass::Moving, 200, total), (70, 0));
+
+        // One step: lower quality, JPEG while moving, not yet soft.
+        s.quality_backoff = 1;
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (45, 0));
+        // Typing stays sharp and lossless.
+        assert_eq!(s.frame_params(Pass::Moving, 4, total), (45, FLAG_LOSSLESS));
+        // Sharp passes are untouched.
+        assert_eq!(s.frame_params(Pass::Refine, pane, total), (sharp, sharp_flags));
+        assert_eq!(s.frame_params(Pass::Fresh, total, total), (sharp, sharp_flags));
+
+        // Two steps: soft too, even though the view did not ask for it.
+        s.quality_backoff = 2;
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (30, FLAG_SOFT));
+        assert_eq!(s.frame_params(Pass::Moving, 4, total), (30, FLAG_LOSSLESS));
+        assert_eq!(s.frame_params(Pass::Refine, pane, total), (sharp, sharp_flags));
+
+        // The lowest presets reach soft motion after one step, and every
+        // preset can back off at least two.
+        for (quality, max) in [(Quality::Lowest, 2), (Quality::Low, 2), (Quality::Med, 3), (Quality::High, 4)] {
+            s.view.quality = quality;
+            assert_eq!(s.max_backoff(), max, "{quality:?}");
+        }
+        s.quality_backoff = 1;
+        for quality in [Quality::Lowest, Quality::Low] {
+            s.view.quality = quality;
+            assert_eq!(s.frame_params(Pass::Moving, pane, total), (30, FLAG_SOFT), "{quality:?}");
+        }
+        s.view.quality = Quality::High;
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (70, 0));
+
+        // Without lossless, nothing changes but quality and softness.
+        s.view.lossless = false;
+        s.quality_backoff = 0;
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (85, 0));
+        s.view.soft = true;
+        assert_eq!(s.frame_params(Pass::Moving, pane, total), (85, FLAG_SOFT));
+    }
+
+    #[test]
+    fn refine_budget_is_one_frame_on_fast_links_and_chunked_on_slow_ones() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Unmeasured, healthy: everything at once.
+        let mut s = session(Quality::Med, false, t0);
+        assert_eq!(s.refine_budget(), usize::MAX);
+
+        // LAN: a 200 KB frame drawn 12 ms after sending over a 2 ms baseline.
+        round_trip(&mut s, at(0), 2, 2000, Pass::Moving);
+        round_trip(&mut s, at(100), 12, 200_000, Pass::Refine);
+        assert!(s.bw_bps.unwrap() >= FAST_LINK_BPS);
+        assert_eq!(s.refine_budget(), usize::MAX);
+        // Quick small acks never drag a fast estimate down.
+        for n in 0..20 {
+            round_trip(&mut s, at(200 + n * 20), 3, 13_000, Pass::Moving);
+        }
+        assert!(s.bw_bps.unwrap() >= FAST_LINK_BPS);
+        // A fast link that is congested still chunks, at the largest size.
+        s.congested = true;
+        assert_eq!(s.refine_budget(), (REFINE_MAX_BYTES / DEFAULT_TILE_BYTES) as usize);
+
+        // ~1 MB/s: 70 ms is 70 KB, about 38 tiles at the default 1800 B/tile.
+        let mut slow = session(Quality::Med, false, t0);
+        round_trip(&mut slow, at(0), 30, 2000, Pass::Moving);
+        round_trip(&mut slow, at(100), 130, 100_000, Pass::Refine);
+        let bw = slow.bw_bps.unwrap();
+        assert!((990_000.0..1_010_000.0).contains(&bw), "{bw}");
+        assert_eq!(slow.refine_budget(), (bw * REFINE_WIRE_SECS / DEFAULT_TILE_BYTES) as usize);
+        // Measured bytes per tile take over from the default.
+        slow.note_tile_bytes(500 * 700, 500);
+        assert_eq!(slow.refine_budget(), (bw * REFINE_WIRE_SECS / 700.0) as usize);
+        // Never fewer than MIN_REFINE_TILES.
+        slow.tile_bytes = None;
+        slow.bw_bps = Some(200_000.0);
+        assert_eq!(slow.refine_budget(), MIN_REFINE_TILES);
+        slow.bw_bps = None;
+        slow.quality_backoff = 1;
+        assert_eq!(slow.refine_budget(), MIN_REFINE_TILES);
+    }
+
+    #[test]
+    fn refine_goes_out_in_row_bands_and_motion_preempts_it() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let on = |v: &[bool]| (0..v.len()).filter(|&i| v[i]).collect::<Vec<_>>();
+        let (cols, rows) = (30, 17);
+        let n = cols * rows;
+        let mut tiles = Tiles::default();
+        tiles.reset(n, cols, t0);
+        // A fresh picture ignores the budget.
+        let (sent, pass) = tiles.next(at(0), true, true, true, REFINE_AFTER, 16).unwrap();
+        assert_eq!((on(&sent).len(), pass), (n, Pass::Fresh));
+
+        // A full-screen scroll goes out blurry.
+        tiles.dirty = vec![true; n];
+        assert_eq!(tiles.next(at(10), false, true, true, REFINE_AFTER, 100).unwrap().1, Pass::Moving);
+
+        // On a fast link it all sharpens in one frame.
+        let mut fast = Tiles { dirty: tiles.dirty.clone(), lossy: tiles.lossy.clone(), changed_at: tiles.changed_at.clone(), cols };
+        let (sent, pass) = fast.next(at(150), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
+        assert_eq!((on(&sent).len(), pass), (n, Pass::Refine));
+        assert!(fast.next(at(150), false, true, true, REFINE_AFTER, usize::MAX).is_none());
+
+        // On a slow one, in whole rows from the top: 100 tiles is 3 rows.
+        let (sent, pass) = tiles.next(at(150), false, true, true, REFINE_AFTER, 100).unwrap();
+        assert_eq!((on(&sent), pass), ((0..90).collect::<Vec<_>>(), Pass::Refine));
+        assert!(tiles.lossy[90..].iter().all(|&l| l), "the rest waits");
+
+        // Motion comes first; the tile it touched restarts its wait.
+        let moved = 10 * cols + 5;
+        tiles.dirty[moved] = true;
+        let (sent, pass) = tiles.next(at(160), false, true, true, REFINE_AFTER, 100).unwrap();
+        assert_eq!((on(&sent), pass), (vec![moved], Pass::Moving));
+
+        // The next chunks carry on below.
+        let (sent, _) = tiles.next(at(170), false, false, true, REFINE_AFTER, 100).unwrap();
+        assert_eq!(on(&sent), (90..180).collect::<Vec<_>>());
+        let mut chunks = 2;
+        let mut refined = 180;
+        while let Some((sent, pass)) = tiles.next(at(200), false, false, true, REFINE_AFTER, 100) {
+            assert_eq!(pass, Pass::Refine);
+            assert!(!sent[moved], "a moved tile waits for its own stillness");
+            refined += on(&sent).len();
+            chunks += 1;
+        }
+        assert_eq!((chunks, refined), (6, n - 1));
+        let (sent, _) = tiles.next(at(260), false, false, true, REFINE_AFTER, 100).unwrap();
+        assert_eq!(on(&sent), vec![moved]);
+
+        // A budget smaller than a row still takes the whole first row.
+        tiles.lossy = vec![true; n];
+        let (sent, _) = tiles.next(at(400), false, false, true, REFINE_AFTER, 16).unwrap();
+        assert_eq!(on(&sent), (0..cols).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1985,7 +3013,7 @@ mod tests {
             }
         }
         let mut s = Screen::default();
-        s.update(Pixels::bgra(w, h, w * 4, &data));
+        s.update(Pixels::bgra(w, h, w * 4, &data), false);
         let all = Rect { x: 0, y: 0, w, h };
 
         let (out, ow, oh) = downscale(&s, all, 2);
@@ -2013,7 +3041,7 @@ mod tests {
             }
         }
         let mut s = Screen::default();
-        s.update(Pixels::bgra(width, height, width * 4, &data));
+        s.update(Pixels::bgra(width, height, width * 4, &data), false);
         s
     }
 
@@ -2054,7 +3082,7 @@ mod tests {
         let stripes = |x: usize, y: usize| if (x / 3 + y / 5) % 4 == 0 { [20, 30, 40] } else { [250, 245, 240] };
         let s = painted(192, 100, |x, y| if (64..128).contains(&x) && y < 64 { noise(x, y) } else { stripes(x, y) });
         let flags = FLAG_REFINE | FLAG_FULL_CHROMA | FLAG_LOSSLESS;
-        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 90, flags, 3);
+        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 90, flags, 3, None);
         assert_eq!(msg[16], flags);
         assert_eq!(exact, vec![true, false, true, true, true, true]);
         let p = parts(&msg);
@@ -2078,7 +3106,7 @@ mod tests {
         // Photos in tiles 0 and 3, with the maximum flat gap between them.
         let s = painted(320, 64, |x, y| if matches!(x / TILE, 0 | 3) { noise(x, y) } else { [240; 3] });
         let jpegs = |tiles: &[bool]| {
-            let Frame { msg, exact, .. } = frame_message(&s, tiles, 1, 70, FLAG_LOSSLESS, 6);
+            let Frame { msg, exact, .. } = frame_message(&s, tiles, 1, 70, FLAG_LOSSLESS, 6, None);
             let rects = parts(&msg).iter().filter(|p| p.4 == 0).map(|p| (p.0, p.2)).collect::<Vec<_>>();
             (rects, exact)
         };
@@ -2094,7 +3122,7 @@ mod tests {
         let s = painted(6 * TILE + 17, 33, |x, y| {
             if matches!(x / TILE, 0 | 6) { noise(x, y) } else { flat }
         });
-        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 2, 70, FLAG_LOSSLESS, 7);
+        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 2, 70, FLAG_LOSSLESS, 7, None);
         assert_eq!(exact, [false, true, true, true, true, true, false]);
         let parts = parts(&msg);
         let rects: Vec<_> = parts.iter().map(|p| (p.0, p.1, p.2, p.3, p.4)).collect();
@@ -2107,7 +3135,7 @@ mod tests {
     #[test]
     fn lossless_at_half_resolution_is_the_downscaled_image() {
         let s = painted(128, 64, |x, _| if x < 64 { [0, 0, 0] } else { [200, 100, 50] });
-        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 2, 70, FLAG_LOSSLESS, 4);
+        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 2, 70, FLAG_LOSSLESS, 4, None);
         assert_eq!(exact, vec![true, true]);
         let p = parts(&msg);
         assert_eq!(p.iter().map(|q| (q.0, q.1, q.2, q.3, q.4)).collect::<Vec<_>>(), vec![(0, 0, 64, 32, 1)]);
@@ -2119,9 +3147,506 @@ mod tests {
     #[test]
     fn soft_frames_stay_jpeg_and_flagless_frames_are_unchanged() {
         let s = painted(64, 64, |x, y| if (x + y) % 9 == 0 { [0, 0, 0] } else { [255, 255, 255] });
-        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 70, 0, 5);
+        let Frame { msg, exact, .. } = frame_message(&s, &s.changed, 1, 70, 0, 5, None);
         assert!(exact.is_empty());
         assert_eq!(&msg[HEADER + 12..HEADER + 14], &[0xFF, 0xD8], "no format byte without the flag");
+    }
+
+    /// Text-like page content: dark specks on a light page, no two rows
+    /// alike (a real hash: `noise` is linear, so it repeats when shifted).
+    fn doc(x: usize, y: usize) -> [u8; 3] {
+        page(0, x, y)
+    }
+
+    fn page(seed: u64, x: usize, y: usize) -> [u8; 3] {
+        let mut v = (x as u64) << 32 ^ y as u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^= v >> 31;
+        if v.is_multiple_of(5) { [30, 30, 40] } else { [250, 248, 245] }
+    }
+
+    /// Capture a picture painted by `paint` into `s`.
+    fn capture(s: &mut Screen, width: usize, height: usize, detect: bool, paint: impl Fn(usize, usize) -> [u8; 3]) {
+        let mut data = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let [b, g, r] = paint(x, y);
+                data.extend_from_slice(&[b, g, r, 7]);
+            }
+        }
+        s.update(Pixels::bgra(width, height, width * 4, &data), detect);
+    }
+
+    /// A client's full-resolution canvas showing `before`, after the scroll's
+    /// copy and then its residual tiles drawn from `s`.
+    fn replay(before: &[u8], s: &Screen, sc: &ScreenScroll) -> Vec<u8> {
+        let stride = s.width * 4;
+        let c = sc.copy;
+        let mut canvas = before.to_vec();
+        for r in 0..c.h {
+            canvas[(c.dst_y + r) * stride + c.dst_x * 4..][..c.w * 4]
+                .copy_from_slice(&before[(c.src_y + r) * stride + c.src_x * 4..][..c.w * 4]);
+        }
+        for t in (0..sc.residual.len()).filter(|&t| sc.residual[t]) {
+            let b = s.tile_box(t % s.cols, t / s.cols);
+            for y in b.y..b.y + b.h {
+                let at = y * stride + b.x * 4;
+                canvas[at..at + b.w * 4].copy_from_slice(&s.buf[at..at + b.w * 4]);
+            }
+        }
+        canvas
+    }
+
+    fn same_rgb(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && same_pixels(a, b, false)
+    }
+
+    fn rows_of(tiles: &[bool], cols: usize) -> Vec<usize> {
+        let mut rows: Vec<usize> = (0..tiles.len()).filter(|&t| tiles[t]).map(|t| t / cols).collect();
+        rows.dedup();
+        rows
+    }
+
+    #[test]
+    fn a_vertical_scroll_becomes_a_copy_and_the_revealed_strip() {
+        let (w, h) = (640, 512);
+        // (scrolled from, to, copy, rows still to draw)
+        let cases = [
+            // Down the page: content moves up 96 px; the bottom 96 px are new.
+            (0, 96, CopyRect { src_x: 0, src_y: 96, dst_x: 0, dst_y: 0, w, h: 384 }, vec![6, 7]),
+            // Back up 56 px: content moves down; the top is new.
+            (96, 40, CopyRect { src_x: 0, src_y: 8, dst_x: 0, dst_y: 64, w, h: 448 }, vec![0]),
+        ];
+        for (from, to, copy, rows) in cases {
+            let mut s = Screen::default();
+            capture(&mut s, w, h, true, |x, y| doc(x, y + from));
+            assert!(s.scroll.is_none(), "a first picture has nothing to scroll from");
+            let (before, generation) = (s.buf.clone(), s.generation);
+            capture(&mut s, w, h, true, |x, y| doc(x, y + to));
+            assert_ne!(s.generation, generation);
+            let sc = s.scroll.as_ref().expect("the scroll is found");
+            assert_eq!((sc.dx, sc.dy), (0, from as isize - to as isize));
+            assert_eq!(sc.copy, copy);
+            assert_eq!(rows_of(&sc.residual, s.cols), rows, "only the revealed strip is drawn");
+            assert!(sc.residual.iter().zip(&s.changed).all(|(&r, &c)| !r || c));
+            assert!(same_rgb(&replay(&before, &s, sc), &s.buf), "copy and strip make the new picture");
+            assert!(sc.copy.fits(2, w, h));
+
+            // Not looked for: the same capture is only changed tiles.
+            let mut plain = Screen::default();
+            capture(&mut plain, w, h, false, |x, y| doc(x, y + from));
+            capture(&mut plain, w, h, false, |x, y| doc(x, y + to));
+            assert!(plain.scroll.is_none());
+            assert_eq!(plain.changed, s.changed);
+            assert_eq!(plain.buf, s.buf);
+        }
+    }
+
+    #[test]
+    fn fixed_headers_sidebars_scrollbars_and_overlays_are_drawn_over_the_copy() {
+        let (w, h) = (640, 512);
+        let page = |off: usize| {
+            move |x: usize, y: usize| -> [u8; 3] {
+                if y < 80 {
+                    noise(x, y) // a busy fixed header
+                } else if x < 100 {
+                    noise(x + 7, y) // a fixed sidebar
+                } else if x >= 624 {
+                    // A scrollbar whose thumb follows the page.
+                    let thumb = 80 + off / 2;
+                    if (thumb..thumb + 40).contains(&y) { [120; 3] } else { [230; 3] }
+                } else if (256..320).contains(&x) && (256..320).contains(&y) {
+                    noise(x, y + 1) // a floating button, exactly one tile, that stays put
+                } else {
+                    doc(x, y - 80 + off)
+                }
+            }
+        };
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, page(0));
+        let before = s.buf.clone();
+        capture(&mut s, w, h, true, page(64));
+        let sc = s.scroll.as_ref().expect("the page scrolled");
+        assert_eq!((sc.dx, sc.dy), (0, -64));
+        let inside = sc.copy.dst_tiles();
+        let button = 4 * s.cols + 4;
+        assert!((inside.c0..inside.c1).contains(&4) && (inside.r0..inside.r1).contains(&4));
+        assert!(!s.changed[button], "the button did not change...");
+        assert!(sc.residual[button], "...but the copy drew over it, so it is drawn again");
+        // Every tile in the copy that it does not reproduce is drawn again,
+        // the scrollbar's among them.
+        for ty in inside.r0..inside.r1 {
+            for tx in inside.c0..inside.c1 {
+                let b = s.tile_box(tx, ty);
+                let exact = (0..b.h).all(|r| {
+                    let at = (b.y + r) * w * 4 + b.x * 4;
+                    let src = ((b.y + r) as isize - sc.dy) as usize * w * 4 + b.x * 4;
+                    same_rgb(&s.buf[at..at + b.w * 4], &before[src..src + b.w * 4])
+                });
+                assert_eq!(sc.residual[ty * s.cols + tx], !exact, "tile {tx},{ty}");
+            }
+        }
+        assert!(sc.residual[2 * s.cols + 9], "the scrollbar's thumb moved");
+        assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
+        // The fixed header and sidebar outside the copy are not sent at all.
+        assert!(!sc.residual[0] && !sc.residual[s.cols]);
+    }
+
+    #[test]
+    fn blank_rows_new_content_and_small_changes_find_no_scroll() {
+        let (w, h) = (640, 512);
+        let scroll_after = |a: &dyn Fn(usize, usize) -> [u8; 3], b: &dyn Fn(usize, usize) -> [u8; 3]| {
+            let mut s = Screen::default();
+            capture(&mut s, w, h, true, a);
+            capture(&mut s, w, h, true, b);
+            assert!(s.changed.contains(&true));
+            s.scroll.is_some()
+        };
+        // Rows of one colour each, moved: they would match anywhere.
+        let stripes = |off: usize| move |_: usize, y: usize| [((y + off) / 3 % 7 * 30) as u8; 3];
+        assert!(!scroll_after(&stripes(0), &stripes(10)));
+        // A page going blank.
+        assert!(!scroll_after(&doc, &|_, _| [255; 3]));
+        // A different page.
+        assert!(!scroll_after(&doc, &|x, y| page(1, x, y)));
+        // Typing: one tile.
+        assert!(!scroll_after(&doc, &|x, y| if x < 64 && y < 64 { [0; 3] } else { doc(x, y) }));
+        // A blank page with a little text, scrolled: blank rows are skipped,
+        // and what is left still finds it.
+        let sparse = |off: usize| move |x: usize, y: usize| if (y + off) % 40 < 12 { doc(x, y + off) } else { [255; 3] };
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, sparse(0));
+        let before = s.buf.clone();
+        capture(&mut s, w, h, true, sparse(80));
+        let sc = s.scroll.as_ref().expect("the text lines find it");
+        assert_eq!(sc.dy, -80);
+        assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
+    }
+
+    #[test]
+    fn moves_the_os_reports_are_checked_and_may_be_sideways() {
+        use crate::platform::MoveRect;
+        let (w, h) = (640, 512);
+        let picture = |off: usize| {
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let [b, g, r] = doc(x + off, y);
+                    data.extend_from_slice(&[b, g, r, 0]);
+                }
+            }
+            data
+        };
+        let (a, b) = (picture(0), picture(128));
+        // Content moved 128 px left: what is now at x came from x + 128.
+        let moved = [MoveRect { src_x: 128, src_y: 0, dst_x: 0, dst_y: 0, w: 512, h }];
+        let mut s = Screen::default();
+        s.update(Pixels::bgra(w, h, w * 4, &a), true);
+        let before = s.buf.clone();
+        s.update(Pixels { moves: Some(&moved), ..Pixels::bgra(w, h, w * 4, &b) }, true);
+        let sc = s.scroll.as_ref().expect("the reported move checks out");
+        assert_eq!((sc.dx, sc.dy), (-128, 0));
+        assert_eq!(sc.copy, CopyRect { src_x: 128, src_y: 0, dst_x: 0, dst_y: 0, w: 512, h });
+        assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
+
+        // A report the pixels do not bear out is ignored.
+        let wrong = [MoveRect { src_x: 64, ..moved[0] }];
+        let mut s = Screen::default();
+        s.update(Pixels::bgra(w, h, w * 4, &a), true);
+        s.update(Pixels { moves: Some(&wrong), ..Pixels::bgra(w, h, w * 4, &b) }, true);
+        assert!(s.scroll.is_none());
+        // As are small ones (and nothing is looked for when not asked).
+        let small = [MoveRect { w: 64, h: 64, ..moved[0] }];
+        let mut s = Screen::default();
+        s.update(Pixels::bgra(w, h, w * 4, &a), true);
+        s.update(Pixels { moves: Some(&small), ..Pixels::bgra(w, h, w * 4, &b) }, true);
+        assert!(s.scroll.is_none());
+        let mut s = Screen::default();
+        s.update(Pixels::bgra(w, h, w * 4, &a), false);
+        s.update(Pixels { moves: Some(&moved), ..Pixels::bgra(w, h, w * 4, &b) }, false);
+        assert!(s.scroll.is_none());
+    }
+
+    #[test]
+    fn a_scroll_under_damage_reads_in_the_whole_copy() {
+        use crate::platform::DamageRect;
+        // The compositor reports only part of the scrolled pane as damaged
+        // (wrongly): the buffer must still end up as the client will show it.
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let before = s.buf.clone();
+        let mut data = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let [b, g, r] = doc(x, y + 64);
+                data.extend_from_slice(&[b, g, r, 0]);
+            }
+        }
+        let damage = [DamageRect { x: 0, y: 0, w, h: 300 }];
+        s.update(Pixels { damage: Some(&damage), ..Pixels::bgra(w, h, w * 4, &data) }, true);
+        let sc = s.scroll.as_ref().expect("scrolled");
+        assert_eq!(sc.dy, -64);
+        let shown = replay(&before, &s, sc);
+        assert!(same_rgb(&shown, &s.buf), "the buffer is what the client shows");
+        let c = sc.copy;
+        for y in c.dst_y..c.dst_y + c.h {
+            let at = y * w * 4 + c.dst_x * 4;
+            assert!(same_rgb(&s.buf[at..at + c.w * 4], &data[at..at + c.w * 4]), "row {y}");
+        }
+    }
+
+    #[test]
+    fn copy_wire_format_in_canvas_pixels() {
+        let mut s = Screen::default();
+        capture(&mut s, 640, 512, false, doc);
+        let copy = CopyRect { src_x: 0, src_y: 96, dst_x: 0, dst_y: 0, w: 640, h: 384 };
+        let mut tiles = vec![false; s.cols * s.rows];
+        tiles[7 * s.cols..].fill(true);
+        let u16s = |m: &[u8], from: usize, n: usize| (0..n).map(|i| u16::from_le_bytes([m[from + 2 * i], m[from + 2 * i + 1]])).collect::<Vec<_>>();
+        for (scale, canvas, rect) in [(1, [0, 96, 0, 0, 640, 384], [0, 448, 640, 64]), (2, [0, 48, 0, 0, 320, 192], [0, 224, 320, 32])] {
+            let msg = frame_message(&s, &tiles, scale, 70, FLAG_REFINE, 5, Some(copy)).msg;
+            assert_eq!(msg[16], FLAG_REFINE | FLAG_COPY);
+            assert_eq!(u16s(&msg, 9, 1), [1], "one image rectangle");
+            assert_eq!(u16s(&msg, HEADER, 1), [1], "one copy");
+            assert_eq!(u16s(&msg, HEADER + 2, 6), canvas);
+            let at = HEADER + 14;
+            assert_eq!(u16s(&msg, at, 4), rect, "the rectangles follow");
+            let len = u32::from_le_bytes(msg[at + 8..at + 12].try_into().unwrap()) as usize;
+            assert_eq!(&msg[at + 12..at + 14], &[0xFF, 0xD8]);
+            assert_eq!(msg.len(), at + 12 + len);
+        }
+        // A copy and nothing else.
+        let msg = frame_message(&s, &vec![false; s.cols * s.rows], 1, 70, 0, 6, Some(copy)).msg;
+        assert_eq!((msg[16], u16s(&msg, 9, 1)[0], msg.len()), (FLAG_COPY, 0, HEADER + 14));
+        // Without one, nothing changes.
+        let msg = frame_message(&s, &tiles, 1, 70, 0, 7, None).msg;
+        assert_eq!(msg[16] & FLAG_COPY, 0);
+        assert_eq!(u16s(&msg, HEADER, 4), [0, 448, 640, 64]);
+
+        // At half resolution a copy must land on whole canvas pixels.
+        assert!(copy.fits(2, 640, 512));
+        assert!(!CopyRect { src_y: 95, h: 385, ..copy }.fits(2, 640, 512), "an odd distance");
+        assert!(CopyRect { src_y: 95, h: 385, ..copy }.fits(1, 640, 512));
+        // An odd right edge is fine when both ends are on it...
+        let edge = CopyRect { src_x: 0, src_y: 64, dst_x: 0, dst_y: 0, w: 641, h: 64 };
+        assert!(edge.fits(2, 641, 128));
+        let msg = frame_message(&s, &vec![false; s.cols * s.rows], 2, 70, 0, 8, Some(edge)).msg;
+        assert_eq!(u16s(&msg, HEADER + 2, 6), [0, 32, 0, 0, 321, 32]);
+        // ...but not when moved sideways.
+        assert!(!CopyRect { src_x: 2, w: 639, ..edge }.fits(2, 641, 128));
+    }
+
+    fn copy_session(t0: Instant, scale: usize, lossless: bool) -> Session {
+        let view = View { mon: 0, quality: Quality::Med, scale, fps: 0, soft: false, lossless, copy: true };
+        Session::new(1, Arc::new(|_| {}), view, true, t0)
+    }
+
+    /// Capture into `s` and tell `sessions`, as `Engine::capture` does.
+    fn capture_for(s: &mut Screen, sessions: &mut [&mut Session], paint: impl Fn(usize, usize) -> [u8; 3]) {
+        let prev = s.generation;
+        let (w, h) = (s.width, s.height);
+        capture(s, w, h, true, paint);
+        if s.changed.contains(&true) {
+            for session in sessions.iter_mut().filter(|session| session.dims == (w, h)) {
+                session.note_capture(s, prev);
+            }
+        }
+    }
+
+    #[test]
+    fn copies_go_only_to_clients_in_step_and_fall_back_to_tiles() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut copying = copy_session(t0, 1, true);
+        let mut plain = copy_session(t0, 1, true);
+        plain.view.copy = false;
+        let mut half = copy_session(t0, 2, true);
+        for session in [&mut copying, &mut plain, &mut half] {
+            assert_eq!(session.next_frame(&s, at(0)).unwrap().pass, Pass::Fresh);
+            assert_eq!(session.canvas_gen, Some(s.generation));
+        }
+        let shown = s.buf.clone();
+
+        // An odd distance: a copy for a full-resolution canvas only.
+        capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95));
+        assert!(s.scroll.is_some());
+        assert!(copying.pending_copy.is_some());
+        assert!(plain.pending_copy.is_none() && half.pending_copy.is_none());
+        assert_eq!(plain.tiles.dirty, s.changed);
+        assert_eq!(half.tiles.dirty, s.changed);
+        assert_eq!(copying.tiles.dirty, s.scroll.as_ref().unwrap().residual);
+        let first = s.changed.clone();
+
+        // A second capture before the copy went out: it is dropped, and
+        // everything either capture changed goes out as tiles.
+        capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95 + 40));
+        assert!(s.scroll.is_some());
+        assert!(copying.pending_copy.is_none(), "the canvas will not be as the copy expects");
+        let lost: Vec<usize> = (0..s.cols * s.rows)
+            .filter(|&t| {
+                let b = s.tile_box(t % s.cols, t / s.cols);
+                (b.y..b.y + b.h).any(|y| {
+                    let at = y * w * 4 + b.x * 4;
+                    !same_rgb(&shown[at..at + b.w * 4], &s.buf[at..at + b.w * 4])
+                })
+            })
+            .filter(|&t| !copying.tiles.dirty[t])
+            .collect();
+        assert!(lost.is_empty(), "tiles {lost:?} differ from what the client shows but are not to be sent");
+        assert!(first.iter().zip(&copying.tiles.dirty).all(|(&f, &d)| !f || d));
+        let built = copying.next_frame(&s, at(10)).unwrap();
+        assert_eq!((built.pass, built.frame.msg[16] & FLAG_COPY), (Pass::Moving, 0));
+        assert_eq!(copying.canvas_gen, Some(s.generation));
+        for session in [&mut plain, &mut half] {
+            let built = session.next_frame(&s, at(10)).unwrap();
+            assert_eq!(built.frame.msg[16] & FLAG_COPY, 0, "never to a client that cannot do it");
+        }
+
+        // In step again: the next scroll goes as a copy, even at half size.
+        capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95 + 40 + 64));
+        assert!(copying.pending_copy.is_some() && half.pending_copy.is_some());
+        // While its frame waits for the frame rate, nothing else goes first.
+        copying.view.fps = 10;
+        copying.last_moving = Some(at(15));
+        copying.tiles.lossy.fill(true);
+        assert!(copying.next_frame(&s, at(20)).is_none(), "no refine may change the canvas under a pending copy");
+        let built = copying.next_frame(&s, at(200)).unwrap();
+        assert_eq!(built.pass, Pass::Moving);
+        let msg = &built.frame.msg;
+        assert_eq!(msg[16] & FLAG_COPY, FLAG_COPY);
+        assert_eq!(u16::from_le_bytes([msg[HEADER], msg[HEADER + 1]]), 1);
+        assert!(copying.pending_copy.is_none());
+        assert_eq!(copying.canvas_gen, Some(s.generation));
+        let msg = half.next_frame(&s, at(200)).unwrap().frame.msg;
+        let canvas: Vec<u16> = (0..6).map(|i| u16::from_le_bytes([msg[HEADER + 2 + 2 * i], msg[HEADER + 3 + 2 * i]])).collect();
+        assert_eq!(canvas, [0, 32, 0, 0, 320, 224]);
+
+        // A client behind (tiles still to send) gets tiles, not a copy.
+        plain.view.copy = true;
+        plain.tiles.dirty[0] = true;
+        capture_for(&mut s, &mut [&mut plain], |x, y| doc(x, y + 95 + 40 + 64 + 64));
+        assert!(s.scroll.is_some() && plain.pending_copy.is_none());
+
+        // A scroll that reveals nothing new (here a fixed footer stays as
+        // it was) still goes out: the copy alone.
+        let mut t = Screen::default();
+        capture(&mut t, w, h, true, doc);
+        let mut only = copy_session(t0, 1, true);
+        only.next_frame(&t, at(0)).unwrap();
+        capture_for(&mut t, &mut [&mut only], |x, y| if y < 448 { doc(x, y + 64) } else { doc(x, y) });
+        let sc = t.scroll.as_ref().expect("scrolled");
+        assert!(!sc.residual.contains(&true));
+        assert!(only.pending_copy.is_some() && !only.tiles.dirty.contains(&true));
+        assert!(only.has_motion());
+        let built = only.next_frame(&t, at(10)).unwrap();
+        assert_eq!((built.pass, built.dirty_count), (Pass::Moving, 0));
+        let msg = &built.frame.msg;
+        assert_eq!((msg[16] & FLAG_COPY, u16::from_le_bytes([msg[9], msg[10]]), msg.len()), (FLAG_COPY, 0, HEADER + 14));
+        assert!(!only.has_motion());
+    }
+
+    #[test]
+    fn copied_blurry_tiles_stay_blurry_and_are_sharpened_once_still() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut session = copy_session(t0, 1, false);
+        session.next_frame(&s, at(0)).unwrap();
+        let cols = s.cols;
+
+        // Tile row 2 changes and goes out blurry.
+        let edited = |x: usize, y: usize| if (128..192).contains(&y) { doc(x + 3, y) } else { doc(x, y) };
+        capture_for(&mut s, &mut [&mut session], edited);
+        assert!(s.scroll.is_none());
+        assert_eq!(session.next_frame(&s, at(10)).unwrap().pass, Pass::Moving);
+        assert!(session.tiles.lossy[2 * cols..3 * cols].iter().all(|&l| l));
+        session.acked = session.seq;
+
+        // Then the page scrolls up a tile row: row 2's blurry pixels are now
+        // row 1, which stays blurry and waits until scrolling stops to sharpen.
+        capture_for(&mut s, &mut [&mut session], |x, y| edited(x, y + 64));
+        let sc = s.scroll.as_ref().expect("scrolled");
+        assert_eq!(sc.dy, -64);
+        assert_eq!(rows_of(&sc.residual, cols), [7]);
+        let built = session.next_frame(&s, at(50)).unwrap();
+        assert_eq!((built.pass, built.dirty_count), (Pass::Moving, cols));
+        let lossy_rows = rows_of(&session.tiles.lossy, cols);
+        assert_eq!(lossy_rows, [1, 7], "row 1 came from blurry row 2; row 7 was just sent");
+        assert!(session.tiles.changed_at[cols..2 * cols].iter().all(|&t| t == at(50)));
+        assert!(session.tiles.changed_at[7 * cols..].iter().all(|&t| t == at(50)));
+        session.acked = session.seq;
+
+        // Still within REFINE_AFTER of the scroll: nothing sharpens mid-scroll.
+        assert!(session.next_frame(&s, at(120)).is_none());
+        // Once still, both rows sharpen together.
+        let built = session.next_frame(&s, at(160)).unwrap();
+        assert_eq!((built.pass, built.dirty_count), (Pass::Refine, cols * 2));
+        assert!(!session.tiles.lossy.contains(&true));
+    }
+
+    /// What looking for scrolls costs per capture at 1080p, and what a copy
+    /// saves. Run with `cargo test --release -- --ignored --nocapture scroll_costs`.
+    #[test]
+    #[ignore]
+    fn scroll_costs() {
+        let (w, h) = (1920, 1080);
+        let picture = |paint: &dyn Fn(usize, usize) -> [u8; 3]| {
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let [b, g, r] = paint(x, y);
+                    data.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            data
+        };
+        let base = picture(&doc);
+        let typed = picture(&|x, y| if (300..310).contains(&x) && (500..520).contains(&y) { [0; 3] } else { doc(x, y) });
+        let video = picture(&|x, y| if (200..1500).contains(&x) && (100..900).contains(&y) { noise(x, y) } else { doc(x, y) });
+        let flicker = picture(&|x, y| if (200..1500).contains(&x) && (100..900).contains(&y) { page(7, x, y) } else { doc(x, y) });
+        let scrolled = picture(&|x, y| doc(x, y + 120));
+        let time = |next: &[u8], detect: bool| {
+            let runs = 50;
+            let mut total = Duration::ZERO;
+            let mut found = false;
+            for _ in 0..runs {
+                let mut s = Screen::default();
+                s.update(Pixels::bgra(w, h, w * 4, &base), false);
+                let t = Instant::now();
+                s.update(Pixels::bgra(w, h, w * 4, next), detect);
+                total += t.elapsed();
+                found = s.scroll.is_some();
+            }
+            (total.as_secs_f64() * 1e6 / runs as f64, found)
+        };
+        for (name, next) in [("typing", &typed), ("video", &video), ("2-tone", &flicker), ("scroll", &scrolled)] {
+            let mut s = Screen::default();
+            s.update(Pixels::bgra(w, h, w * 4, &base), false);
+            let px = Pixels::bgra(w, h, w * 4, next);
+            let t = Instant::now();
+            for _ in 0..200 {
+                std::hint::black_box(s.find_scroll(&px));
+            }
+            println!("{name:<7} finding alone {:>7.1} µs", t.elapsed().as_secs_f64() * 1e6 / 200.0);
+            let (off, _) = time(next, false);
+            let (on, found) = time(next, true);
+            println!("{name:<7} update {off:>7.0} µs, looking for scrolls {on:>7.0} µs (+{:.0}), scroll found: {found}", on - off);
+        }
+        let mut s = Screen::default();
+        s.update(Pixels::bgra(w, h, w * 4, &base), false);
+        s.update(Pixels::bgra(w, h, w * 4, &scrolled), true);
+        let sc = s.scroll.as_ref().unwrap();
+        let tiles = |v: &[bool]| v.iter().filter(|&&t| t).count();
+        let without = frame_message(&s, &s.changed, 1, 70, 0, 1, None).msg.len();
+        let with = frame_message(&s, &sc.residual, 1, 70, 0, 1, Some(sc.copy)).msg.len();
+        println!("scroll frame: {} tiles, {} KB; as a copy: {} tiles, {} KB", tiles(&s.changed), without / 1024, tiles(&sc.residual), with / 1024);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 import { SCREEN_PLUGIN } from './plugin-mode';
 // The WebSocket to the host: connecting, reconnecting, decoding frames.
 import {
-  active, cfg, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors, setViewOnly,
-  statsMode, viewOnly, wantImages, type Monitor,
+  active, cfg, live, monitors, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors,
+  setSentScale, setViewOnly, statsMode, viewOnly, wantImages, type Cfg, type Monitor,
 } from './state';
 import { countIn, countOut, first, ping, S, tick } from './stats';
-import { cv, ctx, resizeScreen } from './screen';
+import { cv, ctx, effectiveScale, onViewChange, resizeScreen, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
 import { dropPages, fromProvider } from './views';
@@ -124,12 +124,58 @@ export const hooks = {
   paircode: (_offer: PairOffer) => {},
 };
 
+/** Sends `o` if the socket is open; says whether it was. */
 export function send(o: object) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   const text = JSON.stringify(o);
   countOut(text.length);
   ws.send(text);
+  return true;
 }
+
+/** The size of the host's screen as last seen, per address, so the first
+ *  request of a later visit can already ask for the right resolution. */
+const MON_KEY = 'mon-size:';
+let rememberedMon: Monitor | undefined;
+function remembered(url: string): Monitor | undefined {
+  const [w, h] = (store.get(MON_KEY + url) ?? '').split('x').map(Number);
+  return w > 0 && h > 0 ? { w, h } : undefined;
+}
+
+/** The resolution, 1 or 2, to ask the host for with settings `c`. */
+function wireScale(c: Pick<Cfg, 'scale' | 'mon'> = cfg, mon = monitors()[c.mon] ?? rememberedMon): 1 | 2 {
+  return effectiveScale(c.scale, mon, view.z);
+}
+
+/** The resolution the host was last asked for on this socket. (A plain
+ *  variable: a signal's new value is read only once the update lands.) */
+let lastScale: 1 | 2 = 1;
+function scaleSent(scale: 1 | 2) {
+  lastScale = scale;
+  setSentScale(scale);
+}
+
+/** Tells the host all of the stream settings. */
+export function sendCfg(c: Cfg) {
+  const scale = wireScale(c);
+  // `copy`: this client does FLAG_COPY (see drawFrame).
+  if (send({ t: 'cfg', q: c.quality, scale, mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true })) scaleSent(scale);
+}
+
+// With 'auto', ask again as the window, the zoom or the monitor changes, but
+// only once it settles, and only when the answer differs from the last one.
+let scaleTimer: ReturnType<typeof setTimeout> | undefined;
+function checkScale(now = false, mon?: Monitor) {
+  clearTimeout(scaleTimer);
+  scaleTimer = undefined;
+  if (cfg.scale !== 'auto' || !live()) return;
+  const want = wireScale(cfg, mon);
+  if (want === lastScale) return;
+  if (!now) scaleTimer = setTimeout(() => checkScale(true), 250);
+  else if (send({ t: 'cfg', scale: want })) scaleSent(want);
+}
+onViewChange(() => checkScale());
+addEventListener('resize', () => checkScale());
 
 /** First byte of a binary message to the screen (screen.rs): an image pasted here, as PNG. */
 export const BIN_CLIPBOARD_PNG = 1;
@@ -180,10 +226,19 @@ export function connect() {
     setMessage('');
     return;
   }
+  rememberedMon = remembered(t.url);
+  const scale = wireScale();
+  scaleSent(scale);
   const q = new URLSearchParams({
-    v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(cfg.scale), fps: String(cfg.fps),
+    v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(scale), fps: String(cfg.fps),
     soft: cfg.soft ? '1' : '0', lossless: cfg.lossless ? '1' : '0', mon: String(cfg.mon), vis: active() ? '1' : '0',
+    // Scrolled content may come as a copy within the canvas (FLAG_COPY).
+    copy: '1',
   });
+  // Images copied on the host come by HTTP (/api/clip/{id}), not in the
+  // socket, where a big one would hold up the frames. (A plugin's screen
+  // socket has no such route beside it.)
+  if (!SCREEN_PLUGIN) q.set('clipurl', '1');
   if (SCREEN_PLUGIN) { q.delete('token'); q.set('ticket', t.token); }
   firstFrameFrom = active() ? performance.now() : null;
   fromPageLoad = startup;
@@ -201,7 +256,7 @@ export function connect() {
     setLive(true);
     // Pausing or resuming while the socket was still connecting (focus often
     // arrives just after a reload) could not be sent; restate where we are now.
-    if (SCREEN_PLUGIN) send({ t: 'cfg', q: cfg.quality, scale: cfg.scale, mon: cfg.mon, fps: cfg.fps, soft: cfg.soft, lossless: cfg.lossless });
+    if (SCREEN_PLUGIN) sendCfg(cfg);
     send({ t: 'vis', v: active() });
     send({ t: 'clipimg', on: wantImages() });
   };
@@ -213,7 +268,8 @@ export function connect() {
     } else {
       const buf = e.data as ArrayBuffer;
       countIn(buf.byteLength);
-      // The first byte says what it is: a frame (1), or the host's clipboard image (2).
+      // The first byte says what it is: a frame (1), or the host's clipboard
+      // image (2; a host that predates `clipurl`, or a plugin's screen).
       if (buf.byteLength && new Uint8Array(buf, 0, 1)[0] === BIN_IN_CLIPBOARD_PNG) {
         hooks.clipImage(new Blob([new Uint8Array(buf, 1)], { type: 'image/png' }));
         return;
@@ -293,6 +349,8 @@ type HostMsg =
   | { t: 'cur'; c: string }
   | { t: 'blocked'; v: boolean }
   | { t: 'clip'; s: string }
+  // An image copied on the host, to fetch once from /api/clip/{id}.
+  | { t: 'clipimg'; id: string }
   | { t: 'pong'; n: number }
   // From one of the host's other providers, on its channel of this socket.
   | { t: 'from'; p: string; m: Parameters<typeof fromProvider>[1] }
@@ -302,6 +360,9 @@ function onJson(m: HostMsg) {
   switch (m.t) {
     case 'hello':
       setMonitors(m.monitors); setCfg(s => { s.mon = m.mon; }); setViewOnly(m.viewOnly); setClipboardOn(m.clipboard);
+      // (Read from the message: the store has not taken it yet.)
+      rememberMon(m.monitors[m.mon]);
+      checkScale(true, m.monitors[m.mon]);
       break;
     case 'cur':
       cv.style.cursor = m.c;
@@ -312,6 +373,9 @@ function onJson(m: HostMsg) {
       break;
     case 'clip':
       hooks.clip(m.s);
+      break;
+    case 'clipimg':
+      void fetchClipImage(m.id);
       break;
     case 'paircode':
       hooks.paircode(m);
@@ -325,14 +389,41 @@ function onJson(m: HostMsg) {
   }
 }
 
+function rememberMon(mon: Monitor | undefined) {
+  const url = connState.kind === 'open' ? connState.url : null;
+  if (!mon || !url) return;
+  rememberedMon = mon;
+  const size = `${mon.w}x${mon.h}`;
+  if (store.get(MON_KEY + url) !== size) store.set(MON_KEY + url, size);
+}
+
+async function fetchClipImage(id: string) {
+  const m = machine();
+  if (!m) return;
+  try {
+    const res = await fetch(`${m.base}/api/clip/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    countIn(blob.size);
+    hooks.clipImage(blob.type === 'image/png' ? blob : new Blob([blob], { type: 'image/png' }));
+  } catch (err) {
+    console.warn('Could not fetch the image copied on the host:', err);
+  }
+}
+
 // Frame: u8 kind, u32 seq, u16 width, u16 height, u16 count, u32 host time
 // (µs from capture to send), u8 JPEG quality, u8 flags (1 = full colour
-// resolution, 2 = sharp, 4 = encoded at half size, 8 = format bytes), then
+// resolution, 2 = sharp, 4 = encoded at half size, 8 = format bytes, 16 =
+// copies), then with flag 16 a u16 count of copies, each u16 source x, y,
+// destination x, y, width, height on the canvas, done first, then
 // per rectangle u16 x, u16 y, u16 w, u16 h (where on the canvas), with flag 8
 // a u8 format (0 JPEG, 1 lossless WebP), u32 length, image bytes. A JPEG
 // smaller than its rectangle is stretched to fill it. Rectangles are drawn in
 // order: JPEGs over the flat-painted tiles of the lossless pieces before them.
 type FramePart = { x: number; y: number; w: number; h: number; bm: ImageBitmap };
+type CopyRect = { sx: number; sy: number; dx: number; dy: number; w: number; h: number };
+/** Frame flag: part of the canvas moves before anything is drawn (a scroll). */
+const FLAG_COPY = 16;
 
 function discardParts(jobs: Promise<FramePart>[]) {
   for (const job of jobs) void job.then(({ bm }) => bm.close(), () => {});
@@ -344,8 +435,17 @@ function decodeFrame(buf: ArrayBuffer) {
   const n = dv.getUint16(9, true), hostUs = dv.getUint32(11, true);
   const jpegQ = dv.getUint8(15), flags = dv.getUint8(16);
   const jobs: Promise<FramePart>[] = [];
+  const copies: CopyRect[] = [];
   let off = 17;
   try {
+    if (flags & FLAG_COPY) {
+      const count = dv.getUint16(off, true);
+      off += 2;
+      for (let i = 0; i < count; i++, off += 12) {
+        const at = (k: number) => dv.getUint16(off + k * 2, true);
+        copies.push({ sx: at(0), sy: at(1), dx: at(2), dy: at(3), w: at(4), h: at(5) });
+      }
+    }
     for (let i = 0; i < n; i++) {
       const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true);
       const w = dv.getUint16(off + 4, true), h = dv.getUint16(off + 6, true);
@@ -369,24 +469,34 @@ function decodeFrame(buf: ArrayBuffer) {
     console.error(err);
     return null;
   });
-  return { seq, W, H, n, hostUs, jpegQ, flags, size: buf.byteLength, decoded };
+  return { seq, W, H, n, hostUs, jpegQ, flags, copies, size: buf.byteLength, decoded };
 }
 
 async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>, arrived: number) {
-  const { seq, W, H, n, hostUs, jpegQ, flags, size, decoded } = frame;
+  const { seq, W, H, n, hostUs, jpegQ, flags, copies, size, decoded } = frame;
   const parts = await decoded;
-  if (!parts) return;
   try {
-    if (sock !== ws) return;
+    if (sock !== ws || (!parts && !copies.length)) return;
     resizeScreen(W, H);
+    // Copies first, from the canvas as the last frame left it (a canvas
+    // drawn onto itself is copied before drawing, so overlap is fine). Even
+    // when the images failed to decode, so the rest stays in step.
+    for (const c of copies) {
+      if (c.w === 0 || c.h === 0 || (c.sx === c.dx && c.sy === c.dy)) continue;
+      ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
+    }
+    if (!parts) return;
     for (const { bm, x, y, w, h } of parts) ctx.drawImage(bm, x, y, w, h);
   } finally {
-    for (const { bm } of parts) bm.close();
-  }
-  if (sock.readyState === WebSocket.OPEN) {
-    const ack = JSON.stringify({ t: 'ack', s: seq });
-    sock.send(ack);
-    countOut(ack.length);
+    if (parts) for (const { bm } of parts) bm.close();
+    // Acknowledge even a frame that failed to decode, or the host waits out
+    // its stall timeout before sending the next one. Never on a socket
+    // since replaced: its frames are not this one's.
+    if (sock === ws && sock.readyState === WebSocket.OPEN) {
+      const ack = JSON.stringify({ t: 'ack', s: seq });
+      sock.send(ack);
+      countOut(ack.length);
+    }
   }
   if (firstFrameFrom != null) {
     const now = performance.now();
@@ -398,7 +508,7 @@ async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>,
   S.host += hostUs / 1000; S.client += performance.now() - arrived;
   S.lastSize = size;
   S.lastKind = `q${jpegQ} ${flags & 1 ? '4:4:4' : '4:2:0'}, ${flags & 2 ? 'sharp' : 'moving'}` +
-    (flags & 4 ? ', half size' : '') + (flags & 8 ? ', lossless text' : '');
+    (flags & 4 ? ', half size' : '') + (flags & 8 ? ', lossless text' : '') + (flags & FLAG_COPY ? ', copy' : '');
   const drawn = firstFrameDrawn;
   if (drawn) { firstFrameDrawn = undefined; drawn(); }
 }

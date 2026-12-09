@@ -1,4 +1,4 @@
-import { isTouch } from './state';
+import { isTouch, type Monitor, type Scale } from './state';
 
 // The canvas showing the remote screen. One element for the whole page, made
 // here so the socket, input handling and components can all reach it.
@@ -114,3 +114,14 @@ export function panBy(dx: number, dy: number) {
 }
 
 export const zoomed = () => view.z > 1;
+
+/** The resolution to ask the host for. 'auto' is half when the remote screen
+ *  has far more pixels than the window shows it in (a 4K or 1440p host in a
+ *  small window or on a phone), and full when zoomed in or about the same
+ *  (a 1080p host on a 1080p or Retina screen). */
+export function effectiveScale(mode: Scale, mon: Monitor | undefined, viewZoom: number): 1 | 2 {
+  if (mode !== 'auto') return mode;
+  if (viewZoom > 1.25 || !mon) return 1;
+  const dpr = window.devicePixelRatio || 1;
+  return mon.w > areaW() * dpr * 1.4 || mon.h > areaH() * dpr * 1.4 ? 2 : 1;
+}

@@ -1,6 +1,6 @@
 // Things the UI and input handling both do.
 import { flush } from 'solid-js';
-import { send } from './connection';
+import { send, sendCfg } from './connection';
 import { field, keyUp, releaseModifiers, setDock } from './keyboard';
 import {
   active, cfg, COPY_IMAGES, kbdOpen, pinned, setAutoSlept, setCfg, setKbdOpen, setPinned, setSettingsOpen, setSleeping,
@@ -31,7 +31,7 @@ export function applyCfg(change: Partial<Cfg>) {
   store.set('lossless', next.lossless ? 1 : 0);
   store.set('fps', next.fps); store.set('mon', next.mon); store.set('pause', next.autoSleep ? 1 : 0);
   store.set('clipimg', next.clipImages ? 1 : 0);
-  send({ t: 'cfg', q: next.quality, scale: next.scale, mon: next.mon, fps: next.fps, soft: next.soft, lossless: next.lossless });
+  sendCfg(next);
   if ('clipImages' in change) send({ t: 'clipimg', on: next.clipImages && COPY_IMAGES });
 }
 

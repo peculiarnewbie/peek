@@ -36,6 +36,18 @@ impl DamageRect {
     }
 }
 
+/// A region the OS says moved since the previous frame: the pixels now at
+/// `dst` were at `src` (same size), in top-down screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveRect {
+    pub src_x: usize,
+    pub src_y: usize,
+    pub dst_x: usize,
+    pub dst_y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
 /// Pixels handed to the engine for one captured frame. Rows are `stride`
 /// bytes apart and hold `width` BGRA pixels (the fourth byte is ignored).
 pub struct Pixels<'a> {
@@ -46,13 +58,17 @@ pub struct Pixels<'a> {
     /// Regions changed since the previous delivered frame. None or empty
     /// means the whole frame should be checked.
     pub damage: Option<&'a [DamageRect]>,
+    /// Regions the OS reports as moved (scrolled) since the previous frame,
+    /// when it knows. A hint only: the engine checks the pixels. Their
+    /// destinations are also in `damage`.
+    pub moves: Option<&'a [MoveRect]>,
     pub y_invert: bool,
     pub swap_rb: bool,
 }
 
 impl<'a> Pixels<'a> {
     pub fn bgra(width: usize, height: usize, stride: usize, data: &'a [u8]) -> Self {
-        Self { width, height, stride, data, damage: None, y_invert: false, swap_rb: false }
+        Self { width, height, stride, data, damage: None, moves: None, y_invert: false, swap_rb: false }
     }
 }
 

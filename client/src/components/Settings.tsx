@@ -2,7 +2,9 @@ import { SCREEN_PLUGIN } from '../plugin-mode';
 import { createSignal, For, Show } from 'solid-js';
 import { applyCfg, showSettings } from '../actions';
 import { focusScreen } from '../screen';
-import { cfg, clipboardOn, COPY_IMAGES, FPS_STEPS, MAX_CLIP_IMAGE, monitors, QUALITY, settingsOpen, viewOnly, type Cfg } from '../state';
+import {
+  cfg, clipboardOn, COPY_IMAGES, FPS_STEPS, MAX_CLIP_IMAGE, monitors, QUALITY, sentScale, settingsOpen, viewOnly, type Cfg,
+} from '../state';
 import { machine } from '../connection';
 import { current, HOSTED, learn, updateMachine } from '../hosted';
 import { checkUpdate, restartHost, upgrade, updating } from '../update';
@@ -11,8 +13,8 @@ import { hasPlugins, openPage, PLUGINS } from './Frame';
 import { PairDevice } from './PairDevice';
 
 const PRESETS: [string, Partial<Cfg>][] = [
-  ['Saver', { quality: 'low', scale: 1, soft: true, fps: 30 }],
-  ['Balanced', { quality: 'med', scale: 1, soft: false, fps: 60 }],
+  ['Saver', { quality: 'low', scale: 'auto', soft: true, fps: 30 }],
+  ['Balanced', { quality: 'med', scale: 'auto', soft: false, fps: 60 }],
   ['Crisp', { quality: 'high', scale: 1, soft: false, fps: 60 }],
 ];
 
@@ -28,10 +30,12 @@ const CONTROLS: Control[] = [
   { key: 'quality', label: 'Quality',
     options: () => [['lowest', 'Lowest'], ['low', 'Low'], ['med', 'Medium'], ['high', 'High']],
     value: () => `JPEG ${QUALITY[cfg.quality][0]} → ${QUALITY[cfg.quality][1]}` },
-  { key: 'scale', label: 'Resolution', options: () => [[1, 'Full'], [2, 'Half']],
+  { key: 'scale', label: 'Resolution', options: () => [['auto', 'Auto'], [1, 'Full'], [2, 'Half']],
     value: () => {
       const m = monitors()[cfg.mon];
-      return m ? `${Math.ceil(m.w / cfg.scale)} × ${Math.ceil(m.h / cfg.scale)}` : '';
+      // Auto: what the host is sending now.
+      const s = cfg.scale === 'auto' ? sentScale() : cfg.scale;
+      return m ? `${Math.ceil(m.w / s)} × ${Math.ceil(m.h / s)}${cfg.scale === 'auto' && s === 2 ? ' (half)' : ''}` : '';
     } },
   { key: 'soft', label: 'Motion', options: () => [[false, 'Sharp'], [true, 'Soft']], value: () => '' },
   { key: 'lossless', label: 'Lossless text', options: () => [[false, 'Off'], [true, 'On']],

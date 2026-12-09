@@ -9,9 +9,14 @@ export const QUALITY = { lowest: [30, 65], low: [45, 75], med: [70, 90], high: [
 export type Quality = keyof typeof QUALITY;
 export const FPS_STEPS = [60, 30, 15, 10];
 
+/** Full or half resolution, or 'auto': half where the window shows the
+ *  screen much smaller than it is (screen.ts, effectiveScale). The host only
+ *  ever hears 1 or 2. */
+export type Scale = 'auto' | 1 | 2;
+
 export interface Cfg {
   quality: Quality;
-  scale: 1 | 2;
+  scale: Scale;
   /** Changing regions at half resolution. */
   soft: boolean;
   /** Text and flat UI as lossless WebP; photo-like regions stay JPEG. */
@@ -26,9 +31,10 @@ export interface Cfg {
 }
 
 const savedQuality = store.get('q');
+const savedScale = store.get('scale');
 export const [cfg, setCfg] = createStore<Cfg>({
   quality: savedQuality && savedQuality in QUALITY ? savedQuality as Quality : 'med',
-  scale: store.get('scale') === '2' ? 2 : 1,
+  scale: savedScale === '2' ? 2 : savedScale === '1' ? 1 : 'auto',
   soft: store.get('soft') === '1',
   lossless: store.get('lossless') !== '0',
   fps: FPS_STEPS.includes(Number(store.get('fps'))) ? Number(store.get('fps')) : 60,
@@ -54,6 +60,8 @@ export const [viewOnly, setViewOnly] = createSignal(false);
 export const [clipboardOn, setClipboardOn] = createSignal(false);
 /** The window in front on the host is elevated and ignores our input. */
 export const [blocked, setBlocked] = createSignal(false);
+/** The resolution the host was last asked for on this connection: 1 full, 2 half. */
+export const [sentScale, setSentScale] = createSignal<1 | 2>(1);
 
 // Connection.
 export const [live, setLive] = createSignal(false);

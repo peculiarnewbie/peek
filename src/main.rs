@@ -1072,6 +1072,7 @@ fn core_in_service() -> Arc<provider::Link> {
         serve_target: pairing::serve_target(args.bind, args.port),
         listen: SocketAddr::new(args.bind, args.port),
         next_id: AtomicU64::new(1),
+        clip_offers: Default::default(),
     });
     log!("service: listening on {addr}");
     update::started(true, false);
@@ -1285,6 +1286,7 @@ fn main() {
         plugins: plugins(&args),
         view_only: args.view_only,
         next_id: AtomicU64::new(1),
+        clip_offers: Default::default(),
     });
 
     let hosts: Vec<IpAddr> = if args.bind.is_unspecified() {

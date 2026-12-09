@@ -10,6 +10,10 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>New</h3>
 <ul>
+  <li><strong>Auto resolution:</strong> Settings → <strong>Resolution</strong> now adds an <strong>Auto</strong> mode
+    (used by the Saver and Balanced presets) that sends half resolution when a high-DPI monitor is viewed unzoomed in a
+    smaller window or on a phone, and switches back to full resolution automatically when you zoom in or enlarge the
+    window.</li>
   <li><strong>Screen viewer events for plugins, and the <code>screen-blank</code> plugin:</strong> a plugin can ask
     for <code>"events": ["screen"]</code> to hear when someone starts or stops viewing the screen. The new
     <code>examples/provider/screen-blank</code> plugin uses it on a Niri laptop: it keeps the backlight off while
@@ -18,6 +22,16 @@
 </ul>
 <h3>Changed</h3>
 <ul>
+  <li><strong>More responsive streaming on slow and high-latency links:</strong> sharpening after motion now goes out in
+    bandwidth-sized bands on slower links so new clicks and scrolls preempt it instead of waiting behind a full-screen
+    frame; congestion backoff now temporarily softens motion and defers lossless text for moving panes until still;
+    baseline latency adapts over a rolling window when switching networks; small updates pipeline deeper on high-RTT
+    links; and screenshots copied on the host transfer over a separate HTTP request instead of blocking screen frames.</li>
+  <li><strong>Cheaper, sharper scrolling:</strong> when an editor, terminal or web page scrolls, the host now tells
+    the browser to move the pixels it already shows and sends only the newly revealed strip and anything that did
+    not move with it (a fixed header, a scrollbar), instead of the whole scrolled area again. Text that was sharp
+    stays sharp as it scrolls, and a scroll sends a small fraction of the data it used to. Older browsers and hosts
+    keep working as before.</li>
   <li><strong>Instant cached cards and smoother plugin refreshes:</strong> machine cards on the hosted site now show
     their last provider views immediately while revalidating (with buttons disabled until live), and non-peer
     providers refresh as soon as their machine answers instead of waiting on offline machines; reloading
