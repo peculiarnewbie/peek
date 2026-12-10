@@ -105,6 +105,8 @@ export type TouchMode = 'trackpad' | 'direct';
 /** Trackpad: a finger moves a cursor, as on a laptop. Direct: the finger is the cursor. */
 export const [touchMode, setTouchMode] = createSignal<TouchMode>(
   store.get('touch') === 'direct' ? 'direct' : 'trackpad');
+/** A strip at the right edge that one finger scrolls on (components/ScrollStrip.tsx). */
+export const [scrollStrip, setScrollStrip] = createSignal(store.get('scroll-strip') === '1');
 /** This browser has been used with a finger (or has no fine pointer at all). */
 export const [isTouch, setIsTouch] = createSignal(matchMedia('(pointer: coarse)').matches);
 /** The toolbar, opened by a tap; there is no hover to open it on a touch screen. */

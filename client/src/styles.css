@@ -186,6 +186,15 @@ body.touch #bar:not(.open) #status-text { display: none; }
 }
 /* The pointer, drawn here: the host's capture has none, and a touch screen
    shows none of its own. Its tip is the element's top-left corner. */
+/* The scroll strip (components/ScrollStrip.tsx): below the toolbar's row, and clear of the
+   top-right corner, where a maximised window's close button is. */
+#scroll-strip { position: fixed; z-index: 2; top: 64px; right: max(6px, env(safe-area-inset-right));
+  width: 40px; height: min(40vh, 300px); box-sizing: border-box; border-radius: 20px; touch-action: none;
+  background: rgba(20, 20, 19, .35); border: 1px solid var(--line); opacity: .7;
+  transition: opacity .15s, background-color .15s; }
+#scroll-strip::before { content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 40px;
+  margin: -20px 0 0 -2px; border-radius: 2px; background: rgba(255, 255, 255, .4); }
+#scroll-strip.held { opacity: 1; background: rgba(20, 20, 19, .65); }
 #cursor { position: fixed; left: 0; top: 0; display: none; pointer-events: none; }
 #cursor svg { display: block; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, .45)); }
 body.touch #cursor { display: block; }

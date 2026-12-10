@@ -6,6 +6,7 @@ import { Keyboard } from './components/Keyboard';
 import { Frame, ProviderPage } from './components/Frame';
 import { HOSTED } from './hosted';
 import { Settings } from './components/Settings';
+import { ScrollStrip } from './components/ScrollStrip';
 import { Stats } from './components/Stats';
 import { Toolbar } from './components/Toolbar';
 import { stage } from './screen';
@@ -30,6 +31,7 @@ export function App() {
       <SleepCard />
       <Message />
       <Stats />
+      <ScrollStrip />
       <Show when={!SCREEN_PLUGIN}><Frame /><ProviderPage /></Show>
       <Toolbar />
       <Settings />

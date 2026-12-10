@@ -1,9 +1,10 @@
 import { SCREEN_PLUGIN } from '../plugin-mode';
 import { createSignal, For, Show } from 'solid-js';
-import { applyCfg, showSettings } from '../actions';
+import { applyCfg, showScrollStrip, showSettings } from '../actions';
 import { focusScreen } from '../screen';
 import {
-  cfg, clipboardOn, COPY_IMAGES, FPS_STEPS, MAX_CLIP_IMAGE, monitors, QUALITY, sentScale, settingsOpen, viewOnly, type Cfg,
+  cfg, clipboardOn, COPY_IMAGES, FPS_STEPS, isTouch, MAX_CLIP_IMAGE, monitors, QUALITY, scrollStrip, sentScale, settingsOpen,
+  viewOnly, type Cfg,
 } from '../state';
 import { machine } from '../connection';
 import { current, HOSTED, learn, updateMachine } from '../hosted';
@@ -142,6 +143,11 @@ export function Settings() {
           </Group>
         </Show>
       }</For>
+      <Show when={isTouch() && !viewOnly()}>
+        <Group label="Scroll strip" value={scrollStrip() ? 'one finger, at the right edge' : ''}>
+          <Segmented options={[[false, 'Off'], [true, 'On']]} selected={v => scrollStrip() === v} pick={showScrollStrip} />
+        </Group>
+      </Show>
       <Show when={!SCREEN_PLUGIN && hasPlugins()}>
         <Group label="Plugins" value="">
           <button class="btn wide alt" tabindex={-1} onClick={() => { showSettings(false); openPage(PLUGINS); }}>

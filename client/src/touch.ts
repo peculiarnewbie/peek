@@ -25,7 +25,7 @@ const TAP_DRAG_MS = 300;
 /** Two- and three-finger taps must be at least this quick. */
 const MULTI_TAP_MS = 350;
 /** Windows wheel units (120 a notch) per CSS px of two-finger movement. */
-const WHEEL_PER_PX = 3;
+export const WHEEL_PER_PX = 3;
 
 // ---- the cursor ----
 // The host's screen capture has no pointer in it. With a mouse the browser

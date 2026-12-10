@@ -4,7 +4,7 @@ import { send, sendCfg } from './connection';
 import { field, keyUp, releaseModifiers, setDock } from './keyboard';
 import {
   active, cfg, COPY_IMAGES, kbdOpen, pinned, setAutoSlept, setCfg, setKbdOpen, setPinned, setSettingsOpen, setSleeping,
-  setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type Cfg, type StatsMode,
+  setScrollStrip, setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type Cfg, type StatsMode,
 } from './state';
 import { focusScreen } from './screen';
 import { store } from './util';
@@ -56,6 +56,11 @@ export function toggleTouchMode() {
   const v = touchMode() === 'trackpad' ? 'direct' : 'trackpad';
   setTouchMode(v);
   store.set('touch', v);
+}
+
+export function showScrollStrip(v: boolean) {
+  setScrollStrip(v);
+  store.set('scroll-strip', v ? 1 : 0);
 }
 
 export function toggleKeyboard() {
