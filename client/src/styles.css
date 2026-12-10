@@ -403,6 +403,7 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 .dforget { opacity: 0; }
 /* What providers ask to be shown (components/View.tsx): on a card, and in the stats panel. */
 .dviews { display: grid; gap: 8px; padding: 0 16px 14px; transition: opacity .15s; }
+.dupdate .vtext { flex: 1; }
 .dviews.stale { opacity: .65; }
 .vtext { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink-2); -webkit-user-select: text; user-select: text; }
 .vtext.quiet { color: var(--muted); }
@@ -419,33 +420,36 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 .dfav.on { color: #e8b84a; }
 .dfav.on svg.i { fill: currentColor; }
 /* The list (on wider screens: narrower, the grid is a card per row already):
-   a row per machine, read like a table, from the top. Who it is on the left
-   (name, then status and host on one line, and a newer peek to update to),
-   what its providers and plugins show in the middle, and favorite and forget
-   on the name's line at the right. */
-.dgrid.list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-.dgrid.list .dcard { display: grid; grid-template-columns: 248px minmax(0, 1fr) auto; align-items: start; }
-.dgrid.list .dopen { grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "icon name name" "icon state host";
-  column-gap: 0; row-gap: 3px; padding: 12px; }
-.dgrid.list .dicon { grid-area: icon; width: 32px; height: 32px; margin-right: 12px; border-radius: 8px; }
-.dgrid.list .dicon svg.i { width: 17px; height: 17px; }
-.dgrid.list .dname { grid-area: name; font-size: 14px; }
-.dgrid.list .dstate { grid-area: state; margin-top: 0; white-space: nowrap; }
-.dgrid.list .dhost { grid-area: host; }
-.dgrid.list .dhost::before { content: '·'; margin: 0 6px; }
-.dgrid.list .dside { min-width: 0; }
-.dgrid.list .dside > .dviews { max-width: 248px; box-sizing: border-box; padding: 0 12px 12px; }
-.dgrid.list .dmain { display: grid; gap: 8px; padding: 12px 0; min-width: 0; }
-.dgrid.list .dmain .dviews { padding: 0; }
-.dgrid.list .dplugins { padding: 0; border-top: 0; }
-.dgrid.list .dfix { margin: 0; }
-.dgrid.list .tiles { gap: 6px; }
-.dgrid.list .tile { padding: 5px 8px; }
-.dgrid.list .tile .v { font-size: 15px; }
-.dgrid.list .dacts { position: static; padding: 13px 8px 0 4px; }
-/* With nothing to show beside it, the name has the room. */
-.dgrid.list .dcard:has(> .dmain:empty) .dside { grid-column: 1 / 3; }
+   a clean full-width row per machine. Header line: icon, name, status and full
+   hostname on the left, any update notice plus favorite and forget on the right.
+   Below a hairline, provider views flow horizontally with plugins underneath. */
+.dgrid.list { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.dgrid.list .dcard { border-radius: 10px; }
+.dgrid.list .dtop { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 14px; }
+.dgrid.list .dopen { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 2px 0; border-radius: 8px; }
+.dgrid.list .dicon { width: 30px; height: 30px; border-radius: 8px; flex: none; }
+.dgrid.list .dicon svg.i { width: 16px; height: 16px; }
+.dgrid.list .dname { order: 1; font-size: 14px; flex: 0 1 auto; min-width: 0; }
+.dgrid.list .dstate { order: 2; margin-top: 0; white-space: nowrap; flex: none; }
+.dgrid.list .dhost { order: 3; flex: 1 1 0; min-width: 0; }
+.dgrid.list .dhost::before { content: '·'; margin-right: 10px; opacity: .55; }
+.dgrid.list .dtop > .dupdate { padding: 0; flex: none; }
+.dgrid.list .dtop > .dupdate .vrow { gap: 8px; }
+.dgrid.list .dtop > .dupdate .vtext { flex: none; white-space: nowrap; }
+.dgrid.list .dacts { position: static; flex: none; }
+.dgrid.list .dmain { border-top: 1px solid var(--line); }
 .dgrid.list .dmain:empty { display: none; }
+.dgrid.list .dmain > .dviews { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 14px; }
+.dgrid.list .dmain > .dviews .btn.small { white-space: nowrap; }
+.dgrid.list .tiles { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.dgrid.list .tile { display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px; border-radius: 6px; }
+.dgrid.list .tile .k { font-size: 11.5px; }
+.dgrid.list .tile .v { font-size: 13px; }
+.dgrid.list .tile .v small { font-size: 11px; }
+.dgrid.list .meters { flex: 1 1 220px; max-width: 340px; }
+.dgrid.list .dplugins { padding: 8px 14px 10px; border-top: 1px solid rgba(255, 255, 255, .05); }
+.dgrid.list .dplugins:first-child { border-top: 0; padding-top: 10px; }
+.dgrid.list .dfix { margin: 0 14px 10px; }
 .dadd { margin-top: 18px; padding: 14px 16px 16px; }
 .dadd form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .dadd form > .field { flex: 3 1 260px; min-width: 0; }

@@ -85,7 +85,7 @@ function Card(props: { m: Machine }) {
   const down = () => state() !== 'up' && state() !== 'checking';
   return (
     <div class={['dcard', { down: down() }]}>
-      <div class="dside">
+      <div class="dtop">
         <a class="dopen" href={screenPath(props.m)} onClick={e => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;   // new tab still works
           e.preventDefault();
@@ -93,29 +93,29 @@ function Card(props: { m: Machine }) {
         }}>
           <span class="dicon"><Icon name="monitor" /></span>
           <span class="dname" title={props.m.name}>{props.m.name}</span>
-          <span class="dhost">{props.m.host}</span>
+          <span class="dhost" title={props.m.host}>{props.m.host}</span>
           <span class="dstate"><span class={['mdot', { up: state() === 'up', down: down() }]} />
             {STATUS[state()]}</span>
         </a>
-        {/* In the list, a newer peek is said under the name, not among the views. */}
+        {/* In the list, a newer peek sits cleanly in the header, away from provider controls. */}
         <Show when={listed()}><CardUpdate m={props.m} /></Show>
+        <div class="dacts">
+          <button class={['dfav tb icon', { on: favorite() === props.m.id }]} tabindex={-1}
+            title={favorite() === props.m.id ? 'Favorite: the app icon’s shortcut opens it (tap to unset)'
+              : 'Make favorite: long-press the app icon to open it'}
+            onClick={() => setFavorite(favorite() === props.m.id ? null : props.m.id)}>
+            <Icon name="star" />
+          </button>
+          <button class="dforget tb icon" tabindex={-1} title={`Forget ${props.m.name}`}
+            onClick={() => { if (confirm(`Forget ${props.m.name}? Pairing it again needs a new code.`)) forget(props.m.id); }}>
+            <Icon name="x" />
+          </button>
+        </div>
       </div>
       <div class="dmain">
         <CardViews m={props.m} />
         <Show when={!listed()}><CardUpdate m={props.m} /></Show>
         <CardPlugins m={props.m} />
-      </div>
-      <div class="dacts">
-        <button class={['dfav tb icon', { on: favorite() === props.m.id }]} tabindex={-1}
-          title={favorite() === props.m.id ? 'Favorite: the app icon’s shortcut opens it (tap to unset)'
-            : 'Make favorite: long-press the app icon to open it'}
-          onClick={() => setFavorite(favorite() === props.m.id ? null : props.m.id)}>
-          <Icon name="star" />
-        </button>
-        <button class="dforget tb icon" tabindex={-1} title={`Forget ${props.m.name}`}
-          onClick={() => { if (confirm(`Forget ${props.m.name}? Pairing it again needs a new code.`)) forget(props.m.id); }}>
-          <Icon name="x" />
-        </button>
       </div>
     </div>
   );
@@ -132,9 +132,9 @@ function CardUpdate(props: { m: Machine }) {
   };
   return (
     <Show when={busy() || error() || (online() && props.m.update)}>
-      <div class="dviews">
+      <div class="dviews dupdate">
         <div class="vrow">
-          <p class={['vtext', { busy: !!busy(), wrong: !busy() && !!error() }]} style={{ flex: 1 }}>
+          <p class={['vtext', { busy: !!busy(), wrong: !busy() && !!error() }]}>
             {busy() ?? (error() || `peek ${props.m.update} is available`)}
           </p>
           <Show when={!busy() && online() && props.m.update}>
