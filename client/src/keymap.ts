@@ -102,6 +102,23 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
     return press(code, repeat, local);
   }
 
+  /** The modifiers held, and whether one of them stays in this browser. */
+  function modsHeld() {
+    const mods = new Set<Mod>();
+    let localMod = false;
+    for (const k of held.values()) if (k.mod) { mods.add(k.mod); if (k.state === 'local') localMod = true; }
+    return { mods, localMod };
+  }
+
+  /** Whether `code` pressed now would stay in this browser: a shortcut of
+   *  its own (Cmd+V with Cmd kept here), which no shortcut remap takes. */
+  function keptHere(code: string) {
+    const mapped = keyRules.get(code) ?? code;
+    if (MOD_OF[mapped]) return false;
+    const { mods, localMod } = modsHeld();
+    return localMod && !shortcuts.some(r => r.from.key === mapped && same(r.from.mods, mods));
+  }
+
   function press(code: string, repeat: boolean, local: (code: string) => boolean): Outcome {
     const h = held.get(code);
     // The browser repeating a held key. (A modifier pressed again without a
@@ -127,9 +144,7 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
       held.set(code, { mod, code: mapped, state });
       return 'host';
     }
-    const mods = new Set<Mod>();
-    let localMod = false;
-    for (const k of held.values()) if (k.mod) { mods.add(k.mod); if (k.state === 'local') localMod = true; }
+    const { mods, localMod } = modsHeld();
     const rule = shortcuts.find(r => r.from.key === mapped && same(r.from.mods, mods));
     if (rule) {
       // The host gets exactly the modifiers the rule asks for.
@@ -214,6 +229,7 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
     },
     down,
     up,
+    keptHere,
     /** A click or the wheel: held-back modifiers apply to it (Super+drag). */
     flush,
     sync,

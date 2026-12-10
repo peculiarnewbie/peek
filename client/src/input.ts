@@ -171,8 +171,9 @@ let pasteTimer: ReturnType<typeof setTimeout> | null = null;
 /** The V of a paste, pressed on the host when the paste comes: its key-up stays here. */
 let swallowV = false;
 const MAC = CLIENT_OS === 'mac' || CLIENT_OS === 'ios';
-/** The paste awaited came from Cmd+V with Cmd kept in this browser: the host,
- *  which pastes on Ctrl+V, gets Ctrl pressed around the V. Not tried on a Mac yet. */
+/** The paste awaited came from Cmd+V with Cmd kept in this browser (not
+ *  remapped, and no shortcut remap for Cmd+V): the host, which pastes on
+ *  Ctrl+V, gets Ctrl pressed around the V. Not tried on a Mac yet. */
 let cmdPaste = false;
 function pressV() {
   if (cmdPaste) {
@@ -292,10 +293,12 @@ function key(e: KeyboardEvent, down: boolean) {
   // Nothing to send to, so leave every key to the browser (F5, Ctrl+R).
   if (!live()) { swallowV = false; keys.reset(); return; }
   if (down && !e.repeat && pasteKeys(e)) {
-    // Not prevented, so the browser fires `paste`; V is pressed on the host then.
-    keys.flush();
+    // Not prevented, so the browser fires `paste`; V is pressed on the host
+    // then. Held-back modifiers wait for that V: a shortcut remap may take them.
     swallowV = true;
-    awaitPaste(MAC && metaStaysHere('MetaLeft'));
+    // A Cmd held since before this page saw it (Cmd+Tab back here) is
+    // unknown to the keymap: kept here or not as the setting says.
+    awaitPaste(MAC && (keys.keptHere('KeyV') || !keys.holdsModifier() && metaStaysHere('MetaLeft')));
     return;
   }
   if (e.code === 'KeyV' && swallowV) {

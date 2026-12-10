@@ -11,6 +11,8 @@ import { store } from './util';
 export const QUALITY = { lowest: [30, 65], low: [45, 75], med: [70, 90], high: [85, 95] } as const;
 export type Quality = keyof typeof QUALITY;
 export const FPS_STEPS = [60, 30, 15, 10];
+/** Combinations of the user's own in the Send keys menu, at most. */
+export const MAX_SEND_KEYS = 32;
 
 /** Full or half resolution, or 'auto': half where the window shows the
  *  screen much smaller than it is (screen.ts, effectiveScale), plus adaptive
@@ -68,14 +70,17 @@ const VALID: { [K in SettingKey]: (v: unknown) => boolean } = {
   metaKey: v => v === 'fullscreen' || v === 'always' || v === 'never',
   keyMap: v => Array.isArray(v) && v.every(r => r && isCode(r.from) && isCode(r.to)),
   shortcuts: v => Array.isArray(v) && v.every(r => r && isCombo(r.from) && isCombo(r.to) && !MOD_OF[r.from.key]),
-  sendKeys: v => Array.isArray(v) && v.length <= 32 && v.every(isCombo),
+  sendKeys: v => Array.isArray(v) && v.every(isCombo),
 };
 
-function clean(raw: unknown): Layer {
+/** What of a saved layer is valid. Past the Send keys menu's limit, the
+ *  first ones are kept. */
+export function clean(raw: unknown): Layer {
   const layer: Record<string, unknown> = {};
   if (raw && typeof raw === 'object') {
     for (const [k, v] of Object.entries(raw)) if (k in VALID && VALID[k as SettingKey](v)) layer[k] = v;
   }
+  if (layer.sendKeys) layer.sendKeys = (layer.sendKeys as Combo[]).slice(0, MAX_SEND_KEYS);
   return layer as Layer;
 }
 

@@ -100,12 +100,12 @@ function StreamSection() {
       <PresetRow />
       <Choice key="fps" title="Frame rate" options={FPS_STEPS.map(f => [f, String(f)])} desc="At most, per second." />
       <Choice key="quality" title="Quality" options={[['lowest', 'Fastest'], ['low', 'Fast'], ['med', 'Medium'], ['high', 'High']]}
-        desc={`JPEG ${quality()[0]} while changing, ${quality()[1]} once still.`} />
+        desc={`Out of 100: ${quality()[0]} while changing, ${quality()[1]} once still.`} />
       <Choice key="scale" title="Resolution" options={[['auto', 'Auto'], [2, 'Half'], [1, 'Full']]}
         desc="Auto: half where the window shows the screen much smaller than it is." value={resolution()} />
       <Choice key="soft" title="Motion" options={[[false, 'Sharp'], [true, 'Soft']]} desc="Soft: changing parts at half resolution." />
-      <Choice key="lossless" title="Lossless text" options={ON_OFF} desc="Text and flat UI exact; photos stay JPEG." />
-      <Show when={monitors().length > 1}>
+      <Choice key="lossless" title="Lossless text" options={ON_OFF} desc="Text and flat UI exact; photos stay lossy." />
+      <Show when={monitors().length > 1 && (!HOSTED || scope() === shownId())}>
         <Row title="Monitor" desc={`This browser's choice, kept for each machine. ${(() => { const m = monitors()[cfg.mon]; return m ? `${m.w} × ${m.h}.` : ''; })()}`}>
           <Segmented options={monitors().map((_, i) => [i, String(i + 1)])} selected={v => cfg.mon === v} pick={pickMonitor} />
         </Row>
@@ -179,6 +179,9 @@ export function Settings() {
   // Esc closes it (on the screen, input.ts already has, first).
   createEffect(settingsOpen, open => {
     if (!open) return;
+    // Changes go to the machine shown (all machines, with none shown), not
+    // to the one picked last time, perhaps on another machine's page.
+    setScope(shownId());
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !recordingKeys()) showSettings(false); };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);

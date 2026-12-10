@@ -1,8 +1,8 @@
 // Settings, Keyboard: when desktop shortcuts and Super go to the machine,
 // and remaps, which nothing applies unless set up here.
-import { createSignal, For, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import { setRecordingKeys } from '../state';
-import { same, setSetting, valueAt } from '../settings';
+import { MAX_SEND_KEYS, same, setSetting, valueAt } from '../settings';
 import { CLIENT_OS, comboLabel, keyLabel, KEYS, MOD_OF, MODS, modLabel, type KeyGroup, type Mod } from '../keynames';
 import type { Combo, KeyRule, ShortcutRule } from '../keymap';
 import { Icon } from './Icons';
@@ -32,11 +32,19 @@ const MAC_EDITING: ShortcutRule[] = [
 
 // ---- picking keys ----
 
+/** Stops the key press being waited for, if any: one at a time. */
+let stopRecording: (() => void) | null = null;
+const cancelRecording = () => stopRecording?.();
+
 /** Wait for a key press, for a remap. `take` returns true when it has what
- *  it wants; Escape gives up. Keys go nowhere else meanwhile. */
+ *  it wants; Escape gives up. Keys go nowhere else meanwhile. Waiting for
+ *  another, or leaving the section, gives up too. */
 function record(take: (e: KeyboardEvent, held: ReadonlySet<string>) => boolean, done: () => void) {
+  cancelRecording();
   const held = new Set<string>();
   const stop = () => {
+    if (stopRecording !== stop) return;
+    stopRecording = null;
     removeEventListener('keydown', onDown, true);
     removeEventListener('keyup', onUp, true);
     setRecordingKeys(false);
@@ -50,10 +58,10 @@ function record(take: (e: KeyboardEvent, held: ReadonlySet<string>) => boolean, 
     if (take(e, held)) stop();
   };
   const onUp = (e: KeyboardEvent) => { e.preventDefault(); held.delete(e.code); };
+  stopRecording = stop;
   setRecordingKeys(true);
   addEventListener('keydown', onDown, true);
   addEventListener('keyup', onUp, true);
-  return stop;
 }
 
 const GROUPS = [...new Set(KEYS.map(k => k.group))] as KeyGroup[];
@@ -222,6 +230,7 @@ function OwnKeys() {
   const list = () => valueAt(scope(), 'sendKeys');
   const save = (next: Combo[]) => setSetting(scope(), 'sendKeys', next);
   const [draft, setDraft] = createSignal<Combo>({ mods: ['meta'], key: 'Tab' });
+  const full = () => list().length >= MAX_SEND_KEYS;
   return (
     <Row key="sendKeys" title="Send keys menu" wide
       desc="Your own combinations in the toolbar's Send keys menu, for ones your desktop keeps for itself, so the browser never sees them.">
@@ -236,8 +245,9 @@ function OwnKeys() {
         }</For>
         <div class="rule-add">
           <ComboField value={draft()} os={HOST_OS} label="New combination" pick={setDraft} />
-          <button class="btn small alt" tabindex={-1} disabled={list().some(x => same(x, draft()))}
-            onClick={() => save([...list(), draft()])}>Add to the menu</button>
+          <button class="btn small alt" tabindex={-1} disabled={full() || list().some(x => same(x, draft()))}
+            title={full() ? `The menu is full: ${MAX_SEND_KEYS} at most. Remove one to add another.` : undefined}
+            onClick={() => { if (!full()) save([...list(), draft()]); }}>{full() ? 'The menu is full' : 'Add to the menu'}</button>
         </div>
       </div>
     </Row>
@@ -247,6 +257,10 @@ function OwnKeys() {
 const canLock = typeof navigator !== 'undefined' && !!(navigator as { keyboard?: { lock?: unknown } }).keyboard?.lock;
 
 export function KeyboardSection() {
+  // A key press waited for belongs to the remap and machine it was for: it
+  // ends with this section (Settings closed, another tab) or another machine.
+  createEffect(scope, () => cancelRecording());
+  onCleanup(cancelRecording);
   return (
     <>
       <Choice key="lockKeys" title="Desktop shortcuts in fullscreen" options={[[false, 'Stay here'], [true, 'Go to the machine']]}
