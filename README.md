@@ -335,8 +335,22 @@ anything someone at the keyboard could, at the login screen too: sign in
 with any password they know, and answer UAC prompts. Keep the token and
 paired browsers to devices you trust as much as the PC itself.
 
-Ctrl+Alt+Del cannot be sent yet, so a PC set to ask for it before signing
-in (common on a domain) stays at that prompt.
+- **Ctrl+Alt+Del** from the browser: the Send keys menu in the toolbar
+  sends it. Windows only accepts it from a service, and only when policy
+  allows services to: in Group Policy, Computer Configuration ›
+  Administrative Templates › Windows Components › Windows Logon Options ›
+  Disable or enable software Secure Attention Sequence, set to Enabled
+  with "Services" (or "Services and Ease of Access applications"); or in
+  an administrator terminal:
+
+  ```
+  reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v SoftwareSASGeneration /t REG_DWORD /d 1 /f
+  ```
+
+  That lets any service on the machine send it: the same trust as the
+  service answering UAC prompts above. A PC set to ask for Ctrl+Alt+Del
+  before signing in (common on a domain) needs it, or stays at that
+  prompt.
 
 ### Install on Linux: key access, start at login, firewall
 
@@ -589,7 +603,7 @@ With `--no-token`:
 
 - The lock screen, the login screen and UAC prompts can be seen and
   controlled only with peek installed as a [service](#run-as-a-windows-service-login-screen-lock-screen-and-uac-prompts)
-  (Windows; Ctrl+Alt+Del cannot be sent).
+  (Windows; Ctrl+Alt+Del needs a [policy](#run-as-a-windows-service-login-screen-lock-screen-and-uac-prompts) turned on).
 - On Wayland the drawn pointer is always an arrow: other programs cannot
   learn the pointer's shape there. niri shows peek as a screencast while a
   client is watching.
@@ -598,7 +612,8 @@ With `--no-token`:
   and OS. The Fullscreen button captures them in Chrome and Edge, but only on
   an HTTPS page; Firefox and Safari pass on only Esc and their own shortcuts.
   A key remap (Settings, Keyboard) can stand in for the rest: Right Alt as
-  Super, say.
+  Super, say. The toolbar's Send keys menu presses them with a click, your
+  own combinations too.
 - On a plain-HTTP page, text copied on the host reaches the local clipboard
   only right after a key press or click in the client, which a copy on the
   remote normally is.

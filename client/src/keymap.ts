@@ -6,6 +6,9 @@
 // happens: Cmd+C can become Ctrl+C without the host ever seeing Cmd (as
 // Super, it would open a launcher on release). Pressed and released alone,
 // such a modifier goes to the host as a tap.
+//
+// Two fixes to what the browser reports come first: AltGr on Windows (see
+// `altGr` below), and modifiers whose key-up never came (`sync`).
 import { MOD_OF, type Mod } from './keynames';
 
 /** One key for another, by `KeyboardEvent.code`. */
@@ -33,17 +36,35 @@ const same = (a: readonly Mod[], b: ReadonlySet<Mod>) => a.length === b.size && 
 
 /** `out(code, down)` presses or releases a key on the host. `mac`: this
  *  browser runs on a Mac, which sends no key-up for a key let go while Cmd
- *  is down. */
-export function createKeymap(out: (code: string, down: boolean) => void, mac = false) {
+ *  is down. `altGr`: it runs on Windows, which sends AltGr as a Left Ctrl
+ *  nobody pressed followed by Right Alt (both again on release). Passed on,
+ *  the host would see Ctrl held: wrong characters, or a Ctrl+Alt shortcut.
+ *  So a Left Ctrl waits up to `wait` ms for the next event to say which it
+ *  was; one followed at once by AltGr is dropped. */
+export function createKeymap(out: (code: string, down: boolean) => void, mac = false, altGr = false, wait = 100) {
   let keyRules = new Map<string, string>();
   let shortcuts: ShortcutRule[] = [];
   /** Modifiers some shortcut remap starts with: these are held back. */
   let waits = new Set<Mod>();
   /** By the code pressed here. */
   const held = new Map<string, Held>();
+  /** A Left Ctrl that may be Windows' half of AltGr, until the next event. */
+  let ctrl: { at: number; local: (code: string) => boolean; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** The Left Ctrl of the AltGr held now: its repeats and key-up are dropped. */
+  let fakeCtrl = false;
+
+  /** The Left Ctrl waiting to see whether it is AltGr's was a real one. */
+  function settle() {
+    if (!ctrl) return;
+    const { local, timer } = ctrl;
+    ctrl = null;
+    clearTimeout(timer);
+    press('ControlLeft', false, local);
+  }
 
   /** Held-back modifiers go down on the host, before whatever comes next. */
   function flush() {
+    settle();
     for (const h of held.values()) {
       if (h.mod && (h.state === 'waiting' || h.state === 'used')) { out(h.code, true); h.state = 'sent'; }
     }
@@ -57,8 +78,31 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
   }
 
   /** `local`: whether a modifier key pressed here stays in this browser
-   *  (asked only of keys no remap applies to). */
-  function down(code: string, repeat: boolean, local: (code: string) => boolean): Outcome {
+   *  (asked only of keys no remap applies to). `key` and `at` are the
+   *  event's `key` and `timeStamp`, for AltGr. */
+  function down(code: string, repeat: boolean, local: (code: string) => boolean, key = '', at = 0): Outcome {
+    if (altGr) {
+      if (ctrl) {
+        // Windows' AltGr: Left Ctrl, then Right Alt as AltGraph straight after.
+        if (code === 'AltRight' && key === 'AltGraph' && at - ctrl.at < 50) {
+          clearTimeout(ctrl.timer);
+          ctrl = null;
+          fakeCtrl = true;
+        } else settle();
+      }
+      if (code === 'ControlLeft') {
+        if (fakeCtrl && repeat) return 'host';
+        fakeCtrl = false;
+        if (!repeat && !held.has(code)) {
+          ctrl = { at, local, timer: setTimeout(settle, wait) };
+          return 'host';
+        }
+      }
+    }
+    return press(code, repeat, local);
+  }
+
+  function press(code: string, repeat: boolean, local: (code: string) => boolean): Outcome {
     const h = held.get(code);
     // The browser repeating a held key. (A modifier pressed again without a
     // key-up stays as it is: let go and pressed again, it would be a tap.)
@@ -69,7 +113,7 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
       return 'host';
     }
     // Pressed again without a key-up in between: the key-up was lost.
-    if (h) up(code);
+    if (h) release(code);
     const mapped = keyRules.get(code) ?? code;
     const mod = MOD_OF[mapped];
     if (mod) {
@@ -112,6 +156,11 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
   }
 
   function up(code: string): Outcome {
+    if (altGr) {
+      if (code === 'ControlLeft' && fakeCtrl) { fakeCtrl = false; return 'host'; }
+      settle();
+      if (code === 'AltRight') fakeCtrl = false;
+    }
     const h = held.get(code);
     held.delete(code);
     if (!h) {
@@ -119,6 +168,18 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
       out(keyRules.get(code) ?? code, false);
       return 'host';
     }
+    return letGoOf(code, h);
+  }
+
+  /** As `up`, without AltGr's part: for keys this engine already holds. */
+  function release(code: string): Outcome {
+    const h = held.get(code);
+    held.delete(code);
+    if (!h) { out(keyRules.get(code) ?? code, false); return 'host'; }
+    return letGoOf(code, h);
+  }
+
+  function letGoOf(code: string, h: Held): Outcome {
     if (!h.mod) return letGo(h);
     if (h.state === 'waiting') { out(h.code, true); out(h.code, false); }
     else if (h.state === 'sent') out(h.code, false);
@@ -127,6 +188,21 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
       for (const [c, k] of held) if (!k.mod) { held.delete(c); letGo(k); }
     }
     return 'host';
+  }
+
+  /** Modifier keys let go of while this page was not told (a key-up lost to
+   *  the desktop, a screenshot shortcut, another window): `isDown` says,
+   *  from any key or mouse event's flags, whether a modifier key pressed
+   *  here is still down. One that is not is let go of on the host, without
+   *  the tap a held-back modifier would make on its own key-up. `except`:
+   *  the key of the event itself, which the event handles. */
+  function sync(isDown: (code: string, mod: Mod) => boolean, except = '') {
+    for (const [code, h] of [...held]) {
+      const mod = MOD_OF[code];
+      if (!mod || code === except || isDown(code, mod)) continue;
+      if (h.mod && h.state === 'waiting') h.state = 'used';
+      release(code);
+    }
   }
 
   return {
@@ -140,8 +216,15 @@ export function createKeymap(out: (code: string, down: boolean) => void, mac = f
     up,
     /** A click or the wheel: held-back modifiers apply to it (Super+drag). */
     flush,
+    sync,
+    /** Whether any modifier key pressed here is held: `sync` has work to do. */
+    holdsModifier() { for (const code of held.keys()) if (MOD_OF[code]) return true; return false; },
     /** Forget everything held: the host has been told to let go of all keys. */
-    reset() { held.clear(); },
+    reset() {
+      held.clear();
+      if (ctrl) { clearTimeout(ctrl.timer); ctrl = null; }
+      fakeCtrl = false;
+    },
   };
 }
 

@@ -72,6 +72,37 @@ impl<'a> Pixels<'a> {
     }
 }
 
+/// Whether this host can send Ctrl+Alt+Del (the secure attention
+/// sequence) to a client that asks. Only a Windows service can, and only
+/// when Windows policy lets services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Each backend constructs only its own states.
+#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub enum SasState {
+    /// Ready for a client to ask.
+    Ready,
+    /// The service, but Windows policy does not let services send it.
+    Policy,
+    /// Windows, but not running as the service.
+    Service,
+    /// Not Windows.
+    NotWindows,
+}
+
+impl SasState {
+    /// The word `/api/about` gives for it, or None where there is none
+    /// (not Windows).
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            SasState::Ready => Some("ready"),
+            SasState::Policy => Some("policy"),
+            SasState::Service => Some("service"),
+            SasState::NotWindows => None,
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

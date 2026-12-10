@@ -216,6 +216,34 @@ function ShortcutRemaps() {
   );
 }
 
+/** The user's own combinations in the toolbar's Send keys menu. Typed in
+ *  rather than pressed: they are the ones this computer's desktop keeps. */
+function OwnKeys() {
+  const list = () => valueAt(scope(), 'sendKeys');
+  const save = (next: Combo[]) => setSetting(scope(), 'sendKeys', next);
+  const [draft, setDraft] = createSignal<Combo>({ mods: ['meta'], key: 'Tab' });
+  return (
+    <Row key="sendKeys" title="Send keys menu" wide
+      desc="Your own combinations in the toolbar's Send keys menu, for ones your desktop keeps for itself, so the browser never sees them.">
+      <div class="rules">
+        <For each={list()}>{(k, i) =>
+          <div class="sendkey">
+            <ComboField value={k} os={HOST_OS} label="Combination"
+              pick={v => save(list().map((x, j) => j === i() ? v : x))} />
+            <button class="tb icon" tabindex={-1} title="Remove" aria-label={`Remove ${comboLabel(k.mods, k.key, HOST_OS)}`}
+              onClick={() => save(list().filter((_, j) => j !== i()))}><Icon name="x" /></button>
+          </div>
+        }</For>
+        <div class="rule-add">
+          <ComboField value={draft()} os={HOST_OS} label="New combination" pick={setDraft} />
+          <button class="btn small alt" tabindex={-1} disabled={list().some(x => same(x, draft()))}
+            onClick={() => save([...list(), draft()])}>Add to the menu</button>
+        </div>
+      </div>
+    </Row>
+  );
+}
+
 const canLock = typeof navigator !== 'undefined' && !!(navigator as { keyboard?: { lock?: unknown } }).keyboard?.lock;
 
 export function KeyboardSection() {
@@ -229,6 +257,7 @@ export function KeyboardSection() {
         desc={`When ${modLabel('meta')} goes to the machine. Outside fullscreen your own desktop acts on it too${MAC ? ', and Cmd shortcuts stay with the browser' : ''}.`} />
       <KeyRemaps />
       <ShortcutRemaps />
+      <OwnKeys />
     </>
   );
 }

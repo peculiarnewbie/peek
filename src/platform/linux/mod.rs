@@ -79,6 +79,17 @@ pub fn input_blocked() -> bool {
     false
 }
 
+/// Ctrl+Alt+Del as a secure attention sequence is a Windows ending:
+/// there is nothing to send it with here.
+pub fn sas_state(_is_service: bool) -> crate::platform::SasState {
+    crate::platform::SasState::NotWindows
+}
+
+/// See `sas_state`.
+pub fn send_sas() -> Result<(), &'static str> {
+    Err("Ctrl+Alt+Del is for Windows machines.")
+}
+
 /// Dispatch whatever arrives for `queue` within `timeout`. Returns early as
 /// soon as anything was dispatched.
 fn dispatch_timeout<S>(queue: &mut EventQueue<S>, state: &mut S, timeout: Duration) -> Result<usize, Error> {

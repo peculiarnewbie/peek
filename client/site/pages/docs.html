@@ -94,7 +94,9 @@ Windows service instead. It then also shows the login screen, the lock screen an
 there, and keeps running while nobody is signed in, so a paired browser can do there whatever someone at the
 keyboard could. Turn on <strong>Run unattended</strong> in Tailscale's settings on that PC, or Tailscale
 disconnects while nobody is signed in. <code>peek install</code> without <code>--service</code> goes back; either
-way your paired browsers keep working.</p>
+way your paired browsers keep working. Ctrl+Alt+Del (the toolbar's Send keys menu) also needs Windows' policy for
+software Ctrl+Alt+Del to let services send it: see the
+<a href="https://github.com/peculiarnewbie/peek#run-as-a-windows-service-login-screen-lock-screen-and-uac-prompts">README</a>.</p>
 <p><strong>Linux</strong>: run it from inside the Wayland session. It becomes a systemd user service that starts
 with the graphical session. Keys are typed through <code>/dev/uinput</code>, which many distributions already let
 the logged-in user write; the <a href="https://github.com/peculiarnewbie/peek#install-on-linux-key-access-start-at-login-firewall">README</a>

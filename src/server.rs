@@ -55,6 +55,21 @@ const CLIP_OFFER_TTL: Duration = Duration::from_secs(60);
 /// in all; the oldest go first.
 const CLIP_OFFERS_MAX: usize = 8;
 const CLIP_OFFERS_MAX_BYTES: usize = 4 * MAX_CLIPBOARD_IMAGE;
+/// At most one Ctrl+Alt+Del to Windows per host in this long.
+const SAS_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether Ctrl+Alt+Del may be sent now, given when the last one was.
+fn sas_may_send(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= SAS_EVERY)
+}
+
+/// The one-line answer to a client's `{"t":"sas"}`: sent, or why not.
+fn sas_answer(why: Option<&str>) -> String {
+    match why {
+        Some(why) => serde_json::json!({ "t": "sas", "ok": false, "why": why }).to_string(),
+        None => serde_json::json!({ "t": "sas", "ok": true }).to_string(),
+    }
+}
 
 pub struct Shared {
     /// None: no token, and only Tailscale connections are accepted.
@@ -76,6 +91,11 @@ pub struct Shared {
     pub plugins: Arc<crate::plugins::Plugins>,
     /// The host ignores what clients do: nothing that acts is passed on.
     pub view_only: bool,
+    /// Running as the Windows service (the core in session 0): the only
+    /// process Windows lets send Ctrl+Alt+Del, when policy allows.
+    pub service: bool,
+    /// When Ctrl+Alt+Del was last sent, for `SAS_EVERY`.
+    pub sas_sent: Mutex<Option<Instant>>,
     pub next_id: AtomicU64,
     /// Images copied on the host, waiting for a client that asked for them
     /// out of band (`clipurl=1`) to fetch them, so a big PNG does not hold
@@ -379,9 +399,10 @@ async fn about(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respons
     }
     // The plugins page, which peek serves itself.
     providers.push(serde_json::json!({ "name": "plugins", "frame": true }));
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "id": shared.pairing.host_id,
         "name": pairing::machine_name(),
+        "os": std::env::consts::OS,
         "protocol": PROTOCOL.parse::<u32>().unwrap_or(0),
         "providers": providers,
         "version": env!("PEEK_VERSION"),
@@ -391,6 +412,11 @@ async fn about(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respons
         // view-only host takes no such request.
         "update": if shared.view_only { None } else { crate::update::available() },
     });
+    // Whether Ctrl+Alt+Del can be sent from here, on Windows only. The
+    // policy is read afresh each time.
+    if let Some(sas) = crate::platform::sas_state(shared.service).word() {
+        body["sas"] = sas.into();
+    }
     (cors(&shared, &headers), [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string())
         .into_response()
 }
@@ -1131,12 +1157,15 @@ enum CoreMsg {
     /// A one-time code for pairing another browser through the hosted client.
     #[serde(rename = "paircode")]
     PairCode,
+    /// Ctrl+Alt+Del, which only the core (as the Windows service) can send.
+    #[serde(rename = "sas")]
+    Sas,
 }
 
 impl CoreMsg {
     fn parse(text: &str) -> Option<Self> {
         match message_tag(text)?.as_ref() {
-            "open" | "to" | "close" | "ping" | "paircode" => serde_json::from_str(text).ok(),
+            "open" | "to" | "close" | "ping" | "paircode" | "sas" => serde_json::from_str(text).ok(),
             _ => None,
         }
     }
@@ -1313,6 +1342,63 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
                     offer["t"] = "paircode".into();
                     let _ = reply.send(Out::Text(offer.to_string()));
                 });
+            }
+            Some(CoreMsg::Sas) => {
+                // Only the core can send it, and only as the Windows
+                // service when policy allows; injected keys never reach.
+                crate::log!("Ctrl+Alt+Del asked by {}", addr.ip());
+                let refused = if shared.view_only {
+                    Some("This machine is view-only.")
+                } else {
+                    match crate::platform::sas_state(shared.service) {
+                        crate::platform::SasState::NotWindows => Some("Ctrl+Alt+Del is for Windows machines."),
+                        crate::platform::SasState::Service => {
+                            Some("Ctrl+Alt+Del needs peek running as a service: run peek install --service on the machine.")
+                        }
+                        crate::platform::SasState::Policy => {
+                            Some("Windows does not let services send Ctrl+Alt+Del yet: turn on software Ctrl+Alt+Del for services (see peek's README).")
+                        }
+                        crate::platform::SasState::Ready => None,
+                    }
+                };
+                match refused {
+                    Some(why) => {
+                        crate::log!("Ctrl+Alt+Del not sent: {why}");
+                        let _ = reply.send(Out::Text(sas_answer(Some(why))));
+                    }
+                    None => {
+                        // Reserve the slot before sending, so two sockets
+                        // asking together still send only one.
+                        let mut last = shared.sas_sent.lock().unwrap();
+                        if sas_may_send(*last, Instant::now()) {
+                            *last = Some(Instant::now());
+                            drop(last);
+                            let reply = reply.clone();
+                            tokio::spawn(async move {
+                                let answer = match tokio::task::spawn_blocking(crate::platform::send_sas).await {
+                                    Ok(Ok(())) => {
+                                        crate::log!("Ctrl+Alt+Del sent");
+                                        sas_answer(None)
+                                    }
+                                    Ok(Err(why)) => {
+                                        crate::log!("Ctrl+Alt+Del not sent: {why}");
+                                        sas_answer(Some(why))
+                                    }
+                                    Err(e) => {
+                                        crate::log!("Ctrl+Alt+Del not sent: {e}");
+                                        sas_answer(Some("Sending Ctrl+Alt+Del failed."))
+                                    }
+                                };
+                                let _ = reply.send(Out::Text(answer));
+                            });
+                        } else {
+                            drop(last);
+                            let why = "Sent a moment ago.";
+                            crate::log!("Ctrl+Alt+Del not sent: {why}");
+                            let _ = reply.send(Out::Text(sas_answer(Some(why))));
+                        }
+                    }
+                }
             }
             Some(CoreMsg::Ping { n }) => {
                 // Queued behind any frames already waiting, which is the
@@ -1501,6 +1587,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sas_message_is_the_servers_and_only_once_a_while() {
+        assert!(matches!(CoreMsg::parse(r#"{"t":"sas"}"#), Some(CoreMsg::Sas)));
+        let now = Instant::now();
+        assert!(sas_may_send(None, now));
+        assert!(!sas_may_send(Some(now), now));
+        assert!(!sas_may_send(Some(now), now + SAS_EVERY - Duration::from_millis(1)));
+        assert!(sas_may_send(Some(now), now + SAS_EVERY));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sas_answer(None)).unwrap(),
+            serde_json::json!({ "t": "sas", "ok": true })
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sas_answer(Some("Sent a moment ago."))).unwrap(),
+            serde_json::json!({ "t": "sas", "ok": false, "why": "Sent a moment ago." })
+        );
+    }
+
+    #[test]
     fn token_comparison() {
         assert!(token_matches("abc", "abc"));
         assert!(!token_matches("abd", "abc"));
@@ -1535,6 +1639,8 @@ mod tests {
             screen: Screen::Provider(Link::new("screen")),
             plugins: crate::plugins::Plugins::start(crate::plugins::Catalog::new(dir.clone(), vec![]), true),
             view_only: true,
+            service: false,
+            sas_sent: Mutex::new(None),
             next_id: AtomicU64::new(1),
             clip_offers: ClipOffers::default(),
         });
@@ -1593,6 +1699,8 @@ mod tests {
             screen: Screen::Provider(Link::new("screen")),
             plugins: crate::plugins::Plugins::start(crate::plugins::Catalog::new(dir.clone(), vec![]), true),
             view_only: true,
+            service: false,
+            sas_sent: Mutex::new(None),
             next_id: AtomicU64::new(1),
             clip_offers: ClipOffers::default(),
         });

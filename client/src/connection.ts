@@ -3,7 +3,7 @@ import { SCREEN_PLUGIN } from './plugin-mode';
 // The WebSocket to the host: connecting, reconnecting, decoding frames.
 import {
   active, cfg, live, monitors, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors,
-  setSentScale, setViewOnly, sleeping, statsMode, tabHidden, viewOnly, wantImages, type Cfg, type Monitor,
+  setSasReply, setSentScale, setViewOnly, sleeping, statsMode, tabHidden, viewOnly, wantImages, type Cfg, type Monitor,
 } from './state';
 import { countIn, countOut, first, ping, resetTick, S, tick } from './stats';
 import { cv, ctx, effectiveScale, onViewChange, resizeScreen, view } from './screen';
@@ -362,6 +362,8 @@ type HostMsg =
   // An image copied on the host, to fetch once from /api/clip/{id}.
   | { t: 'clipimg'; id: string }
   | { t: 'pong'; n: number }
+  // The answer to a Ctrl+Alt+Del (keyboard.ts, sendSas).
+  | { t: 'sas'; ok: boolean; why?: string }
   // From one of the host's other providers, on its channel of this socket.
   | { t: 'from'; p: string; m: Parameters<typeof fromProvider>[1] }
   | ({ t: 'paircode' } & PairOffer);
@@ -392,6 +394,9 @@ function onJson(m: HostMsg) {
       break;
     case 'from':
       fromProvider(m.p, m.m);
+      break;
+    case 'sas':
+      setSasReply({ ok: !!m.ok, why: typeof m.why === 'string' ? m.why : undefined });
       break;
     case 'pong':
       if (m.n === ping.n) { S.rtt += performance.now() - ping.at; S.pongs++; }

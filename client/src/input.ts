@@ -9,7 +9,7 @@ import {
 import { clamp01 } from './util';
 import { current, HOSTED } from './hosted';
 import { createKeymap } from './keymap';
-import { CLIENT_OS } from './keynames';
+import { CLIENT_OS, type Mod } from './keynames';
 
 // ---- mouse ----
 function pos(e: PointerEvent): [number, number] {
@@ -55,6 +55,7 @@ function pointer(e: PointerEvent) {
     if (held) { held = 0; send({ t: 'rel' }); }
     return;
   }
+  syncMods(e);
   const [x, y] = pos(e);
   const now = e.type === 'pointerup' || e.type === 'pointercancel' ? e.buttons & held : e.buttons;
   if (now !== held) {
@@ -109,6 +110,7 @@ function flushWheel() {
 cv.addEventListener('wheel', e => {
   e.preventDefault();
   if (onPage()) { clearPointerInput(); return; }
+  syncMods(e);
   // Normalise to Windows wheel units (120 per notch).
   const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 480 : 1.2;
   wheelX += e.deltaX * unit; wheelY -= e.deltaY * unit;
@@ -243,7 +245,16 @@ async function sendImage(file: File) {
 // decides what they type. Remaps (Settings, Keyboard) apply on the way:
 // keymap.ts.
 const META = new Set(['MetaLeft', 'MetaRight']);
-const keys = createKeymap((c, d) => { send({ t: 'k', c, d: d ? 1 : 0 }); }, MAC);
+const keys = createKeymap((c, d) => { send({ t: 'k', c, d: d ? 1 : 0 }); }, MAC, CLIENT_OS === 'windows');
+/** Modifier keys let go of while this page was not told (the desktop took
+ *  the key-up): every key and mouse event says which are down. AltGr on
+ *  Linux is not Alt to the browser, but it is Right Alt. */
+function syncMods(e: KeyboardEvent | MouseEvent, except?: string) {
+  if (!keys.holdsModifier()) return;
+  keys.sync((code: string, mod: Mod) =>
+    mod === 'ctrl' ? e.ctrlKey : mod === 'shift' ? e.shiftKey : mod === 'meta' ? e.metaKey
+      : e.altKey || (code === 'AltRight' && e.getModifierState('AltGraph')), except);
+}
 createRoot(() => createEffect(() => JSON.stringify([cfg.keyMap, cfg.shortcuts]), () => {
   // Keys held under the old remaps would be let go as the new ones say.
   release.all();
@@ -292,7 +303,8 @@ function key(e: KeyboardEvent, down: boolean) {
     e.preventDefault();
     return;
   }
-  const outcome = down ? keys.down(e.code, e.repeat, metaStaysHere) : keys.up(e.code);
+  syncMods(e, e.code);
+  const outcome = down ? keys.down(e.code, e.repeat, metaStaysHere, e.key, e.timeStamp) : keys.up(e.code);
   if (outcome === 'host') e.preventDefault();
 }
 addEventListener('keydown', e => key(e, true), true);

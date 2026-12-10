@@ -34,6 +34,11 @@ const SECTIONS = (): SectionInfo[] => [
   ...(SCREEN_PLUGIN ? [] : [{ id: 'machines' as const, label: HOSTED ? 'Machines' : 'This machine', icon: 'monitor' as const }]),
 ];
 const [section, setSection] = createSignal<Section>('stream');
+/** Opens Settings at a section (the Send keys menu's "Add your own"). */
+export function openSettingsAt(id: Section) {
+  setSection(id);
+  showSettings(true);
+}
 
 // ---- stream ----
 

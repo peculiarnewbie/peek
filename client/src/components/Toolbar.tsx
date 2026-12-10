@@ -2,16 +2,17 @@ import { For, onSettled, Show } from 'solid-js';
 import { setSleep, setStats, showSettings, toggleFullscreen, toggleKeyboard, togglePin, toggleTouchMode } from '../actions';
 import { focusScreen } from '../screen';
 import {
-  barOpen, cfg, fullscreen, isTouch, kbdOpen, live, monitors, pinned, setBarOpen, setIsTouch, settingsOpen, sleeping,
-  statsMode, touchMode, viewOnly,
+  barOpen, cfg, fullscreen, isTouch, kbdOpen, keysMenu, live, monitors, pinned, setBarOpen, setIsTouch, setKeysMenu,
+  settingsOpen, sleeping, statsMode, touchMode, viewOnly,
 } from '../state';
 import { current, home, HOSTED } from '../hosted';
 import { Icon } from './Icons';
 import { appPages, framed, openPage } from './Frame';
+import { SendKeys } from './SendKeys';
 
 /** The pill at the top: a dot until hovered (or tapped), unless pinned or settings are open. */
 export function Toolbar() {
-  const open = () => pinned() || settingsOpen() || barOpen();
+  const open = () => pinned() || settingsOpen() || barOpen() || keysMenu();
   // No hover on a touch screen: the first tap opens the bar, a tap on the screen
   // closes it. Opened on the click itself (in the capture phase, stopped there):
   // opened any sooner, the bar grows under the finger and the click lands on
@@ -70,6 +71,13 @@ export function Toolbar() {
           onClick={() => { setStats(statsMode() === 'off' ? 'open' : 'off'); focusScreen(); }}>
           <Icon name="chart" /><span>Stats</span>
         </button>
+        {/* Keys this computer's desktop would take for itself: Ctrl+Alt+Del, Alt+Tab, Win. */}
+        <Show when={!viewOnly()}>
+          <button id="b-keys" class="tb" tabindex={-1} aria-label="Send keys" title="Send keys: Ctrl+Alt+Del, Alt+Tab, Win…"
+            aria-pressed={keysMenu() ? 'true' : 'false'} aria-haspopup="menu" onClick={() => setKeysMenu(!keysMenu())}>
+            <Icon name="keys" /><span>Keys</span>
+          </button>
+        </Show>
         <Show when={!isTouch()}>
           <button id="b-kbd" class="tb" tabindex={-1} aria-label="Keyboard" title="On-screen keyboard"
             aria-pressed={kbdOpen() ? 'true' : 'false'} onClick={toggleKeyboard}>
@@ -95,6 +103,7 @@ export function Toolbar() {
           <Icon name="pin" />
         </button>
       </div>
+      <SendKeys />
     </div>
   );
 }
