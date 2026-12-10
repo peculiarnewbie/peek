@@ -137,8 +137,11 @@ export function Keyboard() {
     return () => { removeEventListener('resize', onResize); visualViewport?.removeEventListener('resize', onResize); };
   });
 
-  // The phone keyboard's Enter (shown as Send) sends the draft. On an empty
-  // field, keys it reports as keys (Backspace, arrows) go to the host.
+  // The phone keyboard's Enter sends the draft, and the keyboard stays open
+  // to type the rest. It is a plain Enter key (enterkeyhint="enter"), not a
+  // Send action: phones treat an action key as being done with the field and
+  // close the keyboard. On an empty field, keys it reports as keys
+  // (Backspace, arrows) go to the host.
   const onKeyDown = (e: KeyboardEvent) => {
     e.stopPropagation();
     const empty = !(e.currentTarget as HTMLTextAreaElement).value;
@@ -147,6 +150,13 @@ export function Keyboard() {
       e.preventDefault();
       tap(e.code);
     }
+  };
+  // Some keyboards send Enter as text rather than as a key: a line break
+  // the field never shows, sent the same way.
+  const onBeforeInput = (e: InputEvent) => {
+    if (e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
+    e.preventDefault();
+    sendDraft();
   };
 
   // ⌫ in the bar is the host's Backspace, repeating while held.
@@ -169,7 +179,7 @@ export function Keyboard() {
         {/* A textarea, not an input: Chrome puts its autofill bar (passwords,
             cards, addresses) above the keyboard for inputs. */}
         <textarea id="kbd-text" ref={el => { field.el = el; }} placeholder="Send text" rows={1}
-          autocomplete="off" autocapitalize="off" enterkeyhint="send" onKeyDown={onKeyDown} />
+          autocomplete="off" autocapitalize="off" enterkeyhint="enter" onKeyDown={onKeyDown} onBeforeInput={onBeforeInput} />
         <button class="kbd-btn" tabindex={-1} title="Backspace on the host" onPointerDown={holdBackspace}
           onPointerUp={stopBackspace} onPointerCancel={stopBackspace} onPointerLeave={stopBackspace}>
           <Icon name="backspace" /></button>
