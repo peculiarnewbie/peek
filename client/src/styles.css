@@ -64,7 +64,8 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 .tb:hover { background: var(--hover); color: var(--ink); }
 .tb[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
 .tb.icon { width: 30px; padding: 0; justify-content: center; }
-/* The Send keys menu (components/SendKeys.tsx), under the toolbar. */
+/* The Send keys menu (components/SendKeys.tsx), under the toolbar; its
+   `left` is set to sit under the Keys button. */
 #keys-menu { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: 270px;
   max-width: calc(100vw - 16px); max-height: calc(100vh - 72px); overflow-y: auto; box-sizing: border-box; padding: 6px;
   display: flex; flex-direction: column; gap: 1px; }

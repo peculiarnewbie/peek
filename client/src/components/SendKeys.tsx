@@ -3,7 +3,7 @@
 // Windows key), pressed on the machine with a click. A few for the
 // machine's system (sendkeys.ts), less any left out, then the user's own
 // (Settings, Keyboard).
-import { createEffect, For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
 import { focusScreen } from '../screen';
 import { current, HOSTED } from '../hosted';
 import { sendCombo, sendSas } from '../keyboard';
@@ -49,9 +49,26 @@ export function SendKeys() {
   });
   createEffect(settingsOpen, open => { if (open) setKeysMenu(false); });
   createEffect(keysMenu, open => { if (open) setSasReply(null); });
+  // Under the Keys button, kept inside the window: `left` is the menu's
+  // middle, in the toolbar's own coordinates.
+  const [left, setLeft] = createSignal<number>();
+  const place = () => {
+    const b = document.getElementById('b-keys'), bar = document.getElementById('bar');
+    if (!b || !bar) return;
+    const br = b.getBoundingClientRect(), half = Math.min(270, innerWidth - 16) / 2;
+    const mid = Math.min(Math.max(br.left + br.width / 2, 8 + half), innerWidth - 8 - half);
+    setLeft(mid - bar.getBoundingClientRect().left);
+  };
+  createEffect(keysMenu, open => {
+    if (!open) return;
+    place();
+    addEventListener('resize', place);
+    return () => removeEventListener('resize', place);
+  });
   return (
     <Show when={keysMenu()}>
-      <div id="keys-menu" class="panel" role="menu" aria-label="Send keys to the machine" ref={menu}>
+      <div id="keys-menu" class="panel" role="menu" aria-label="Send keys to the machine" ref={menu}
+        style={left() === undefined ? undefined : { left: `${left()}px` }}>
         <p class="km-head">Pressed on the machine</p>
         <Show when={sas()}>
           <button class="km-item" role="menuitem" tabindex={-1} disabled={sas() !== 'ready'}
