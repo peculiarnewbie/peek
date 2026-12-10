@@ -256,6 +256,8 @@ details[open] summary svg { transform: none; }
 #details td { padding: 3px 0; border-top: 1px solid var(--grid); vertical-align: top; }
 #details td:first-child { color: var(--muted); width: 38%; }
 #details td:last-child { color: var(--ink-2); }
+.stats-foot { display: flex; align-items: center; gap: 10px; margin-top: 14px; font-size: 12px; color: var(--muted); }
+.stats-foot .btn { display: inline-flex; flex: none; align-items: center; gap: 6px; }
 
 /* ---- overlays ---- */
 #sleep { position: fixed; inset: 0; z-index: 1; display: none; align-items: center; justify-content: center;

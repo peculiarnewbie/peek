@@ -6,10 +6,10 @@
 import { SCREEN_PLUGIN } from '../plugin-mode';
 import { createEffect, createSignal, For, Show } from 'solid-js';
 import {
-  change, pickMonitor, setAutoSleep, shownId, showScrollStrip, showSettings, toggleStatsPin, togglePin, toggleTouchMode,
+  change, keepStatsRecord, pickMonitor, setAutoSleep, shownId, showScrollStrip, showSettings, toggleStatsPin, togglePin, toggleTouchMode,
 } from '../actions';
 import {
-  cfg, clipboardOn, COPY_IMAGES, isTouch, MAX_CLIP_IMAGE, monitors, pinned, recordingKeys, scrollStrip, sentScale, settingsOpen,
+  cfg, clipboardOn, COPY_IMAGES, isTouch, keepRecord, MAX_CLIP_IMAGE, monitors, pinned, recordingKeys, scrollStrip, sentScale, settingsOpen,
   statsPinned, touchMode, viewOnly,
 } from '../state';
 import {
@@ -131,6 +131,10 @@ function GeneralSection() {
       </Row>
       <Row title="Pin the stats" desc="Keep the stats panel open over the screen.">
         <Segmented options={ON_OFF} selected={v => statsPinned() === v} pick={v => { if (v !== statsPinned()) toggleStatsPin(); }} />
+      </Row>
+      <Row title="Keep a stats record"
+        desc="The last few minutes of the stream in detail, for Download in Stats. Off: nothing is kept, and the machine sends its own figures only while Stats is open.">
+        <Segmented options={ON_OFF} selected={v => keepRecord() === v} pick={keepStatsRecord} />
       </Row>
       <Show when={isTouch()}>
         <Row title="Touch" desc="Trackpad: a finger moves the pointer, tap to click. Direct: tap where you want to click.">
