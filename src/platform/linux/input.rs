@@ -264,11 +264,18 @@ const KEYS: &[(&str, u16)] = &[
     ("Numpad8", 72), ("Numpad9", 73), ("NumpadSubtract", 74), ("Numpad4", 75), ("Numpad5", 76),
     ("Numpad6", 77), ("NumpadAdd", 78), ("Numpad1", 79), ("Numpad2", 80), ("Numpad3", 81),
     ("Numpad0", 82), ("NumpadDecimal", 83), ("IntlBackslash", 86), ("F11", 87), ("F12", 88),
-    ("IntlRo", 89), ("NumpadEnter", 96), ("ControlRight", 97), ("NumpadDivide", 98),
-    ("PrintScreen", 99), ("AltRight", 100), ("Home", 102), ("ArrowUp", 103), ("PageUp", 104),
-    ("ArrowLeft", 105), ("ArrowRight", 106), ("End", 107), ("ArrowDown", 108), ("PageDown", 109),
-    ("Insert", 110), ("Delete", 111), ("Pause", 119), ("IntlYen", 124), ("MetaLeft", 125),
-    ("MetaRight", 126), ("ContextMenu", 127),
+    ("IntlRo", 89), ("Convert", 92), ("KanaMode", 93), ("NonConvert", 94), ("NumpadEnter", 96),
+    ("ControlRight", 97), ("NumpadDivide", 98), ("PrintScreen", 99), ("AltRight", 100),
+    ("Home", 102), ("ArrowUp", 103), ("PageUp", 104), ("ArrowLeft", 105), ("ArrowRight", 106),
+    ("End", 107), ("ArrowDown", 108), ("PageDown", 109), ("Insert", 110), ("Delete", 111),
+    ("AudioVolumeMute", 113), ("AudioVolumeDown", 114), ("AudioVolumeUp", 115), ("NumpadEqual", 117),
+    ("Pause", 119), ("NumpadComma", 121), ("Lang1", 122), ("Lang2", 123), ("IntlYen", 124),
+    ("MetaLeft", 125), ("MetaRight", 126), ("ContextMenu", 127), ("BrowserBack", 158),
+    ("BrowserForward", 159), ("MediaTrackNext", 163), ("MediaPlayPause", 164),
+    ("MediaTrackPrevious", 165), ("MediaStop", 166), ("BrowserHome", 172), ("BrowserRefresh", 173),
+    ("F13", 183), ("F14", 184), ("F15", 185), ("F16", 186), ("F17", 187), ("F18", 188),
+    ("F19", 189), ("F20", 190), ("F21", 191), ("F22", 192), ("F23", 193), ("F24", 194),
+    ("BrowserSearch", 217),
 ];
 
 pub fn lookup(code: &str) -> Option<u16> {
@@ -520,6 +527,19 @@ mod tests {
         assert!(km.contains("key <K1> { [ U20AC ] };"));
         assert!(km.contains("key <K2> { [ Return ] };"));
         assert!(km.contains(TEXT_KEYMAP));
+    }
+
+    #[test]
+    fn extended_codes_are_mapped() {
+        for code in [
+            "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+            "NumpadEqual", "NumpadComma", "Lang1", "Lang2", "KanaMode", "Convert", "NonConvert",
+            "AudioVolumeMute", "AudioVolumeDown", "AudioVolumeUp", "MediaPlayPause", "MediaStop",
+            "MediaTrackNext", "MediaTrackPrevious", "BrowserBack", "BrowserForward",
+            "BrowserRefresh", "BrowserHome", "BrowserSearch",
+        ] {
+            assert!(lookup(code).is_some(), "{code} is not mapped");
+        }
     }
 
     #[test]

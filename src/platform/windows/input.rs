@@ -90,7 +90,7 @@ pub enum Key {
     /// Set-1 scancode, optionally with the E0 prefix. Physical keys map to
     /// physical keys, so the host's layout decides what character comes out.
     Scan(u16, bool),
-    /// Keys with no single-scancode form go by virtual-key code.
+    /// Keys with no single-scancode form, and media/browser keys, go by virtual-key code.
     Virtual(u16),
 }
 
@@ -183,8 +183,27 @@ pub fn lookup(code: &str) -> Option<Key> {
         "IntlBackslash" => Scan(0x56, false),
         "F11" => Scan(0x57, false),
         "F12" => Scan(0x58, false),
+        "NumpadEqual" => Scan(0x59, false),
+        "F13" => Scan(0x64, false),
+        "F14" => Scan(0x65, false),
+        "F15" => Scan(0x66, false),
+        "F16" => Scan(0x67, false),
+        "F17" => Scan(0x68, false),
+        "F18" => Scan(0x69, false),
+        "F19" => Scan(0x6A, false),
+        "F20" => Scan(0x6B, false),
+        "F21" => Scan(0x6C, false),
+        "F22" => Scan(0x6D, false),
+        "F23" => Scan(0x6E, false),
+        "KanaMode" => Scan(0x70, false),
+        "Lang2" => Scan(0x71, false),
+        "Lang1" => Scan(0x72, false),
         "IntlRo" => Scan(0x73, false),
+        "F24" => Scan(0x76, false),
+        "Convert" => Scan(0x79, false),
+        "NonConvert" => Scan(0x7B, false),
         "IntlYen" => Scan(0x7D, false),
+        "NumpadComma" => Scan(0x7E, false),
         "NumpadEnter" => Scan(0x1C, true),
         "ControlRight" => Scan(0x1D, true),
         "NumpadDivide" => Scan(0x35, true),
@@ -204,6 +223,20 @@ pub fn lookup(code: &str) -> Option<Key> {
         "MetaRight" => Scan(0x5C, true),
         "ContextMenu" => Scan(0x5D, true),
         "Pause" => Virtual(0x13),
+        // Media/browser keys: VKs, not their E0 scancodes (e.g. E0 20 for
+        // volume mute), which not every app honours via KEYEVENTF_SCANCODE.
+        "AudioVolumeMute" => Virtual(0xAD),
+        "AudioVolumeDown" => Virtual(0xAE),
+        "AudioVolumeUp" => Virtual(0xAF),
+        "MediaTrackNext" => Virtual(0xB0),
+        "MediaTrackPrevious" => Virtual(0xB1),
+        "MediaStop" => Virtual(0xB2),
+        "MediaPlayPause" => Virtual(0xB3),
+        "BrowserBack" => Virtual(0xA6),
+        "BrowserForward" => Virtual(0xA7),
+        "BrowserRefresh" => Virtual(0xA8),
+        "BrowserSearch" => Virtual(0xAA),
+        "BrowserHome" => Virtual(0xAC),
         _ => return None,
     })
 }
@@ -272,4 +305,41 @@ pub fn key(code: &str, down: bool) -> bool {
     };
     send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Every code `lookup` maps, so a new entry cannot reuse another's key.
+    const CODES: &[&str] = &[
+        "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+        "Digit9", "Digit0", "Minus", "Equal", "Backspace", "Tab", "KeyQ", "KeyW", "KeyE", "KeyR",
+        "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter",
+        "ControlLeft", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL",
+        "Semicolon", "Quote", "Backquote", "ShiftLeft", "Backslash", "KeyZ", "KeyX", "KeyC",
+        "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight",
+        "NumpadMultiply", "AltLeft", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6",
+        "F7", "F8", "F9", "F10", "NumLock", "ScrollLock", "Numpad7", "Numpad8", "Numpad9",
+        "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2",
+        "Numpad3", "Numpad0", "NumpadDecimal", "IntlBackslash", "F11", "F12", "NumpadEqual",
+        "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "KanaMode",
+        "Lang2", "Lang1", "IntlRo", "F24", "Convert", "NonConvert", "IntlYen", "NumpadComma",
+        "NumpadEnter", "ControlRight", "NumpadDivide", "PrintScreen", "AltRight", "Home",
+        "ArrowUp", "PageUp", "ArrowLeft", "ArrowRight", "End", "ArrowDown", "PageDown", "Insert",
+        "Delete", "MetaLeft", "MetaRight", "ContextMenu", "Pause", "AudioVolumeMute",
+        "AudioVolumeDown", "AudioVolumeUp", "MediaTrackNext", "MediaTrackPrevious", "MediaStop",
+        "MediaPlayPause", "BrowserBack", "BrowserForward", "BrowserRefresh", "BrowserSearch",
+        "BrowserHome",
+    ];
+
+    #[test]
+    fn every_mapped_key_has_a_distinct_code() {
+        let mut keys: Vec<Key> = Vec::new();
+        for &code in CODES {
+            let key = lookup(code).unwrap_or_else(|| panic!("{code} is not mapped"));
+            assert!(!keys.contains(&key), "{code} maps to the same key as an earlier code");
+            keys.push(key);
+        }
+    }
 }
