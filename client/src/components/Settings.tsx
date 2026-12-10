@@ -13,7 +13,7 @@ import {
   statsPinned, touchMode, viewOnly,
 } from '../state';
 import {
-  deletePreset, FPS_STEPS, presets, QUALITY, same, savePreset, STREAM_KEYS, valueAt, type StreamValues,
+  deletePreset, FPS_STEPS, presets, QUALITY, same, savePreset, STREAM_KEYS, valueAt, type SettingKey, type StreamValues,
 } from '../settings';
 import { current, HOSTED, machines, path } from '../hosted';
 import { own } from '../views';
@@ -34,10 +34,12 @@ const SECTIONS = (): SectionInfo[] => [
   ...(SCREEN_PLUGIN ? [] : [{ id: 'machines' as const, label: HOSTED ? 'Machines' : 'This machine', icon: 'monitor' as const }]),
 ];
 const [section, setSection] = createSignal<Section>('stream');
-/** Opens Settings at a section (the Send keys menu's "Add your own"). */
-export function openSettingsAt(id: Section) {
+/** Opens Settings at a section (the Send keys menu's "Change these"), and
+ *  scrolled to one setting's row in it, if given. */
+export function openSettingsAt(id: Section, row?: SettingKey) {
   setSection(id);
   showSettings(true);
+  if (row) requestAnimationFrame(() => document.querySelector(`[data-setting="${row}"]`)?.scrollIntoView({ block: 'start' }));
 }
 
 // ---- stream ----
