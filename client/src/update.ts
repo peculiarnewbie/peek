@@ -52,14 +52,18 @@ async function waitForHost(base: string, instance: string | null | undefined, ve
   throw new Error(version ? `the host has not come back on ${version} yet` : 'the host has not come back yet');
 }
 
+/** Ask the host to look for a newer peek now, without saying so on its card:
+ *  for the checks made unasked. */
+export async function checkQuietly(base: string, token: string): Promise<Checked> {
+  // Older hosts ignore the check flag and would install the update.
+  if ((await readHost(base)).update_check !== true) throw new Error('the host does not support checking for updates');
+  const answer = await request(base, 'update', { token, check: true }, 130_000);
+  if (answer.t !== 'checked') throw new Error('the host does not support checking for updates');
+  return answer;
+}
+
 export function checkUpdate(base: string, token: string, onResult: (checked: Checked) => void) {
-  return progress(base, 'Checking for updates…', async () => {
-    // Older hosts ignore the check flag and would install the update.
-    if ((await readHost(base)).update_check !== true) throw new Error('the host does not support checking for updates');
-    const answer = await request(base, 'update', { token, check: true }, 130_000);
-    if (answer.t !== 'checked') throw new Error('the host does not support checking for updates');
-    onResult(answer);
-  });
+  return progress(base, 'Checking for updates…', async () => onResult(await checkQuietly(base, token)));
 }
 
 /** Give `seen` the host's new descriptor once it has restarted. */

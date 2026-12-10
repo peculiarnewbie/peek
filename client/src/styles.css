@@ -399,7 +399,8 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 .dhost { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dstate { display: flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12px; margin-top: 4px; }
 /* Beside the status, so the name has the card's whole width. */
-.dforget { position: absolute; top: 56px; right: 8px; opacity: 0; }
+.dacts { position: absolute; top: 56px; right: 8px; display: flex; gap: 2px; }
+.dforget { opacity: 0; }
 /* What providers ask to be shown (components/View.tsx): on a card, and in the stats panel. */
 .dviews { display: grid; gap: 8px; padding: 0 16px 14px; transition: opacity .15s; }
 .dviews.stale { opacity: .65; }
@@ -413,10 +414,38 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 @keyframes dpulse { from { opacity: .25; } }
 .btn.small { height: 28px; padding: 0 12px; font-size: 13px; }
 .dcard:hover .dforget, .dforget:focus-visible, body.touch .dforget { opacity: 1; }
-.dfav { position: absolute; top: 56px; right: 40px; opacity: 0; }
+.dfav { opacity: 0; }
 .dcard:hover .dfav, .dfav:focus-visible, body.touch .dfav, .dfav.on { opacity: 1; }
 .dfav.on { color: #e8b84a; }
 .dfav.on svg.i { fill: currentColor; }
+/* The list (on wider screens: narrower, the grid is a card per row already):
+   a row per machine, read like a table, from the top. Who it is on the left
+   (name, then status and host on one line, and a newer peek to update to),
+   what its providers and plugins show in the middle, and favorite and forget
+   on the name's line at the right. */
+.dgrid.list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.dgrid.list .dcard { display: grid; grid-template-columns: 248px minmax(0, 1fr) auto; align-items: start; }
+.dgrid.list .dopen { grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "icon name name" "icon state host";
+  column-gap: 0; row-gap: 3px; padding: 12px; }
+.dgrid.list .dicon { grid-area: icon; width: 32px; height: 32px; margin-right: 12px; border-radius: 8px; }
+.dgrid.list .dicon svg.i { width: 17px; height: 17px; }
+.dgrid.list .dname { grid-area: name; font-size: 14px; }
+.dgrid.list .dstate { grid-area: state; margin-top: 0; white-space: nowrap; }
+.dgrid.list .dhost { grid-area: host; }
+.dgrid.list .dhost::before { content: '·'; margin: 0 6px; }
+.dgrid.list .dside { min-width: 0; }
+.dgrid.list .dside > .dviews { max-width: 248px; box-sizing: border-box; padding: 0 12px 12px; }
+.dgrid.list .dmain { display: grid; gap: 8px; padding: 12px 0; min-width: 0; }
+.dgrid.list .dmain .dviews { padding: 0; }
+.dgrid.list .dplugins { padding: 0; border-top: 0; }
+.dgrid.list .dfix { margin: 0; }
+.dgrid.list .tiles { gap: 6px; }
+.dgrid.list .tile { padding: 5px 8px; }
+.dgrid.list .tile .v { font-size: 15px; }
+.dgrid.list .dacts { position: static; padding: 13px 8px 0 4px; }
+/* With nothing to show beside it, the name has the room. */
+.dgrid.list .dcard:has(> .dmain:empty) .dside { grid-column: 1 / 3; }
+.dgrid.list .dmain:empty { display: none; }
 .dadd { margin-top: 18px; padding: 14px 16px 16px; }
 .dadd form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .dadd form > .field { flex: 3 1 260px; min-width: 0; }
@@ -435,9 +464,13 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 
 /* ---- plugins on every machine (Plugins.tsx, and the cards in Devices.tsx) ---- */
 /* (In a row of its own: the column's margins do not apply to an inline box.) */
-.dtabs-row { margin-bottom: 14px; }
+.dtabs-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; }
 .fleet-updates { display: grid; gap: 8px; margin-bottom: 14px; }
 .fleet-updates > .vrow { flex-wrap: wrap; }
+/* Both labels take the room, so the button keeps its width while checking. */
+.fleet-updates .flip { display: inline-grid; place-items: center; }
+.fleet-updates .flip > span { grid-area: 1 / 1; }
+.fleet-updates .flip > .hide { visibility: hidden; }
 .dtabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--surface);
   border: 1px solid var(--line); }
 .pseg { flex: none; }

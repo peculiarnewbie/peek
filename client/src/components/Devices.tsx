@@ -10,7 +10,8 @@ import {
 import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
 import { showSettings } from '../actions';
 import { tabHidden } from '../state';
-import { checkUpdate, upgrade, updating } from '../update';
+import { checkQuietly, upgrade, updating } from '../update';
+import { store } from '../util';
 import { cardError, cardItems, cardStale, press, pressing } from '../views';
 import { Icon } from './Icons';
 import { AddForm, Foot, Header, Intro } from './Intro';
@@ -25,6 +26,15 @@ const [codeField, setCodeField] = createSignal('');
 const [busy, setBusy] = createSignal(false);
 const [adding, setAdding] = createSignal(false);
 const [scanning, setScanning] = createSignal(false);
+/** The machines as cards in a grid, or as rows in a list; kept per browser. */
+type Layout = 'grid' | 'list';
+const [layout, setLayoutSignal] = createSignal<Layout>(store.get('machines-view') === 'list' ? 'list' : 'grid');
+const setLayout = (v: Layout) => { setLayoutSignal(v); store.set('machines-view', v); };
+// Narrower, the grid is one card per row already: no choice to offer.
+const wideQuery = matchMedia('(min-width: 601px)');
+const [wide, setWide] = createSignal(wideQuery.matches);
+wideQuery.addEventListener('change', e => setWide(e.matches));
+const listed = () => wide() && layout() === 'list';
 
 async function submit(host: string, code: string) {
   setBusy(true);
@@ -75,30 +85,38 @@ function Card(props: { m: Machine }) {
   const down = () => state() !== 'up' && state() !== 'checking';
   return (
     <div class={['dcard', { down: down() }]}>
-      <a class="dopen" href={screenPath(props.m)} onClick={e => {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;   // new tab still works
-        e.preventDefault();
-        openMachine(props.m);
-      }}>
-        <span class="dicon"><Icon name="monitor" /></span>
-        <span class="dname" title={props.m.name}>{props.m.name}</span>
-        <span class="dhost">{props.m.host}</span>
-        <span class="dstate"><span class={['mdot', { up: state() === 'up', down: down() }]} />
-          {STATUS[state()]}</span>
-      </a>
-      <CardViews m={props.m} />
-      <CardUpdate m={props.m} />
-      <CardPlugins m={props.m} />
-      <button class={['dfav tb icon', { on: favorite() === props.m.id }]} tabindex={-1}
-        title={favorite() === props.m.id ? 'Favorite: the app icon’s shortcut opens it (tap to unset)'
-          : 'Make favorite: long-press the app icon to open it'}
-        onClick={() => setFavorite(favorite() === props.m.id ? null : props.m.id)}>
-        <Icon name="star" />
-      </button>
-      <button class="dforget tb icon" tabindex={-1} title={`Forget ${props.m.name}`}
-        onClick={() => { if (confirm(`Forget ${props.m.name}? Pairing it again needs a new code.`)) forget(props.m.id); }}>
-        <Icon name="x" />
-      </button>
+      <div class="dside">
+        <a class="dopen" href={screenPath(props.m)} onClick={e => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;   // new tab still works
+          e.preventDefault();
+          openMachine(props.m);
+        }}>
+          <span class="dicon"><Icon name="monitor" /></span>
+          <span class="dname" title={props.m.name}>{props.m.name}</span>
+          <span class="dhost">{props.m.host}</span>
+          <span class="dstate"><span class={['mdot', { up: state() === 'up', down: down() }]} />
+            {STATUS[state()]}</span>
+        </a>
+        {/* In the list, a newer peek is said under the name, not among the views. */}
+        <Show when={listed()}><CardUpdate m={props.m} /></Show>
+      </div>
+      <div class="dmain">
+        <CardViews m={props.m} />
+        <Show when={!listed()}><CardUpdate m={props.m} /></Show>
+        <CardPlugins m={props.m} />
+      </div>
+      <div class="dacts">
+        <button class={['dfav tb icon', { on: favorite() === props.m.id }]} tabindex={-1}
+          title={favorite() === props.m.id ? 'Favorite: the app icon’s shortcut opens it (tap to unset)'
+            : 'Make favorite: long-press the app icon to open it'}
+          onClick={() => setFavorite(favorite() === props.m.id ? null : props.m.id)}>
+          <Icon name="star" />
+        </button>
+        <button class="dforget tb icon" tabindex={-1} title={`Forget ${props.m.name}`}
+          onClick={() => { if (confirm(`Forget ${props.m.name}? Pairing it again needs a new code.`)) forget(props.m.id); }}>
+          <Icon name="x" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -128,20 +146,49 @@ function CardUpdate(props: { m: Machine }) {
   );
 }
 
+/** Unasked, each online machine looks for a newer peek when the list first
+ *  shows it, and again hourly while the list is open. When each last did is
+ *  kept per browser, so reloading the page does not ask again. */
+const AUTO_CHECK_EVERY = 60 * 60 * 1000;
+const autoChecking = new Set<string>();
+function autoCheckUpdates() {
+  let last: Record<string, number> = {};
+  try { last = JSON.parse(store.get('update-checks') ?? '{}') ?? {}; } catch { /* start afresh */ }
+  const now = Date.now();
+  const kept: Record<string, number> = {};
+  let asked = false;
+  for (const m of machines()) {
+    if (last[m.id]) kept[m.id] = last[m.id];
+    if (reach[m.id] !== 'up' || autoChecking.has(m.id) || updating[baseFor(m)]
+      || now - (last[m.id] ?? 0) < AUTO_CHECK_EVERY) continue;
+    kept[m.id] = now;
+    asked = true;
+    autoChecking.add(m.id);
+    checkQuietly(baseFor(m), m.token)
+      .then(({ version, update }) => updateMachine(m.id, { version, update }))
+      .catch(() => { /* view-only, or not a peek that updates itself: the button says why */ })
+      .finally(() => autoChecking.delete(m.id));
+  }
+  if (asked) store.set('update-checks', JSON.stringify(kept));
+}
+
 export function FleetUpdates() {
   const online = () => machines().filter(m => reach[m.id] === 'up');
   const updates = () => online().filter(m => m.update);
-  const [working, setWorking] = createSignal(false);
+  const [working, setWorking] = createSignal<'check' | 'update' | null>(null);
   const [message, setMessage] = createSignal('');
   const [errors, setErrors] = createSignal<string[]>([]);
-  const disabled = () => working() || online().some(m => updating[baseFor(m)]);
-  const check = (m: Machine) => checkUpdate(baseFor(m), m.token, ({ version, update }) => {
+  const disabled = () => !!working() || online().some(m => updating[baseFor(m)]);
+  // Quietly: a "Checking…" line on every card would push the list about, and
+  // the button says it is checking. Only a card with an update grows.
+  const check = async (m: Machine) => {
+    const { version, update } = await checkQuietly(baseFor(m), m.token);
     updateMachine(m.id, { version, update });
-  });
+  };
   const run = async (checking: boolean) => {
     if (disabled()) return;
     const targets = checking ? online() : updates();
-    setWorking(true);
+    setWorking(checking ? 'check' : 'update');
     setMessage('');
     setErrors([]);
     try {
@@ -151,22 +198,26 @@ export function FleetUpdates() {
         catch (e) { return `${m.name}: ${(e as Error).message}`; }
       }))).filter((e): e is string => e !== undefined);
       setErrors(failures);
-      setMessage(checking ? 'Checked online machines' : 'Finished updating online machines');
+      setMessage(checking ? 'All up to date' : 'Updated');
     } finally {
-      setWorking(false);
+      setWorking(null);
     }
   };
+  // The outcome is said on the buttons' own line, so nothing below moves.
   return (
     <div class="fleet-updates">
       <div class="vrow">
-        <button class="btn small alt" disabled={disabled() || !online().length} onClick={() => void run(true)}>Check for updates</button>
-        <Show when={updates().length}>
+        <button class="btn small alt flip" disabled={disabled() || !online().length} onClick={() => void run(true)}>
+          <span class={{ hide: working() === 'check' }}>Check for updates</span>
+          <span class={{ hide: working() !== 'check' }}>Checking…</span>
+        </button>
+        <Show when={updates().length} fallback={
+          <Show when={!working() && !errors().length && message()}><p class="vtext quiet" role="status">{message()}</p></Show>
+        }>
           <button class="btn small" disabled={disabled()} onClick={() => void run(false)}>Update all ({updates().length})</button>
         </Show>
       </div>
-      <Show when={errors().length} fallback={
-        <Show when={message()}><p class="vtext" role="status">{message()}</p></Show>
-      }>
+      <Show when={errors().length}>
         <div role="status"><For each={errors()}>{why => <p class="vtext wrong">{why}</p>}</For></div>
       </Show>
     </div>
@@ -267,8 +318,12 @@ export function MachinesPage(props: { plugins?: boolean }) {
   createEffect(() => !tabHidden(), visible => {
     if (!visible) return;
     probeAll();
-    const timer = setInterval(probeAll, 10000);
+    const timer = setInterval(() => { probeAll(); autoCheckUpdates(); }, 10000);
     return () => clearInterval(timer);
+  });
+  // As soon as a machine is seen online, rather than on the next tick.
+  createEffect(() => !tabHidden() && machines().filter(m => reach[m.id] === 'up').map(m => m.id).join(' '), online => {
+    if (online) autoCheckUpdates();
   });
   createEffect(repairHost, host => {
     if (!host) return;
@@ -303,13 +358,25 @@ export function MachinesPage(props: { plugins?: boolean }) {
             <button class="tb" tabindex={-1} aria-pressed={!onPlugins() ? 'true' : 'false'} onClick={() => navigate('/')}>Machines</button>
             <button class="tb" tabindex={-1} aria-pressed={onPlugins() ? 'true' : 'false'} onClick={() => navigate(PLUGINS_PATH)}>Plugins</button>
           </div>
+          <Show when={!onPlugins() && wide()}>
+            <div class="dtabs" role="group" aria-label="Show machines as">
+              <button class="tb icon" tabindex={-1} title="Grid" aria-label="Grid"
+                aria-pressed={layout() === 'grid' ? 'true' : 'false'} onClick={() => setLayout('grid')}>
+                <Icon name="grid" />
+              </button>
+              <button class="tb icon" tabindex={-1} title="List" aria-label="List"
+                aria-pressed={layout() === 'list' ? 'true' : 'false'} onClick={() => setLayout('list')}>
+                <Icon name="list" />
+              </button>
+            </div>
+          </Show>
         </div>
       </Show>
       <Show when={!onPlugins()} fallback={<PluginsOverview />}>
         <Show when={machines().length} fallback={<Intro />}>
           <FleetUpdates />
           <PluginFilter />
-          <div class="dgrid">
+          <div class={['dgrid', { list: listed() }]}>
             <For each={machines()}>{m => <Card m={m} />}</For>
           </div>
         </Show>

@@ -10,6 +10,11 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>New</h3>
 <ul>
+  <li><strong>Machines as a list:</strong> on peek.peculiarnewbie.com, a Grid / List switch beside the Machines and Plugins
+    tabs shows each machine as a row instead of a card: who it is and its update on the left, its views and plugins beside
+    them. The choice is kept in this browser; on a phone, where the grid is one card per row already, there is no switch.</li>
+  <li><strong>Updates checked for you:</strong> the list of machines asks each online machine for a newer peek when you
+    open it, and again every hour while it is open, so Update shows up without pressing Check for updates.</li>
   <li><strong>Settings is a page:</strong> in sections (Stream, Keyboard, General, Plugins, and This machine, or Machines on
     peek.peculiarnewbie.com, which lists every machine with its updates). On peek.peculiarnewbie.com it also opens from the list
     of machines, and a setting can be changed for all machines or for one; each shows where its value comes from, with a
@@ -51,6 +56,8 @@
 </ul>
 <h3>Fixed</h3>
 <ul>
+  <li>Check for updates no longer pushes the list of machines about: it says it is checking on its own button, and the
+    outcome on the same line.</li>
   <li><strong>AltGr from Windows:</strong> Windows sends AltGr as a Ctrl nobody pressed plus Right Alt, and the machine saw Ctrl
     held: wrong characters with European layouts, or a Ctrl+Alt shortcut. That Ctrl is now left out.</li>
   <li><strong>Stuck modifiers:</strong> a Ctrl, Shift, Alt or Super let go of while the browser was not told (your desktop
