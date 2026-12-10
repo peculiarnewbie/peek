@@ -6,7 +6,7 @@ import { field, keyUp, releaseModifiers, setDock } from './keyboard';
 import { resolve, same, setSetting, type Scope, type SettingKey, type Settings } from './settings';
 import {
   active, cfg, COPY_IMAGES, kbdOpen, pinned, setAutoSlept, setCfg, setKbdOpen, setPinned, setSettingsOpen, setSleeping,
-  setScrollStrip, setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type StatsMode,
+  setKeepRecord, setScrollStrip, setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type StatsMode,
 } from './state';
 import { focusScreen } from './screen';
 import { store } from './util';
@@ -87,6 +87,11 @@ export function toggleTouchMode() {
   const v = touchMode() === 'trackpad' ? 'direct' : 'trackpad';
   setTouchMode(v);
   store.set('touch', v);
+}
+
+export function keepStatsRecord(v: boolean) {
+  setKeepRecord(v);
+  store.set('stats-record', v ? 1 : 0);
 }
 
 export function showScrollStrip(v: boolean) {

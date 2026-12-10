@@ -159,6 +159,16 @@ impl Quality {
         }
     }
 
+    /// As `parse` takes it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lowest => "lowest",
+            Self::Low => "low",
+            Self::Med => "med",
+            Self::High => "high",
+        }
+    }
+
     /// Quality index (0 = Lowest .. 3 = High).
     fn level(self) -> u8 {
         match self {
@@ -229,6 +239,8 @@ pub struct View {
     /// The client can copy part of its canvas to elsewhere in it
     /// (`FLAG_COPY`), so scrolled content need not be sent again.
     pub copy: bool,
+    /// The client wants `stat` messages (`Session::send_stat`).
+    pub stat: bool,
 }
 
 /// A partial update to a [`View`]; `None` keeps the current value.
@@ -242,6 +254,7 @@ pub struct ViewChange {
     pub soft: Option<bool>,
     pub lossless: Option<bool>,
     pub copy: Option<bool>,
+    pub stat: Option<bool>,
 }
 
 pub enum Cmd {
@@ -330,6 +343,24 @@ struct Screen {
     generation: u64,
     /// What the last capture scrolled, if anything and if looked for.
     scroll: Option<ScreenScroll>,
+    /// What looking for that scroll came to.
+    probe: Probe,
+}
+
+/// What looking for a scroll in a capture came to, for the stats
+/// (`Session::stat`): why a scroll went out as tiles rather than a copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Probe {
+    /// Not looked for, or too little changed to be a scroll.
+    #[default]
+    None,
+    /// A large block changed, but no distance moved it pixel for pixel: not
+    /// a scroll, or one drawn differently where it landed.
+    NoMatch,
+    /// A distance matched, but a copy would save too little.
+    TooLittle,
+    /// A scroll: `Screen::scroll`.
+    Found,
 }
 
 impl Screen {
@@ -341,6 +372,7 @@ impl Screen {
             return;
         }
         self.scroll = None;
+        self.probe = Probe::None;
         if (px.width, px.height) != (self.width, self.height) {
             self.width = px.width;
             self.height = px.height;
@@ -363,7 +395,7 @@ impl Screen {
         }
 
         // Read-only against the old picture, before it is overwritten.
-        let candidate = if detect_scroll { self.find_scroll(&px) } else { None };
+        let candidate = if detect_scroll { self.find_scroll(&px) } else { Err(Probe::None) };
         let damage = px.damage.filter(|rects| !rects.is_empty());
         if let Some(rects) = damage {
             self.changed.fill(false);
@@ -373,8 +405,12 @@ impl Screen {
         } else {
             self.diff_all(&px);
         }
-        if let Some(c) = candidate {
-            self.scroll = self.accept_scroll(&px, c, damage.is_some());
+        match candidate {
+            Ok(c) => {
+                self.scroll = self.accept_scroll(&px, c, damage.is_some());
+                self.probe = if self.scroll.is_some() { Probe::Found } else { Probe::TooLittle };
+            }
+            Err(probe) => self.probe = probe,
         }
         if self.changed.contains(&true) {
             self.generation = next_gen();
@@ -433,10 +469,13 @@ impl Screen {
 
     /// A scroll worth checking, from the OS's move rectangles or from a
     /// sparse probe for a vertical one, checked tile by tile.
-    fn find_scroll(&self, px: &Pixels<'_>) -> Option<ScrollCandidate> {
-        let (dx, dy, region) = self.reported_move(px).or_else(|| self.probe_vertical(px))?;
+    fn find_scroll(&self, px: &Pixels<'_>) -> Result<ScrollCandidate, Probe> {
+        let (dx, dy, region) = match self.reported_move(px) {
+            Some(m) => m,
+            None => self.probe_vertical(px)?,
+        };
         let matched = self.match_tiles(px, dx, dy, region);
-        Some(ScrollCandidate { dx, dy, region, matched })
+        Ok(ScrollCandidate { dx, dy, region, matched })
     }
 
     /// The largest move the OS reported, if big enough.
@@ -461,7 +500,7 @@ impl Screen {
     /// Look for a vertical scroll: first which tiles changed, on one row
     /// each, and only if that is a large block, the distance most sampled
     /// rows of the new picture moved from the old.
-    fn probe_vertical(&self, px: &Pixels<'_>) -> Option<(isize, isize, TileRect)> {
+    fn probe_vertical(&self, px: &Pixels<'_>) -> Result<(isize, isize, TileRect), Probe> {
         let stride = self.width * 4;
         // With damage, only damaged tiles can have changed: too few, and
         // nothing is read at all.
@@ -479,7 +518,7 @@ impl Screen {
             tiles
         });
         if damaged.as_ref().is_some_and(|d| d.iter().filter(|&&t| t).count() < SCROLL_MIN_TILES) {
-            return None;
+            return Err(Probe::None);
         }
         let mut count = 0;
         let mut bbox: Option<TileRect> = None;
@@ -499,9 +538,9 @@ impl Screen {
                 }
             }
         }
-        let bbox = bbox.filter(|b| count >= SCROLL_MIN_TILES && b.r1 - b.r0 >= SCROLL_MIN_ROWS)?;
-        let dy = self.vertical_distance(px, bbox.to_pixels(self.width, self.height))?;
-        Some((0, dy, bbox))
+        let bbox = bbox.filter(|b| count >= SCROLL_MIN_TILES && b.r1 - b.r0 >= SCROLL_MIN_ROWS).ok_or(Probe::None)?;
+        let dy = self.vertical_distance(px, bbox.to_pixels(self.width, self.height)).ok_or(Probe::NoMatch)?;
+        Ok((0, dy, bbox))
     }
 
     /// The distance rows of the new picture in `area` moved vertically from
@@ -790,6 +829,9 @@ struct Session {
     canvas_gen: Option<u64>,
     /// A scroll to send as a copy with the next moving frame.
     pending_copy: Option<PendingCopy>,
+    /// What the next `stat` reports, and when the last went out.
+    diag: Diag,
+    last_stat: Option<Instant>,
 }
 
 /// A copy waiting for the next moving frame, with what to send instead if
@@ -800,6 +842,85 @@ struct PendingCopy {
     dy: isize,
     /// The tiles the capture changed, for when the copy is dropped.
     fallback: Vec<bool>,
+}
+
+/// How often a session's `stat` goes out while frames flow, at most. A
+/// step of motion quality goes out at once.
+const STAT_EVERY: Duration = Duration::from_secs(1);
+
+/// Why a scroll that was found went out as tiles rather than a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The client cannot do copies.
+    Off,
+    /// A copy found before had not gone out yet, so it was dropped and the
+    /// canvas will not be as this one expects.
+    Superseded,
+    /// The client's canvas will not show the capture before this one.
+    Behind,
+    /// Tiles from before were still to be sent.
+    Pending,
+    /// A canvas at half size cannot do this copy pixel for pixel (an odd distance).
+    Scale,
+}
+
+/// `Refusal`s as `stat` names them, in order.
+const REFUSALS: [&str; 5] = ["off", "superseded", "behind", "pending", "scale"];
+
+/// What a session's `stat` message reports, counted since the last one, so
+/// the client's stats can show why motion looks as it does.
+#[derive(Default)]
+struct Diag {
+    /// Acks by excess delay over the baseline: up to `CLEAR_EXCESS`, short
+    /// of `CONGESTED_EXCESS`, short of `SEVERE_EXCESS`, and beyond.
+    acks: [u32; 4],
+    max_excess: Duration,
+    /// Frames sent and their bytes, by pass: moving, refine, fresh.
+    frames: [u32; 3],
+    bytes: [usize; 3],
+    /// Captures where a large block changed that no distance matched; where
+    /// one matched, but a copy would save too little; that scrolled.
+    missed: u32,
+    too_little: u32,
+    found: u32,
+    /// Frames sent with a copy; scrolls found but sent as tiles, by
+    /// `Refusal`; copies dropped as another capture came before they went out.
+    copied: u32,
+    refused: [u32; REFUSALS.len()],
+    dropped: u32,
+    /// Why moving quality last stepped, if it did.
+    why: Option<&'static str>,
+}
+
+impl Diag {
+    fn active(&self) -> bool {
+        self.why.is_some() || self.frames.iter().any(|&n| n > 0) || self.acks.iter().any(|&n| n > 0)
+    }
+
+    fn ack(&mut self, excess: Duration) {
+        let band = if excess <= CLEAR_EXCESS {
+            0
+        } else if excess < CONGESTED_EXCESS {
+            1
+        } else if excess < SEVERE_EXCESS {
+            2
+        } else {
+            3
+        };
+        self.acks[band] += 1;
+        self.max_excess = self.max_excess.max(excess);
+    }
+
+    fn sent(&mut self, pass: Pass, bytes: usize, copy: bool) {
+        let i = match pass {
+            Pass::Moving => 0,
+            Pass::Refine => 1,
+            Pass::Fresh => 2,
+        };
+        self.frames[i] += 1;
+        self.bytes[i] += bytes;
+        self.copied += u32::from(copy);
+    }
 }
 
 impl Session {
@@ -837,6 +958,8 @@ impl Session {
             blocked: false,
             canvas_gen: None,
             pending_copy: None,
+            diag: Diag::default(),
+            last_stat: None,
         }
     }
 
@@ -845,13 +968,31 @@ impl Session {
     /// show exactly `prev_gen` and can do the copy, or else as changed tiles.
     fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
         let had_copy = self.cancel_copy();
+        self.diag.dropped += u32::from(had_copy);
+        match screen.probe {
+            Probe::None => {}
+            Probe::NoMatch => self.diag.missed += 1,
+            Probe::TooLittle => self.diag.too_little += 1,
+            Probe::Found => self.diag.found += 1,
+        }
         let scroll = screen.scroll.as_ref().filter(|sc| {
-            self.view.copy
-                && !had_copy
-                && self.dims == (screen.width, screen.height)
-                && self.canvas_gen == Some(prev_gen)
-                && !self.tiles.dirty.contains(&true)
-                && sc.copy.fits(self.view.scale, screen.width, screen.height)
+            let refusal = if !self.view.copy {
+                Some(Refusal::Off)
+            } else if had_copy {
+                Some(Refusal::Superseded)
+            } else if self.dims != (screen.width, screen.height) || self.canvas_gen != Some(prev_gen) {
+                Some(Refusal::Behind)
+            } else if self.tiles.dirty.contains(&true) {
+                Some(Refusal::Pending)
+            } else if !sc.copy.fits(self.view.scale, screen.width, screen.height) {
+                Some(Refusal::Scale)
+            } else {
+                None
+            };
+            if let Some(r) = refusal {
+                self.diag.refused[r as usize] += 1;
+            }
+            refusal.is_none()
         });
         match scroll {
             Some(sc) => {
@@ -1044,8 +1185,9 @@ impl Session {
     }
 
     /// Step moving quality down under congestion, doubling the recovery hold
-    /// if a recent step back up quickly re-triggered congestion.
-    fn step_backoff(&mut self, now: Instant) {
+    /// if a recent step back up quickly re-triggered congestion. `why` is
+    /// for the stats.
+    fn step_backoff(&mut self, now: Instant, why: &'static str) {
         if self.last_recover_at.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_FLAP_WINDOW) {
             self.recover_hold = (self.recover_hold * 2).min(BACKOFF_RECOVER_MAX);
             self.last_recover_at = None;
@@ -1053,6 +1195,7 @@ impl Session {
         self.healthy_since = None;
         if self.quality_backoff < self.max_backoff() {
             self.quality_backoff += 1;
+            self.diag.why = Some(why);
         }
     }
 
@@ -1072,6 +1215,7 @@ impl Session {
         self.clear_since = None;
         self.healthy_since = None;
         self.last_congested_ack = Some(now);
+        self.diag.why = Some("stall");
     }
 
     fn note_ack(&mut self, seq: u32, now: Instant) {
@@ -1102,6 +1246,7 @@ impl Session {
 
         let Some(baseline) = baseline else { return };
         let excess = rtt.saturating_sub(baseline);
+        self.diag.ack(excess);
         let slow_on_link = self.bw_bps.is_some_and(|bw| sent.bytes as f64 / bw > SLOW_WIRE.as_secs_f64());
         let burst = sent.pass != Pass::Fresh && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
         if excess >= CONGESTED_EXCESS {
@@ -1114,7 +1259,7 @@ impl Session {
             if self.slow_acks >= CONGESTED_STREAK {
                 self.congested = true;
                 if burst && self.quality_backoff < self.max_backoff() {
-                    self.step_backoff(now);
+                    self.step_backoff(now, if severe { "severe" } else { "congested" });
                     self.slow_acks = 0;
                 }
             }
@@ -1137,6 +1282,7 @@ impl Session {
                 if now.duration_since(since) >= self.recover_hold {
                     self.quality_backoff -= 1;
                     self.last_recover_at = Some(now);
+                    self.diag.why = Some("recover");
                     self.clear_since = (self.quality_backoff > 0).then_some(now);
                 }
             } else {
@@ -1154,7 +1300,7 @@ impl Session {
                 self.moderate_acks = self.moderate_acks.saturating_add(1);
                 if self.moderate_acks >= MODERATE_STREAK {
                     self.moderate_acks = 0;
-                    self.step_backoff(now);
+                    self.step_backoff(now, "moderate");
                 }
             }
         }
@@ -1208,6 +1354,62 @@ impl Session {
 
     fn send_text(&self, text: String) {
         (self.tx)(Out::Text(text));
+    }
+
+    /// When this session's `stat` is due, if the client wants them and there
+    /// is anything to report: at once for a step of motion quality, else
+    /// `STAT_EVERY` after the last, and never while nothing is sent or
+    /// acknowledged.
+    fn stat_at(&self, now: Instant) -> Option<Instant> {
+        if !self.view.stat {
+            return None;
+        }
+        if self.diag.why.is_some() {
+            return Some(now);
+        }
+        self.diag.active().then(|| self.last_stat.map_or(now, |at| at + STAT_EVERY))
+    }
+
+    /// Tell the client what was counted since the last `stat`, and the state
+    /// behind motion quality: how far it is backed off and why, and what the
+    /// link looks like from here.
+    fn send_stat(&mut self, now: Instant) {
+        let d = std::mem::take(&mut self.diag);
+        self.last_stat = Some(now);
+        let ms = |d: Duration| (d.as_secs_f64() * 10_000.0).round() / 10.0;
+        let mut scroll = serde_json::json!({
+            "missed": d.missed, "small": d.too_little, "found": d.found, "copied": d.copied, "dropped": d.dropped,
+        });
+        for (name, n) in REFUSALS.iter().zip(d.refused) {
+            scroll[*name] = n.into();
+        }
+        let budget = self.refine_budget();
+        let v = &self.view;
+        self.send_text(
+            serde_json::json!({
+                "t": "stat",
+                "bo": self.quality_backoff,
+                "max": self.max_backoff(),
+                "why": d.why,
+                "cong": self.congested,
+                "bw": self.bw_bps.map(f64::round),
+                "rtt0": self.min_rtt.get().map(ms),
+                "hold": ms(self.recover_hold),
+                "inflight": self.max_inflight(),
+                "budget": (budget != usize::MAX).then_some(budget),
+                "tile": self.tile_bytes.map(f64::round),
+                "acks": d.acks,
+                "xmax": ms(d.max_excess),
+                "frames": d.frames,
+                "bytes": d.bytes,
+                "scroll": scroll,
+                "view": {
+                    "q": v.quality.name(), "scale": v.scale, "auto": v.auto_scale, "fps": v.fps,
+                    "soft": v.soft, "lossless": v.lossless, "copy": v.copy,
+                },
+            })
+            .to_string(),
+        );
     }
 }
 
@@ -2000,6 +2202,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
         }
 
         let mut now = Instant::now();
+        e.send_stats(now);
         let room = e.sessions.iter().any(|s| s.can_capture(now));
         let mut send_at = e.send_deadline(now);
         if send_at.is_some_and(|at| at <= now) {
@@ -2024,7 +2227,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
             // Acknowledgements can wake this wait immediately when all
             // clients are backed up, including on Windows.
             let mut wait = if room { ready_at.unwrap() - now } else { ACQUIRE_WAIT };
-            if let Some(at) = send_at {
+            for at in send_at.into_iter().chain(e.stat_deadline(now)) {
                 wait = wait.min(at.saturating_duration_since(now));
             }
             #[cfg(windows)]
@@ -2043,7 +2246,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
         e.retry_at = None;
         let poll_capture = std::mem::take(&mut e.poll_capture);
         let mut wait = if first || poll_capture { Duration::ZERO } else { e.capture_wait() };
-        if let Some(at) = send_at {
+        for at in send_at.into_iter().chain(e.stat_deadline(now)) {
             wait = wait.min(at.saturating_duration_since(now));
         }
         let captured = e.capture(wait, now);
@@ -2082,6 +2285,20 @@ impl Engine {
             }
         }
         ACQUIRE_WAIT
+    }
+
+    /// When the next session's `stat` is due.
+    fn stat_deadline(&self, now: Instant) -> Option<Instant> {
+        self.sessions.iter().filter_map(|s| s.stat_at(now)).min()
+    }
+
+    /// Send each session's `stat` that is due.
+    fn send_stats(&mut self, now: Instant) {
+        for s in &mut self.sessions {
+            if s.stat_at(now).is_some_and(|at| at <= now) {
+                s.send_stat(now);
+            }
+        }
     }
 
     /// The next pending send, including a capture-independent refine.
@@ -2151,6 +2368,7 @@ impl Engine {
                 "mon": s.mon,
                 "viewOnly": self.shared.view_only,
                 "clipboard": self.shared.clipboard,
+                "version": env!("PEEK_VERSION"),
             })
             .to_string(),
         );
@@ -2231,8 +2449,13 @@ impl Engine {
                     v.soft = change.soft.unwrap_or(v.soft);
                     v.lossless = change.lossless.unwrap_or(v.lossless);
                     v.copy = change.copy.unwrap_or(v.copy);
+                    v.stat = change.stat.unwrap_or(v.stat);
                     if !v.copy {
                         self.sessions[i].cancel_copy();
+                    }
+                    if self.sessions[i].view.stat && !before.stat {
+                        // Count from now, not from whenever they were last asked for.
+                        self.sessions[i].diag = Diag::default();
                     }
                     let v = &self.sessions[i].view;
                     let resend = |v: &View| (v.mon, v.quality, v.scale, v.lossless);
@@ -2391,6 +2614,7 @@ impl Engine {
         self.stats.bytes += msg.len();
         s.last_send = done;
         s.record_sent(s.seq, done, msg.len(), pass);
+        s.diag.sent(pass, msg.len(), msg[16] & FLAG_COPY != 0);
         s.note_tile_bytes(msg.len(), sharp_tiles);
         if pass == Pass::Moving {
             s.note_moving(now, since);
@@ -2730,7 +2954,7 @@ mod tests {
     }
 
     fn session(quality: Quality, soft: bool, t0: Instant) -> Session {
-        let view = View { mon: 0, quality, scale: 1, auto_scale: false, fps: 60, soft, lossless: true, copy: false };
+        let view = View { mon: 0, quality, scale: 1, auto_scale: false, fps: 60, soft, lossless: true, copy: false, stat: false };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -3600,7 +3824,7 @@ mod tests {
     }
 
     fn copy_session(t0: Instant, scale: usize, lossless: bool) -> Session {
-        let view = View { mon: 0, quality: Quality::Med, scale, auto_scale: false, fps: 0, soft: false, lossless, copy: true };
+        let view = View { mon: 0, quality: Quality::Med, scale, auto_scale: false, fps: 0, soft: false, lossless, copy: true, stat: true };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -3793,7 +4017,7 @@ mod tests {
             let px = Pixels::bgra(w, h, w * 4, next);
             let t = Instant::now();
             for _ in 0..200 {
-                std::hint::black_box(s.find_scroll(&px));
+                let _ = std::hint::black_box(s.find_scroll(&px));
             }
             println!("{name:<7} finding alone {:>7.1} µs", t.elapsed().as_secs_f64() * 1e6 / 200.0);
             let (off, _) = time(next, false);
@@ -3984,5 +4208,101 @@ mod tests {
         round_trip(&mut s, at(6200), 15, big, Pass::Moving);
         round_trip(&mut s, at(17_000), 15, big, Pass::Moving);
         assert_eq!(s.recover_hold, BACKOFF_RECOVER);
+    }
+
+    #[test]
+    fn the_probe_says_why_no_scroll_was_found() {
+        let (w, h) = (640, 512);
+        let probe = |b: &dyn Fn(usize, usize) -> [u8; 3], detect: bool| {
+            let mut s = Screen::default();
+            capture(&mut s, w, h, detect, doc);
+            capture(&mut s, w, h, detect, b);
+            s.probe
+        };
+        assert_eq!(probe(&|x, y| doc(x, y + 64), true), Probe::Found);
+        // A different page: a large block changed, but nothing moved.
+        assert_eq!(probe(&|x, y| page(1, x, y), true), Probe::NoMatch);
+        // Typing is too little to look at, and nothing is looked for unless asked.
+        assert_eq!(probe(&|x, y| if x < 64 && y < 64 { [0; 3] } else { doc(x, y) }, true), Probe::None);
+        assert_eq!(probe(&|x, y| doc(x, y + 64), false), Probe::None);
+        // A small pane scrolled 70 px: found, but only two tile rows move whole.
+        let pane = |off: usize| move |x: usize, y: usize| if x < 256 && y < 256 { doc(x + 1000, y + off) } else { doc(x, y) };
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, pane(0));
+        capture(&mut s, w, h, true, pane(70));
+        assert_eq!((s.probe, s.scroll.is_some()), (Probe::TooLittle, false));
+    }
+
+    #[test]
+    fn stats_say_why_scrolls_went_as_tiles_and_when_motion_quality_stepped() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut c = copy_session(t0, 1, true);
+        c.tx = {
+            let texts = texts.clone();
+            Arc::new(move |out| {
+                if let Out::Text(t) = out {
+                    texts.lock().unwrap().push(t);
+                }
+            })
+        };
+        let last_stat = || serde_json::from_str::<serde_json::Value>(texts.lock().unwrap().last().unwrap()).unwrap();
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        c.next_frame(&s, at(0)).unwrap();
+        // Nothing to say until something is sent or acknowledged.
+        assert_eq!(c.stat_at(at(0)), None);
+        // Nor ever to a client that did not ask.
+        c.view.stat = false;
+        c.diag.sent(Pass::Moving, 1000, false);
+        assert_eq!(c.stat_at(at(0)), None);
+        c.view.stat = true;
+        c.diag = Diag::default();
+
+        // Two scrolls before a frame went out: the first copy is dropped,
+        // and the second scroll goes as tiles.
+        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 64));
+        assert!(c.pending_copy.is_some());
+        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 128));
+        assert!(c.pending_copy.is_none());
+        c.next_frame(&s, at(10)).unwrap();
+        // A client with tiles still to come gets tiles too.
+        c.tiles.dirty[0] = true;
+        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 192));
+        // A new page is no scroll at all.
+        c.next_frame(&s, at(20)).unwrap();
+        capture_for(&mut s, &mut [&mut c], |x, y| page(1, x, y));
+        c.diag.sent(Pass::Moving, 1000, false);
+        assert_eq!(c.stat_at(at(30)), Some(at(30)), "the first goes out at once");
+        c.send_stat(at(30));
+        let stat = last_stat();
+        assert_eq!(stat["t"], "stat");
+        assert_eq!(
+            stat["scroll"],
+            serde_json::json!({
+                "missed": 1, "small": 0, "found": 3, "copied": 0, "dropped": 1,
+                "off": 0, "superseded": 1, "behind": 0, "pending": 1, "scale": 0,
+            })
+        );
+        assert_eq!((stat["frames"].clone(), stat["bytes"].clone()), (serde_json::json!([1, 0, 0]), serde_json::json!([1000, 0, 0])));
+        assert_eq!(stat["view"]["q"], "med");
+
+        // Then no more than once a second.
+        c.diag.sent(Pass::Refine, 500, false);
+        assert_eq!(c.stat_at(at(40)), Some(at(1030)));
+        // But a step of motion quality goes out at once, with why.
+        round_trip(&mut c, at(100), 30, 2000, Pass::Moving);
+        round_trip(&mut c, at(200), 330, 14 * 1024, Pass::Moving);
+        assert_eq!(c.quality_backoff, 1);
+        assert_eq!(c.stat_at(at(530)), Some(at(530)));
+        c.send_stat(at(530));
+        let stat = last_stat();
+        assert_eq!((stat["bo"].clone(), stat["why"].clone()), (serde_json::json!(1), serde_json::json!("severe")));
+        assert_eq!(stat["acks"], serde_json::json!([1, 0, 0, 1]));
+        assert_eq!(stat["xmax"], 300.0);
+        assert_eq!(stat["rtt0"], 30.0);
+        assert_eq!(c.stat_at(at(600)), None);
     }
 }

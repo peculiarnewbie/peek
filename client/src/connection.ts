@@ -2,10 +2,11 @@ import { createEffect, createRoot } from 'solid-js';
 import { SCREEN_PLUGIN } from './plugin-mode';
 // The WebSocket to the host: connecting, reconnecting, decoding frames.
 import {
-  active, cfg, live, monitors, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors,
+  active, cfg, keepRecord, live, monitors, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors,
   setSasReply, setSentScale, setViewOnly, sleeping, statsMode, tabHidden, viewOnly, wantImages, type Cfg, type Monitor,
 } from './state';
 import { countIn, countOut, first, ping, resetTick, S, tick } from './stats';
+import { logEvent, recordFrame, recordHost, setHostInfo, setRecording, type HostStat } from './statlog';
 import { cv, ctx, effectiveScale, onViewChange, resizeScreen, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
@@ -101,6 +102,8 @@ const RETRY = { label: 'Retry', run: () => { setMessage('Reconnecting…'); conn
 let failures = 0;
 
 let ws: WebSocket | null = null;
+/** Whether this socket's host was last told to send `stat` messages. */
+let statAsked = false;
 let retry = 250;
 /** When the current socket was opened, while its first frame is still to come
  *  (and was asked for: one opened in a hidden tab waits for it to show). */
@@ -163,7 +166,8 @@ export function sendCfg(c: Cfg) {
   const scale = wireScale(c);
   // `copy`: this client does FLAG_COPY (see drawFrame).
   // `auto`: Resolution is Auto, allowing adaptive quarter-res backoff under congestion.
-  if (send({ t: 'cfg', q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true })) scaleSent(scale);
+  const values = { q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true };
+  if (send({ t: 'cfg', ...values })) { scaleSent(scale); logEvent('cfg', values); }
 }
 
 // With 'auto', ask again as the window, the zoom or the monitor changes, but
@@ -176,7 +180,7 @@ function checkScale(now = false, mon?: Monitor) {
   const want = wireScale(cfg, mon);
   if (want === lastScale) return;
   if (!now) scaleTimer = setTimeout(() => checkScale(true), 250);
-  else if (send({ t: 'cfg', scale: want, auto: true })) scaleSent(want);
+  else if (send({ t: 'cfg', scale: want, auto: true })) { scaleSent(want); logEvent('cfg', { scale: want, auto: true }); }
 }
 onViewChange(() => checkScale());
 addEventListener('resize', () => checkScale());
@@ -240,6 +244,7 @@ export function connect() {
     vis: active() ? '1' : '0',
     // Scrolled content may come as a copy within the canvas (FLAG_COPY).
     copy: '1',
+    stat: (statAsked = wantStats()) ? '1' : '0',
   });
   // Images copied on the host come by HTTP (/api/clip/{id}), not in the
   // socket, where a big one would hold up the frames. (A plugin's screen
@@ -249,6 +254,7 @@ export function connect() {
   firstFrameFrom = active() ? performance.now() : null;
   fromPageLoad = startup;
   connState = { kind: 'connecting', url: t.url };
+  logEvent('connect', { to: t.name, q: cfg.quality, scale, auto: cfg.scale === 'auto', fps: cfg.fps, soft: cfg.soft, lossless: cfg.lossless });
   const sock = ws = new WebSocket(`${t.url}?${q}`);
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();
@@ -256,6 +262,7 @@ export function connect() {
   sock.onopen = () => {
     if (ws !== sock) return;
     connState = { kind: 'open', url: t.url };
+    logEvent('open');
     retry = 250;
     failures = 0;
     setMessage('');
@@ -265,6 +272,8 @@ export function connect() {
     if (SCREEN_PLUGIN) sendCfg(cfg);
     send({ t: 'vis', v: active() });
     send({ t: 'clipimg', on: wantImages() });
+    // Only if it changed: every `cfg` is a note to the host's core too.
+    if (wantStats() !== statAsked) send({ t: 'cfg', stat: (statAsked = wantStats()) });
   };
   sock.onmessage = e => {
     if (ws !== sock) return;
@@ -289,6 +298,7 @@ export function connect() {
   };
   sock.onclose = e => {
     if (ws !== sock) return;
+    logEvent('close', { code: e.code });
     ws = null;
     setLive(false);
     setBlocked(false);
@@ -355,7 +365,9 @@ export function connect() {
 }
 
 type HostMsg =
-  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean }
+  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean; version?: string }
+  // How the host sees its stream to this browser (statlog.ts).
+  | HostStat
   | { t: 'cur'; c: string }
   | { t: 'blocked'; v: boolean }
   | { t: 'clip'; s: string }
@@ -375,6 +387,11 @@ function onJson(m: HostMsg) {
       // (Read from the message: the store has not taken it yet.)
       rememberMon(m.monitors[m.mon]);
       checkScale(true, m.monitors[m.mon]);
+      setHostInfo({ version: m.version, monitors: m.monitors, mon: m.mon, viewOnly: m.viewOnly });
+      logEvent('hello', { version: m.version ?? null, mon: m.mon, monitor: m.monitors[m.mon] ?? null });
+      break;
+    case 'stat':
+      recordHost(m);
       break;
     case 'cur':
       cv.style.cursor = m.c;
@@ -479,17 +496,19 @@ function decodeFrame(buf: ArrayBuffer) {
     throw err;
   }
   // Handle failures now, even while this frame is waiting in the draw queue.
-  const decoded = Promise.all(jobs).catch(err => {
+  const decoded = Promise.all(jobs).then(parts => ({ parts, at: performance.now() }), err => {
     discardParts(jobs);
     console.error(err);
-    return null;
+    return { parts: null, at: performance.now() };
   });
   return { seq, W, H, n, hostUs, jpegQ, flags, copies, size: buf.byteLength, decoded };
 }
 
 async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>, arrived: number) {
   const { seq, W, H, n, hostUs, jpegQ, flags, copies, size, decoded } = frame;
-  const parts = await decoded;
+  const { parts, at: decodedAt } = await decoded;
+  /** How far its images were stretched onto the canvas (statlog.ts). */
+  let stretch = 0;
   try {
     if (sock !== ws || (!parts && !copies.length)) return;
     resizeScreen(W, H);
@@ -501,7 +520,10 @@ async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>,
       ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
     }
     if (!parts) return;
-    for (const { bm, x, y, w, h } of parts) ctx.drawImage(bm, x, y, w, h);
+    for (const { bm, x, y, w, h } of parts) {
+      ctx.drawImage(bm, x, y, w, h);
+      if (bm.width) stretch = Math.max(stretch, Math.round(w / bm.width));
+    }
   } finally {
     if (parts) for (const { bm } of parts) bm.close();
     // Acknowledge even a frame that failed to decode, or the host waits out
@@ -519,16 +541,31 @@ async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>,
     first.page = fromPageLoad ? now : null;   // performance.now() counts from navigation
     firstFrameFrom = null;
   }
+  const drawnAt = performance.now();
   S.frames++; S.rects += n;
-  S.host += hostUs / 1000; S.client += performance.now() - arrived;
+  S.host += hostUs / 1000; S.client += drawnAt - arrived;
   S.lastSize = size;
   S.lastKind = `q${jpegQ} ${flags & 1 ? '4:4:4' : '4:2:0'}, ${flags & 2 ? 'sharp' : 'moving'}` +
-    (flags & 4 ? ', half size' : '') + (flags & 8 ? ', lossless text' : '') + (flags & FLAG_COPY ? ', copy' : '');
+    (stretch > 1 ? `, ${stretch === 2 ? 'half' : `1/${stretch}`} size` : '') +
+    (flags & 8 ? ', lossless text' : '') + (flags & FLAG_COPY ? ', copy' : '');
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  recordFrame({
+    at: r1(arrived), seq, bytes: size, w: W, h: H, rects: n, q: jpegQ, flags, copies: copies.length, stretch,
+    host: r1(hostUs / 1000), decoded: r1(decodedAt - arrived), drawn: r1(drawnAt - arrived),
+  });
   const drawn = firstFrameDrawn;
   if (drawn) { firstFrameDrawn = undefined; drawn(); }
 }
 
+/** The host's own figures (`stat`) are wanted for the record kept for
+ *  Download, or while Stats is open, and not sent otherwise. */
+const wantStats = () => keepRecord() || statsMode() !== 'off';
+
 createRoot(() => {
+  // For the record kept for Stats' Download (statlog.ts).
+  createEffect(keepRecord, setRecording);
+  createEffect(active, v => logEvent(v ? 'active' : 'inactive'));
+  createEffect(wantStats, on => { if (live() && on !== statAsked) send({ t: 'cfg', stat: (statAsked = on) }); });
   // Pause offline reconnect attempts while paused or hidden; resume at once on return.
   createEffect(() => !tabHidden() && !sleeping(), awake => {
     if (!awake) {

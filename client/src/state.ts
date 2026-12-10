@@ -81,6 +81,8 @@ export type TouchMode = 'trackpad' | 'direct';
 /** Trackpad: a finger moves a cursor, as on a laptop. Direct: the finger is the cursor. */
 export const [touchMode, setTouchMode] = createSignal<TouchMode>(
   store.get('touch') === 'direct' ? 'direct' : 'trackpad');
+/** Keep the last few minutes of the stream for Stats' Download (statlog.ts). */
+export const [keepRecord, setKeepRecord] = createSignal(store.get('stats-record') !== '0');
 /** A strip at the right edge that one finger scrolls on (components/ScrollStrip.tsx). */
 export const [scrollStrip, setScrollStrip] = createSignal(store.get('scroll-strip') === '1');
 /** This browser has been used with a finger (or has no fine pointer at all). */

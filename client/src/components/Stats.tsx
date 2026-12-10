@@ -4,8 +4,9 @@ import { setStats, toggleStatsPin } from '../actions';
 import { cv, focusScreen } from '../screen';
 import { send } from '../connection';
 import { current, HOSTED } from '../hosted';
-import { active, cfg, live, sleeping, statsMode, statsPinned, tabHidden } from '../state';
+import { active, cfg, keepRecord, live, sentScale, sleeping, statsMode, statsPinned, tabHidden } from '../state';
 import { first, L, opened, RATE_SECONDS, rate, S, shown } from '../stats';
+import { downloadStats, hostSince, lastMovingFrame, lastQualityStep, latestHost, type HostRec } from '../statlog';
 import { bytes, duration, ms, perSec, store } from '../util';
 import { dropPages, own, pageProviders, pages, refreshOwn } from '../views';
 import { Icon } from './Icons';
@@ -23,6 +24,55 @@ function niceScale(peakKb: number) {
   const p = 10 ** Math.floor(Math.log10(v));
   const top = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(s => s * p).find(s => s >= v)!;
   return { max: top * div, label: (n: number) => String(+(n / div).toFixed(2)), unit };
+}
+
+/** Why the host last stepped motion quality (engine.rs, `Session::note_ack`). */
+const STEP_WHY: Record<string, string> = {
+  moderate: 'replies slow (50–100 ms), four in a row',
+  congested: 'replies late (over 100 ms)',
+  severe: 'a reply very late (over 250 ms)',
+  stall: 'no reply for 8 s',
+  recover: 'replies prompt again, so a step back up',
+};
+/** Why scrolls went as tiles rather than a copy (engine.rs, `Refusal`). */
+const SCROLL_WHY: [string, string][] = [
+  ['superseded', 'overtaken by the next'], ['behind', 'canvas behind'], ['pending', 'tiles still to send'],
+  ['scale', 'odd distance at half resolution'], ['off', 'copies off'],
+];
+const sizeName = (stretch: number) => stretch === 2 ? 'half' : `1/${stretch}`;
+
+/** What the host's own figures (statlog.ts) say about motion, the link and scrolls. */
+function hostRows(): [string, string][] {
+  const host = latestHost();
+  if (!host) return [['Host figures', 'none yet (an older peek, or nothing sent)']];
+  const recent = hostSince(60_000);
+  const total = (pick: (h: HostRec) => number) => recent.reduce((a, h) => a + pick(h), 0);
+  const rows: [string, string][] = [];
+  const f = lastMovingFrame(), step = lastQualityStep();
+  let motion = host.bo ? `${host.bo} of ${host.max} steps down` : 'not stepped down';
+  if (f) motion += `; last moving frame q${f.q}${f.stretch > 1 ? `, ${sizeName(f.stretch)} size` : ''}`;
+  rows.push(['Motion quality', motion]);
+  if (step?.why) rows.push(['Last step', `${STEP_WHY[step.why] ?? step.why}, ${duration(performance.now() - step.at)} ago`]);
+  const link = [host.bw != null ? `${(host.bw * 8 / 1e6).toFixed(1)} Mbit/s` : 'speed not measured yet'];
+  if (host.rtt0 != null) link.push(`${ms(host.rtt0)} round trip at best`);
+  if (host.cong) link.push('congested');
+  rows.push(['Link, as the host sees it', link.join(', ')]);
+  const acks = [0, 1, 2, 3].map(i => total(h => h.acks[i] ?? 0));
+  if (acks.some(n => n)) {
+    const worst = Math.max(...recent.map(h => h.xmax));
+    rows.push(['Replies, last minute',
+      `${acks[0]} prompt, ${acks[1]} slow, ${acks[2] + acks[3]} late; slowest ${ms(worst)} over the best`]);
+  }
+  const sc = (k: string) => total(h => h.scroll[k] ?? 0);
+  if (sc('found') || sc('missed') || sc('small')) {
+    const tiles = SCROLL_WHY.filter(([k]) => sc(k)).map(([k, say]) => `${sc(k)} ${say}`);
+    let text = `${sc('found')} found, ${sc('copied')} sent as copies`;
+    if (tiles.length) text += `; as tiles: ${tiles.join(', ')}`;
+    if (sc('missed')) text += `; ${sc('missed')} large changes matched no scroll`;
+    if (sc('small')) text += `; ${sc('small')} too small to copy`;
+    rows.push(['Scrolls, last minute', text]);
+  }
+  return rows;
 }
 
 export function Stats() {
@@ -104,6 +154,7 @@ export function Stats() {
     return [
       ['Frames', s.fps ? `${s.fps}/s, ${s.rects.toFixed(1)} rectangles each` : 'none, screen unchanged'],
       ['Last frame', S.lastSize ? `${bytes(S.lastSize)}, ${S.lastKind}` : '–'],
+      ...hostRows(),
       ['Sending', `${perSec(s.kbOut)} (input and acks)`],
       ['Host', `${ms(L.host)} from capture to send`],
       ['Network', `${ms(L.rtt)} round trip, half counted`],
@@ -114,6 +165,20 @@ export function Stats() {
       ['State', state],
     ];
   };
+
+  async function save() {
+    try {
+      await downloadStats({
+        machine: HOSTED ? current()?.name ?? 'machine' : location.hostname,
+        // (Remaps are left out: they say nothing about the stream.)
+        settings: { ...cfg, keyMap: undefined, shortcuts: undefined, sentScale: sentScale() },
+        canvas: { w: cv.width, h: cv.height },
+      });
+    } catch (err) {
+      console.error('Could not save the stats:', err);
+    }
+    focusScreen();
+  }
 
   // ---- chart ----
   // Bar chart of KB/s received per second. One series, so no legend: the
@@ -280,6 +345,12 @@ export function Stats() {
             <For each={details()} keyed={false}>{row => <tr><td>{row()[0]}</td><td>{row()[1]}</td></tr>}</For>
           </tbody></table>
         </details>
+
+        <div class="stats-foot">
+          <button class="btn alt small" tabindex={-1} disabled={!keepRecord()} onClick={() => void save()}>
+            <Icon name="download" />Download</button>
+          <span>{keepRecord() ? 'the last few minutes in detail, as a file' : 'nothing kept: Settings, General'}</span>
+        </div>
       </div>
     </div>
   );

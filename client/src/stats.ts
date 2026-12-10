@@ -1,6 +1,7 @@
 // Counters for the stats panel. The per-second ones are reset by the tick in
 // connection.ts, which also publishes a snapshot for the UI.
 import { createSignal } from 'solid-js';
+import { recordSecond } from './statlog';
 
 export const S = {
   bytesIn: 0, bytesOut: 0, frames: 0, rects: 0, host: 0, client: 0, rtt: 0, pongs: 0,
@@ -35,6 +36,12 @@ export function resetTick(zeroShown = false) {
 
 export function tick() {
   const next = { fps: S.frames, kbIn: S.bytesIn / 1024, kbOut: S.bytesOut / 1024, rects: S.frames ? S.rects / S.frames : 0 };
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  recordSecond({
+    at: Math.round(performance.now()), fps: next.fps, kbIn: r1(next.kbIn), kbOut: r1(next.kbOut),
+    rtt: S.pongs ? r1(S.rtt / S.pongs) : null,
+    host: S.frames ? r1(S.host / S.frames) : null, client: S.frames ? r1(S.client / S.frames) : null,
+  });
   if (S.frames) { L.host = S.host / S.frames; L.client = S.client / S.frames; }
   if (S.pongs) L.rtt = S.rtt / S.pongs;
   rate.push(next.kbIn);

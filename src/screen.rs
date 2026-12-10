@@ -128,6 +128,7 @@ enum ClientMsg {
         soft: Option<bool>,
         lossless: Option<bool>,
         copy: Option<bool>,
+        stat: Option<bool>,
     },
     #[serde(rename = "m")]
     Move { x: f64, y: f64 },
@@ -222,6 +223,8 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
             lossless: query.get("lossless").is_some_and(|v| v == "1"),
             // Older clients never ask, so never get FLAG_COPY.
             copy: query.get("copy").is_some_and(|v| v == "1"),
+            // Nor `stat` messages.
+            stat: query.get("stat").is_some_and(|v| v == "1"),
         },
         visible: query.get("vis").is_none_or(|v| v != "0"),
     });
@@ -283,7 +286,7 @@ impl Session {
                 self.remember("img", flag(on));
                 self.want_images(shared);
             }
-            ClientMsg::Configure { mon: m, q, scale: s, auto, fps: f, soft, lossless, copy } => {
+            ClientMsg::Configure { mon: m, q, scale: s, auto, fps: f, soft, lossless, copy, stat } => {
                 self.mon = m.unwrap_or(self.mon);
                 // As `open` reads them: only values it would accept.
                 if let Some(m) = m {
@@ -310,6 +313,9 @@ impl Session {
                 if let Some(copy) = copy {
                     self.remember("copy", flag(copy));
                 }
+                if let Some(stat) = stat {
+                    self.remember("stat", flag(stat));
+                }
                 let change = ViewChange {
                     mon: m,
                     quality: q.as_deref().and_then(Quality::parse),
@@ -319,6 +325,7 @@ impl Session {
                     soft,
                     lossless,
                     copy,
+                    stat,
                 };
                 let _ = shared.engine.send(Cmd::Configure { id, change });
             }
