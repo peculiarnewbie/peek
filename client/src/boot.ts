@@ -12,11 +12,12 @@ export function boot() {
   booted = true;
   addEventListener('resize', layout);
   // Buttons never take focus when pressed (keys belong to the screen, not to
-  // the last button clicked). On a touch screen nothing but the text field
-  // does: a tap anywhere else would close the phone's keyboard.
+  // the last button clicked). On a touch screen nothing but a field does: a
+  // tap anywhere else would close the phone's keyboard. A list (<select>) is
+  // a field here: kept from the tap, it never opens.
   document.addEventListener('pointerdown', e => {
     const target = e.target as Element;
-    const field = !!target.closest?.('input, textarea') && target.id !== 'clipbuf';
+    const field = !!target.closest?.('input, textarea, select') && target.id !== 'clipbuf';
     if (target.closest?.('button') || (e.pointerType === 'touch' && !field)) e.preventDefault();
   }, true);
   document.addEventListener('fullscreenchange', () => setFullscreen(!!document.fullscreenElement));
