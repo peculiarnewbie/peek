@@ -74,17 +74,36 @@ const EWMA_GAIN: f64 = 0.25;
 /// follows a client that roams onto a slower path.
 const MIN_RTT_BUCKET: Duration = Duration::from_secs(10);
 /// Sent frames remembered for ack bookkeeping (a power of two).
-const SENT_RING: usize = 8;
-/// Stillness needed before blurry regions are re-sent sharply.
-const REFINE_AFTER: Duration = Duration::from_millis(100);
-/// The same while the link is congested, so brief pauses in motion do not
-/// fire refine frames into a full pipe.
-const REFINE_AFTER_CONGESTED: Duration = Duration::from_millis(250);
+const SENT_RING: usize = 16;
+/// Beyond `max_inflight`, another frame may go once the link, at its
+/// measured throughput, will have delivered what is in flight within this,
+/// so frames follow each other without a round trip between them and
+/// without a queue building up.
+const PACE_LEAD: Duration = Duration::from_millis(20);
+/// How long a moving frame may take on the wire before its own size counts
+/// as queueing: a frame's time at `MOTION_FPS`.
+const MOVING_WIRE: Duration = Duration::from_millis(1000 / MOTION_FPS);
+/// Most frames in flight that pacing allows (`SENT_RING` keeps their acks).
+const PACED_MAX_INFLIGHT: u32 = 12;
+/// Moving frames go at full size while the measured link carries this many
+/// a second of them, else at half size while it carries as many of those,
+/// else at quarter size (in Auto resolution): smooth motion first, and
+/// sharpness once still.
+const MOTION_FPS: u64 = 30;
+/// How many times fewer bytes a tile takes at half the size, until measured.
+const HALVING_SHRINK: f64 = 3.0;
+/// Fewest tiles a moving frame needs for its bytes per tile to count.
+const MOTION_SAMPLE_TILES: usize = 16;
+/// Stillness needed before blurry regions are re-sent sharply. Short, so
+/// text is back to full sharpness soon after a scroll stops: sharpening
+/// only goes when the link has room, after a capture that shows the region
+/// still, and a piece of it never holds up motion for long.
+const REFINE_AFTER: Duration = Duration::from_millis(50);
 /// Throughput (bytes/s) from which a healthy link sharpens in one frame.
 const FAST_LINK_BPS: f64 = 10_000_000.0;
 /// Otherwise a refine frame is sized to about this much wire time, within
-/// these bounds.
-const REFINE_WIRE_SECS: f64 = 0.07;
+/// these bounds: what motion that starts again may have to wait for.
+const REFINE_WIRE_SECS: f64 = 0.05;
 const REFINE_MIN_BYTES: f64 = 24_000.0;
 const REFINE_MAX_BYTES: f64 = 200_000.0;
 /// Sharp bytes per tile assumed before any sharp frame has been sent.
@@ -93,8 +112,9 @@ const DEFAULT_TILE_BYTES: f64 = 1800.0;
 const MIN_REFINE_TILES: usize = 16;
 /// Hold off sharpening background tiles while full-screen motion (video,
 /// full-screen scroll) is actively arriving, so Refine never causes mid-video
-/// dips yet still snaps sharp right after pausing.
-const LARGE_MOTION_REFINE_HOLD: Duration = Duration::from_millis(120);
+/// dips (video at 15 fps or more has shorter gaps than this) yet still snaps
+/// sharp right after pausing.
+const LARGE_MOTION_REFINE_HOLD: Duration = Duration::from_millis(80);
 /// Short capture wait when there is no way to interrupt the OS call.
 const ACQUIRE_WAIT: Duration = Duration::from_millis(10);
 #[cfg(target_os = "linux")]
@@ -733,6 +753,8 @@ struct Sent {
     at: Instant,
     bytes: usize,
     pass: Pass,
+    /// Sent while a fresh picture was on its way, and so queued behind it.
+    behind_fresh: bool,
 }
 
 /// The lowest RTT over the last one to two `MIN_RTT_BUCKET`s: the path's
@@ -814,8 +836,14 @@ struct Session {
     last_ack_at: Option<Instant>,
     /// Smoothed delivery throughput in bytes per second, once measured.
     bw_bps: Option<f64>,
+    /// When the link will have delivered every frame sent so far, at
+    /// `bw_bps`; None with nothing in flight or no measure yet.
+    link_free: Option<Instant>,
     /// Smoothed bytes per tile of sharp (fresh and refine) frames.
     tile_bytes: Option<f64>,
+    /// Smoothed bytes per tile of moving frames at full, half and quarter of
+    /// the screen's size.
+    motion_bytes: [Option<f64>; 3],
     /// Recent frames, indexed by `seq % SENT_RING`.
     sent_at: [Option<Sent>; SENT_RING],
     last_send: Instant,
@@ -949,7 +977,9 @@ impl Session {
             last_congested_ack: None,
             last_ack_at: None,
             bw_bps: None,
+            link_free: None,
             tile_bytes: None,
+            motion_bytes: [None; 3],
             sent_at: [None; SENT_RING],
             last_send: now,
             last_moving: None,
@@ -1044,12 +1074,49 @@ impl Session {
         (self.view.quality.level() + 1).max(2)
     }
 
-    fn send_ready_at(&self) -> Option<Instant> {
-        (self.in_flight() >= self.max_inflight()).then_some(self.last_send + STALL)
+    /// When pacing lets a frame go beyond `max_inflight`: once the link, at
+    /// its measured throughput, will have delivered what is in flight within
+    /// `PACE_LEAD` (now, at the earliest). So frames sized to the link
+    /// follow each other without a round trip in between, and without a
+    /// queue. None while congested, at `PACED_MAX_INFLIGHT`, or before the
+    /// link is measured: then only an ack makes room.
+    fn paced_at(&self, now: Instant) -> Option<Instant> {
+        if self.congested || self.in_flight() >= PACED_MAX_INFLIGHT || self.bw_bps.is_none() {
+            return None;
+        }
+        Some(self.link_free.and_then(|at| at.checked_sub(PACE_LEAD)).map_or(now, |at| at.max(now)))
     }
 
+    /// When a frame may next go out, if not now: once pacing allows, or
+    /// after `STALL` without acks.
+    fn send_ready_at(&self, now: Instant) -> Option<Instant> {
+        if self.in_flight() < self.max_inflight() {
+            return None;
+        }
+        let stall = self.last_send + STALL;
+        match self.paced_at(now) {
+            Some(at) if at <= now => None,
+            Some(at) => Some(at.min(stall)),
+            None => Some(stall),
+        }
+    }
+
+    /// When a refine may go out: with nothing in flight, or paced.
+    fn refine_room_at(&self, now: Instant) -> Option<Instant> {
+        if self.in_flight() == 0 { Some(now) } else { self.paced_at(now) }
+    }
+
+    /// How long `bytes` take on the wire at the measured throughput.
+    fn wire_time(&self, bytes: usize) -> Duration {
+        self.bw_bps.map_or(Duration::ZERO, |bw| Duration::from_secs_f64(bytes as f64 / bw))
+    }
+
+    /// Whether a capture may update this session now: when it can send what
+    /// the capture finds. Not while a copy waits to go out: another capture
+    /// would replace it with all it changed as tiles.
     fn can_capture(&self, now: Instant) -> bool {
-        self.visible && (self.dims == (0, 0) || self.send_ready_at().is_none_or(|at| at <= now))
+        self.visible
+            && (self.dims == (0, 0) || (self.pending_copy.is_none() && self.send_ready_at(now).is_none_or(|at| at <= now)))
     }
 
     fn moving_interval(&self) -> Option<Duration> {
@@ -1074,17 +1141,14 @@ impl Session {
         });
     }
 
-    /// Wait at least `REFINE_AFTER` (100 ms, or 250 ms while congested), or
-    /// two frame intervals when the client explicitly capped FPS low (e.g.
-    /// 10 fps -> 200 ms) so motion does not prematurely refine between slow
-    /// frames.
+    /// Wait at least `REFINE_AFTER`, or two frame intervals when the client
+    /// explicitly capped FPS low (e.g. 10 fps -> 200 ms) so motion does not
+    /// prematurely refine between slow frames.
     fn refine_after(&self) -> Duration {
-        let base = if self.congested || self.quality_backoff > 0 { REFINE_AFTER_CONGESTED } else { REFINE_AFTER };
         if self.view.fps == 0 {
-            return base;
+            return REFINE_AFTER;
         }
-        let two_frames = Duration::from_secs_f64(2.0 / self.view.fps as f64);
-        base.max(two_frames)
+        REFINE_AFTER.max(Duration::from_secs_f64(2.0 / self.view.fps as f64))
     }
 
     /// Most tiles one refine frame may sharpen. Unlimited on a fast, healthy
@@ -1104,6 +1168,43 @@ impl Session {
         self.last_large_motion.map(|at| at + LARGE_MOTION_REFINE_HOLD.max(self.refine_after()))
     }
 
+    /// Bytes per tile of a moving frame `halvings` times smaller than the
+    /// screen, from what was measured at that size or the nearest. Before
+    /// any motion, sharp frames show what full size costs, so even the first
+    /// moving frame fits the link.
+    fn motion_tile_bytes(&self, halvings: usize) -> Option<f64> {
+        (0..3)
+            .filter_map(|h| self.motion_bytes[h].map(|b| (h, b)))
+            .min_by_key(|&(h, _)| h.abs_diff(halvings))
+            .or(self.tile_bytes.map(|b| (0, b)))
+            .map(|(h, b)| b * HALVING_SHRINK.powi(h as i32 - halvings as i32))
+    }
+
+    /// How many times smaller than the view a moving frame of `dirty` tiles
+    /// should go for the measured link to carry `MOTION_FPS` of them: 0
+    /// (full), 1 (half, soft), else 2 (quarter, in Auto resolution only). 0
+    /// until the link and the frames' sizes are measured.
+    fn fit_halvings(&self, dirty: usize) -> u8 {
+        let Some(bw) = self.bw_bps else { return 0 };
+        let base = self.view.scale.trailing_zeros() as usize;
+        let budget = bw / MOTION_FPS as f64;
+        let fits = |h: usize| self.motion_tile_bytes((base + h).min(2)).is_none_or(|b| b * dirty as f64 <= budget);
+        if fits(0) {
+            0
+        } else if fits(1) || !self.view.auto_scale {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn note_motion_bytes(&mut self, factor: usize, bytes: usize, tiles: usize) {
+        if tiles >= MOTION_SAMPLE_TILES {
+            let h = (factor.trailing_zeros() as usize).min(2);
+            self.motion_bytes[h] = Some(ewma(self.motion_bytes[h], bytes as f64 / tiles as f64));
+        }
+    }
+
     /// JPEG quality and frame flags for a frame of `dirty` of `total` tiles.
     fn frame_params(&self, pass: Pass, dirty: usize, total: usize) -> (u8, u8) {
         // Tiny updates (typing, menus, hovers) stay crisp immediately even in
@@ -1120,9 +1221,10 @@ impl Session {
                 // Under congestion, motion also goes out soft, whatever the
                 // view asked for. In Auto resolution, step JPEG down one last
                 // notch to q20 at maximum backoff once already at quarter-res.
+                // And so does motion too big for the link at full size.
                 let quality = self.view.quality.backoff(self.quality_backoff);
                 let auto_soft = self.quality_backoff >= 2 || (quality == Quality::Lowest && self.quality_backoff >= 1);
-                let soft = (self.view.soft || auto_soft) && !small_update;
+                let soft = (self.view.soft || auto_soft || self.fit_halvings(dirty) >= 1) && !small_update;
                 let extra_low = self.view.auto_scale
                     && soft
                     && self.quality_backoff >= self.max_backoff()
@@ -1142,23 +1244,34 @@ impl Session {
         (quality, flags)
     }
 
-    /// JPEG downscale factor for a frame. In Auto resolution, severe congestion
-    /// (or step 1 when already on `Lowest + soft`) drops moving frames to
-    /// quarter resolution (`factor = 4`, ~3x smaller than half) and stretches
-    /// them onto the existing canvas; explicit Full/Half keep their sharpness.
-    fn encode_factor(&self, pass: Pass, flags: u8) -> usize {
+    /// JPEG downscale factor for a frame of `dirty` tiles. In Auto
+    /// resolution, severe congestion (or step 1 when already on `Lowest +
+    /// soft`), or motion too big for the link at half size, drops moving
+    /// frames to quarter resolution (`factor = 4`, ~3x smaller than half) and
+    /// stretches them onto the existing canvas; explicit Full/Half keep their
+    /// sharpness.
+    fn encode_factor(&self, pass: Pass, flags: u8, dirty: usize) -> usize {
         let base = if flags & FLAG_SOFT != 0 { self.view.scale * 2 } else { self.view.scale };
         if !self.view.auto_scale || pass != Pass::Moving || flags & FLAG_SOFT == 0 {
             return base;
         }
         let quarter = self.quality_backoff >= self.max_backoff()
-            || (self.view.quality == Quality::Lowest && self.view.soft && self.quality_backoff >= 1);
+            || (self.view.quality == Quality::Lowest && self.view.soft && self.quality_backoff >= 1)
+            || self.fit_halvings(dirty) >= 2;
         if quarter { (base * 2).min(4) } else { base }
     }
 
     fn record_sent(&mut self, seq: u32, at: Instant, bytes: usize, pass: Pass) {
-        self.sent_at[seq as usize % SENT_RING] = Some(Sent { seq, at, bytes, pass });
+        let behind_fresh = (1..self.in_flight()).any(|k| {
+            let seq = self.acked.wrapping_add(k);
+            self.sent_at[seq as usize % SENT_RING].is_some_and(|sent| sent.seq == seq && sent.pass == Pass::Fresh)
+        });
+        self.sent_at[seq as usize % SENT_RING] = Some(Sent { seq, at, bytes, pass, behind_fresh });
         self.inflight_bytes += bytes;
+        if self.bw_bps.is_some() {
+            let start = self.link_free.map_or(at, |free| free.max(at));
+            self.link_free = Some(start + self.wire_time(bytes));
+        }
     }
 
     /// Fold a sharp frame's size into the bytes-per-tile average.
@@ -1180,6 +1293,7 @@ impl Session {
         self.acked = seq;
         if self.in_flight() == 0 {
             self.inflight_bytes = 0;
+            self.link_free = None;
         }
         self.note_ack(seq, now);
     }
@@ -1204,6 +1318,7 @@ impl Session {
     fn stalled(&mut self, now: Instant) {
         self.acked = self.seq;
         self.inflight_bytes = 0;
+        self.link_free = None;
         self.congested = true;
         if self.last_recover_at.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_FLAP_WINDOW) {
             self.recover_hold = (self.recover_hold * 2).min(BACKOFF_RECOVER_MAX);
@@ -1225,16 +1340,22 @@ impl Session {
         let rtt = now.saturating_duration_since(sent.at);
         // A fresh picture is the biggest frame there is; its RTT is mostly
         // serialization and would hide later queueing if taken as baseline.
-        if sent.pass != Pass::Fresh {
+        // So is the RTT of a frame that waited behind it.
+        if sent.pass != Pass::Fresh && !sent.behind_fresh {
             self.min_rtt.update(rtt, now);
         }
         let baseline = self.min_rtt.get();
+        // What this frame should have taken on the wire, as the link was
+        // measured before it.
+        let wire = self.wire_time(sent.bytes);
 
         // Delivery throughput: this frame's bytes arrived once the previous
-        // frame had, and no sooner than one baseline RTT after sending.
+        // frame had, and no sooner than one baseline RTT after sending. Not
+        // when this frame's own round trip is the baseline: that leaves it no
+        // time on the wire, and the link would look fast.
         let start = (sent.at + baseline.unwrap_or_default()).max(self.last_ack_at.unwrap_or(sent.at));
         self.last_ack_at = Some(now);
-        if sent.bytes >= LARGE_FRAME_BYTES {
+        if sent.bytes >= LARGE_FRAME_BYTES && baseline.is_none_or(|b| b < rtt) {
             let wire = now.saturating_duration_since(start);
             let sample = sent.bytes as f64 / wire.max(BW_MIN_WIRE).as_secs_f64();
             // Too short to time: it shows the link is at least this fast.
@@ -1247,8 +1368,15 @@ impl Session {
         let Some(baseline) = baseline else { return };
         let excess = rtt.saturating_sub(baseline);
         self.diag.ack(excess);
+        // Frames are sized and paced to the measured link, so a frame's own
+        // time on the wire is expected: only waiting beyond it is queueing.
+        // (A link slower than measured shows as queueing until the estimate
+        // follows.) A moving frame that takes longer than `MOVING_WIRE` is
+        // late for its size, and that counts: quality steps down for it.
+        let own = if sent.pass == Pass::Moving { wire.min(MOVING_WIRE) } else { wire };
+        let excess = excess.saturating_sub(own);
         let slow_on_link = self.bw_bps.is_some_and(|bw| sent.bytes as f64 / bw > SLOW_WIRE.as_secs_f64());
-        let burst = sent.pass != Pass::Fresh && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
+        let burst = sent.pass == Pass::Moving && (sent.bytes >= LARGE_FRAME_BYTES || slow_on_link);
         if excess >= CONGESTED_EXCESS {
             self.clear_since = None;
             self.healthy_since = None;
@@ -1327,7 +1455,8 @@ impl Session {
             let before = self.tiles.lossy.clone();
             (self.tiles.take_moving(now), Pass::Moving, Some(before))
         } else {
-            let refine_ready = self.in_flight() == 0 && self.large_motion_hold_until().is_none_or(|at| at <= now);
+            let refine_ready = self.refine_room_at(now).is_some_and(|at| at <= now)
+                && self.large_motion_hold_until().is_none_or(|at| at <= now);
             let refine_after = self.refine_after();
             let max_tiles = self.refine_budget();
             let (tiles, pass) = self.tiles.next(now, fresh, moving_ready, refine_ready, refine_after, max_tiles)?;
@@ -1335,7 +1464,7 @@ impl Session {
         };
         let dirty_count = tiles.iter().filter(|&&t| t).count();
         let (quality, flags) = self.frame_params(pass, dirty_count, tiles.len());
-        let factor = self.encode_factor(pass, flags);
+        let factor = self.encode_factor(pass, flags, dirty_count);
         let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
 
         self.seq = self.seq.wrapping_add(1);
@@ -1349,7 +1478,7 @@ impl Session {
             self.canvas_gen = Some(screen.generation);
             self.pending_copy = None;
         }
-        Some(Built { frame, pass, dirty_count, total: tiles.len(), since })
+        Some(Built { frame, pass, dirty_count, total: tiles.len(), since, factor })
     }
 
     fn send_text(&self, text: String) {
@@ -1422,6 +1551,8 @@ struct Built {
     total: usize,
     /// When the oldest change in it was captured.
     since: Option<Instant>,
+    /// How many times smaller than the screen it was encoded.
+    factor: usize,
 }
 
 /// What one client has of each tile, and so what it should be sent next.
@@ -2227,7 +2358,9 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
             // Acknowledgements can wake this wait immediately when all
             // clients are backed up, including on Windows.
             let mut wait = if room { ready_at.unwrap() - now } else { ACQUIRE_WAIT };
-            for at in send_at.into_iter().chain(e.stat_deadline(now)) {
+            // Pacing may let a frame go before any ack comes.
+            let paced = if room { None } else { e.paced_capture_at(now) };
+            for at in send_at.into_iter().chain(e.stat_deadline(now)).chain(paced) {
                 wait = wait.min(at.saturating_duration_since(now));
             }
             #[cfg(windows)]
@@ -2301,24 +2434,28 @@ impl Engine {
         }
     }
 
+    /// When pacing next lets a session that may not capture now take a frame.
+    fn paced_capture_at(&self, now: Instant) -> Option<Instant> {
+        self.sessions.iter().filter(|s| s.visible && s.pending_copy.is_none()).filter_map(|s| s.send_ready_at(now)).min()
+    }
+
     /// The next pending send, including a capture-independent refine.
     fn send_deadline(&self, now: Instant) -> Option<Instant> {
         self.sessions.iter().filter(|s| s.visible).filter_map(|s| {
             let screen = self.screens.get(&s.mon).filter(|screen| screen.width > 0)?;
-            let pending = if s.dims != (screen.width, screen.height) {
-                now
-            } else {
-                let moving = s.has_motion().then(|| s.moving_ready_at().unwrap_or(now));
-                // A pending copy needs the canvas as it is: no refine first.
-                let refine = (s.in_flight() == 0 && s.pending_copy.is_none())
-                    .then(|| {
-                        let due = s.tiles.refine_deadlines(s.refine_after()).map(|(_, at)| at).min()?;
-                        Some(s.large_motion_hold_until().map_or(due, |hold| due.max(hold)))
-                    })
-                    .flatten();
-                moving.into_iter().chain(refine).min()?
-            };
-            Some(pending.max(s.send_ready_at().unwrap_or(now)))
+            let ready = s.send_ready_at(now).unwrap_or(now);
+            if s.dims != (screen.width, screen.height) {
+                return Some(ready);
+            }
+            let moving = s.has_motion().then(|| s.moving_ready_at().unwrap_or(now).max(ready));
+            // A pending copy needs the canvas as it is: no refine first. A
+            // refine may be paced ahead of acks (`refine_room_at`).
+            let refine = s.pending_copy.is_none().then(|| {
+                let room = s.refine_room_at(now)?;
+                let due = s.tiles.refine_deadlines(s.refine_after()).map(|(_, at)| at).min()?;
+                Some(s.large_motion_hold_until().map_or(due, |hold| due.max(hold)).max(room))
+            });
+            moving.into_iter().chain(refine.flatten()).min()
         }).min()
     }
 
@@ -2596,14 +2733,14 @@ impl Engine {
         // A whole new picture (just connected, or switched monitor, quality or
         // resolution) goes out sharp straight away rather than blurry and
         // then again sharp.
-        if let Some(at) = s.send_ready_at() {
+        if let Some(at) = s.send_ready_at(now) {
             if at > now {
                 return None;
             }
             s.stalled(now);
         }
         let started = Instant::now();
-        let Built { frame, pass, dirty_count, total, since } = s.next_frame(screen, now)?;
+        let Built { frame, pass, dirty_count, total, since, factor } = s.next_frame(screen, now)?;
         let sharp_tiles = if pass == Pass::Moving { 0 } else { frame.drawn.iter().filter(|&&d| d).count() };
         let mut msg = frame.msg;
         let done = Instant::now();
@@ -2617,6 +2754,7 @@ impl Engine {
         s.diag.sent(pass, msg.len(), msg[16] & FLAG_COPY != 0);
         s.note_tile_bytes(msg.len(), sharp_tiles);
         if pass == Pass::Moving {
+            s.note_motion_bytes(factor, msg.len(), dirty_count);
             s.note_moving(now, since);
             if dirty_count * 2 > total {
                 s.last_large_motion = Some(now);
@@ -2896,8 +3034,8 @@ mod tests {
         assert_eq!((on(&sent), pass), (vec![3], Pass::Moving));
 
         // Once the spinner stops, its tile is sharpened after REFINE_AFTER too.
-        assert!(tiles.next(at(180), false, true, true, REFINE_AFTER, usize::MAX).is_none());
-        let (sent, pass) = tiles.next(at(230), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
+        assert!(tiles.next(at(160), false, true, true, REFINE_AFTER, usize::MAX).is_none());
+        let (sent, pass) = tiles.next(at(175), false, true, true, REFINE_AFTER, usize::MAX).unwrap();
         assert_eq!((on(&sent), pass), (vec![3], Pass::Refine));
         assert!(tiles.next(at(500), false, true, true, REFINE_AFTER, usize::MAX).is_none());
     }
@@ -2977,7 +3115,7 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let big = 40 * 1024;
         let mut s = session(Quality::Med, true, t0);
-        assert_eq!(s.refine_after(), Duration::from_millis(100));
+        assert_eq!(s.refine_after(), Duration::from_millis(50));
         s.view.fps = 10;
         assert_eq!(s.refine_after(), Duration::from_millis(200));
 
@@ -2986,33 +3124,38 @@ mod tests {
         assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(20)));
         assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
         assert_eq!(s.quality_backoff, 0);
+        // On a link measured at 300 KB/s, a 40 KB moving frame takes over
+        // 130 ms on the wire. `MOVING_WIRE` of that is its own time; the rest
+        // counts as excess.
+        s.bw_bps = Some(300_000.0);
 
         // One congested blip does not shrink the pipeline or quality.
-        round_trip(&mut s, at(100), 150, big, Pass::Moving); // 130 ms excess
+        round_trip(&mut s, at(100), 170, big, Pass::Moving); // 110 ms excess
         assert!(!s.congested);
         assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
         assert_eq!(s.quality_backoff, 0);
 
-        // A second congested large moving frame shrinks in-flight to 1, steps
-        // moving quality down (Med -> Low) and waits longer before refining.
-        round_trip(&mut s, at(300), 150, big, Pass::Moving);
+        // A second congested large moving frame shrinks in-flight to 1 and
+        // steps moving quality down (Med -> Low). Sharpening waits no longer
+        // (it waits for room on the link instead).
+        round_trip(&mut s, at(300), 170, big, Pass::Moving);
         assert!(s.congested);
         assert_eq!(s.max_inflight(), 1);
         assert_eq!(s.quality_backoff, 1);
         assert_eq!(s.view.quality.backoff(s.quality_backoff), Quality::Low);
-        assert_eq!(s.refine_after(), Duration::from_millis(250));
+        assert_eq!(s.refine_after(), Duration::from_millis(200));
         s.view.fps = 2;
         assert_eq!(s.refine_after(), Duration::from_millis(1000), "the 2-frame floor still applies");
         s.view.fps = 10;
 
         // Two more step down again (Low -> Lowest).
-        round_trip(&mut s, at(500), 150, big, Pass::Moving);
-        round_trip(&mut s, at(700), 150, big, Pass::Moving);
+        round_trip(&mut s, at(500), 170, big, Pass::Moving);
+        round_trip(&mut s, at(700), 170, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 2);
         assert_eq!(s.view.quality.backoff(s.quality_backoff), Quality::Lowest);
 
         // Hysteresis band (50..100 ms excess) holds steady without pumping.
-        round_trip(&mut s, at(900), 95, big, Pass::Moving); // 75 ms excess
+        round_trip(&mut s, at(900), 135, big, Pass::Moving); // 75 ms excess
         assert!(s.congested);
         assert_eq!(s.quality_backoff, 2);
 
@@ -3076,33 +3219,35 @@ mod tests {
         let big = 64 * 1024;
         let mut s = session(Quality::Med, false, t0);
         round_trip(&mut s, at(0), 20, 2000, Pass::Moving);
+        // 64 KB take over 150 ms on this link: `MOVING_WIRE` of it is their own.
+        s.bw_bps = Some(400_000.0);
 
         // A congested large frame, then a typing echo that got through fast:
         // the streak survives and the next large frame completes it.
-        round_trip(&mut s, at(100), 150, big, Pass::Moving);
+        round_trip(&mut s, at(100), 190, big, Pass::Moving);
         assert_eq!(s.slow_acks, 1);
-        round_trip(&mut s, at(260), 25, 1500, Pass::Moving);
+        round_trip(&mut s, at(300), 25, 1500, Pass::Moving);
         assert_eq!(s.slow_acks, 1, "a tiny clean ack does not reset the streak");
-        round_trip(&mut s, at(300), 150, big, Pass::Moving);
+        round_trip(&mut s, at(340), 190, big, Pass::Moving);
         assert!(s.congested);
         assert_eq!(s.quality_backoff, 1);
 
         // More quick tiny acks right after neither clear congestion nor
         // start quality recovery.
         s.quality_backoff = 0;
-        for ms in [460, 500, 600, 700] {
+        for ms in [540, 580, 680, 780] {
             round_trip(&mut s, at(ms), 22, 1500, Pass::Moving);
             assert!(s.congested, "at {ms} ms");
             assert_eq!(s.max_inflight(), 1);
         }
         // 400 ms after the last congested ack, tiny frames count again.
-        round_trip(&mut s, at(860), 22, 1500, Pass::Moving);
+        round_trip(&mut s, at(940), 22, 1500, Pass::Moving);
         assert!(!s.congested);
         assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
 
         // A clean ack of a non-tiny frame clears congestion straight away.
-        round_trip(&mut s, at(1000), 150, big, Pass::Moving);
-        round_trip(&mut s, at(1200), 150, big, Pass::Moving);
+        round_trip(&mut s, at(1000), 190, big, Pass::Moving);
+        round_trip(&mut s, at(1200), 190, big, Pass::Moving);
         assert!(s.congested);
         round_trip(&mut s, at(1400), 30, 20 * 1024, Pass::Moving);
         assert!(!s.congested);
@@ -3116,10 +3261,10 @@ mod tests {
         // On the LAN: 2 ms.
         round_trip(&mut s, at(0), 2, 2000, Pass::Moving);
         assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(2)));
-        // Roamed to a relay: 120 ms. That looks like queueing at first...
+        // Roamed to a relay: 160 ms. That looks like queueing at first...
         let mut ms = 1000;
         while ms < 5000 {
-            round_trip(&mut s, at(ms), 120, 20 * 1024, Pass::Moving);
+            round_trip(&mut s, at(ms), 160, 20 * 1024, Pass::Moving);
             ms += 500;
         }
         assert!(s.congested);
@@ -3127,10 +3272,10 @@ mod tests {
         // ...until the LAN samples age out of the window, after which the
         // link is clean again and quality recovers.
         while ms < 30_000 {
-            round_trip(&mut s, at(ms), 120, 20 * 1024, Pass::Moving);
+            round_trip(&mut s, at(ms), 160, 20 * 1024, Pass::Moving);
             ms += 500;
         }
-        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(120)));
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(160)));
         assert!(!s.congested);
         assert_eq!(s.quality_backoff, 0);
         assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
@@ -3159,6 +3304,18 @@ mod tests {
         assert!(s.congested);
         let bw = s.bw_bps.unwrap();
         assert!((330_000.0..380_000.0).contains(&bw), "{bw}");
+
+        // Nor does a small frame that waited behind it: a cursor blinking
+        // while the first picture is still on its way.
+        let mut s = session(Quality::High, false, t0);
+        send(&mut s, at(0), 500_000, Pass::Fresh);
+        send(&mut s, at(600), 600, Pass::Moving);
+        s.ack(s.seq.wrapping_sub(1), at(1300));
+        s.ack(s.seq, at(1310));
+        assert_eq!(s.min_rtt.get(), None);
+        // What is sent after it is acknowledged counts again.
+        round_trip(&mut s, at(1400), 30, 600, Pass::Moving);
+        assert_eq!(s.min_rtt.get(), Some(Duration::from_millis(30)));
     }
 
     #[test]
@@ -3171,7 +3328,7 @@ mod tests {
         send(&mut s, at(100), 60_000, Pass::Moving);
         send(&mut s, at(120), 60_000, Pass::Moving);
         assert_eq!(s.inflight_bytes, 120_000);
-        assert_eq!(s.send_ready_at(), Some(at(120) + Duration::from_secs(8)));
+        assert_eq!(s.send_ready_at(at(130)), Some(at(120) + Duration::from_secs(8)));
         assert!(!s.can_capture(at(5000)), "2 s without acks is no longer a stall");
         assert!(s.can_capture(at(8120)));
 
@@ -3180,7 +3337,114 @@ mod tests {
         assert!(s.congested);
         assert_eq!(s.quality_backoff, s.max_backoff());
         assert_eq!(s.max_inflight(), 1);
-        assert_eq!(s.refine_after(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn frames_follow_each_other_at_link_speed() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        s.dims = (128, 64);
+        s.tiles.reset(2, 2, t0);
+        s.tiles.dirty.fill(false);
+        round_trip(&mut s, at(0), 30, 2000, Pass::Moving);
+        // Backed off: one frame in flight, unless pacing allows more.
+        s.quality_backoff = 1;
+        assert_eq!(s.max_inflight(), 1);
+
+        // Before the link is measured, only an ack makes room.
+        send(&mut s, at(100), 25_000, Pass::Moving);
+        assert_eq!(s.send_ready_at(at(150)), Some(at(100) + STALL));
+        assert!(!s.can_capture(at(150)));
+        s.ack(s.seq, at(180));
+
+        // At 500 KB/s, 25 KB take 50 ms: the next frame may follow 20 ms
+        // before the link is done with it, without waiting for an ack.
+        s.bw_bps = Some(500_000.0);
+        send(&mut s, at(200), 25_000, Pass::Moving);
+        assert_eq!(s.link_free, Some(at(250)));
+        assert_eq!(s.send_ready_at(at(210)), Some(at(230)));
+        assert!(!s.can_capture(at(210)));
+        assert_eq!(s.send_ready_at(at(230)), None);
+        assert!(s.can_capture(at(230)));
+        // Sent then, it queues behind the first.
+        send(&mut s, at(230), 25_000, Pass::Refine);
+        assert_eq!(s.link_free, Some(at(300)));
+        assert_eq!(s.send_ready_at(at(231)), Some(at(280)));
+        assert_eq!(s.refine_room_at(at(231)), Some(at(280)));
+        // Once everything is acknowledged, nothing is queued.
+        s.ack(s.seq, at(340));
+        assert_eq!((s.in_flight(), s.link_free), (0, None));
+        assert_eq!(s.send_ready_at(at(340)), None);
+
+        // No capture while a copy waits for the canvas as it is: it would
+        // replace the copy with tiles.
+        s.bw_bps = Some(500_000.0);
+        send(&mut s, at(400), 1000, Pass::Moving);
+        assert!(s.can_capture(at(420)));
+        s.pending_copy = Some(PendingCopy { copy: CopyRect { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, w: 1, h: 1 }, dx: 0, dy: 0, fallback: vec![false; 2] });
+        assert!(!s.can_capture(at(420)));
+        s.pending_copy = None;
+        // No pacing while congested, nor beyond PACED_MAX_INFLIGHT.
+        s.congested = true;
+        assert_eq!(s.send_ready_at(at(500)), Some(at(400) + STALL));
+        assert_eq!(s.refine_room_at(at(500)), None);
+        s.congested = false;
+        let last = 500 + PACED_MAX_INFLIGHT as u64 - 1;
+        for ms in 501..=last {
+            send(&mut s, at(ms), 1000, Pass::Moving);
+        }
+        assert_eq!(s.in_flight(), PACED_MAX_INFLIGHT);
+        assert_eq!(s.send_ready_at(at(600)), Some(at(last) + STALL));
+        // A stall still counts, from the last send.
+        assert!(s.can_capture(at(last) + STALL));
+    }
+
+    #[test]
+    fn small_frames_in_flight_do_not_hold_up_sharpening() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Lowest, true, t0);
+        round_trip(&mut s, at(0), 30, 2000, Pass::Moving);
+        s.bw_bps = Some(500_000.0);
+        // A scrollbar fading out after a scroll: a 2 KB frame every 16 ms,
+        // each 4 ms on the wire.
+        for n in 0..3 {
+            send(&mut s, at(100 + n * 16), 2000, Pass::Moving);
+        }
+        assert_eq!(s.in_flight(), 3);
+        assert_eq!(s.refine_room_at(at(132)), Some(at(132)));
+    }
+
+    #[test]
+    fn a_frame_on_the_wire_is_not_congestion() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        round_trip(&mut s, at(0), 30, 2000, Pass::Moving);
+        s.bw_bps = Some(500_000.0);
+        // 25 KB pieces of a sharpening pass, each 50 ms on the wire and
+        // waiting up to 40 ms behind the one before: 90 ms beyond the
+        // baseline round trip, of which only 40 is queueing.
+        for n in 0..6 {
+            round_trip(&mut s, at(100 + n * 100), 120, 25_000, Pass::Refine);
+            s.bw_bps = Some(500_000.0);
+        }
+        assert!(!s.congested);
+        assert_eq!(s.quality_backoff, 0);
+        // So with moving frames sized to the link: 16 KB, 32 ms on the wire.
+        for n in 0..6 {
+            round_trip(&mut s, at(1000 + n * 100), 100, 16_000, Pass::Moving);
+            s.bw_bps = Some(500_000.0);
+        }
+        assert_eq!((s.congested, s.quality_backoff), (false, 0));
+        // A moving frame that takes longer is late for its size: 25 KB take
+        // 50 ms, and with 40 behind the one before, 77 count.
+        for n in 0..6 {
+            round_trip(&mut s, at(2000 + n * 100), 140, 25_000, Pass::Moving);
+            s.bw_bps = Some(500_000.0);
+        }
+        assert_eq!(s.quality_backoff, 1);
     }
 
     #[test]
@@ -3194,11 +3458,11 @@ mod tests {
         // Typing: up to 4 small frames in flight.
         for n in 1..=3 {
             send(&mut s, at(200 + n * 16), 2000, Pass::Moving);
-            assert!(s.send_ready_at().is_none(), "{n} in flight");
+            assert!(s.send_ready_at(at(270)).is_none(), "{n} in flight");
         }
         send(&mut s, at(264), 2000, Pass::Moving);
         assert_eq!(s.in_flight(), 4);
-        assert!(s.send_ready_at().is_some());
+        assert!(s.send_ready_at(at(270)).is_some());
         // A cumulative ack releases every frame it covers.
         s.ack(s.seq.wrapping_sub(1), at(400));
         assert_eq!((s.in_flight(), s.inflight_bytes), (1, 2000));
@@ -3208,9 +3472,9 @@ mod tests {
         // Large frames: at most 2 in flight.
         send(&mut s, at(500), 40_000, Pass::Moving);
         assert_eq!(s.max_inflight(), MAX_INFLIGHT);
-        assert!(s.send_ready_at().is_none());
+        assert!(s.send_ready_at(at(510)).is_none());
         send(&mut s, at(516), 2000, Pass::Moving);
-        assert!(s.send_ready_at().is_some());
+        assert!(s.send_ready_at(at(520)).is_some());
         s.ack(s.seq, at(700));
         assert_eq!(s.inflight_bytes, 0);
 
@@ -3218,7 +3482,7 @@ mod tests {
         s.congested = true;
         send(&mut s, at(800), 1000, Pass::Moving);
         assert_eq!(s.max_inflight(), 1);
-        assert!(s.send_ready_at().is_some());
+        assert!(s.send_ready_at(at(810)).is_some());
     }
 
     #[test]
@@ -3969,11 +4233,194 @@ mod tests {
         session.acked = session.seq;
 
         // Still within REFINE_AFTER of the scroll: nothing sharpens mid-scroll.
-        assert!(session.next_frame(&s, at(120)).is_none());
+        assert!(session.next_frame(&s, at(90)).is_none());
         // Once still, both rows sharpen together.
-        let built = session.next_frame(&s, at(160)).unwrap();
+        let built = session.next_frame(&s, at(110)).unwrap();
         assert_eq!((built.pass, built.dirty_count), (Pass::Refine, cols * 2));
         assert!(!session.tiles.lossy.contains(&true));
+    }
+
+    /// A modelled link: one bottleneck at `bw` bytes/s, `rtt` round trip,
+    /// and a client that draws a frame in 2 ms.
+    struct SimLink {
+        bw: f64,
+        rtt: Duration,
+        busy_until: Option<Instant>,
+        /// (seq, drawn at, ack back at), in order.
+        frames: std::collections::VecDeque<(u32, Instant, Instant)>,
+    }
+
+    impl SimLink {
+        fn send(&mut self, seq: u32, at: Instant, bytes: usize) -> Instant {
+            let start = self.busy_until.map_or(at, |b| b.max(at));
+            let end = start + Duration::from_secs_f64(bytes as f64 / self.bw);
+            self.busy_until = Some(end);
+            let drawn = end + self.rtt / 2 + Duration::from_millis(2);
+            self.frames.push_back((seq, drawn, drawn + self.rtt / 2));
+            drawn
+        }
+    }
+
+    /// What one simulated scroll did.
+    #[derive(Default, Clone, Copy)]
+    struct SimRun {
+        /// Ms after the stop until the last moving frame is drawn.
+        motion_ms: u64,
+        /// Ms after the stop until everything is sharp.
+        sharp_ms: u64,
+        /// Sharp bytes of the pane.
+        pane_bytes: usize,
+        /// Moving frames drawn a second while scrolling, after the first 0.3 s.
+        fps: f64,
+        /// Of those, how many at full, half and quarter size.
+        sizes: [u32; 3],
+        /// Mean ms from a change on screen to its moving frame drawn.
+        lag_ms: u64,
+    }
+
+    /// Scroll a pane from 1 s until `stop` ms, and see how it went.
+    fn sim_scroll_stop(quality: Quality, soft: bool, sharp_secs: f64, rtt_ms: u64, stop: u64) -> SimRun {
+        let (w, h) = (1920, 1080);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Text-like: lines of glyph cells, the pane at x 400..1500 scrolls.
+        let text = |x: usize, y: usize, seed: u64| -> [u8; 3] {
+            let (line, row) = (y / 20, y % 20);
+            if !(4..15).contains(&row) || x % 9 == 8 || (x / 9 + line * 7) % 11 == 0 {
+                return [250, 248, 245];
+            }
+            page(seed + (x / 9 * 131 + line) as u64, x % 9, row)
+        };
+        // A text cursor blinks on at 0.6 s: a small frame, as a session has
+        // plenty of, that shows the round trip.
+        let paint = |off: usize, cursor: bool| {
+            move |x: usize, y: usize| {
+                if (400..1500).contains(&x) {
+                    text(x, y + off, 0)
+                } else if cursor && (100..102).contains(&x) && (100..116).contains(&y) {
+                    [0; 3]
+                } else {
+                    text(x, y, 1)
+                }
+            }
+        };
+        let mut screen = Screen::default();
+        capture(&mut screen, w, h, true, paint(0, false));
+        let view = View { mon: 0, quality, scale: 1, auto_scale: true, fps: 60, soft, lossless: true, copy: true, stat: false };
+        let mut s = Session::new(1, Arc::new(|_| {}), view, true, t0);
+        // The pane's size sharp sets the link: `sharp_secs` to send it all.
+        let fresh = s.next_frame(&screen, t0).unwrap();
+        let pane = 1100.0 / 1920.0;
+        let pane_bytes = (fresh.frame.msg.len() as f64 * pane) as usize;
+        let mut link = SimLink { bw: pane_bytes as f64 / sharp_secs, rtt: Duration::from_millis(rtt_ms), busy_until: None, frames: Default::default() };
+        s.last_send = t0;
+        s.record_sent(s.seq, t0, fresh.frame.msg.len(), Pass::Fresh);
+        s.note_tile_bytes(fresh.frame.msg.len(), fresh.frame.drawn.iter().filter(|&&d| d).count());
+        link.send(s.seq, t0, fresh.frame.msg.len());
+
+        let start = 1000;
+        let speed = 1.2; // px per ms
+        // The screen changes once a refresh (60 Hz); a capture with room
+        // takes the latest refresh, as the engine does before any send.
+        let refresh = |ms: u64| ms * 3 / 50;
+        let offset = |ms: u64| ((ms.clamp(start, stop) - start) as f64 * speed) as usize;
+        let (mut captured, mut shown) = (refresh(start), 0);
+        let (mut last_moving_drawn, mut last_drawn) = (t0, t0);
+        let mut sharp_at = None;
+        let (mut sizes, mut lag, mut lags) = ([0u32; 3], Duration::ZERO, 0u32);
+        let steady = at(start + 300)..at(stop);
+        for ms in 0..6000u64 {
+            let now = at(ms);
+            while link.frames.front().is_some_and(|&(_, _, ack)| ack <= now) {
+                let (seq, _, ack) = link.frames.pop_front().unwrap();
+                s.ack(seq, ack);
+            }
+            if ms == 600 {
+                capture_for(&mut screen, &mut [&mut s], paint(0, true));
+            }
+            // (Once still, captures find nothing new: skipped.)
+            if ms >= start && refresh(ms) > captured && offset(ms) != shown && s.can_capture(now) {
+                (captured, shown) = (refresh(ms), offset(ms));
+                capture_for(&mut screen, &mut [&mut s], paint(shown, true));
+            }
+            // As `Engine::flush`: a refine, then whatever moved meanwhile.
+            for _ in 0..2 {
+                if let Some(ready) = s.send_ready_at(now) {
+                    if ready > now {
+                        break;
+                    }
+                    s.stalled(now);
+                }
+                let Some(Built { frame, pass, dirty_count, total, since, factor }) = s.next_frame(&screen, now) else { break };
+                let bytes = frame.msg.len();
+                let sharp_tiles = if pass == Pass::Moving { 0 } else { frame.drawn.iter().filter(|&&d| d).count() };
+                s.last_send = now;
+                s.record_sent(s.seq, now, bytes, pass);
+                s.note_tile_bytes(bytes, sharp_tiles);
+                if pass == Pass::Moving {
+                    s.note_motion_bytes(factor, bytes, dirty_count);
+                    s.note_moving(now, since);
+                    if dirty_count * 2 > total {
+                        s.last_large_motion = Some(now);
+                    }
+                }
+                let drawn = link.send(s.seq, now, bytes);
+                last_drawn = drawn;
+                if pass == Pass::Moving {
+                    last_moving_drawn = drawn;
+                    if steady.contains(&drawn) {
+                        sizes[(factor.trailing_zeros() as usize).min(2)] += 1;
+                        lag += drawn - since.unwrap_or(now);
+                        lags += 1;
+                    }
+                }
+                if pass != Pass::Refine || !s.tiles.dirty.contains(&true) {
+                    break;
+                }
+            }
+            if shown == offset(stop) && sharp_at.is_none() && !s.tiles.lossy.contains(&true) && !s.tiles.dirty.contains(&true) {
+                sharp_at = Some(last_drawn);
+            }
+        }
+        let after = |t: Instant| t.saturating_duration_since(at(stop)).as_millis() as u64;
+        SimRun {
+            motion_ms: after(last_moving_drawn),
+            sharp_ms: sharp_at.map_or(u64::MAX, after),
+            pane_bytes,
+            fps: sizes.iter().sum::<u32>() as f64 / (steady.end - steady.start).as_secs_f64(),
+            sizes,
+            lag_ms: (lag / lags.max(1)).as_millis() as u64,
+        }
+    }
+
+    /// How soon text is sharp again after a scroll stops, on links like a
+    /// recorded one. Run with `cargo test --release -- --ignored --nocapture snap_back`.
+    #[test]
+    #[ignore]
+    fn snap_back() {
+        // The recorded link sent a 140 KB pane in about 0.28 s (500 KB/s).
+        // Each case stops at 8 moments, so how a stop falls between frames
+        // averages out.
+        for (link, sharp_secs, rtt) in [
+            ("slow, 200 KB/s", 0.7, 60),
+            ("relayed, 500 KB/s", 0.28, 30),
+            ("far, 2 MB/s", 0.07, 150),
+            ("direct, 1.4 MB/s", 0.1, 30),
+            ("LAN", 0.005, 2),
+        ] {
+            for (quality, soft) in [(Quality::Med, false), (Quality::Lowest, true)] {
+                let runs: Vec<_> = (0..8).map(|k| sim_scroll_stop(quality, soft, sharp_secs, rtt, 1900 + k * 37)).collect();
+                let mean = |f: fn(&SimRun) -> u64| runs.iter().map(f).sum::<u64>() / runs.len() as u64;
+                let max = |f: fn(&SimRun) -> u64| runs.iter().map(f).max().unwrap();
+                let fps = runs.iter().map(|r| r.fps).sum::<f64>() / runs.len() as f64;
+                let sizes = runs.iter().fold([0; 3], |a, r| [a[0] + r.sizes[0], a[1] + r.sizes[1], a[2] + r.sizes[2]]);
+                println!(
+                    "{link:18} {:6} soft {soft:5}: scroll {fps:4.1} fps (full/half/quarter {sizes:?}), lag {} ms; \
+                     last motion +{} ms (max {}), sharp +{} ms (max {}), pane {} KB sharp",
+                    quality.name(), mean(|r| r.lag_ms), mean(|r| r.motion_ms), max(|r| r.motion_ms), mean(|r| r.sharp_ms), max(|r| r.sharp_ms), runs[0].pane_bytes / 1000
+                );
+            }
+        }
     }
 
     /// What looking for scrolls costs per capture at 1080p, and what a copy
@@ -4128,6 +4575,48 @@ mod tests {
     }
 
     #[test]
+    fn motion_takes_the_size_the_link_carries() {
+        let t0 = Instant::now();
+        let (total, pane) = (30 * 17, 300);
+        let mut s = session(Quality::Med, false, t0);
+        s.view.auto_scale = true;
+        let factor = |s: &Session| {
+            let (_, flags) = s.frame_params(Pass::Moving, pane, total);
+            s.encode_factor(Pass::Moving, flags, pane)
+        };
+        // Until the link and the frames are measured: full size.
+        assert_eq!(factor(&s), 1);
+        s.bw_bps = Some(500_000.0);
+        assert_eq!(factor(&s), 1);
+        // Before any motion, sharp frames tell: 300 B a tile, 90 KB here.
+        s.tile_bytes = Some(300.0);
+        assert_eq!(s.fit_halvings(pane), 2);
+        s.tile_bytes = None;
+        // 45 KB at full size: 11 a second at 500 KB/s. Half size, guessed
+        // at 15 KB, makes 33.
+        s.note_motion_bytes(1, 45_000, pane);
+        assert_eq!(s.fit_halvings(pane), 1);
+        assert_eq!(factor(&s), 2);
+        // Measured at 25 KB, half size makes only 20: quarter.
+        s.note_motion_bytes(2, 25_000, pane);
+        s.motion_bytes[1] = Some(25_000.0 / pane as f64);
+        assert_eq!(factor(&s), 4);
+        // Small updates keep their size.
+        let (_, flags) = s.frame_params(Pass::Moving, 4, total);
+        assert_eq!(s.encode_factor(Pass::Moving, flags, 4), 1);
+        // Explicit resolution goes no smaller than half.
+        s.view.auto_scale = false;
+        assert_eq!(factor(&s), 2);
+        s.view.auto_scale = true;
+        // A faster link carries full size at 30 a second.
+        s.bw_bps = Some(2_000_000.0);
+        assert_eq!(factor(&s), 1);
+        // A frame too small to tell bytes per tile is not counted.
+        s.note_motion_bytes(1, 45_000, MOTION_SAMPLE_TILES - 1);
+        assert_eq!(s.motion_bytes[0], Some(150.0));
+    }
+
+    #[test]
     fn severe_congestion_drops_moving_frames_to_quarter_res_only_in_auto_mode() {
         let t0 = Instant::now();
         let total = 30 * 17;
@@ -4138,27 +4627,27 @@ mod tests {
         for backoff in 0..=2 {
             s.quality_backoff = backoff;
             let (q, flags) = s.frame_params(Pass::Moving, large, total);
-            assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 2), "explicit Full backoff {backoff}");
+            assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags, large)), (30, FLAG_SOFT, 2), "explicit Full backoff {backoff}");
         }
 
         // Auto resolution (auto_scale = true): healthy stays at half-res (factor 2).
         s.view.auto_scale = true;
         s.quality_backoff = 0;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
-        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 2));
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags, large)), (30, FLAG_SOFT, 2));
 
         // Step 1 on Auto + Lowest + soft drops to quarter resolution (factor 4),
         // keeping the full-res canvas and refining back to full when still.
         s.quality_backoff = 1;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
-        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (30, FLAG_SOFT, 4));
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags, large)), (30, FLAG_SOFT, 4));
         // Tiny updates (typing) still stay sharp (factor 1).
         let (q_small, flags_small) = s.frame_params(Pass::Moving, 4, total);
-        assert_eq!((q_small, flags_small, s.encode_factor(Pass::Moving, flags_small)), (30, FLAG_LOSSLESS, 1));
+        assert_eq!((q_small, flags_small, s.encode_factor(Pass::Moving, flags_small, 4)), (30, FLAG_LOSSLESS, 1));
         // Step 2 on Auto + Lowest + soft drops JPEG quality to 20 at quarter resolution.
         s.quality_backoff = 2;
         let (q, flags) = s.frame_params(Pass::Moving, large, total);
-        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags)), (20, FLAG_SOFT, 4));
+        assert_eq!((q, flags, s.encode_factor(Pass::Moving, flags, large)), (20, FLAG_SOFT, 4));
 
         // Verify the encoded JPEG is quarter-sized while the destination rect stays full canvas.
         let sc = screen(128, 128);
@@ -4174,16 +4663,18 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let big = 40 * 1024;
         let mut s = session(Quality::Lowest, true, t0);
-        // 10 ms baseline RTT.
+        // 10 ms baseline RTT, on a link where 40 KB take 100 ms: 40 of them
+        // (`MOVING_WIRE`) are their own.
         round_trip(&mut s, at(0), 10, 2000, Pass::Moving);
+        s.bw_bps = Some(400_000.0);
 
         // 3 frames with 70 ms excess (inside 50..100 ms band) do not back off yet;
         // the 4th consecutive queued frame steps moving quality down proactively.
         for n in 1..=3 {
-            round_trip(&mut s, at(n * 100), 80, big, Pass::Moving);
+            round_trip(&mut s, at(n * 100), 120, big, Pass::Moving);
             assert_eq!(s.quality_backoff, 0, "frame {n}");
         }
-        round_trip(&mut s, at(400), 80, big, Pass::Moving);
+        round_trip(&mut s, at(400), 120, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 1);
         assert_eq!(s.recover_hold, BACKOFF_RECOVER);
 
@@ -4193,7 +4684,7 @@ mod tests {
         assert_eq!(s.quality_backoff, 0);
 
         // Immediately hitting congestion again within BACKOFF_FLAP_WINDOW doubles recover_hold.
-        round_trip(&mut s, at(2500), 300, big, Pass::Moving);
+        round_trip(&mut s, at(2500), 340, big, Pass::Moving);
         assert_eq!(s.quality_backoff, 1);
         assert_eq!(s.recover_hold, BACKOFF_RECOVER * 2);
 
