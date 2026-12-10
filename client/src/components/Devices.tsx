@@ -2,12 +2,13 @@
 // at `/screen/<name>` (HostedScreen.tsx); the toolbar's back button (or the
 // browser's) returns here. Beside it, `/plugins` has every machine's plugins
 // (Plugins.tsx). Loaded only in the browser: the server renders Intro.tsx.
-import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import {
   BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pagePath, pair,
   parseLink, PLUGINS_PATH, probeAll, reach, repairHost, screenPath, setFavorite, setRepairHost, updateMachine, type Machine,
 } from '../hosted';
 import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
+import { tabHidden } from '../state';
 import { checkUpdate, upgrade, updating } from '../update';
 import { cardError, cardItems, cardStale, press, pressing } from '../views';
 import { Icon } from './Icons';
@@ -260,8 +261,9 @@ function onHostInput(value: string) {
 
 /** The list of machines, or every machine's plugins (`/plugins`). */
 export function MachinesPage(props: { plugins?: boolean }) {
-  // Keep the status current while the page shows.
-  onSettled(() => {
+  // Keep the status current while the page is visible.
+  createEffect(() => !tabHidden(), visible => {
+    if (!visible) return;
     probeAll();
     const timer = setInterval(probeAll, 10000);
     return () => clearInterval(timer);

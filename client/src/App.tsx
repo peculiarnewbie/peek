@@ -10,7 +10,7 @@ import { ScrollStrip } from './components/ScrollStrip';
 import { Stats } from './components/Stats';
 import { Toolbar } from './components/Toolbar';
 import { stage } from './screen';
-import { isTouch, live, sleeping } from './state';
+import { isTouch, live, sleeping, statsMode } from './state';
 import { own } from './views';
 import { Show } from 'solid-js';
 
@@ -30,7 +30,7 @@ export function App() {
       {stage}
       <SleepCard />
       <Message />
-      <Stats />
+      <Show when={statsMode() !== 'off'}><Stats /></Show>
       <ScrollStrip />
       <Show when={!SCREEN_PLUGIN}><Frame /><ProviderPage /></Show>
       <Toolbar />

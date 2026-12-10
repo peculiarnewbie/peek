@@ -27,12 +27,18 @@ export interface Shown { fps: number; kbIn: number; kbOut: number; rects: number
  *  and durations read alongside it refresh too. */
 export const [shown, setShown] = createSignal<Shown>({ fps: 0, kbIn: 0, kbOut: 0, rects: 0 }, { equals: false });
 
+/** Zero per-second counters so paused/idle intervals do not skew the next tick. */
+export function resetTick(zeroShown = false) {
+  Object.assign(S, { bytesIn: 0, bytesOut: 0, frames: 0, rects: 0, host: 0, client: 0, rtt: 0, pongs: 0 });
+  if (zeroShown) setShown({ fps: 0, kbIn: 0, kbOut: 0, rects: 0 });
+}
+
 export function tick() {
   const next = { fps: S.frames, kbIn: S.bytesIn / 1024, kbOut: S.bytesOut / 1024, rects: S.frames ? S.rects / S.frames : 0 };
   if (S.frames) { L.host = S.host / S.frames; L.client = S.client / S.frames; }
   if (S.pongs) L.rtt = S.rtt / S.pongs;
   rate.push(next.kbIn);
   if (rate.length > RATE_SECONDS) rate.shift();
-  Object.assign(S, { bytesIn: 0, bytesOut: 0, frames: 0, rects: 0, host: 0, client: 0, rtt: 0, pongs: 0 });
+  resetTick();
   setShown(next);
 }

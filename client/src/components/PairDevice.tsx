@@ -1,8 +1,9 @@
 // "Pair a device": the host makes a one-time code and a link to the hosted
 // client that uses it, shown here as a QR code for a phone to scan.
-import { createSignal, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, Show } from 'solid-js';
 import { renderSVG } from 'uqr';
 import { hooks, send } from '../connection';
+import { settingsOpen, tabHidden } from '../state';
 
 export interface PairOffer {
   code: string;
@@ -20,11 +21,17 @@ export interface PairOffer {
 
 const [offer, setOffer] = createSignal<(PairOffer & { until: number }) | null>(null);
 const [now, setNow] = createSignal(Date.now());
-hooks.paircode = o => setOffer({ ...o, until: Date.now() + o.expires * 1000 });
+hooks.paircode = o => { setNow(Date.now()); setOffer({ ...o, until: Date.now() + o.expires * 1000 }); };
 
 export function PairDevice() {
-  onSettled(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+  createEffect(() => settingsOpen() && !tabHidden() && !!offer(), run => {
+    if (!run) return;
+    setNow(Date.now());
+    const timer = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      if ((offer()?.until ?? 0) <= t) clearInterval(timer);
+    }, 1000);
     return () => clearInterval(timer);
   });
   const left = () => Math.max(0, Math.round(((offer()?.until ?? 0) - now()) / 1000));

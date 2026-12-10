@@ -7,6 +7,14 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
+<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h3>Fixed</h3>
+<ul>
+  <li><strong>Idle CPU in paused and background browser tabs:</strong> paused and hidden tabs now stop their stats,
+    ping, pairing-countdown, reconnect, and machine-list polling timers, unmount the stats panel while closed, and
+    unsubscribe from live provider streams until you return.</li>
+</ul>
+
 <h2 id="0.4.6"><a href="#0.4.6">0.4.6</a><span class="date">10 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>

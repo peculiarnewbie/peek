@@ -1,7 +1,6 @@
 // State shared by the UI and the connection. Plain signals, so imperative
 // code (input, the socket) and components read and write the same values.
-import { createSignal } from 'solid-js';
-import { createStore } from 'solid-js';
+import { createSignal, createStore, flush } from 'solid-js';
 import { store } from './util';
 
 /** JPEG quality while changing / once still, per setting (mirrors engine.rs). */
@@ -85,8 +84,11 @@ export const [sleeping, setSleeping] = createSignal(false);
 export const [autoSlept, setAutoSlept] = createSignal(false);
 /** A provider's own page is shown in place of the screen (Frame.tsx). */
 export const [onPage, setOnPage] = createSignal(false);
+/** Whether this browser tab is hidden (backgrounded or minimized). */
+export const [tabHidden, setTabHidden] = createSignal(document.hidden);
+document.addEventListener('visibilitychange', () => { setTabHidden(document.hidden); flush(); });
 /** The host only sends the screen while this is true. */
-export const active = () => !document.hidden && !sleeping() && !onPage();
+export const active = () => !tabHidden() && !sleeping() && !onPage();
 
 // Panels.
 export const [settingsOpen, setSettingsOpen] = createSignal(false);

@@ -1,10 +1,11 @@
+import { createEffect, createRoot } from 'solid-js';
 import { SCREEN_PLUGIN } from './plugin-mode';
 // The WebSocket to the host: connecting, reconnecting, decoding frames.
 import {
   active, cfg, live, monitors, setBlocked, setCfg, setClipboardOn, setLive, setMessage, setMonitors,
-  setSentScale, setViewOnly, statsMode, viewOnly, wantImages, type Cfg, type Monitor,
+  setSentScale, setViewOnly, sleeping, statsMode, tabHidden, viewOnly, wantImages, type Cfg, type Monitor,
 } from './state';
-import { countIn, countOut, first, ping, S, tick } from './stats';
+import { countIn, countOut, first, ping, resetTick, S, tick } from './stats';
 import { cv, ctx, effectiveScale, onViewChange, resizeScreen, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
@@ -92,6 +93,8 @@ export function machine(): { base: string; token: string; name: string } | null 
   return t && { base: t.url.replace(/^ws/, 'http').replace(/\/ws$/, ''), token: t.token, name: t.name };
 }
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
+/** A reconnect was deferred while the tab was paused or hidden. */
+let pendingReconnect = false;
 /** On a message that will not go away by itself: try again now. */
 const RETRY = { label: 'Retry', run: () => { setMessage('Reconnecting…'); connect(); } };
 /** Failed attempts in a row, to say so once a machine stays away. */
@@ -196,6 +199,7 @@ export function sendBinary(kind: number, body: Uint8Array) {
 function closeSocket() {
   clearTimeout(retryTimer);
   retryTimer = undefined;
+  pendingReconnect = false;
   const sock = ws;
   ws = null;
   if (sock) {
@@ -341,7 +345,11 @@ export function connect() {
       : !HOSTED ? `Cannot reach ${location.host}. Retrying… (Is peek running there, and this device on its network?)`
       : localAccess() === 'denied' ? BLOCKED_HELP
       : `Cannot reach ${t.name}. Retrying… (Is Tailscale connected on this device?)`);
-    retryTimer = setTimeout(connect, delay);
+    if (!tabHidden() && !sleeping()) {
+      retryTimer = setTimeout(connect, delay);
+    } else {
+      pendingReconnect = true;
+    }
     retry = Math.min(retry * 2, 3000);
   };
 }
@@ -515,12 +523,37 @@ async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>,
   if (drawn) { firstFrameDrawn = undefined; drawn(); }
 }
 
-// Round-trip probe, only while someone is looking at the numbers.
-setInterval(() => {
-  if (statsMode() !== 'off' && active()) {
-    ping.n = (ping.n + 1) >>> 0;
-    ping.at = performance.now();
-    send({ t: 'ping', n: ping.n });
-  }
-}, 500);
-setInterval(tick, 1000);
+createRoot(() => {
+  // Pause offline reconnect attempts while paused or hidden; resume at once on return.
+  createEffect(() => !tabHidden() && !sleeping(), awake => {
+    if (!awake) {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        pendingReconnect = true;
+      }
+    } else if (pendingReconnect) {
+      pendingReconnect = false;
+      retry = 250;
+      connect();
+    }
+  });
+  // Round-trip probe, only while connected, active, and looking at the numbers.
+  createEffect(() => live() && statsMode() !== 'off' && active(), run => {
+    if (!run) return;
+    const id = setInterval(() => {
+      ping.n = (ping.n + 1) >>> 0;
+      ping.at = performance.now();
+      send({ t: 'ping', n: ping.n });
+    }, 500);
+    return () => clearInterval(id);
+  });
+  // Per-second stats sampler: only while connected and active, so paused or
+  // backgrounded tabs (and the machine list) run no timers.
+  createEffect(() => live() && active(), run => {
+    if (!run) return;
+    resetTick();
+    const id = setInterval(tick, 1000);
+    return () => { clearInterval(id); resetTick(true); };
+  });
+});

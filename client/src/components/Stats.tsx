@@ -4,7 +4,7 @@ import { setStats, toggleStatsPin } from '../actions';
 import { cv, focusScreen } from '../screen';
 import { send } from '../connection';
 import { current, HOSTED } from '../hosted';
-import { cfg, live, sleeping, statsMode, statsPinned } from '../state';
+import { active, cfg, live, sleeping, statsMode, statsPinned, tabHidden } from '../state';
 import { first, L, opened, RATE_SECONDS, rate, S, shown } from '../stats';
 import { bytes, duration, ms, perSec, store } from '../util';
 import { dropPages, own, pageProviders, pages, refreshOwn } from '../views';
@@ -100,7 +100,7 @@ export function Stats() {
   const scale = () => niceScale(peak());
   const details = () => {
     const s = shown();
-    const state = !live() ? 'offline' : sleeping() ? 'paused' : document.hidden ? 'tab hidden' : 'live';
+    const state = !live() ? 'offline' : sleeping() ? 'paused' : tabHidden() ? 'tab hidden' : 'live';
     return [
       ['Frames', s.fps ? `${s.fps}/s, ${s.rects.toFixed(1)} rectangles each` : 'none, screen unchanged'],
       ['Last frame', S.lastSize ? `${bytes(S.lastSize)}, ${S.lastKind}` : '–'],
@@ -189,7 +189,7 @@ export function Stats() {
   // While the panel shows on a live connection, watch what the machine's
   // providers have for it: each sends its view now, and again as it changes.
   const watched = createMemo(
-    () => !SCREEN_PLUGIN && live() && statsMode() !== 'off' ? pageProviders(HOSTED ? current() : own()) : [],
+    () => !SCREEN_PLUGIN && live() && statsMode() !== 'off' && active() ? pageProviders(HOSTED ? current() : own()) : [],
     { equals: (a, b) => a.join() === b.join() });
   createEffect(watched, names => {
     for (const p of names) {

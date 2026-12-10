@@ -156,9 +156,9 @@ export function onAgain(run: () => void) { refresh = run; }
 
 /** A provider with something under way asks to be asked again soon. */
 function again(seconds: number | null | undefined) {
-  if (!seconds || seconds <= 0) return;
+  if (!seconds || seconds <= 0 || document.hidden) return;
   clearTimeout(againTimer);
-  againTimer = setTimeout(() => refresh(), Math.max(1, Math.min(seconds, 60)) * 1000);
+  againTimer = setTimeout(() => { if (!document.hidden) refresh(); }, Math.max(1, Math.min(seconds, 60)) * 1000);
 }
 
 function dropProviderCard(machineId: string, provider: string) {
