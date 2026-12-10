@@ -129,6 +129,10 @@ enum ClientMsg {
         lossless: Option<bool>,
         copy: Option<bool>,
         stat: Option<bool>,
+        strip: Option<bool>,
+        pal: Option<bool>,
+        cache: Option<bool>,
+        webp: Option<bool>,
     },
     #[serde(rename = "m")]
     Move { x: f64, y: f64 },
@@ -225,6 +229,10 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
             copy: query.get("copy").is_some_and(|v| v == "1"),
             // Nor `stat` messages.
             stat: query.get("stat").is_some_and(|v| v == "1"),
+            strip: query.get("strip").is_some_and(|v| v == "1"),
+            pal: query.get("pal").is_some_and(|v| v == "1"),
+            cache: query.get("cache").is_some_and(|v| v == "1"),
+            webp: query.get("webp").is_some_and(|v| v == "1"),
         },
         visible: query.get("vis").is_none_or(|v| v != "0"),
     });
@@ -286,7 +294,7 @@ impl Session {
                 self.remember("img", flag(on));
                 self.want_images(shared);
             }
-            ClientMsg::Configure { mon: m, q, scale: s, auto, fps: f, soft, lossless, copy, stat } => {
+            ClientMsg::Configure { mon: m, q, scale: s, auto, fps: f, soft, lossless, copy, stat, strip, pal, cache, webp } => {
                 self.mon = m.unwrap_or(self.mon);
                 // As `open` reads them: only values it would accept.
                 if let Some(m) = m {
@@ -316,6 +324,18 @@ impl Session {
                 if let Some(stat) = stat {
                     self.remember("stat", flag(stat));
                 }
+                if let Some(strip) = strip {
+                    self.remember("strip", flag(strip));
+                }
+                if let Some(pal) = pal {
+                    self.remember("pal", flag(pal));
+                }
+                if let Some(cache) = cache {
+                    self.remember("cache", flag(cache));
+                }
+                if let Some(webp) = webp {
+                    self.remember("webp", flag(webp));
+                }
                 let change = ViewChange {
                     mon: m,
                     quality: q.as_deref().and_then(Quality::parse),
@@ -326,6 +346,10 @@ impl Session {
                     lossless,
                     copy,
                     stat,
+                    strip,
+                    pal,
+                    cache,
+                    webp,
                 };
                 let _ = shared.engine.send(Cmd::Configure { id, change });
             }

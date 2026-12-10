@@ -4,10 +4,12 @@
 //! client is connected and its tab is visible, so connecting costs one
 //! WebSocket handshake plus one frame.
 
+mod cache;
 mod engine;
 mod install;
 mod update;
 mod pairing;
+mod palette;
 mod platform;
 mod plugins;
 mod power;
@@ -16,6 +18,7 @@ mod screen;
 mod server;
 mod vitals;
 mod webp;
+mod webp_lossy;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};

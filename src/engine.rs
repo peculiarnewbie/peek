@@ -10,7 +10,7 @@
 //! setting, tiles that look like text or flat UI go out as lossless WebP
 //! instead, and only photo-like tiles as JPEG.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -21,9 +21,12 @@ use jpeg_encoder::{
 };
 use rayon::prelude::*;
 
+use crate::cache::{self, CacheDelta, CacheOp, TileCache};
+use crate::palette;
 use crate::platform::{self, Capture, DamageRect, Pixels};
 use crate::screen::{Shared, Sink};
 use crate::webp;
+use crate::webp_lossy;
 
 /// Tile edge in pixels. A multiple of 16 so JPEG blocks line up at the seams.
 pub const TILE: usize = 64;
@@ -145,16 +148,14 @@ const SCROLL_MIN_TILES: usize = 16;
 const SCROLL_MIN_ROWS: usize = 4;
 /// A move the OS reports is checked only from this many pixels up.
 const SCROLL_MIN_MOVE_AREA: usize = 16 * TILE * TILE;
-/// Smallest vertical scroll looked for by the probe.
-const SCROLL_MIN_DY: usize = 8;
-/// Rows of the new picture whose earlier place the probe looks for, and the
-/// pixels sampled across each.
-const SCROLL_PROBE_ROWS: usize = 12;
-const SCROLL_PROBE_SAMPLES: usize = 64;
-/// A sampled row found in more places than this says nothing.
+/// A row signature occurring in more than this many rows is too repetitive to vote.
 const SCROLL_MAX_MATCHES: usize = 4;
-/// Rows that must agree on the same distance.
-const SCROLL_MIN_VOTES: u32 = 2;
+/// Matching row signatures required in a strip before checking a vertical displacement.
+const SCROLL_MIN_VOTES: usize = 4;
+/// Per-channel RGB tolerance and max outlier share (per mille) for fuzzy scroll fallback
+/// (recovers Chromium subpixel/ClearType smooth-scroll frames; fuzzy tiles still refine sharp).
+const SCROLL_FUZZY_TOL: u8 = 4;
+const SCROLL_FUZZY_MAX_BAD_PM: usize = 5;
 /// A copy is sent only if it saves at least this many changed tiles, and
 /// at least this share (in percent) of those changed in its region.
 const SCROLL_MIN_COPIED: usize = 12;
@@ -261,6 +262,14 @@ pub struct View {
     pub copy: bool,
     /// The client wants `stat` messages (`Session::send_stat`).
     pub stat: bool,
+    /// Client supports self-priming stripped JPEGs (`FMT_JPEG_STRIPPED = 2`).
+    pub strip: bool,
+    /// Client supports batched palette+raw-deflate tiles (`FMT_PALETTE = 3`).
+    pub pal: bool,
+    /// Client supports the tile-hash LRU cache (`FLAG_CACHE = 32`).
+    pub cache: bool,
+    /// Client allows lossy WebP (`FMT_WEBP = 1`) for moving frames.
+    pub webp: bool,
 }
 
 /// A partial update to a [`View`]; `None` keeps the current value.
@@ -275,6 +284,10 @@ pub struct ViewChange {
     pub lossless: Option<bool>,
     pub copy: Option<bool>,
     pub stat: Option<bool>,
+    pub strip: Option<bool>,
+    pub pal: Option<bool>,
+    pub cache: Option<bool>,
+    pub webp: Option<bool>,
 }
 
 pub enum Cmd {
@@ -319,27 +332,38 @@ impl CopyRect {
     }
 }
 
-/// A scroll found in the last capture.
-struct ScreenScroll {
+/// One canvas copy operation within a detected scroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyOp {
     copy: CopyRect,
     /// `dst = src + (dx, dy)`.
     dx: isize,
     dy: isize,
-    /// Tiles still to draw once `copy` is done: those that changed, outside
-    /// `copy`'s destination, and every tile inside it the copy does not
-    /// reproduce exactly (a fixed header, a scrollbar), changed or not, as
-    /// the copy drew over it.
+    /// Matched with small pixel tolerance (subpixel/ClearType shift):
+    /// copied tiles are marked lossy so they sharpen to exact pixels once still.
+    fuzzy: bool,
+}
+
+/// A scroll found in the last capture (one or more non-overlapping copies in
+/// sequential `drawImage` order, plus the residual tiles still to draw).
+struct ScreenScroll {
+    copies: Vec<CopyOp>,
+    /// Tiles still to draw once `copies` are done: those that changed outside
+    /// every copy's destination, plus any tile inside a copy that the copy does
+    /// not reproduce.
     residual: Vec<bool>,
 }
 
-/// A candidate scroll, checked against the previous picture.
+/// A candidate scroll displacement, checked against the previous picture.
 struct ScrollCandidate {
     dx: isize,
     dy: isize,
     region: TileRect,
-    /// Tiles in `region` whose new pixels are exactly the old ones at
-    /// `(x - dx, y - dy)`.
-    matched: Vec<bool>,
+    /// Tiles in `region` whose new pixels match the old ones at `(x - dx, y - dy)` bit-exactly.
+    matched_exact: Vec<bool>,
+    /// Optional fuzzy-matched tiles (small per-channel ClearType tolerance), selected in
+    /// `accept_scroll` only when exact matches don't already cover the changed tiles.
+    matched_fuzzy: Option<Vec<bool>>,
 }
 
 /// Screen generations are unique across `Screen`s, so a session never
@@ -415,7 +439,7 @@ impl Screen {
         }
 
         // Read-only against the old picture, before it is overwritten.
-        let candidate = if detect_scroll { self.find_scroll(&px) } else { Err(Probe::None) };
+        let candidates = if detect_scroll { self.find_scroll(&px) } else { Err(Probe::None) };
         let damage = px.damage.filter(|rects| !rects.is_empty());
         if let Some(rects) = damage {
             self.changed.fill(false);
@@ -425,9 +449,9 @@ impl Screen {
         } else {
             self.diff_all(&px);
         }
-        match candidate {
-            Ok(c) => {
-                self.scroll = self.accept_scroll(&px, c, damage.is_some());
+        match candidates {
+            Ok(cs) => {
+                self.scroll = self.accept_scroll(&px, cs, damage.is_some());
                 self.probe = if self.scroll.is_some() { Probe::Found } else { Probe::TooLittle };
             }
             Err(probe) => self.probe = probe,
@@ -487,15 +511,28 @@ impl Screen {
         Rect { x, y, w: TILE.min(self.width - x), h: TILE.min(self.height - y) }
     }
 
-    /// A scroll worth checking, from the OS's move rectangles or from a
-    /// sparse probe for a vertical one, checked tile by tile.
-    fn find_scroll(&self, px: &Pixels<'_>) -> Result<ScrollCandidate, Probe> {
-        let (dx, dy, region) = match self.reported_move(px) {
-            Some(m) => m,
-            None => self.probe_vertical(px)?,
-        };
-        let matched = self.match_tiles(px, dx, dy, region);
-        Ok(ScrollCandidate { dx, dy, region, matched })
+    /// Candidate scrolls worth checking, from the OS's move rectangles or from an
+    /// O(H) quantized row-signature probe per vertical strip. If a reported move
+    /// fails pixel verification, falls back to the vertical probe rather than
+    /// suppressing it.
+    fn find_scroll(&self, px: &Pixels<'_>) -> Result<Vec<ScrollCandidate>, Probe> {
+        if let Some((dx, dy, region)) = self.reported_move(px) {
+            let (matched_exact, matched_fuzzy) = self.match_tiles(px, dx, dy, region, false);
+            if matched_exact.iter().filter(|&&m| m).count() >= SCROLL_MIN_COPIED {
+                return Ok(vec![ScrollCandidate { dx, dy, region, matched_exact, matched_fuzzy }]);
+            }
+        }
+        let (dys, bbox) = self.probe_vertical(px)?;
+        let mut out = Vec::with_capacity(dys.len());
+        for dy in dys {
+            let (matched_exact, matched_fuzzy) = self.match_tiles(px, 0, dy, bbox, true);
+            let any = matched_exact.iter().any(|&m| m)
+                || matched_fuzzy.as_ref().is_some_and(|f| f.iter().any(|&m| m));
+            if any {
+                out.push(ScrollCandidate { dx: 0, dy, region: bbox, matched_exact, matched_fuzzy });
+            }
+        }
+        if out.is_empty() { Err(Probe::NoMatch) } else { Ok(out) }
     }
 
     /// The largest move the OS reported, if big enough.
@@ -517,10 +554,10 @@ impl Screen {
         Some((m.dst_x as isize - m.src_x as isize, m.dst_y as isize - m.src_y as isize, region))
     }
 
-    /// Look for a vertical scroll: first which tiles changed, on one row
-    /// each, and only if that is a large block, the distance most sampled
-    /// rows of the new picture moved from the old.
-    fn probe_vertical(&self, px: &Pixels<'_>) -> Result<(isize, isize, TileRect), Probe> {
+    /// Look for vertical scroll(s): fast tile-row gate, then O(H) quantized row
+    /// signatures across vertical strips so small smooth-scroll deltas (`dy` 1..H),
+    /// multi-pane scrolls, and ClearType subpixel jitter all vote cleanly.
+    fn probe_vertical(&self, px: &Pixels<'_>) -> Result<(Vec<isize>, TileRect), Probe> {
         let stride = self.width * 4;
         // With damage, only damaged tiles can have changed: too few, and
         // nothing is read at all.
@@ -543,15 +580,21 @@ impl Screen {
         let mut count = 0;
         let mut bbox: Option<TileRect> = None;
         for ty in 0..self.rows {
-            let y = (ty * TILE + TILE / 2).min(self.height - 1);
-            let new = source_row(px, y);
-            let old = &self.buf[y * stride..][..stride];
+            // Sample two rows per tile row (avoid missing thin text lines between blanks).
+            let y_a = (ty * TILE + TILE / 3).min(self.height - 1);
+            let y_b = (ty * TILE + 2 * TILE / 3).min(self.height - 1);
+            let new_a = source_row(px, y_a);
+            let old_a = &self.buf[y_a * stride..][..stride];
+            let new_b = source_row(px, y_b);
+            let old_b = &self.buf[y_b * stride..][..stride];
             for tx in 0..self.cols {
                 if damaged.as_ref().is_some_and(|d| !d[ty * self.cols + tx]) {
                     continue;
                 }
                 let span = tx * TILE * 4..((tx + 1) * TILE).min(self.width) * 4;
-                if !same_pixels(&old[span.clone()], &new[span], px.swap_rb) {
+                if !same_pixels(&old_a[span.clone()], &new_a[span.clone()], px.swap_rb)
+                    || !same_pixels(&old_b[span.clone()], &new_b[span], px.swap_rb)
+                {
                     count += 1;
                     let tile = TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 };
                     bbox = Some(bbox.map_or(tile, |b| b.union(tile)));
@@ -559,146 +602,455 @@ impl Screen {
             }
         }
         let bbox = bbox.filter(|b| count >= SCROLL_MIN_TILES && b.r1 - b.r0 >= SCROLL_MIN_ROWS).ok_or(Probe::None)?;
-        let dy = self.vertical_distance(px, bbox.to_pixels(self.width, self.height)).ok_or(Probe::NoMatch)?;
-        Ok((0, dy, bbox))
+        let dys = self.vertical_distances(px, bbox.to_pixels(self.width, self.height));
+        if dys.is_empty() { Err(Probe::NoMatch) } else { Ok((dys, bbox)) }
     }
 
-    /// The distance rows of the new picture in `area` moved vertically from
-    /// the old: a few rows of the new picture are sampled across a central
-    /// window, looked for among the old rows (most fail on the first pixel
-    /// or two), and the distances that compare equal whole are voted on.
-    fn vertical_distance(&self, px: &Pixels<'_>, area: Rect) -> Option<isize> {
+    /// O(H) quantized row-signature voter across vertical strips of `area`.
+    /// Returns up to 2 strongest nonzero vertical displacements.
+    fn vertical_distances(&self, px: &Pixels<'_>, area: Rect) -> Vec<isize> {
         let stride = self.width * 4;
-        // A central window: a fixed sidebar or gutter at the edges of the
-        // changed area would keep whole rows from matching.
-        let (wx, ww) = if area.w >= 4 * TILE { (area.x + area.w / 4, area.w / 2) } else { (area.x, area.w) };
-        let n = SCROLL_PROBE_SAMPLES.min(ww);
-        let xs: Vec<usize> = (0..n).map(|i| wx + i * ww / n).collect();
-        let sample_new = |y: usize| -> Vec<u32> {
-            let row = source_row(px, y);
-            xs.iter().map(|&x| {
-                let p = &row[x * 4..x * 4 + 4];
-                if px.swap_rb { u32::from_le_bytes([p[2], p[1], p[0], 0]) } else { u32::from_le_bytes([p[0], p[1], p[2], 0]) }
-            }).collect()
-        };
-        // Rows of the new picture with something on them, near evenly
-        // spaced spots: rows all of one colour match anywhere.
-        let mut probes: Vec<(usize, Vec<u32>, Vec<usize>)> = Vec::with_capacity(SCROLL_PROBE_ROWS);
-        for i in 0..SCROLL_PROBE_ROWS {
-            let start = area.y + (2 * i + 1) * area.h / (2 * SCROLL_PROBE_ROWS);
-            let end = (start + TILE / 4).min(area.y + area.h);
-            if let Some((y, samples)) = (start..end).map(|y| (y, sample_new(y))).find(|(_, v)| v.iter().any(|&p| p != v[0])) {
-                probes.push((y, samples, Vec::new()));
+        // Split wide changed areas into independent vertical strips so a fixed sidebar
+        // or second pane cannot cancel votes in the scrolling pane.
+        let n_strips = if area.w >= 512 { (area.w / 280).clamp(2, 6) } else { 1 };
+        let mut total_votes: HashMap<isize, usize> = HashMap::new();
+
+        for s in 0..n_strips {
+            let x0 = area.x + s * area.w / n_strips;
+            let x1 = area.x + (s + 1) * area.w / n_strips;
+            let sw = x1 - x0;
+            if sw < 16 {
+                continue;
             }
-        }
-        if probes.is_empty() {
-            return None;
-        }
-        let max_dy = area.h * 3 / 4;
-        for from in area.y..area.y + area.h {
-            let old = &self.buf[from * stride..][..stride];
-            let old_at = |x: usize| u32::from_le_bytes(old[x * 4..x * 4 + 4].try_into().unwrap()) & RGB_MASK;
-            for (y, samples, found) in &mut probes {
-                let d = from.abs_diff(*y);
-                if d < SCROLL_MIN_DY || d > max_dy || found.len() > SCROLL_MAX_MATCHES {
-                    continue;
-                }
-                if xs.iter().zip(samples.iter()).all(|(&x, &v)| old_at(x) == v) {
-                    found.push(from);
-                }
-            }
-        }
-        let mut votes: Vec<(isize, u32)> = Vec::new();
-        // A row found in many places says nothing.
-        for (y, _, found) in probes.iter().filter(|p| p.2.len() <= SCROLL_MAX_MATCHES) {
-            let new_row = &source_row(px, *y)[wx * 4..(wx + ww) * 4];
-            for &from in found {
-                if same_pixels(&self.buf[from * stride + wx * 4..][..ww * 4], new_row, px.swap_rb) {
-                    let dy = *y as isize - from as isize;
-                    match votes.iter_mut().find(|(d, _)| *d == dy) {
-                        Some((_, n)) => *n += 1,
-                        None => votes.push((dy, 1)),
+            // Inset strip edges slightly when single-strip to avoid scrollbar/border noise.
+            let (wx0, wx1) = if n_strips == 1 && sw >= 4 * TILE {
+                (x0 + sw / 8, x1 - sw / 8)
+            } else {
+                (x0, x1)
+            };
+
+            let mut old_map: HashMap<u64, [u16; SCROLL_MAX_MATCHES + 1]> = HashMap::with_capacity(area.h);
+            for y in area.y..area.y + area.h {
+                let row = &self.buf[y * stride..][..stride];
+                if let Some(sig) = row_sig_quantized(row, wx0, wx1, false) {
+                    let entry = old_map.entry(sig).or_insert([0; SCROLL_MAX_MATCHES + 1]);
+                    let cnt = entry[0] as usize;
+                    if cnt < SCROLL_MAX_MATCHES {
+                        entry[cnt + 1] = y as u16;
+                        entry[0] = (cnt + 1) as u16;
+                    } else {
+                        entry[0] = (SCROLL_MAX_MATCHES + 1) as u16;
                     }
                 }
             }
+
+            let mut local_votes: HashMap<isize, usize> = HashMap::new();
+            for y in area.y..area.y + area.h {
+                let row = source_row(px, y);
+                if let Some(sig) = row_sig_quantized(row, wx0, wx1, px.swap_rb) {
+                    if let Some(entry) = old_map.get(&sig) {
+                        let cnt = entry[0] as usize;
+                        if (1..=SCROLL_MAX_MATCHES).contains(&cnt) {
+                            for &from in &entry[1..=cnt] {
+                                let dy = y as isize - from as isize;
+                                if dy != 0 {
+                                    *local_votes.entry(dy).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((&best_dy, &best_cnt)) = local_votes.iter().max_by_key(|&(_, c)| c) {
+                if best_cnt >= SCROLL_MIN_VOTES {
+                    *total_votes.entry(best_dy).or_insert(0) += best_cnt;
+                }
+            }
         }
-        votes.into_iter().filter(|&(_, n)| n >= SCROLL_MIN_VOTES).max_by_key(|&(_, n)| n).map(|(dy, _)| dy)
+
+        let mut ranked: Vec<(isize, usize)> = total_votes.drain().collect();
+        if ranked.is_empty() {
+            // Fallback: boundary-free luma threshold/gradient fingerprint, immune to
+            // +/-3 RGB ClearType / subpixel / gamma shifts that cross bit-shift boundaries.
+            for s in 0..n_strips {
+                let x0 = area.x + s * area.w / n_strips;
+                let x1 = area.x + (s + 1) * area.w / n_strips;
+                let sw = x1 - x0;
+                if sw < 32 {
+                    continue;
+                }
+                let (wx0, wx1) = if n_strips == 1 && sw >= 4 * TILE {
+                    (x0 + sw / 8, x1 - sw / 8)
+                } else {
+                    (x0, x1)
+                };
+                let mut old_map: HashMap<u64, [u16; SCROLL_MAX_MATCHES + 1]> = HashMap::with_capacity(area.h);
+                for y in area.y..area.y + area.h {
+                    let row = &self.buf[y * stride..][..stride];
+                    if let Some(sig) = row_sig_luma_hash(row, wx0, wx1, false) {
+                        let entry = old_map.entry(sig).or_insert([0; SCROLL_MAX_MATCHES + 1]);
+                        let cnt = entry[0] as usize;
+                        if cnt < SCROLL_MAX_MATCHES {
+                            entry[cnt + 1] = y as u16;
+                            entry[0] = (cnt + 1) as u16;
+                        } else {
+                            entry[0] = (SCROLL_MAX_MATCHES + 1) as u16;
+                        }
+                    }
+                }
+                let mut local_votes: HashMap<isize, usize> = HashMap::new();
+                for y in area.y..area.y + area.h {
+                    let row = source_row(px, y);
+                    if let Some(sig) = row_sig_luma_hash(row, wx0, wx1, px.swap_rb) {
+                        if let Some(entry) = old_map.get(&sig) {
+                            let cnt = entry[0] as usize;
+                            if (1..=SCROLL_MAX_MATCHES).contains(&cnt) {
+                                for &from in &entry[1..=cnt] {
+                                    let dy = y as isize - from as isize;
+                                    if dy != 0 {
+                                        *local_votes.entry(dy).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((&best_dy, &best_cnt)) = local_votes.iter().max_by_key(|&(_, c)| c) {
+                    if best_cnt >= SCROLL_MIN_VOTES {
+                        *total_votes.entry(best_dy).or_insert(0) += best_cnt;
+                    }
+                }
+            }
+            ranked = total_votes.into_iter().collect();
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked.into_iter().take(2).map(|(dy, _)| dy).collect()
     }
 
-    /// Which tiles of `region` are, pixel for pixel, the old picture moved
-    /// by `(dx, dy)`. Tiles whose source is off screen never are.
-    fn match_tiles(&self, px: &Pixels<'_>, dx: isize, dy: isize, region: TileRect) -> Vec<bool> {
+    /// Which tiles of `region` match the old picture moved by `(dx, dy)`.
+    /// Evaluates bit-exact equality and (when `allow_fuzzy`) small ClearType tolerance
+    /// in a single pass per tile so `accept_scroll` can pick exact vs fuzzy based on
+    /// actual changed tiles (never fooled by unchanged background tiles).
+    fn match_tiles(
+        &self,
+        px: &Pixels<'_>,
+        dx: isize,
+        dy: isize,
+        region: TileRect,
+        allow_fuzzy: bool,
+    ) -> (Vec<bool>, Option<Vec<bool>>) {
         let stride = self.width * 4;
         let region_cols = region.c1 - region.c0;
-        let check = |i: usize| {
+        let check = |i: usize| -> (bool, bool) {
             let b = self.tile_box(region.c0 + i % region_cols, region.r0 + i / region_cols);
             let (sx, sy) = (b.x as isize - dx, b.y as isize - dy);
             if sx < 0 || sy < 0 || sx as usize + b.w > self.width || sy as usize + b.h > self.height {
-                return false;
+                return (false, false);
             }
             let (sx, sy) = (sx as usize, sy as usize);
-            (0..b.h).all(|r| {
+            let mut exact = true;
+            let max_bad = (b.w * b.h * SCROLL_FUZZY_MAX_BAD_PM) / 1000;
+            let mut bad = 0usize;
+            for r in 0..b.h {
+                let old = &self.buf[(sy + r) * stride + sx * 4..][..b.w * 4];
                 let new = &source_row(px, b.y + r)[b.x * 4..(b.x + b.w) * 4];
-                same_pixels(&self.buf[(sy + r) * stride + sx * 4..][..b.w * 4], new, px.swap_rb)
-            })
+                if exact && same_pixels(old, new, px.swap_rb) {
+                    continue;
+                }
+                exact = false;
+                if !allow_fuzzy {
+                    return (false, false);
+                }
+                for (o, n) in old.chunks_exact(4).zip(new.chunks_exact(4)) {
+                    let (nb, ng, nr) = if px.swap_rb { (n[2], n[1], n[0]) } else { (n[0], n[1], n[2]) };
+                    let md = o[0].abs_diff(nb).max(o[1].abs_diff(ng)).max(o[2].abs_diff(nr));
+                    if md > SCROLL_FUZZY_TOL {
+                        bad += 1;
+                        if bad > max_bad {
+                            return (false, false);
+                        }
+                    }
+                }
+            }
+            (exact, true)
         };
-        let found: Vec<bool> = if region.area() >= 32 {
+        let pairs: Vec<(bool, bool)> = if region.area() >= 32 {
             (0..region.area()).into_par_iter().map(check).collect()
         } else {
             (0..region.area()).map(check).collect()
         };
-        let mut matched = vec![false; self.cols * self.rows];
-        for (i, m) in found.into_iter().enumerate() {
-            matched[(region.r0 + i / region_cols) * self.cols + region.c0 + i % region_cols] = m;
-        }
-        matched
-    }
-
-    /// Once `changed` is known: the copy, if it saves enough, and what is
-    /// left to draw after it.
-    fn accept_scroll(&mut self, px: &Pixels<'_>, c: ScrollCandidate, damaged: bool) -> Option<ScreenScroll> {
-        let mut saved = 0;
-        let mut changed = 0;
-        let mut bbox: Option<TileRect> = None;
-        for ty in c.region.r0..c.region.r1 {
-            for tx in c.region.c0..c.region.c1 {
-                let t = ty * self.cols + tx;
-                changed += usize::from(self.changed[t]);
-                if self.changed[t] && c.matched[t] {
-                    saved += 1;
-                    let tile = TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 };
-                    bbox = Some(bbox.map_or(tile, |b| b.union(tile)));
-                }
+        let mut matched_exact = vec![false; self.cols * self.rows];
+        let mut matched_fuzzy = allow_fuzzy.then(|| vec![false; self.cols * self.rows]);
+        for (i, (ex, fz)) in pairs.into_iter().enumerate() {
+            let t = (region.r0 + i / region_cols) * self.cols + region.c0 + i % region_cols;
+            matched_exact[t] = ex;
+            if let Some(f) = matched_fuzzy.as_mut() {
+                f[t] = fz;
             }
         }
-        if saved < SCROLL_MIN_COPIED || saved * 100 < changed * SCROLL_MIN_SHARE {
+        (matched_exact, matched_fuzzy)
+    }
+
+    /// Once `changed` is known: extract one or more clean copy rectangles (per
+    /// connected component, or row-stacked runs when L-shaped around static
+    /// chrome), sort them in safe sequential `drawImage` order, and compute
+    /// what residual tiles still need drawing.
+    fn accept_scroll(&mut self, px: &Pixels<'_>, candidates: Vec<ScrollCandidate>, damaged: bool) -> Option<ScreenScroll> {
+        let total_tiles = self.cols * self.rows;
+        let mut residual = self.changed.clone();
+        let mut copies: Vec<CopyOp> = Vec::new();
+        let mut total_saved = 0usize;
+        let mut total_region_changed = 0usize;
+        let mut claimed = vec![false; total_tiles];
+
+        for c in candidates {
+            let mut reg_changed = 0usize;
+            let mut exact_saved = 0usize;
+            let mut fuzzy_saved = 0usize;
+            for ty in c.region.r0..c.region.r1 {
+                for tx in c.region.c0..c.region.c1 {
+                    let t = ty * self.cols + tx;
+                    if !claimed[t] && self.changed[t] {
+                        reg_changed += 1;
+                        if c.matched_exact[t] {
+                            exact_saved += 1;
+                        }
+                        if c.matched_fuzzy.as_ref().is_some_and(|f| f[t]) {
+                            fuzzy_saved += 1;
+                        }
+                    }
+                }
+            }
+            let exact_ok = exact_saved >= SCROLL_MIN_COPIED && exact_saved * 100 >= reg_changed * SCROLL_MIN_SHARE;
+            let fuzzy_ok = fuzzy_saved >= SCROLL_MIN_COPIED && fuzzy_saved * 100 >= reg_changed * SCROLL_MIN_SHARE;
+            let (matched, fuzzy) = if exact_ok && fuzzy_saved <= exact_saved + 4 {
+                (&c.matched_exact, false)
+            } else if fuzzy_ok {
+                (c.matched_fuzzy.as_ref().unwrap(), true)
+            } else {
+                continue;
+            };
+            total_region_changed += reg_changed;
+
+            // Connected components of newly-saved tiles avoid spanning across static sidebars/gaps.
+            let mut visited = vec![false; total_tiles];
+            let mut comp_ops: Vec<CopyOp> = Vec::new();
+            for ty0 in c.region.r0..c.region.r1 {
+                for tx0 in c.region.c0..c.region.c1 {
+                    let start = ty0 * self.cols + tx0;
+                    if claimed[start] || visited[start] || !(self.changed[start] && matched[start]) {
+                        continue;
+                    }
+                    let mut stack = vec![start];
+                    visited[start] = true;
+                    let mut comp_tiles = Vec::new();
+                    let mut bbox = TileRect { c0: tx0, r0: ty0, c1: tx0 + 1, r1: ty0 + 1 };
+                    while let Some(cur) = stack.pop() {
+                        comp_tiles.push(cur);
+                        let (tx, ty) = (cur % self.cols, cur / self.cols);
+                        bbox = bbox.union(TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 });
+                        for (nx, ny) in [
+                            (tx.wrapping_sub(1), ty),
+                            (tx + 1, ty),
+                            (tx, ty.wrapping_sub(1)),
+                            (tx, ty + 1),
+                        ] {
+                            if nx >= c.region.c0 && nx < c.region.c1 && ny >= c.region.r0 && ny < c.region.r1 {
+                                let ni = ny * self.cols + nx;
+                                if !claimed[ni] && !visited[ni] && self.changed[ni] && matched[ni] {
+                                    visited[ni] = true;
+                                    stack.push(ni);
+                                }
+                            }
+                        }
+                    }
+                    if comp_tiles.len() < 6 {
+                        continue;
+                    }
+                    // Dense rectangular component (>=75% filled): 1 CopyRect (same as classic single copy,
+                    // keeping floating-button/scrollbar overlays clean). Sparse L-shaped component:
+                    // split into maximal horizontal tile-row runs so static sidebars are never overwritten.
+                    if comp_tiles.len() * 100 >= bbox.area() * 75 {
+                        let dst = bbox.to_pixels(self.width, self.height);
+                        let (sx, sy) = (dst.x as isize - c.dx, dst.y as isize - c.dy);
+                        if sx < 0 || sy < 0 || sx as usize + dst.w > self.width || sy as usize + dst.h > self.height {
+                            continue;
+                        }
+                        let copy = CopyRect { src_x: sx as usize, src_y: sy as usize, dst_x: dst.x, dst_y: dst.y, w: dst.w, h: dst.h };
+                        comp_ops.push(CopyOp { copy, dx: c.dx, dy: c.dy, fuzzy });
+                        for ty in bbox.r0..bbox.r1 {
+                            for tx in bbox.c0..bbox.c1 {
+                                let t = ty * self.cols + tx;
+                                claimed[t] = true;
+                                if matched[t] {
+                                    residual[t] = false;
+                                    if self.changed[t] {
+                                        total_saved += 1;
+                                    }
+                                } else {
+                                    residual[t] = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        let mut cur_run: Option<(usize, usize, usize, usize)> = None;
+                        for ty in bbox.r0..bbox.r1 {
+                            let mut tx = bbox.c0;
+                            while tx < bbox.c1 {
+                                let t = ty * self.cols + tx;
+                                if claimed[t] || !(self.changed[t] && matched[t]) {
+                                    tx += 1;
+                                    continue;
+                                }
+                                let c0 = tx;
+                                while tx < bbox.c1 {
+                                    let ti = ty * self.cols + tx;
+                                    if claimed[ti] || !(self.changed[ti] && matched[ti]) {
+                                        break;
+                                    }
+                                    tx += 1;
+                                }
+                                let c1 = tx;
+                                match cur_run {
+                                    Some((rc0, rc1, r0, r1)) if rc0 == c0 && rc1 == c1 && r1 == ty => {
+                                        cur_run = Some((rc0, rc1, r0, ty + 1));
+                                    }
+                                    Some(prev) => {
+                                        runs.push(prev);
+                                        cur_run = Some((c0, c1, ty, ty + 1));
+                                    }
+                                    None => cur_run = Some((c0, c1, ty, ty + 1)),
+                                }
+                            }
+                        }
+                        if let Some(prev) = cur_run {
+                            runs.push(prev);
+                        }
+                        for (c0, c1, r0, r1) in runs {
+                            let tr = TileRect { c0, r0, c1, r1 };
+                            if tr.area() < 4 {
+                                continue;
+                            }
+                            let dst = tr.to_pixels(self.width, self.height);
+                            let (sx, sy) = (dst.x as isize - c.dx, dst.y as isize - c.dy);
+                            if sx < 0 || sy < 0 || sx as usize + dst.w > self.width || sy as usize + dst.h > self.height {
+                                continue;
+                            }
+                            let copy = CopyRect { src_x: sx as usize, src_y: sy as usize, dst_x: dst.x, dst_y: dst.y, w: dst.w, h: dst.h };
+                            comp_ops.push(CopyOp { copy, dx: c.dx, dy: c.dy, fuzzy });
+                            for ty in tr.r0..tr.r1 {
+                                for tx in tr.c0..tr.c1 {
+                                    let t = ty * self.cols + tx;
+                                    claimed[t] = true;
+                                    residual[t] = false;
+                                    if self.changed[t] {
+                                        total_saved += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Order copies so sequential canvas self-drawImage never clobbers a later copy's source:
+            // dy < 0 (moving up) -> top-to-bottom; dy > 0 (moving down) -> bottom-to-top.
+            if c.dy < 0 {
+                comp_ops.sort_by_key(|op| (op.copy.dst_y, op.copy.dst_x));
+            } else if c.dy > 0 {
+                comp_ops.sort_by_key(|op| (std::cmp::Reverse(op.copy.dst_y), op.copy.dst_x));
+            } else if c.dx < 0 {
+                comp_ops.sort_by_key(|op| (op.copy.dst_x, op.copy.dst_y));
+            } else {
+                comp_ops.sort_by_key(|op| (std::cmp::Reverse(op.copy.dst_x), op.copy.dst_y));
+            }
+            copies.extend(comp_ops);
+        }
+
+        if copies.is_empty() || total_saved < SCROLL_MIN_COPIED || total_saved * 100 < total_region_changed * SCROLL_MIN_SHARE {
             return None;
         }
-        let dst = bbox?.to_pixels(self.width, self.height);
-        let copy = CopyRect {
-            src_x: (dst.x as isize - c.dx) as usize,
-            src_y: (dst.y as isize - c.dy) as usize,
-            dst_x: dst.x,
-            dst_y: dst.y,
-            w: dst.w,
-            h: dst.h,
-        };
         // Only damaged pixels were read into the buffer, but matching read
-        // the whole new picture there; read in the rest of the destination
+        // the whole new picture there; read in the rest of each destination
         // too, so the buffer is what the client will show.
         if damaged {
-            self.diff_rect(px, DamageRect { x: dst.x, y: dst.y, w: dst.w, h: dst.h });
+            for op in &copies {
+                let d = op.copy;
+                self.diff_rect(px, DamageRect { x: d.dst_x, y: d.dst_y, w: d.w, h: d.h });
+            }
         }
-        let inside = copy.dst_tiles();
-        let residual = (0..self.changed.len())
-            .map(|t| {
-                let (tx, ty) = (t % self.cols, t / self.cols);
-                let copied = (inside.c0..inside.c1).contains(&tx) && (inside.r0..inside.r1).contains(&ty);
-                if copied { !c.matched[t] } else { self.changed[t] }
-            })
-            .collect();
-        Some(ScreenScroll { copy, dx: c.dx, dy: c.dy, residual })
+        Some(ScreenScroll { copies, residual })
     }
+}
+
+/// 64-bit FNV-1a signature of 16 evenly spaced pixels across `[x0, x1)` of `row`,
+/// quantized `>> 2` per channel for +/-3 RGB ClearType jitter tolerance.
+/// Returns `None` for uniform (blank/solid) rows.
+#[inline]
+fn row_sig_quantized(row: &[u8], x0: usize, x1: usize, swap_rb: bool) -> Option<u64> {
+    let w = x1.saturating_sub(x0);
+    if w < 16 {
+        return None;
+    }
+    let step = (w / 16).max(1);
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut first = 0u32;
+    let mut uniform = true;
+    for i in 0..16 {
+        let x = x0 + (i * step).min(w - 1);
+        let p = &row[x * 4..x * 4 + 4];
+        let (b, g, r) = if swap_rb { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+        let q = ((b >> 2) as u32) | (((g >> 2) as u32) << 8) | (((r >> 2) as u32) << 16);
+        if i == 0 {
+            first = q;
+        } else if q != first {
+            uniform = false;
+        }
+        h = (h ^ (q as u64)).wrapping_mul(0x100000001b3);
+    }
+    (!uniform).then_some(h)
+}
+
+/// 64-bit shift-invariant luma fingerprint across `[x0, x1)` of `row`:
+/// low 32 bits = above row mean, high 32 bits = greater than previous sample.
+/// Immune to uniform +/-RGB ClearType/subpixel jitter; returns `None` for flat rows.
+#[inline]
+fn row_sig_luma_hash(row: &[u8], x0: usize, x1: usize, swap_rb: bool) -> Option<u64> {
+    let w = x1.saturating_sub(x0);
+    if w < 32 {
+        return None;
+    }
+    let mut lumas = [0u32; 32];
+    let mut sum = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for (i, slot) in lumas.iter_mut().enumerate() {
+        let x = x0 + (i * w) / 32;
+        let p = &row[x * 4..x * 4 + 4];
+        let (b, g, r) = if swap_rb { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+        let y = b as u32 + (g as u32) * 2 + r as u32;
+        *slot = y;
+        sum += y;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if max_y - min_y < 24 {
+        return None;
+    }
+    let mean = sum / 32;
+    let mut bits = 0u64;
+    for i in 0..32 {
+        if lumas[i] > mean {
+            bits |= 1u64 << i;
+        }
+        let prev = if i == 0 { lumas[31] } else { lumas[i - 1] };
+        if lumas[i] > prev + 8 {
+            bits |= 1u64 << (32 + i);
+        }
+    }
+    Some(bits)
 }
 
 const RGB_MASK: u32 = 0x00FF_FFFF;
@@ -860,16 +1212,27 @@ struct Session {
     /// What the next `stat` reports, and when the last went out.
     diag: Diag,
     last_stat: Option<Instant>,
+    /// JPEG `(quality, full_chroma)` templates already sent in full (`FMT_JPEG`)
+    /// on this session so later JPEGs with matching tables go as `FMT_JPEG_STRIPPED`.
+    jpeg_primed: HashSet<(u8, bool)>,
+    /// Mirror of the client's tile atlas when `view.cache` is enabled.
+    tile_cache: TileCache,
 }
 
-/// A copy waiting for the next moving frame, with what to send instead if
-/// it cannot go out as it is.
+/// One or more copies waiting for the next moving frame, with what to send
+/// instead if they cannot go out as they are.
 struct PendingCopy {
-    copy: CopyRect,
-    dx: isize,
-    dy: isize,
-    /// The tiles the capture changed, for when the copy is dropped.
+    copies: Vec<CopyOp>,
+    /// Tiles still dirty if `copies` go out (tracked explicitly so composition
+    /// works even while `ready_for_scale == false` and `tiles.dirty` holds `fallback`).
+    residual: Vec<bool>,
+    /// Union of every tile changed since the client's `canvas_gen`, for fallback.
     fallback: Vec<bool>,
+    /// Screen generation produced when `copies` + `residual` are applied.
+    gen_after: u64,
+    /// False when held briefly at `scale > 1` on an odd displacement so a second
+    /// scroll can compose (`odd + odd = even`) before the next frame leaves.
+    ready_for_scale: bool,
 }
 
 /// How often a session's `stat` goes out while frames flow, at most. A
@@ -990,50 +1353,105 @@ impl Session {
             pending_copy: None,
             diag: Diag::default(),
             last_stat: None,
+            jpeg_primed: HashSet::new(),
+            tile_cache: TileCache::default(),
         }
     }
 
     /// Take in a capture that changed `screen` from generation `prev_gen`:
-    /// as a copy plus what is left, when this client's canvas is known to
-    /// show exactly `prev_gen` and can do the copy, or else as changed tiles.
+    /// as a copy (possibly composed with a pending copy not yet sent) plus
+    /// what is left, when this client's canvas is known to show `prev_gen`,
+    /// or else as changed tiles.
     fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
-        let had_copy = self.cancel_copy();
-        self.diag.dropped += u32::from(had_copy);
         match screen.probe {
             Probe::None => {}
             Probe::NoMatch => self.diag.missed += 1,
             Probe::TooLittle => self.diag.too_little += 1,
             Probe::Found => self.diag.found += 1,
         }
-        let scroll = screen.scroll.as_ref().filter(|sc| {
-            let refusal = if !self.view.copy {
-                Some(Refusal::Off)
-            } else if had_copy {
-                Some(Refusal::Superseded)
-            } else if self.dims != (screen.width, screen.height) || self.canvas_gen != Some(prev_gen) {
-                Some(Refusal::Behind)
-            } else if self.tiles.dirty.contains(&true) {
-                Some(Refusal::Pending)
-            } else if !sc.copy.fits(self.view.scale, screen.width, screen.height) {
-                Some(Refusal::Scale)
-            } else {
-                None
-            };
-            if let Some(r) = refusal {
-                self.diag.refused[r as usize] += 1;
-            }
-            refusal.is_none()
-        });
-        match scroll {
-            Some(sc) => {
-                self.tiles.dirty.copy_from_slice(&sc.residual);
-                self.pending_copy = Some(PendingCopy { copy: sc.copy, dx: sc.dx, dy: sc.dy, fallback: screen.changed.clone() });
-            }
-            None => {
-                for (d, c) in self.tiles.dirty.iter_mut().zip(&screen.changed) {
-                    *d |= *c;
+
+        // If a previous scroll copy is still waiting to go out, try composing this
+        // capture's scroll directly onto it (eliminating `Superseded` drops on slow
+        // links and composing consecutive odd deltas at `scale=2` into even ones).
+        if let Some(prev) = self.pending_copy.take() {
+            if self.view.copy
+                && self.dims == (screen.width, screen.height)
+                && prev.gen_after == prev_gen
+                && let Some(sc) = screen.scroll.as_ref()
+                && let Some(composed) = compose_pending(&prev, sc, screen, self.view.scale)
+            {
+                if composed.ready_for_scale {
+                    self.tiles.dirty.copy_from_slice(&composed.residual);
+                } else {
+                    self.tiles.dirty.copy_from_slice(&composed.fallback);
                 }
+                self.pending_copy = Some(composed);
+                return;
             }
+            // Could not compose: restore the pending copy's fallback tiles and record drop.
+            for (d, f) in self.tiles.dirty.iter_mut().zip(&prev.fallback) {
+                *d |= *f;
+            }
+            if prev.ready_for_scale {
+                self.diag.dropped += 1;
+            } else {
+                self.diag.refused[Refusal::Scale as usize] += 1;
+            }
+            if screen.scroll.is_some() {
+                self.diag.refused[Refusal::Superseded as usize] += 1;
+            }
+            for (d, c) in self.tiles.dirty.iter_mut().zip(&screen.changed) {
+                *d |= *c;
+            }
+            return;
+        }
+
+        let Some(sc) = screen.scroll.as_ref() else {
+            for (d, c) in self.tiles.dirty.iter_mut().zip(&screen.changed) {
+                *d |= *c;
+            }
+            return;
+        };
+
+        let refusal = if !self.view.copy {
+            Some(Refusal::Off)
+        } else if self.dims != (screen.width, screen.height) || self.canvas_gen != Some(prev_gen) {
+            Some(Refusal::Behind)
+        } else if self.tiles.dirty.contains(&true) {
+            Some(Refusal::Pending)
+        } else {
+            None
+        };
+        if let Some(r) = refusal {
+            self.diag.refused[r as usize] += 1;
+            for (d, c) in self.tiles.dirty.iter_mut().zip(&screen.changed) {
+                *d |= *c;
+            }
+            return;
+        }
+
+        let fits_all = sc.copies.iter().all(|op| op.copy.fits(self.view.scale, screen.width, screen.height));
+        if fits_all {
+            self.tiles.dirty.copy_from_slice(&sc.residual);
+            self.pending_copy = Some(PendingCopy {
+                copies: sc.copies.clone(),
+                residual: sc.residual.clone(),
+                fallback: screen.changed.clone(),
+                gen_after: screen.generation,
+                ready_for_scale: true,
+            });
+        } else {
+            // Odd displacement at `scale > 1`: hold as a pending composition base so a
+            // second odd scroll before `next_frame` can turn it even. Meanwhile `tiles.dirty`
+            // holds `screen.changed`, so if `next_frame` runs first it sends tiles cleanly.
+            self.tiles.dirty.copy_from_slice(&screen.changed);
+            self.pending_copy = Some(PendingCopy {
+                copies: sc.copies.clone(),
+                residual: sc.residual.clone(),
+                fallback: screen.changed.clone(),
+                gen_after: screen.generation,
+                ready_for_scale: false,
+            });
         }
     }
 
@@ -1043,12 +1461,12 @@ impl Session {
         for (d, f) in self.tiles.dirty.iter_mut().zip(&p.fallback) {
             *d |= *f;
         }
-        true
+        p.ready_for_scale
     }
 
     /// Something for a moving frame to send.
     fn has_motion(&self) -> bool {
-        self.pending_copy.is_some() || self.tiles.dirty.contains(&true)
+        self.pending_copy.as_ref().is_some_and(|p| p.ready_for_scale) || self.tiles.dirty.contains(&true)
     }
 
     fn in_flight(&self) -> u32 {
@@ -1442,13 +1860,27 @@ impl Session {
             self.dims = (screen.width, screen.height);
             self.tiles.reset(screen.cols * screen.rows, screen.cols, now);
             self.pending_copy = None;
+            self.tile_cache.reset();
         }
 
         let moving_ready = self.moving_ready_at().is_none_or(|at| at <= now);
-        let copy = self.pending_copy.as_ref().map(|p| (p.copy, p.dx, p.dy));
+        // If an odd-delta copy at `scale > 1` wasn't composed to even before the
+        // frame leaves, drop it now and count `Refusal::Scale` (tiles.dirty already
+        // holds its fallback tiles).
+        let ready_copies: Option<Vec<CopyOp>> = match self.pending_copy.as_ref() {
+            Some(p) if p.ready_for_scale => Some(p.copies.clone()),
+            Some(_) => {
+                if moving_ready {
+                    self.pending_copy = None;
+                    self.diag.refused[Refusal::Scale as usize] += 1;
+                }
+                None
+            }
+            None => None,
+        };
         // A pending copy goes out with the next moving frame, even one with
         // nothing else in it, and nothing may change the canvas before it.
-        let (tiles, pass, before) = if copy.is_some() {
+        let (tiles, pass, before) = if ready_copies.is_some() {
             if !moving_ready {
                 return None;
             }
@@ -1462,15 +1894,62 @@ impl Session {
             let (tiles, pass) = self.tiles.next(now, fresh, moving_ready, refine_ready, refine_after, max_tiles)?;
             (tiles, pass, None)
         };
+        let total = tiles.len();
         let dirty_count = tiles.iter().filter(|&&t| t).count();
-        let (quality, flags) = self.frame_params(pass, dirty_count, tiles.len());
+        let (quality, flags) = self.frame_params(pass, dirty_count, total);
         let factor = self.encode_factor(pass, flags, dirty_count);
         let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
 
         self.seq = self.seq.wrapping_add(1);
-        let frame = frame_message_with_factor(screen, &tiles, self.view.scale, factor, quality, flags, self.seq, copy.map(|c| c.0));
-        if let (Some((c, dx, dy)), Some(lossy)) = (copy, before) {
-            self.tiles.carry(&c, dx, dy, &frame.drawn, &lossy, now, screen.width, screen.height);
+        let copy_rects: Vec<CopyRect> = ready_copies.as_ref().map(|ops| ops.iter().map(|o| o.copy).collect()).unwrap_or_default();
+        let use_pal = self.view.pal && self.view.lossless && flags & FLAG_SOFT == 0 && factor == self.view.scale;
+        let use_webp_lossy = self.view.webp && webp_lossy::AVAILABLE && pass == Pass::Moving;
+        let use_cache = self.view.cache && tiles.len() <= u16::MAX as usize;
+        let mut encode_tiles = tiles;
+        let mut cache_hit = Vec::new();
+        let mut cache_ctx = if use_cache {
+            let reset = self.tile_cache.take_reset();
+            let dirty_idx: Vec<usize> = encode_tiles
+                .iter()
+                .enumerate()
+                .filter_map(|(t, &on)| on.then_some(t))
+                .collect();
+            let hashed: Vec<(usize, u64)> = dirty_idx
+                .par_iter()
+                .map(|&t| (t, cache::hash_tile(&screen.buf, screen.width, screen.height, screen.cols, t)))
+                .collect();
+            let mut hashes = vec![None; encode_tiles.len()];
+            let mut hits = Vec::new();
+            cache_hit.resize(encode_tiles.len(), false);
+            for (t, h) in hashed {
+                hashes[t] = Some(h);
+                if let Some(slot) = self.tile_cache.get(h) {
+                    hits.push(CacheOp { tile: t as u16, slot });
+                    encode_tiles[t] = false;
+                    cache_hit[t] = true;
+                }
+            }
+            Some(CacheCtx {
+                cache: &mut self.tile_cache,
+                reset,
+                allow_all_drawn: pass != Pass::Moving,
+                hits,
+                hashes,
+                hit_mask: &cache_hit,
+            })
+        } else {
+            None
+        };
+        let mut opts = FrameOpts {
+            pal: use_pal,
+            strip: self.view.strip,
+            webp_lossy: use_webp_lossy,
+            jpeg_primed: self.view.strip.then_some(&mut self.jpeg_primed),
+            cache: cache_ctx.as_mut(),
+        };
+        let frame = frame_message_with_factor(screen, &encode_tiles, self.view.scale, factor, quality, flags, self.seq, &copy_rects, &mut opts);
+        if let (Some(ops), Some(lossy)) = (ready_copies, before) {
+            self.tiles.carry_all(&ops, &frame.drawn, &lossy, now, screen.width, screen.height);
         }
         self.tiles.sent(&frame.drawn, &frame.exact, pass == Pass::Moving, now);
         if pass != Pass::Refine {
@@ -1478,7 +1957,7 @@ impl Session {
             self.canvas_gen = Some(screen.generation);
             self.pending_copy = None;
         }
-        Some(Built { frame, pass, dirty_count, total: tiles.len(), since, factor })
+        Some(Built { frame, pass, dirty_count, total, since, factor })
     }
 
     fn send_text(&self, text: String) {
@@ -1643,12 +2122,21 @@ impl Tiles {
         std::mem::replace(&mut self.dirty, blank)
     }
 
+    /// Propagate lossy state across all copy ops in a frame. Any fuzzy-matched
+    /// copy marks its destination tiles lossy so they snap back exact on refine.
+    fn carry_all(&mut self, ops: &[CopyOp], drawn: &[bool], lossy: &[bool], now: Instant, width: usize, height: usize) {
+        for op in ops {
+            self.carry(&op.copy, op.dx, op.dy, op.fuzzy, drawn, lossy, now, width, height);
+        }
+    }
+
     /// Tiles `copy` reproduces (inside its destination, not drawn by the
     /// frame: not in `drawn`) take on the quality of where they came from,
     /// as it was before the frame (`lossy`): blurry if any tile they overlap
-    /// there was, timestamped at `now` so sharpening waits until scrolling stops.
+    /// there was (or if `fuzzy`), timestamped at `now` so sharpening waits
+    /// until scrolling stops.
     #[allow(clippy::too_many_arguments)]
-    fn carry(&mut self, copy: &CopyRect, dx: isize, dy: isize, drawn: &[bool], lossy: &[bool], now: Instant, width: usize, height: usize) {
+    fn carry(&mut self, copy: &CopyRect, dx: isize, dy: isize, fuzzy: bool, drawn: &[bool], lossy: &[bool], now: Instant, width: usize, height: usize) {
         let cols = self.cols;
         let inside = copy.dst_tiles();
         for ty in inside.r0..inside.r1 {
@@ -1660,12 +2148,14 @@ impl Tiles {
                 let (x, y) = (tx * TILE, ty * TILE);
                 let (w, h) = (TILE.min(width - x), TILE.min(height - y));
                 let (sx, sy) = ((x as isize - dx) as usize, (y as isize - dy) as usize);
-                let mut blurry = false;
-                'src: for sty in sy / TILE..=(sy + h - 1) / TILE {
-                    for stx in sx / TILE..=(sx + w - 1) / TILE {
-                        if lossy[sty * cols + stx] {
-                            blurry = true;
-                            break 'src;
+                let mut blurry = fuzzy;
+                if !blurry {
+                    'src: for sty in sy / TILE..=(sy + h - 1) / TILE {
+                        for stx in sx / TILE..=(sx + w - 1) / TILE {
+                            if lossy[sty * cols + stx] {
+                                blurry = true;
+                                break 'src;
+                            }
                         }
                     }
                 }
@@ -1984,6 +2474,21 @@ fn encode_piece(screen: &Screen, r: Rect, scale: usize, factor: usize, quality: 
     (on_canvas(r, scale), out)
 }
 
+/// Encode one region as fast lossy VP8 WebP (`method = 0`), shrunk by `factor`.
+fn encode_lossy_webp(screen: &Screen, r: Rect, scale: usize, factor: usize, quality: u8) -> Option<(Rect, Vec<u8>)> {
+    let (ow, oh) = (r.w.div_ceil(factor), r.h.div_ceil(factor));
+    let wq = webp_lossy::quality_for_moving(quality);
+    let data = if factor != 1 {
+        let (pixels, _, _) = downscale(screen, r, factor);
+        webp_lossy::encode_bgra(&pixels, ow, oh, ow * 4, wq)?
+    } else {
+        let stride = screen.width * 4;
+        let start = r.y * stride + r.x * 4;
+        webp_lossy::encode_bgra(&screen.buf[start..], ow, oh, stride, wq)?
+    };
+    Some((on_canvas(r, scale), data))
+}
+
 /// Colour of tiles painted over in a lossless piece (they go out as JPEG).
 const FLAT: [u8; 3] = [128, 128, 128];
 
@@ -2015,23 +2520,146 @@ fn encode_lossless(screen: &Screen, r: Rect, scale: usize, exact: &[bool]) -> (R
     (on_canvas(r, scale), out)
 }
 
+/// Compose an incoming scroll `sc` onto an unsent `PendingCopy` `prev` so that
+/// consecutive captures while a frame is waiting to leave collapse into a single
+/// direct shift `(dx1 + dx2, dy1 + dy2)` from the client's current canvas.
+/// Also lets consecutive odd deltas at `scale > 1` compose into an even delta.
+fn compose_pending(prev: &PendingCopy, sc: &ScreenScroll, screen: &Screen, scale: usize) -> Option<PendingCopy> {
+    let first_prev = prev.copies.first()?;
+    let first_sc = sc.copies.first()?;
+    if !prev.copies.iter().all(|op| (op.dx, op.dy) == (first_prev.dx, first_prev.dy)) {
+        return None;
+    }
+    if !sc.copies.iter().all(|op| (op.dx, op.dy) == (first_sc.dx, first_sc.dy)) {
+        return None;
+    }
+    let dx = first_prev.dx + first_sc.dx;
+    let dy = first_prev.dy + first_sc.dy;
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let fuzzy = prev.copies.iter().any(|op| op.fuzzy) || sc.copies.iter().any(|op| op.fuzzy);
+    let cols = screen.cols;
+    let rows = screen.rows;
+    let total = cols * rows;
+
+    // Tiles in G1 that were cleanly reproduced from G0 by `(dx1, dy1)`.
+    let mut prev_shifted = vec![false; total];
+    for op in &prev.copies {
+        let inside = op.copy.dst_tiles();
+        for ty in inside.r0..inside.r1 {
+            for tx in inside.c0..inside.c1 {
+                let t = ty * cols + tx;
+                if !prev.residual[t] {
+                    prev_shifted[t] = true;
+                }
+            }
+        }
+    }
+
+    // Tiles in G2 reproduced cleanly from G1 by `(dx2, dy2)` whose G1 source came
+    // cleanly from G0 by `(dx1, dy1)` — so G2[t] == G0[t - (dx, dy)]!
+    let mut survived = vec![false; total];
+    let mut survived_count = 0usize;
+    let mut bbox: Option<TileRect> = None;
+    for op in &sc.copies {
+        let inside = op.copy.dst_tiles();
+        for ty in inside.r0..inside.r1 {
+            for tx in inside.c0..inside.c1 {
+                let t = ty * cols + tx;
+                if sc.residual[t] {
+                    continue;
+                }
+                let b = screen.tile_box(tx, ty);
+                // Check G1 source rectangle stays inside prev_shifted tiles.
+                let (s1x, s1y) = (b.x as isize - first_sc.dx, b.y as isize - first_sc.dy);
+                let (s0x, s0y) = (b.x as isize - dx, b.y as isize - dy);
+                if s1x < 0
+                    || s1y < 0
+                    || s1x as usize + b.w > screen.width
+                    || s1y as usize + b.h > screen.height
+                    || s0x < 0
+                    || s0y < 0
+                    || s0x as usize + b.w > screen.width
+                    || s0y as usize + b.h > screen.height
+                {
+                    continue;
+                }
+                let (s1x, s1y) = (s1x as usize, s1y as usize);
+                let mut ok = true;
+                'check: for sty in s1y / TILE..=(s1y + b.h - 1) / TILE {
+                    for stx in s1x / TILE..=(s1x + b.w - 1) / TILE {
+                        if !prev_shifted[sty * cols + stx] {
+                            ok = false;
+                            break 'check;
+                        }
+                    }
+                }
+                if ok {
+                    survived[t] = true;
+                    survived_count += 1;
+                    let tr = TileRect { c0: tx, r0: ty, c1: tx + 1, r1: ty + 1 };
+                    bbox = Some(bbox.map_or(tr, |u| u.union(tr)));
+                }
+            }
+        }
+    }
+    if survived_count < SCROLL_MIN_COPIED {
+        return None;
+    }
+
+    let fallback: Vec<bool> = prev.fallback.iter().zip(&screen.changed).map(|(&a, &b)| a || b).collect();
+    let mut residual = fallback.clone();
+    let dst = bbox?.to_pixels(screen.width, screen.height);
+    let (sx, sy) = (dst.x as isize - dx, dst.y as isize - dy);
+    if sx < 0 || sy < 0 || sx as usize + dst.w > screen.width || sy as usize + dst.h > screen.height {
+        return None;
+    }
+    let copy = CopyRect { src_x: sx as usize, src_y: sy as usize, dst_x: dst.x, dst_y: dst.y, w: dst.w, h: dst.h };
+    let inside = copy.dst_tiles();
+    for ty in inside.r0..inside.r1 {
+        for tx in inside.c0..inside.c1 {
+            let t = ty * cols + tx;
+            residual[t] = !survived[t];
+        }
+    }
+    let ready_for_scale = copy.fits(scale, screen.width, screen.height);
+    Some(PendingCopy {
+        copies: vec![CopyOp { copy, dx, dy, fuzzy }],
+        residual,
+        fallback,
+        gen_after: screen.generation,
+        ready_for_scale,
+    })
+}
+
 /// Whether at least three quarters of a tile's pixels repeat the one to
-/// their left or above. Ignore the undefined fourth byte.
+/// their left or above, estimated via a fast strided local-neighbour sample
+/// (4-8x fewer reads than scanning all 4096 pixels). Ignore the fourth byte.
 fn looks_flat(screen: &Screen, tile: usize) -> bool {
     let (x0, y0) = (tile % screen.cols * TILE, tile / screen.cols * TILE);
     let (w, h) = (TILE.min(screen.width - x0), TILE.min(screen.height - y0));
     let stride = screen.width * 4;
-    let read = |&pixel: &[u8; 4]| u32::from_le_bytes(pixel) & RGB_MASK;
-    let max_misses = w * h / 4;
-    let min_repeats = w * h - max_misses;
+    let read = |p: &[u8]| u32::from_le_bytes([p[0], p[1], p[2], 0]);
+    let step_y = if h >= 16 { 2 } else { 1 };
+    let step_x = if w >= 16 { 2 } else { 1 };
+    let sample_rows = h.div_ceil(step_y);
+    let sample_cols = w.div_ceil(step_x);
+    let total = sample_rows * sample_cols;
+    let max_misses = total / 4;
+    let min_repeats = total - max_misses;
     let mut misses = 0;
     let mut repeats = 0;
-    let mut above = None;
-    for y in y0..y0 + h {
-        let row = screen.buf[y * stride + x0 * 4..][..w * 4].as_chunks::<4>().0;
-        let mut prev_x = u32::MAX;
-        for (x, value) in row.iter().map(read).enumerate() {
-            if value == prev_x || above.is_some_and(|row: &[[u8; 4]]| value == read(&row[x])) {
+
+    for ly in (0..h).step_by(step_y) {
+        let y = y0 + ly;
+        let row = &screen.buf[y * stride + x0 * 4..][..w * 4];
+        let above = (ly > 0).then(|| &screen.buf[(y - 1) * stride + x0 * 4..][..w * 4]);
+        for lx in (0..w).step_by(step_x) {
+            let v = read(&row[lx * 4..lx * 4 + 4]);
+            let eq_left = lx > 0 && v == read(&row[(lx - 1) * 4..lx * 4]);
+            let eq_above = above.is_some_and(|a| v == read(&a[lx * 4..lx * 4 + 4]));
+            if eq_left || eq_above {
                 repeats += 1;
                 if repeats >= min_repeats {
                     return true;
@@ -2042,9 +2670,7 @@ fn looks_flat(screen: &Screen, tile: usize) -> bool {
                     return false;
                 }
             }
-            prev_x = value;
         }
-        above = Some(row);
     }
     repeats >= min_repeats
 }
@@ -2118,13 +2744,75 @@ const FLAG_FULL_CHROMA: u8 = 1;
 const FLAG_REFINE: u8 = 2;
 /// Frame flag: encoded at half the canvas resolution, to be stretched.
 const FLAG_SOFT: u8 = 4;
-/// Frame flag: each rectangle carries a format byte (0 JPEG, 1 lossless
-/// WebP) between its position and its length.
+/// Frame flag: each rectangle carries a format byte (0 JPEG, 1 WebP,
+/// 2 stripped JPEG, 3 palette+deflate batch) between its position and its length.
 const FLAG_LOSSLESS: u8 = 8;
 /// Frame flag: before the rectangles, a u16 count of copies within the
 /// canvas, each u16 source x, y, destination x, y, width, height, done in
 /// order before anything is drawn. Only for a client that asked (`copy=1`).
 const FLAG_COPY: u8 = 16;
+/// Frame flag: after any copies and before the rectangles, a tile-cache delta
+/// (`u8 hdr`, `u16 hits`, `(u16 tile, u16 slot)*`, `u16 puts`, `(u16 tile, u16 slot)*`).
+/// Only for a client that asked (`cache=1`).
+const FLAG_CACHE: u8 = 32;
+
+/// Rectangle format codes (sent per rect whenever `FLAG_LOSSLESS` is set).
+const FMT_JPEG: u8 = 0;
+const FMT_WEBP: u8 = 1;
+const FMT_JPEG_STRIPPED: u8 = 2;
+const FMT_PALETTE: u8 = 3;
+
+/// Fixed layout of `jpeg-encoder`'s baseline header (`SOI + APP0 + SOF0 + DQT + DHT + SOS`)
+/// and trailing `EOI (0xFF 0xD9)`.
+const JPEG_HDR_LEN: usize = 623;
+const JPEG_DIMS_OFF: usize = 25;
+
+/// True when `jpg` matches `jpeg-encoder`'s fixed 623-byte baseline header so
+/// its DQT/DHT/SOS tables can be cached once per `(quality, full_chroma)`.
+fn is_strippable_jpeg(jpg: &[u8]) -> bool {
+    jpg.len() >= JPEG_HDR_LEN + 2
+        && jpg[0] == 0xFF
+        && jpg[1] == 0xD8
+        && jpg[20] == 0xFF
+        && jpg[21] == 0xC0
+        && jpg[39] == 0xFF
+        && jpg[40] == 0xDB
+        && jpg[609] == 0xFF
+        && jpg[610] == 0xDA
+        && jpg[611] == 0x00
+        && jpg[612] == 0x0C
+        && jpg[jpg.len() - 2] == 0xFF
+        && jpg[jpg.len() - 1] == 0xD9
+}
+
+/// Strip the 623-byte baseline header and 2-byte EOI, leaving `[H_hi, H_lo, W_hi, W_lo, scan...]`.
+fn strip_jpeg_payload(jpg: &[u8]) -> Vec<u8> {
+    let scan = &jpg[JPEG_HDR_LEN..jpg.len() - 2];
+    let mut out = Vec::with_capacity(4 + scan.len());
+    out.extend_from_slice(&jpg[JPEG_DIMS_OFF..JPEG_DIMS_OFF + 4]);
+    out.extend_from_slice(scan);
+    out
+}
+
+struct CacheCtx<'a> {
+    cache: &'a mut TileCache,
+    reset: bool,
+    /// True on Fresh/Refine (all drawn tiles are sharp); false on Moving (only `exact` tiles are sharp).
+    allow_all_drawn: bool,
+    hits: Vec<CacheOp>,
+    hashes: Vec<Option<u64>>,
+    hit_mask: &'a [bool],
+}
+
+/// Optional bandwidth features negotiated for a single frame build.
+#[derive(Default)]
+struct FrameOpts<'a> {
+    pal: bool,
+    strip: bool,
+    webp_lossy: bool,
+    jpeg_primed: Option<&'a mut HashSet<(u8, bool)>>,
+    cache: Option<&'a mut CacheCtx<'a>>,
+}
 
 /// One frame message, and what it does to the client's picture.
 struct Frame {
@@ -2150,7 +2838,8 @@ struct Frame {
 #[cfg(test)]
 fn frame_message(screen: &Screen, tiles: &[bool], scale: usize, quality: u8, flags: u8, seq: u32, copy: Option<CopyRect>) -> Frame {
     let factor = if flags & FLAG_SOFT != 0 { scale * 2 } else { scale };
-    frame_message_with_factor(screen, tiles, scale, factor, quality, flags, seq, copy)
+    let copies: Vec<CopyRect> = copy.into_iter().collect();
+    frame_message_with_factor(screen, tiles, scale, factor, quality, flags, seq, &copies, &mut FrameOpts::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2162,44 +2851,154 @@ fn frame_message_with_factor(
     quality: u8,
     flags: u8,
     seq: u32,
-    copy: Option<CopyRect>,
+    copies: &[CopyRect],
+    opts: &mut FrameOpts<'_>,
 ) -> Frame {
-    let flags = if copy.is_some() { flags | FLAG_COPY } else { flags };
+    let mut wire_flags = if !copies.is_empty() { flags | FLAG_COPY } else { flags };
     let full_chroma = flags & FLAG_FULL_CHROMA != 0;
-    let jpeg_only = flags & FLAG_LOSSLESS == 0;
+    let use_vp8l = flags & FLAG_LOSSLESS != 0;
+    let use_pal = opts.pal && factor == scale;
+    let jpeg_only = !use_vp8l && !use_pal;
     let rects = merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only);
     let mut covered = vec![false; tiles.len()];
     cover(&rects, screen.cols, &mut covered);
     let jpeg_chunk_rows = CHUNK_ROWS * factor;
-    let (lossless, jpeg, exact) = if !jpeg_only {
-        let mut exact: Vec<bool> = (0..tiles.len()).into_par_iter().map(|t| covered[t] && looks_flat(screen, t)).collect();
-        let photo: Vec<bool> = covered.iter().zip(&exact).map(|(&c, &e)| c && !e).collect();
-        // Many small JPEGs would cost more in headers and seams than drawing
-        // over some flat tiles, which are then not exact after all.
+
+    // 1. Optional palette+deflate batch on tiles that fit in <= 64 colors (after
+    //    per-tile ClearType de-subpixeling). Palette tiles are marked exact so
+    //    they need no refine pass, and are drawn last so they cleanly overwrite
+    //    any `FLAT` hole left inside a VP8L chunk's bounding box.
+    let (pal_bytes, pal_mask) = if use_pal {
+        palette::encode_batch(&screen.buf, screen.width, screen.height, screen.cols, scale, &covered)
+    } else {
+        (Vec::new(), vec![false; tiles.len()])
+    };
+
+    // 2. Partition remaining tiles (`covered && !pal_mask`):
+    //    When `use_pal` is active, palette+deflate already covers all <=128-color
+    //    flat/text tiles sharply in 1 pass, so >128-color tiles go directly to
+    //    fast lossy WebP (moving) or sharp stripped 4:4:4 JPEG (fresh/refine)
+    //    instead of expanding through RLE-only VP8L. Legacy clients (`!use_pal`)
+    //    keep the original `encode_lossless` (VP8L) path unchanged.
+    let (lossless, jpeg, vp8l_exact, exact) = if use_pal {
+        let remaining: Vec<bool> = covered.iter().zip(&pal_mask).map(|(&c, &p)| c && !p).collect();
+        let jpeg = stack(&remaining, screen.cols, screen.rows, screen.width, screen.height, false);
+        (Vec::new(), chunks(jpeg, jpeg_chunk_rows), Vec::new(), pal_mask)
+    } else if use_vp8l {
+        let mut vp8l_exact: Vec<bool> = (0..tiles.len())
+            .into_par_iter()
+            .map(|t| covered[t] && looks_flat(screen, t))
+            .collect();
+        let photo: Vec<bool> = covered.iter().zip(&vp8l_exact).map(|(&r, &e)| r && !e).collect();
         let spans = photo_spans(&covered, &photo, screen.cols);
         let jpeg = stack(&spans, screen.cols, screen.rows, screen.width, screen.height, false);
-        for (e, &d) in exact.iter_mut().zip(&spans) {
+        for (e, &d) in vp8l_exact.iter_mut().zip(&spans) {
             *e &= !d;
         }
-        let lossless: Vec<Rect> = chunks(rects, CHUNK_ROWS).into_iter().filter_map(|r| exact_bounds(r, &exact, screen.cols)).collect();
-        (lossless, chunks(jpeg, jpeg_chunk_rows), exact)
+        let lossless: Vec<Rect> = chunks(rects, CHUNK_ROWS)
+            .into_iter()
+            .filter_map(|r| exact_bounds(r, &vp8l_exact, screen.cols))
+            .collect();
+        let exact = vp8l_exact.clone();
+        (lossless, chunks(jpeg, jpeg_chunk_rows), vp8l_exact, exact)
     } else {
-        (Vec::new(), chunks(rects, jpeg_chunk_rows), Vec::new())
+        (Vec::new(), chunks(rects, jpeg_chunk_rows), Vec::new(), Vec::new())
     };
+
+    // Draw order: VP8L chunks first (may contain FLAT holes), then JPEG/lossy-WebP
+    // rects over photo holes, then palette batch directly onto its exact tiles.
+    let use_webp_lossy = opts.webp_lossy;
     let jobs: Vec<(Rect, bool)> = lossless.iter().map(|&r| (r, true)).chain(jpeg.iter().map(|&r| (r, false))).collect();
-    let parts: Vec<(Rect, bool, Vec<u8>)> = jobs
+    let mut parts: Vec<(Rect, u8, Vec<u8>)> = jobs
         .par_iter()
         .map(|&(r, webp)| {
-            let (at, data) = if webp {
-                encode_lossless(screen, r, scale, &exact)
+            if webp {
+                let (at, data) = encode_lossless(screen, r, scale, &vp8l_exact);
+                (at, FMT_WEBP, data)
+            } else if use_webp_lossy && let Some((at, data)) = encode_lossy_webp(screen, r, scale, factor, quality) {
+                (at, FMT_WEBP, data)
             } else {
-                encode_piece(screen, r, scale, factor, quality, full_chroma)
-            };
-            (at, webp, data)
+                let (at, data) = encode_piece(screen, r, scale, factor, quality, full_chroma);
+                (at, FMT_JPEG, data)
+            }
         })
         .collect();
 
-    let mut msg = Vec::with_capacity(HEADER + parts.iter().map(|(_, _, d)| d.len() + 13).sum::<usize>());
+    // Self-priming JPEG header stripping (sequential so chunk 0 primes chunks 1..N
+    // in the same frame, matching client parse order).
+    if opts.strip
+        && let Some(primed) = opts.jpeg_primed.as_deref_mut()
+    {
+        let key = (quality, full_chroma);
+        for (_, fmt, data) in &mut parts {
+            if *fmt == FMT_JPEG && is_strippable_jpeg(data) {
+                if primed.contains(&key) {
+                    *data = strip_jpeg_payload(data);
+                    *fmt = FMT_JPEG_STRIPPED;
+                } else {
+                    primed.insert(key);
+                }
+            }
+        }
+    }
+
+    if !pal_bytes.is_empty() {
+        let canvas = Rect { x: 0, y: 0, w: screen.width.div_ceil(scale), h: screen.height.div_ceil(scale) };
+        parts.push((canvas, FMT_PALETTE, pal_bytes));
+    }
+
+    if parts.iter().any(|(_, fmt, _)| *fmt != FMT_JPEG) {
+        wire_flags |= FLAG_LOSSLESS;
+    }
+
+    let mut exact = exact;
+    let cache_delta = if let Some(ctx) = opts.cache.as_deref_mut() {
+        let mut delta = CacheDelta {
+            reset: ctx.reset,
+            half_tile: scale == 2,
+            hits: std::mem::take(&mut ctx.hits),
+            puts: Vec::new(),
+        };
+        // Drop any hit that coalescing pulled into an encoded rectangle anyway.
+        delta.hits.retain(|op| !covered[op.tile as usize]);
+        // Only insert sharp tiles (Fresh/Refine, or single-pass exact Palette/VP8L).
+        for t in 0..covered.len() {
+            if !covered[t] {
+                continue;
+            }
+            if !ctx.allow_all_drawn && !exact.get(t).copied().unwrap_or(false) {
+                continue;
+            }
+            let h = ctx.hashes[t]
+                .unwrap_or_else(|| cache::hash_tile(&screen.buf, screen.width, screen.height, screen.cols, t));
+            if let Some(slot) = ctx.cache.put_if_new(h) {
+                delta.puts.push(CacheOp { tile: t as u16, slot });
+            }
+        }
+        // Merge cache hits into `covered` and `exact` so Session marks them clean and sharp.
+        if ctx.hit_mask.iter().any(|&h| h) {
+            if exact.len() < covered.len() {
+                exact.resize(covered.len(), false);
+            }
+            for (t, &hit) in ctx.hit_mask.iter().enumerate() {
+                if hit {
+                    covered[t] = true;
+                    exact[t] = true;
+                }
+            }
+        }
+        if !delta.is_empty() {
+            wire_flags |= FLAG_CACHE;
+            Some(delta)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cache_bytes = cache_delta.as_ref().map_or(0, |d| 5 + (d.hits.len() + d.puts.len()) * 4);
+    let mut msg = Vec::with_capacity(HEADER + cache_bytes + parts.iter().map(|(_, _, d)| d.len() + 13).sum::<usize>());
     msg.push(1u8);
     msg.extend_from_slice(&seq.to_le_bytes());
     msg.extend_from_slice(&(screen.width.div_ceil(scale) as u16).to_le_bytes());
@@ -2207,20 +3006,36 @@ fn frame_message_with_factor(
     msg.extend_from_slice(&(parts.len() as u16).to_le_bytes());
     msg.extend_from_slice(&0u32.to_le_bytes());
     msg.push(quality);
-    msg.push(flags);
-    if let Some(c) = copy {
-        msg.extend_from_slice(&1u16.to_le_bytes());
-        let canvas = [c.src_x / scale, c.src_y / scale, c.dst_x / scale, c.dst_y / scale, c.w.div_ceil(scale), c.h.div_ceil(scale)];
-        for v in canvas {
-            msg.extend_from_slice(&(v as u16).to_le_bytes());
+    msg.push(wire_flags);
+    if !copies.is_empty() {
+        msg.extend_from_slice(&(copies.len() as u16).to_le_bytes());
+        for c in copies {
+            let canvas = [c.src_x / scale, c.src_y / scale, c.dst_x / scale, c.dst_y / scale, c.w.div_ceil(scale), c.h.div_ceil(scale)];
+            for v in canvas {
+                msg.extend_from_slice(&(v as u16).to_le_bytes());
+            }
         }
     }
-    for (r, webp, data) in &parts {
+    if let Some(d) = &cache_delta {
+        let hdr = u8::from(d.reset) | (u8::from(d.half_tile) << 1);
+        msg.push(hdr);
+        msg.extend_from_slice(&(d.hits.len() as u16).to_le_bytes());
+        for op in &d.hits {
+            msg.extend_from_slice(&op.tile.to_le_bytes());
+            msg.extend_from_slice(&op.slot.to_le_bytes());
+        }
+        msg.extend_from_slice(&(d.puts.len() as u16).to_le_bytes());
+        for op in &d.puts {
+            msg.extend_from_slice(&op.tile.to_le_bytes());
+            msg.extend_from_slice(&op.slot.to_le_bytes());
+        }
+    }
+    for (r, fmt, data) in &parts {
         for v in [r.x, r.y, r.w, r.h] {
             msg.extend_from_slice(&(v as u16).to_le_bytes());
         }
-        if flags & FLAG_LOSSLESS != 0 {
-            msg.push(*webp as u8);
+        if wire_flags & FLAG_LOSSLESS != 0 {
+            msg.push(*fmt);
         }
         msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
         msg.extend_from_slice(data);
@@ -2587,6 +3402,10 @@ impl Engine {
                     v.lossless = change.lossless.unwrap_or(v.lossless);
                     v.copy = change.copy.unwrap_or(v.copy);
                     v.stat = change.stat.unwrap_or(v.stat);
+                    v.strip = change.strip.unwrap_or(v.strip);
+                    v.pal = change.pal.unwrap_or(v.pal);
+                    v.cache = change.cache.unwrap_or(v.cache);
+                    v.webp = change.webp.unwrap_or(v.webp);
                     if !v.copy {
                         self.sessions[i].cancel_copy();
                     }
@@ -2597,6 +3416,7 @@ impl Engine {
                     let v = &self.sessions[i].view;
                     let resend = |v: &View| (v.mon, v.quality, v.scale, v.lossless);
                     let reset_backoff = resend(v) != resend(&before) || v.auto_scale != before.auto_scale;
+                    let reset_cache = v.cache != before.cache || resend(v) != resend(&before);
                     if reset_backoff {
                         let s = &mut self.sessions[i];
                         s.quality_backoff = 0;
@@ -2606,6 +3426,9 @@ impl Engine {
                         s.recover_hold = BACKOFF_RECOVER;
                         s.last_recover_at = None;
                         s.healthy_since = None;
+                    }
+                    if reset_cache {
+                        self.sessions[i].tile_cache.reset();
                     }
                     if resend(&self.sessions[i].view) != resend(&before) {
                         self.hello(i); // clamps the monitor index and forces a full resend
@@ -3092,7 +3915,10 @@ mod tests {
     }
 
     fn session(quality: Quality, soft: bool, t0: Instant) -> Session {
-        let view = View { mon: 0, quality, scale: 1, auto_scale: false, fps: 60, soft, lossless: true, copy: false, stat: false };
+        let view = View {
+            mon: 0, quality, scale: 1, auto_scale: false, fps: 60, soft, lossless: true, copy: false, stat: false,
+            strip: false, pal: false, cache: false, webp: false,
+        };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -3382,7 +4208,13 @@ mod tests {
         s.bw_bps = Some(500_000.0);
         send(&mut s, at(400), 1000, Pass::Moving);
         assert!(s.can_capture(at(420)));
-        s.pending_copy = Some(PendingCopy { copy: CopyRect { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, w: 1, h: 1 }, dx: 0, dy: 0, fallback: vec![false; 2] });
+        s.pending_copy = Some(PendingCopy {
+            copies: vec![CopyOp { copy: CopyRect { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, w: 1, h: 1 }, dx: 0, dy: 0, fuzzy: false }],
+            residual: vec![false; 2],
+            fallback: vec![false; 2],
+            gen_after: 0,
+            ready_for_scale: true,
+        });
         assert!(!s.can_capture(at(420)));
         s.pending_copy = None;
         // No pacing while congested, nor beyond PACED_MAX_INFLIGHT.
@@ -3827,15 +4659,20 @@ mod tests {
         s.update(Pixels::bgra(width, height, width * 4, &data), detect);
     }
 
-    /// A client's full-resolution canvas showing `before`, after the scroll's
-    /// copy and then its residual tiles drawn from `s`.
+    /// A client's full-resolution canvas showing `before`, after all of the
+    /// scroll's copies (in sequential drawImage order) and then its residual
+    /// tiles drawn from `s`.
     fn replay(before: &[u8], s: &Screen, sc: &ScreenScroll) -> Vec<u8> {
         let stride = s.width * 4;
-        let c = sc.copy;
         let mut canvas = before.to_vec();
-        for r in 0..c.h {
-            canvas[(c.dst_y + r) * stride + c.dst_x * 4..][..c.w * 4]
-                .copy_from_slice(&before[(c.src_y + r) * stride + c.src_x * 4..][..c.w * 4]);
+        for op in &sc.copies {
+            let c = op.copy;
+            // Canvas2D drawImage(cv, ...) snapshots source before writing dst.
+            let snap = canvas.clone();
+            for r in 0..c.h {
+                canvas[(c.dst_y + r) * stride + c.dst_x * 4..][..c.w * 4]
+                    .copy_from_slice(&snap[(c.src_y + r) * stride + c.src_x * 4..][..c.w * 4]);
+            }
         }
         for t in (0..sc.residual.len()).filter(|&t| sc.residual[t]) {
             let b = s.tile_box(t % s.cols, t / s.cols);
@@ -3875,12 +4712,13 @@ mod tests {
             capture(&mut s, w, h, true, |x, y| doc(x, y + to));
             assert_ne!(s.generation, generation);
             let sc = s.scroll.as_ref().expect("the scroll is found");
-            assert_eq!((sc.dx, sc.dy), (0, from as isize - to as isize));
-            assert_eq!(sc.copy, copy);
+            assert_eq!(sc.copies.len(), 1);
+            assert_eq!((sc.copies[0].dx, sc.copies[0].dy), (0, from as isize - to as isize));
+            assert_eq!(sc.copies[0].copy, copy);
             assert_eq!(rows_of(&sc.residual, s.cols), rows, "only the revealed strip is drawn");
             assert!(sc.residual.iter().zip(&s.changed).all(|(&r, &c)| !r || c));
             assert!(same_rgb(&replay(&before, &s, sc), &s.buf), "copy and strip make the new picture");
-            assert!(sc.copy.fits(2, w, h));
+            assert!(sc.copies[0].copy.fits(2, w, h));
 
             // Not looked for: the same capture is only changed tiles.
             let mut plain = Screen::default();
@@ -3917,8 +4755,8 @@ mod tests {
         let before = s.buf.clone();
         capture(&mut s, w, h, true, page(64));
         let sc = s.scroll.as_ref().expect("the page scrolled");
-        assert_eq!((sc.dx, sc.dy), (0, -64));
-        let inside = sc.copy.dst_tiles();
+        assert_eq!((sc.copies[0].dx, sc.copies[0].dy), (0, -64));
+        let inside = sc.copies[0].copy.dst_tiles();
         let button = 4 * s.cols + 4;
         assert!((inside.c0..inside.c1).contains(&4) && (inside.r0..inside.r1).contains(&4));
         assert!(!s.changed[button], "the button did not change...");
@@ -3930,7 +4768,7 @@ mod tests {
                 let b = s.tile_box(tx, ty);
                 let exact = (0..b.h).all(|r| {
                     let at = (b.y + r) * w * 4 + b.x * 4;
-                    let src = ((b.y + r) as isize - sc.dy) as usize * w * 4 + b.x * 4;
+                    let src = ((b.y + r) as isize - sc.copies[0].dy) as usize * w * 4 + b.x * 4;
                     same_rgb(&s.buf[at..at + b.w * 4], &before[src..src + b.w * 4])
                 });
                 assert_eq!(sc.residual[ty * s.cols + tx], !exact, "tile {tx},{ty}");
@@ -3969,7 +4807,7 @@ mod tests {
         let before = s.buf.clone();
         capture(&mut s, w, h, true, sparse(80));
         let sc = s.scroll.as_ref().expect("the text lines find it");
-        assert_eq!(sc.dy, -80);
+        assert_eq!(sc.copies[0].dy, -80);
         assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
     }
 
@@ -3995,8 +4833,8 @@ mod tests {
         let before = s.buf.clone();
         s.update(Pixels { moves: Some(&moved), ..Pixels::bgra(w, h, w * 4, &b) }, true);
         let sc = s.scroll.as_ref().expect("the reported move checks out");
-        assert_eq!((sc.dx, sc.dy), (-128, 0));
-        assert_eq!(sc.copy, CopyRect { src_x: 128, src_y: 0, dst_x: 0, dst_y: 0, w: 512, h });
+        assert_eq!((sc.copies[0].dx, sc.copies[0].dy), (-128, 0));
+        assert_eq!(sc.copies[0].copy, CopyRect { src_x: 128, src_y: 0, dst_x: 0, dst_y: 0, w: 512, h });
         assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
 
         // A report the pixels do not bear out is ignored.
@@ -4036,10 +4874,10 @@ mod tests {
         let damage = [DamageRect { x: 0, y: 0, w, h: 300 }];
         s.update(Pixels { damage: Some(&damage), ..Pixels::bgra(w, h, w * 4, &data) }, true);
         let sc = s.scroll.as_ref().expect("scrolled");
-        assert_eq!(sc.dy, -64);
+        assert_eq!(sc.copies[0].dy, -64);
         let shown = replay(&before, &s, sc);
         assert!(same_rgb(&shown, &s.buf), "the buffer is what the client shows");
-        let c = sc.copy;
+        let c = sc.copies[0].copy;
         for y in c.dst_y..c.dst_y + c.h {
             let at = y * w * 4 + c.dst_x * 4;
             assert!(same_rgb(&s.buf[at..at + c.w * 4], &data[at..at + c.w * 4]), "row {y}");
@@ -4088,7 +4926,10 @@ mod tests {
     }
 
     fn copy_session(t0: Instant, scale: usize, lossless: bool) -> Session {
-        let view = View { mon: 0, quality: Quality::Med, scale, auto_scale: false, fps: 0, soft: false, lossless, copy: true, stat: true };
+        let view = View {
+            mon: 0, quality: Quality::Med, scale, auto_scale: false, fps: 0, soft: false, lossless, copy: true, stat: true,
+            strip: false, pal: false, cache: false, webp: false,
+        };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
     }
 
@@ -4121,40 +4962,36 @@ mod tests {
         }
         let shown = s.buf.clone();
 
-        // An odd distance: a copy for a full-resolution canvas only.
+        // An odd distance: ready for full-res immediately, held for composition at half-res.
         capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95));
         assert!(s.scroll.is_some());
-        assert!(copying.pending_copy.is_some());
-        assert!(plain.pending_copy.is_none() && half.pending_copy.is_none());
+        assert!(copying.pending_copy.as_ref().is_some_and(|p| p.ready_for_scale));
+        assert!(plain.pending_copy.is_none());
+        assert!(half.pending_copy.as_ref().is_some_and(|p| !p.ready_for_scale));
         assert_eq!(plain.tiles.dirty, s.changed);
         assert_eq!(half.tiles.dirty, s.changed);
         assert_eq!(copying.tiles.dirty, s.scroll.as_ref().unwrap().residual);
         let first = s.changed.clone();
 
-        // A second capture before the copy went out: it is dropped, and
-        // everything either capture changed goes out as tiles.
+        // A second scroll before the copy went out: composes into one direct shift (-135 px)
+        // for full-res instead of dropping! At half-res (-95 + -40 = -135, still odd) it stays unready.
         capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95 + 40));
         assert!(s.scroll.is_some());
-        assert!(copying.pending_copy.is_none(), "the canvas will not be as the copy expects");
-        let lost: Vec<usize> = (0..s.cols * s.rows)
-            .filter(|&t| {
-                let b = s.tile_box(t % s.cols, t / s.cols);
-                (b.y..b.y + b.h).any(|y| {
-                    let at = y * w * 4 + b.x * 4;
-                    !same_rgb(&shown[at..at + b.w * 4], &s.buf[at..at + b.w * 4])
-                })
-            })
-            .filter(|&t| !copying.tiles.dirty[t])
-            .collect();
-        assert!(lost.is_empty(), "tiles {lost:?} differ from what the client shows but are not to be sent");
-        assert!(first.iter().zip(&copying.tiles.dirty).all(|(&f, &d)| !f || d));
+        let composed = copying.pending_copy.as_ref().expect("consecutive scrolls compose");
+        assert!(composed.ready_for_scale);
+        assert_eq!(composed.copies[0].dy, -135);
+        // Replay composed copy + residual from `shown` and verify pixel-exactness!
+        let composed_sc = ScreenScroll { copies: composed.copies.clone(), residual: copying.tiles.dirty.clone() };
+        assert!(same_rgb(&replay(&shown, &s, &composed_sc), &s.buf));
         let built = copying.next_frame(&s, at(10)).unwrap();
-        assert_eq!((built.pass, built.frame.msg[16] & FLAG_COPY), (Pass::Moving, 0));
+        assert_eq!((built.pass, built.frame.msg[16] & FLAG_COPY), (Pass::Moving, FLAG_COPY));
         assert_eq!(copying.canvas_gen, Some(s.generation));
+        // Plain and half (still odd total) go out as tiles without FLAG_COPY.
         for session in [&mut plain, &mut half] {
             let built = session.next_frame(&s, at(10)).unwrap();
             assert_eq!(built.frame.msg[16] & FLAG_COPY, 0, "never to a client that cannot do it");
         }
+        assert!(first.iter().any(|&f| f));
 
         // In step again: the next scroll goes as a copy, even at half size.
         capture_for(&mut s, &mut [&mut copying, &mut plain, &mut half], |x, y| doc(x, y + 95 + 40 + 64));
@@ -4222,7 +5059,7 @@ mod tests {
         // row 1, which stays blurry and waits until scrolling stops to sharpen.
         capture_for(&mut s, &mut [&mut session], |x, y| edited(x, y + 64));
         let sc = s.scroll.as_ref().expect("scrolled");
-        assert_eq!(sc.dy, -64);
+        assert_eq!(sc.copies[0].dy, -64);
         assert_eq!(rows_of(&sc.residual, cols), [7]);
         let built = session.next_frame(&s, at(50)).unwrap();
         assert_eq!((built.pass, built.dirty_count), (Pass::Moving, cols));
@@ -4306,7 +5143,10 @@ mod tests {
         };
         let mut screen = Screen::default();
         capture(&mut screen, w, h, true, paint(0, false));
-        let view = View { mon: 0, quality, scale: 1, auto_scale: true, fps: 60, soft, lossless: true, copy: true, stat: false };
+        let view = View {
+            mon: 0, quality, scale: 1, auto_scale: true, fps: 60, soft, lossless: true, copy: true, stat: false,
+            strip: false, pal: false, cache: false, webp: false,
+        };
         let mut s = Session::new(1, Arc::new(|_| {}), view, true, t0);
         // The pane's size sharp sets the link: `sharp_secs` to send it all.
         let fresh = s.next_frame(&screen, t0).unwrap();
@@ -4477,7 +5317,7 @@ mod tests {
         let sc = s.scroll.as_ref().unwrap();
         let tiles = |v: &[bool]| v.iter().filter(|&&t| t).count();
         let without = frame_message(&s, &s.changed, 1, 70, 0, 1, None).msg.len();
-        let with = frame_message(&s, &sc.residual, 1, 70, 0, 1, Some(sc.copy)).msg.len();
+        let with = frame_message(&s, &sc.residual, 1, 70, 0, 1, Some(sc.copies[0].copy)).msg.len();
         println!("scroll frame: {} tiles, {} KB; as a copy: {} tiles, {} KB", tiles(&s.changed), without / 1024, tiles(&sc.residual), with / 1024);
     }
 
@@ -4651,7 +5491,7 @@ mod tests {
 
         // Verify the encoded JPEG is quarter-sized while the destination rect stays full canvas.
         let sc = screen(128, 128);
-        let msg = frame_message_with_factor(&sc, &sc.changed, 1, 4, 30, FLAG_SOFT, 1, None).msg;
+        let msg = frame_message_with_factor(&sc, &sc.changed, 1, 4, 30, FLAG_SOFT, 1, &[], &mut FrameOpts::default()).msg;
         assert_eq!(u16::from_le_bytes([msg[5], msg[6]]), 128, "canvas width stays full");
         assert_eq!(u16::from_le_bytes([msg[HEADER + 4], msg[HEADER + 5]]), 128, "dest rect stays full");
         assert_eq!(jpeg_size(&msg[HEADER + 12..]), (32, 32), "JPEG is quarter-sized");
@@ -4752,19 +5592,19 @@ mod tests {
         c.view.stat = true;
         c.diag = Diag::default();
 
-        // Two scrolls before a frame went out: the first copy is dropped,
-        // and the second scroll goes as tiles.
+        // A scroll followed by a non-scroll capture before a frame went out:
+        // the pending copy is dropped and replaced with tiles.
         capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 64));
         assert!(c.pending_copy.is_some());
-        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 128));
+        capture_for(&mut s, &mut [&mut c], |x, y| page(1, x, y));
         assert!(c.pending_copy.is_none());
         c.next_frame(&s, at(10)).unwrap();
         // A client with tiles still to come gets tiles too.
         c.tiles.dirty[0] = true;
-        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 192));
+        capture_for(&mut s, &mut [&mut c], |x, y| page(1, x, y + 64));
         // A new page is no scroll at all.
         c.next_frame(&s, at(20)).unwrap();
-        capture_for(&mut s, &mut [&mut c], |x, y| page(1, x, y));
+        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y));
         c.diag.sent(Pass::Moving, 1000, false);
         assert_eq!(c.stat_at(at(30)), Some(at(30)), "the first goes out at once");
         c.send_stat(at(30));
@@ -4773,8 +5613,8 @@ mod tests {
         assert_eq!(
             stat["scroll"],
             serde_json::json!({
-                "missed": 1, "small": 0, "found": 3, "copied": 0, "dropped": 1,
-                "off": 0, "superseded": 1, "behind": 0, "pending": 1, "scale": 0,
+                "missed": 2, "small": 0, "found": 2, "copied": 0, "dropped": 1,
+                "off": 0, "superseded": 0, "behind": 0, "pending": 1, "scale": 0,
             })
         );
         assert_eq!((stat["frames"].clone(), stat["bytes"].clone()), (serde_json::json!([1, 0, 0]), serde_json::json!([1000, 0, 0])));
@@ -4795,5 +5635,399 @@ mod tests {
         assert_eq!(stat["xmax"], 300.0);
         assert_eq!(stat["rtt0"], 30.0);
         assert_eq!(c.stat_at(at(600)), None);
+    }
+
+    #[test]
+    fn small_smooth_scroll_deltas_under_8px_are_detected() {
+        let (w, h) = (640, 512);
+        for (from, to, want_dy) in [(0usize, 3usize, -3isize), (10, 5, 5)] {
+            let mut s = Screen::default();
+            capture(&mut s, w, h, true, |x, y| doc(x, y + from));
+            let before = s.buf.clone();
+            capture(&mut s, w, h, true, |x, y| doc(x, y + to));
+            let sc = s.scroll.as_ref().expect("small smooth scroll found");
+            assert_eq!(sc.copies[0].dy, want_dy);
+            assert!(!sc.copies[0].fuzzy);
+            assert!(same_rgb(&replay(&before, &s, sc), &s.buf));
+        }
+    }
+
+    #[test]
+    fn fuzzy_cleartype_scroll_copies_and_marks_lossy_for_refine() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut session = copy_session(t0, 1, true);
+        session.next_frame(&s, at(0)).unwrap();
+        session.acked = session.seq;
+
+        // Scroll 64 px with +/-2 RGB subpixel/ClearType jitter on every pixel:
+        // exact match fails, fuzzy fallback catches it and marks copied tiles lossy.
+        capture_for(&mut s, &mut [&mut session], |x, y| {
+            let [b, g, r] = doc(x, y + 64);
+            [b.saturating_add(2), g.saturating_sub(1), r.saturating_add(1)]
+        });
+        let sc = s.scroll.as_ref().expect("fuzzy scroll found");
+        assert!(sc.copies[0].fuzzy, "should use fuzzy fallback");
+        assert_eq!(sc.copies[0].dy, -64);
+        let built = session.next_frame(&s, at(20)).unwrap();
+        assert_eq!(built.frame.msg[16] & FLAG_COPY, FLAG_COPY);
+        assert!(session.tiles.lossy.iter().any(|&l| l), "fuzzy copied tiles must be marked lossy to refine exact");
+        session.acked = session.seq;
+        let refine = session.next_frame(&s, at(200)).unwrap();
+        assert_eq!(refine.pass, Pass::Refine);
+    }
+
+    #[test]
+    fn half_scale_odd_scrolls_compose_to_even_copy() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut half = copy_session(t0, 2, true);
+        half.next_frame(&s, at(0)).unwrap();
+        let shown = s.buf.clone();
+
+        // First odd scroll (-15): held unready at scale=2.
+        capture_for(&mut s, &mut [&mut half], |x, y| doc(x, y + 15));
+        assert!(half.pending_copy.as_ref().is_some_and(|p| !p.ready_for_scale));
+        // Second odd scroll (-17) before next_frame: composes to -32 (even!) -> ready!
+        capture_for(&mut s, &mut [&mut half], |x, y| doc(x, y + 32));
+        let p = half.pending_copy.as_ref().expect("odd + odd composed to even");
+        assert!(p.ready_for_scale);
+        assert_eq!(p.copies[0].dy, -32);
+        let composed_sc = ScreenScroll { copies: p.copies.clone(), residual: half.tiles.dirty.clone() };
+        assert!(same_rgb(&replay(&shown, &s, &composed_sc), &s.buf));
+        let built = half.next_frame(&s, at(20)).unwrap();
+        assert_eq!(built.frame.msg[16] & FLAG_COPY, FLAG_COPY);
+    }
+
+    #[test]
+    fn jpeg_header_stripping_primes_and_reconstructs_bit_exact() {
+        let mut s = Screen::default();
+        // Tall enough (640x640) to split into 3 JPEG chunks (256 + 256 + 128).
+        capture(&mut s, 640, 640, false, |x, y| {
+            [
+                ((x * 17 + y * 31) & 255) as u8,
+                ((x * 23 ^ y * 11) & 255) as u8,
+                ((x * 7 + y * 53) & 255) as u8,
+            ]
+        });
+        for &(q, full_chroma) in &[(20, false), (30, false), (45, false), (65, false), (70, false), (75, false), (85, false), (90, true), (95, true)] {
+            let flags = if full_chroma { FLAG_FULL_CHROMA } else { 0 };
+            let raw_frame = frame_message_with_factor(&s, &s.changed, 1, 1, q, flags, 1, &[], &mut FrameOpts::default()).msg;
+            let mut primed = HashSet::new();
+            let mut opts = FrameOpts { pal: false, strip: true, jpeg_primed: Some(&mut primed), ..FrameOpts::default() };
+            let stripped_frame = frame_message_with_factor(&s, &s.changed, 1, 1, q, flags, 1, &[], &mut opts).msg;
+            assert!(primed.contains(&(q, full_chroma)));
+            assert_eq!(stripped_frame[16] & FLAG_LOSSLESS, FLAG_LOSSLESS, "format byte set when stripped rects exist");
+
+            // Parse raw rects (format implicit 0) and stripped rects (format 0 then 2, 2).
+            let raw_n = u16::from_le_bytes([raw_frame[9], raw_frame[10]]) as usize;
+            let str_n = u16::from_le_bytes([stripped_frame[9], stripped_frame[10]]) as usize;
+            assert_eq!(raw_n, str_n);
+            assert!(raw_n >= 3);
+
+            let mut roff = HEADER;
+            let mut soff = HEADER;
+            let mut head39: Option<[u8; 39]> = None;
+            let mut tail584: Option<[u8; 584]> = None;
+            for i in 0..raw_n {
+                let rlen = u32::from_le_bytes(raw_frame[roff + 8..roff + 12].try_into().unwrap()) as usize;
+                let rdata = &raw_frame[roff + 12..roff + 12 + rlen];
+                roff += 12 + rlen;
+
+                let fmt = stripped_frame[soff + 8];
+                let slen = u32::from_le_bytes(stripped_frame[soff + 9..soff + 13].try_into().unwrap()) as usize;
+                let sdata = &stripped_frame[soff + 13..soff + 13 + slen];
+                soff += 13 + slen;
+
+                if i == 0 {
+                    assert_eq!(fmt, FMT_JPEG);
+                    assert_eq!(sdata, rdata);
+                    head39 = Some(sdata[..39].try_into().unwrap());
+                    tail584 = Some(sdata[39..623].try_into().unwrap());
+                } else {
+                    assert_eq!(fmt, FMT_JPEG_STRIPPED);
+                    assert_eq!(sdata.len() + 621, rdata.len(), "saves exactly 621 bytes per stripped JPEG");
+                    let mut h = head39.unwrap();
+                    h[25..29].copy_from_slice(&sdata[..4]);
+                    let mut rebuilt = Vec::with_capacity(rdata.len());
+                    rebuilt.extend_from_slice(&h);
+                    rebuilt.extend_from_slice(&tail584.unwrap());
+                    rebuilt.extend_from_slice(&sdata[4..]);
+                    rebuilt.extend_from_slice(&[0xFF, 0xD9]);
+                    assert_eq!(rebuilt, rdata, "reconstructed JPEG must be bit-for-bit identical for q={q} 444={full_chroma}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_batch_encodes_text_sharp_and_skips_refine() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (512, 256);
+        let mut s = Screen::default();
+        // Left half: crisp 2-color text/UI (palette-eligible). Right half: noisy photo (>64 colors).
+        capture(&mut s, w, h, false, |x, y| {
+            if x < 256 {
+                if (x + y) % 7 == 0 { [220, 225, 230] } else { [20, 24, 30] }
+            } else {
+                [((x * 19 + y * 37) & 255) as u8, ((x * 43 ^ y * 13) & 255) as u8, ((x * 11 + y * 59) & 255) as u8]
+            }
+        });
+        let view = View {
+            mon: 0, quality: Quality::Med, scale: 1, auto_scale: false, fps: 0, soft: false, lossless: true,
+            copy: true, stat: false, strip: true, pal: true, cache: false, webp: false,
+        };
+        let mut sess = Session::new(1, Arc::new(|_| {}), view, true, t0);
+        let fresh = sess.next_frame(&s, at(0)).unwrap();
+        assert_eq!(fresh.frame.msg[16] & FLAG_LOSSLESS, FLAG_LOSSLESS);
+        // Parse rects: should contain JPEG for right half and FMT_PALETTE last for left half.
+        let n = u16::from_le_bytes([fresh.frame.msg[9], fresh.frame.msg[10]]) as usize;
+        let mut off = HEADER;
+        let mut fmts = Vec::new();
+        for _ in 0..n {
+            let fmt = fresh.frame.msg[off + 8];
+            let len = u32::from_le_bytes(fresh.frame.msg[off + 9..off + 13].try_into().unwrap()) as usize;
+            fmts.push(fmt);
+            off += 13 + len;
+        }
+        assert_eq!(*fmts.last().unwrap(), FMT_PALETTE, "palette batch must be drawn last");
+        assert!(fmts.contains(&FMT_JPEG), "photo half must go out as JPEG");
+
+        // Now modify only the left (text) half on a Moving frame -> goes out as palette batch, exact, NO refine!
+        sess.acked = sess.seq;
+        capture_for(&mut s, &mut [&mut sess], |x, y| {
+            if x < 256 {
+                if (x + y) % 5 == 0 { [235, 235, 240] } else { [20, 24, 30] }
+            } else {
+                [((x * 19 + y * 37) & 255) as u8, ((x * 43 ^ y * 13) & 255) as u8, ((x * 11 + y * 59) & 255) as u8]
+            }
+        });
+        let moving = sess.next_frame(&s, at(20)).unwrap();
+        assert_eq!(moving.pass, Pass::Moving);
+        assert!(sess.tiles.lossy.iter().all(|&l| !l), "palette tiles are sharp in 1 pass, no refine needed");
+        sess.acked = sess.seq;
+        assert!(sess.next_frame(&s, at(300)).is_none(), "no redundant refine pass after sharp palette motion");
+    }
+
+    #[test]
+    fn tile_cache_recalls_previously_seen_tiles_with_zero_rects() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (256, 256);
+        let mut s = Screen::default();
+        let scene_a = |x: usize, y: usize| {
+            let tid = (y / TILE) * 4 + (x / TILE);
+            [
+                ((x * 13 + y * 29 + tid * 11) & 255) as u8,
+                ((x * 7 ^ y * 17 ^ (tid * 23)) & 255) as u8,
+                ((x * 31 + y * 5 + tid * 41) & 255) as u8,
+            ]
+        };
+        let scene_b = |x: usize, y: usize| {
+            [((x * 3 + y * 11) & 255) as u8, ((x * 19 + y * 3) & 255) as u8, ((x * 41 ^ y * 7) & 255) as u8]
+        };
+        capture(&mut s, w, h, false, scene_a);
+        let view = View {
+            mon: 0, quality: Quality::Med, scale: 1, auto_scale: false, fps: 0, soft: false, lossless: true,
+            copy: false, stat: false, strip: true, pal: true, cache: true, webp: true,
+        };
+        let mut sess = Session::new(1, Arc::new(|_| {}), view, true, t0);
+        // Frame 0 (Fresh): resets cache and PUTs all 16 sharp tiles of scene A.
+        let f0 = sess.next_frame(&s, at(0)).unwrap();
+        assert_eq!(f0.frame.msg[16] & FLAG_CACHE, FLAG_CACHE);
+        let hdr0 = f0.frame.msg[HEADER];
+        assert_eq!(hdr0 & 1, 1, "fresh frame sets cache reset");
+        let hits0 = u16::from_le_bytes([f0.frame.msg[HEADER + 1], f0.frame.msg[HEADER + 2]]);
+        let puts0 = u16::from_le_bytes([f0.frame.msg[HEADER + 3], f0.frame.msg[HEADER + 4]]);
+        assert_eq!(hits0, 0);
+        assert_eq!(puts0, 16);
+
+        // Switch to scene B (moving, lossy WebP -> NOT put into cache), then switch back to scene A!
+        sess.acked = sess.seq;
+        capture_for(&mut s, &mut [&mut sess], scene_b);
+        let f1 = sess.next_frame(&s, at(20)).unwrap();
+        assert_eq!(f1.pass, Pass::Moving);
+        if webp_lossy::AVAILABLE {
+            // Moving photo rects went out as FMT_WEBP (lossy VP8).
+            assert_eq!(f1.frame.msg[16] & FLAG_LOSSLESS, FLAG_LOSSLESS);
+        }
+
+        // Now return to scene A -> 100% cache HIT, 0 rects, tiny message, sharp (no refine)!
+        sess.acked = sess.seq;
+        capture_for(&mut s, &mut [&mut sess], scene_a);
+        let f2 = sess.next_frame(&s, at(40)).unwrap();
+        assert_eq!(f2.frame.msg[16] & FLAG_CACHE, FLAG_CACHE);
+        let rect_count = u16::from_le_bytes([f2.frame.msg[9], f2.frame.msg[10]]);
+        let hits2 = u16::from_le_bytes([f2.frame.msg[HEADER + 1], f2.frame.msg[HEADER + 2]]);
+        assert_eq!(rect_count, 0, "all tiles satisfied by tile cache");
+        assert_eq!(hits2, 16);
+        assert!(f2.frame.msg.len() < 100, "16-tile recall is {} bytes", f2.frame.msg.len());
+        assert!(sess.tiles.lossy.iter().all(|&l| !l), "cache hits are sharp, no refine");
+        sess.acked = sess.seq;
+        assert!(sess.next_frame(&s, at(300)).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn replay_real_corpora() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let root = std::path::Path::new("experiments/bandwidth-lab/corpora");
+        for name in ["obsidian-scroll", "t3-code-scroll", "zen-scroll"] {
+            let dir = root.join(name);
+            let mkv = dir.join("frames.mkv");
+            let manifest: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+            let w = manifest["width"].as_u64().unwrap() as usize;
+            let h = manifest["height"].as_u64().unwrap() as usize;
+            let n_frames = manifest["frames"].as_array().unwrap().len();
+
+            // Decode bit-exact lossless MKV to BGRA frames via ffmpeg.
+            let mut child = Command::new("ffmpeg")
+                .args(["-v", "error", "-i", mkv.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("ffmpeg");
+            let mut stdout = child.stdout.take().unwrap();
+            let frame_len = w * h * 4;
+            let mut frames = Vec::with_capacity(n_frames);
+            loop {
+                let mut buf = vec![0u8; frame_len];
+                match stdout.read_exact(&mut buf) {
+                    Ok(()) => frames.push(buf),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.wait();
+
+            for &(label, strip, pal, cache, webp) in &[
+                ("scrollv2_only", false, false, false, false),
+                ("all_new_on", true, true, true, true),
+            ] {
+                let t0 = Instant::now();
+                let mut screen = Screen::default();
+                let view = View {
+                    mon: 0, quality: Quality::Med, scale: 1, auto_scale: false, fps: 0, soft: false,
+                    lossless: true, copy: true, stat: false, strip, pal, cache, webp,
+                };
+                let mut sess = Session::new(1, Arc::new(|_| {}), view, true, t0);
+                let mut total_bytes = 0usize;
+                let mut fresh_bytes = 0usize;
+                let mut moving_bytes = 0usize;
+                let mut refine_bytes = 0usize;
+                let mut fmt_bytes = [0usize; 4];
+                let mut fmt_cnt = [0usize; 4];
+                let mut copies = 0usize;
+                let mut cache_hits = 0usize;
+                let mut host_ms = Vec::with_capacity(frames.len());
+
+                let mut tally = |msg: &[u8]| {
+                    let n = u16::from_le_bytes([msg[9], msg[10]]) as usize;
+                    let flags = msg[16];
+                    let mut off = HEADER;
+                    if flags & FLAG_COPY != 0 {
+                        let c = u16::from_le_bytes([msg[off], msg[off + 1]]) as usize;
+                        off += 2 + c * 12;
+                    }
+                    if flags & FLAG_CACHE != 0 {
+                        let hc = u16::from_le_bytes([msg[off + 1], msg[off + 2]]) as usize;
+                        off += 3 + hc * 4;
+                        let pc = u16::from_le_bytes([msg[off], msg[off + 1]]) as usize;
+                        off += 2 + pc * 4;
+                    }
+                    for _ in 0..n {
+                        let fmt = if flags & FLAG_LOSSLESS != 0 {
+                            let f = msg[off + 8];
+                            off += 9;
+                            f as usize
+                        } else {
+                            off += 8;
+                            0
+                        };
+                        let len = u32::from_le_bytes(msg[off..off + 4].try_into().unwrap()) as usize;
+                        off += 4 + len;
+                        if fmt < 4 {
+                            fmt_bytes[fmt] += len;
+                            fmt_cnt[fmt] += 1;
+                        }
+                    }
+                };
+
+                for (i, bgra) in frames.iter().enumerate() {
+                    let now = t0 + Duration::from_millis(i as u64 * 16);
+                    let prev_gen = screen.generation;
+                    let start = Instant::now();
+                    screen.update(
+                        Pixels { data: bgra, width: w, height: h, stride: w * 4, y_invert: false, swap_rb: false, damage: None, moves: None },
+                        true,
+                    );
+                    if screen.changed.contains(&true) && sess.dims == (w, h) {
+                        sess.note_capture(&screen, prev_gen);
+                    }
+                    if let Some(built) = sess.next_frame(&screen, now) {
+                        let dt = start.elapsed().as_secs_f64() * 1000.0;
+                        host_ms.push(dt);
+                        let sz = built.frame.msg.len();
+                        total_bytes += sz;
+                        tally(&built.frame.msg);
+                        match built.pass {
+                            Pass::Fresh => fresh_bytes += sz,
+                            Pass::Moving => moving_bytes += sz,
+                            Pass::Refine => refine_bytes += sz,
+                        }
+                        if built.frame.msg[16] & FLAG_COPY != 0 {
+                            copies += 1;
+                        }
+                        if built.frame.msg[16] & FLAG_CACHE != 0 {
+                            let mut off = HEADER;
+                            if built.frame.msg[16] & FLAG_COPY != 0 {
+                                let c = u16::from_le_bytes([built.frame.msg[off], built.frame.msg[off + 1]]) as usize;
+                                off += 2 + c * 12;
+                            }
+                            let hcnt = u16::from_le_bytes([built.frame.msg[off + 1], built.frame.msg[off + 2]]) as usize;
+                            cache_hits += hcnt;
+                        }
+                        sess.acked = sess.seq;
+                    }
+                }
+                // Drain final refine after scrolling stops.
+                let mut stop_ms = frames.len() as u64 * 16 + 200;
+                while let Some(built) = sess.next_frame(&screen, t0 + Duration::from_millis(stop_ms)) {
+                    let sz = built.frame.msg.len();
+                    total_bytes += sz;
+                    refine_bytes += sz;
+                    tally(&built.frame.msg);
+                    sess.acked = sess.seq;
+                    stop_ms += 20;
+                }
+                host_ms.sort_by(|a, b| a.total_cmp(b));
+                let p50 = host_ms[host_ms.len() / 2];
+                let p95 = host_ms[(host_ms.len() * 95 / 100).min(host_ms.len() - 1)];
+                eprintln!(
+                    "{name:16} {label:14} frames={:3} total={:7.1} KB (fresh={:5.1} mov={:6.1} ref={:5.1}) copies={:3} hits={:5} p50={:.2}ms p95={:.2}ms | jpg={:.1}({}), webp={:.1}({}), sjpg={:.1}({}), pal={:.1}({})",
+                    frames.len(),
+                    total_bytes as f64 / 1024.0,
+                    fresh_bytes as f64 / 1024.0,
+                    moving_bytes as f64 / 1024.0,
+                    refine_bytes as f64 / 1024.0,
+                    copies,
+                    cache_hits,
+                    p50,
+                    p95,
+                    fmt_bytes[0] as f64 / 1024.0, fmt_cnt[0],
+                    fmt_bytes[1] as f64 / 1024.0, fmt_cnt[1],
+                    fmt_bytes[2] as f64 / 1024.0, fmt_cnt[2],
+                    fmt_bytes[3] as f64 / 1024.0, fmt_cnt[3],
+                );
+            }
+        }
     }
 }

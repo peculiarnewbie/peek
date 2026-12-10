@@ -30,6 +30,11 @@
     with a click (Alt+Tab, Win or Super, Alt+F4, Print Screen, Task Manager on Windows), and your own (Settings, Keyboard).
     On a Windows machine running as a service it also sends <strong>Ctrl+Alt+Del</strong>, once Windows' policy lets
     services; the README says how.</li>
+  <li><strong>Lower bandwidth when scrolling and reading text:</strong> scrolled panes are detected across small
+    smooth-scroll steps, multiple panes and ClearType subpixel jitter, consecutive scrolls compose instead of dropping,
+    flat/text tiles go out in a single sharp palette-compressed batch (no blurry-then-sharp double send), JPEG headers
+    are cached per stream, moving frames use fast lossy WebP, and previously seen tiles are recalled directly from a
+    browser tile cache.</li>
   <li><strong>Download from Stats:</strong> a file of the last few minutes in detail (every frame as it was drawn, each second's
     totals, and the machine's own figures) to look into a stream that looks wrong. Stats' Details also show what the machine
     sees: how far it has stepped motion quality down and why, how fast it measures the link, how replies are keeping up, and

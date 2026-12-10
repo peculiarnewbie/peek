@@ -13,6 +13,16 @@ import { store } from './util';
 import { dropPages, fromProvider } from './views';
 import type { PairOffer } from './components/PairDevice';
 import { codeInUrl, pairFromHash, pairHooks, setPairError, setPairing } from './pair-here';
+import {
+  drawPaletteBatch, FLAG_CACHE, FMT_JPEG, FMT_JPEG_STRIPPED, FMT_PALETTE, FMT_WEBP,
+  parseCacheDelta, primeJpegTemplate, spliceStrippedJpeg, TileAtlas, type CacheDelta, type JpegTemplate,
+} from './codecs';
+
+const HAS_PALETTE = typeof DecompressionStream === 'function';
+const HAS_CACHE = typeof OffscreenCanvas === 'function';
+let palTileImg: ImageData | null = null;
+let palTileU32: Uint32Array | null = null;
+const pal32 = new Uint32Array(128);
 
 /** Must match the host's wire format version. */
 const PROTOCOL = 4;
@@ -166,7 +176,11 @@ export function sendCfg(c: Cfg) {
   const scale = wireScale(c);
   // `copy`: this client does FLAG_COPY (see drawFrame).
   // `auto`: Resolution is Auto, allowing adaptive quarter-res backoff under congestion.
-  const values = { q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps, soft: c.soft, lossless: c.lossless, copy: true };
+  const values = {
+    q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps,
+    soft: c.soft, lossless: c.lossless, copy: true, strip: true, pal: HAS_PALETTE,
+    cache: HAS_CACHE, webp: true,
+  };
   if (send({ t: 'cfg', ...values })) { scaleSent(scale); logEvent('cfg', values); }
 }
 
@@ -244,6 +258,10 @@ export function connect() {
     vis: active() ? '1' : '0',
     // Scrolled content may come as a copy within the canvas (FLAG_COPY).
     copy: '1',
+    strip: '1',
+    pal: HAS_PALETTE ? '1' : '0',
+    cache: HAS_CACHE ? '1' : '0',
+    webp: '1',
     stat: (statAsked = wantStats()) ? '1' : '0',
   });
   // Images copied on the host come by HTTP (/api/clip/{id}), not in the
@@ -258,6 +276,8 @@ export function connect() {
   const sock = ws = new WebSocket(`${t.url}?${q}`);
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();
+  const jpegTemplates = new Map<number, JpegTemplate>();
+  const atlas = HAS_CACHE ? new TileAtlas() : null;
   sock.binaryType = 'arraybuffer';
   sock.onopen = () => {
     if (ws !== sock) return;
@@ -291,12 +311,13 @@ export function connect() {
       }
       const arrived = performance.now();
       try {
-        const frame = decodeFrame(buf);
-        chain = chain.then(() => drawFrame(sock, frame, arrived)).catch(err => console.error(err));
+        const frame = decodeFrame(buf, jpegTemplates);
+        chain = chain.then(() => drawFrame(sock, frame, arrived, atlas)).catch(err => console.error(err));
       } catch (err) { console.error(err); }
     }
   };
   sock.onclose = e => {
+    atlas?.dispose();
     if (ws !== sock) return;
     logEvent('close', { code: e.code });
     ws = null;
@@ -452,22 +473,28 @@ async function fetchClipImage(id: string) {
 // a u8 format (0 JPEG, 1 lossless WebP), u32 length, image bytes. A JPEG
 // smaller than its rectangle is stretched to fill it. Rectangles are drawn in
 // order: JPEGs over the flat-painted tiles of the lossless pieces before them.
-type FramePart = { x: number; y: number; w: number; h: number; bm: ImageBitmap };
+type FramePart =
+  | { kind: 'img'; x: number; y: number; w: number; h: number; bm: ImageBitmap }
+  | { kind: 'pal'; data: Uint8Array };
 type CopyRect = { sx: number; sy: number; dx: number; dy: number; w: number; h: number };
 /** Frame flag: part of the canvas moves before anything is drawn (a scroll). */
 const FLAG_COPY = 16;
 
 function discardParts(jobs: Promise<FramePart>[]) {
-  for (const job of jobs) void job.then(({ bm }) => bm.close(), () => {});
+  for (const job of jobs) void job.then(p => { if (p.kind === 'img') p.bm.close(); }, () => {});
 }
 
-function decodeFrame(buf: ArrayBuffer) {
+function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>) {
   const dv = new DataView(buf);
   const seq = dv.getUint32(1, true), W = dv.getUint16(5, true), H = dv.getUint16(7, true);
   const n = dv.getUint16(9, true), hostUs = dv.getUint32(11, true);
   const jpegQ = dv.getUint8(15), flags = dv.getUint8(16);
+  const tplKey = (jpegQ << 1) | (flags & 1);
   const jobs: Promise<FramePart>[] = [];
   const copies: CopyRect[] = [];
+  let cache: CacheDelta | null = null;
+  let hasLossless = false;
+  let hasWebpMoving = false;
   let off = 17;
   try {
     if (flags & FLAG_COPY) {
@@ -478,17 +505,39 @@ function decodeFrame(buf: ArrayBuffer) {
         copies.push({ sx: at(0), sy: at(1), dx: at(2), dy: at(3), w: at(4), h: at(5) });
       }
     }
+    if (flags & FLAG_CACHE) {
+      const parsed = parseCacheDelta(dv, off);
+      cache = parsed.delta;
+      off = parsed.nextOff;
+    }
     for (let i = 0; i < n; i++) {
       const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true);
       const w = dv.getUint16(off + 4, true), h = dv.getUint16(off + 6, true);
-      const format = flags & 8 ? dv.getUint8(off + 8) : 0;
+      const format = flags & 8 ? dv.getUint8(off + 8) : FMT_JPEG;
       off += flags & 8 ? 9 : 8;
       const len = dv.getUint32(off, true);
       off += 4;
-      const blob = new Blob([new Uint8Array(buf, off, len)], { type: format === 1 ? 'image/webp' : 'image/jpeg' });
-      jobs.push(createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
-        .then(bm => ({ x, y, w, h, bm })));
+      const slice = new Uint8Array(buf, off, len);
       off += len;
+      if (format === FMT_PALETTE) {
+        hasLossless = true;
+        const stream = new Blob([slice]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        jobs.push(new Response(stream).arrayBuffer().then(ab => ({ kind: 'pal' as const, data: new Uint8Array(ab) })));
+        continue;
+      }
+      let blob: Blob;
+      if (format === FMT_WEBP) {
+        if (flags & 2) hasLossless = true;
+        else hasWebpMoving = true;
+        blob = new Blob([slice], { type: 'image/webp' });
+      } else if (format === FMT_JPEG_STRIPPED) {
+        blob = spliceStrippedJpeg(jpegTemplates, tplKey, slice);
+      } else {
+        primeJpegTemplate(jpegTemplates, tplKey, slice);
+        blob = new Blob([slice], { type: 'image/jpeg' });
+      }
+      jobs.push(createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+        .then(bm => ({ kind: 'img' as const, x, y, w, h, bm })));
     }
   } catch (err) {
     // A truncated rectangle header or payload can follow jobs already started.
@@ -501,31 +550,56 @@ function decodeFrame(buf: ArrayBuffer) {
     console.error(err);
     return { parts: null, at: performance.now() };
   });
-  return { seq, W, H, n, hostUs, jpegQ, flags, copies, size: buf.byteLength, decoded };
+  return { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, copies, cache, size: buf.byteLength, decoded };
 }
 
-async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>, arrived: number) {
-  const { seq, W, H, n, hostUs, jpegQ, flags, copies, size, decoded } = frame;
-  const { parts, at: decodedAt } = await decoded;
+async function drawFrame(
+  sock: WebSocket,
+  frame: ReturnType<typeof decodeFrame>,
+  arrived: number,
+  atlas: TileAtlas | null,
+) {
+  const { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, copies, cache, size, decoded } = frame;
   /** How far its images were stretched onto the canvas (statlog.ts). */
   let stretch = 0;
+  let parts: FramePart[] | null = null;
+  let decodedAt = arrived;
   try {
-    if (sock !== ws || (!parts && !copies.length)) return;
-    resizeScreen(W, H);
-    // Copies first, from the canvas as the last frame left it (a canvas
-    // drawn onto itself is copied before drawing, so overlap is fine). Even
-    // when the images failed to decode, so the rest stays in step.
-    for (const c of copies) {
-      if (c.w === 0 || c.h === 0 || (c.sx === c.dx && c.sy === c.dy)) continue;
-      ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
+    if (sock !== ws) return;
+    const hasEarlyOps = copies.length > 0 || (cache != null && cache.hits.length > 0);
+    if (hasEarlyOps) {
+      resizeScreen(W, H);
+      // Apply scroll copies and cached tile recalls immediately on arrival,
+      // before awaiting image decodes (still serialized behind prior frames by `chain`).
+      for (const c of copies) {
+        if (c.w === 0 || c.h === 0 || (c.sx === c.dx && c.sy === c.dy)) continue;
+        ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
+      }
+      if (cache?.hits.length) {
+        atlas?.applyHits(ctx, W, H, cache.halfTile, cache.hits);
+      }
     }
+    ({ parts, at: decodedAt } = await decoded);
+    if (sock !== ws || (!parts && !hasEarlyOps)) return;
+    if (!hasEarlyOps) resizeScreen(W, H);
     if (!parts) return;
-    for (const { bm, x, y, w, h } of parts) {
-      ctx.drawImage(bm, x, y, w, h);
-      if (bm.width) stretch = Math.max(stretch, Math.round(w / bm.width));
+    for (const part of parts) {
+      if (part.kind === 'pal') {
+        if (!palTileImg) {
+          palTileImg = ctx.createImageData(64, 64);
+          palTileU32 = new Uint32Array(palTileImg.data.buffer);
+        }
+        drawPaletteBatch(ctx, part.data, palTileImg, palTileU32!, pal32);
+      } else {
+        ctx.drawImage(part.bm, part.x, part.y, part.w, part.h);
+        if (part.bm.width) stretch = Math.max(stretch, Math.round(part.w / part.bm.width));
+      }
+    }
+    if (cache?.puts.length) {
+      atlas?.applyPuts(cv, W, H, cache.halfTile, cache.puts);
     }
   } finally {
-    if (parts) for (const { bm } of parts) bm.close();
+    if (parts) for (const part of parts) if (part.kind === 'img') part.bm.close();
     // Acknowledge even a frame that failed to decode, or the host waits out
     // its stall timeout before sending the next one. Never on a socket
     // since replaced: its frames are not this one's.
@@ -547,7 +621,10 @@ async function drawFrame(sock: WebSocket, frame: ReturnType<typeof decodeFrame>,
   S.lastSize = size;
   S.lastKind = `q${jpegQ} ${flags & 1 ? '4:4:4' : '4:2:0'}, ${flags & 2 ? 'sharp' : 'moving'}` +
     (stretch > 1 ? `, ${stretch === 2 ? 'half' : `1/${stretch}`} size` : '') +
-    (flags & 8 ? ', lossless text' : '') + (flags & FLAG_COPY ? ', copy' : '');
+    (hasLossless ? ', lossless text' : '') +
+    (hasWebpMoving ? ', webp' : '') +
+    (flags & FLAG_COPY ? ', copy' : '') +
+    (cache?.hits.length ? `, ${cache.hits.length} cached` : '');
   const r1 = (v: number) => Math.round(v * 10) / 10;
   recordFrame({
     at: r1(arrived), seq, bytes: size, w: W, h: H, rects: n, q: jpegQ, flags, copies: copies.length, stretch,
