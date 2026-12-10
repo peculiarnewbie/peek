@@ -172,9 +172,10 @@ button.origin:hover { text-decoration: underline; }
 .modchip[aria-pressed="true"] { color: var(--ink); background: var(--raised); border-color: transparent; font-weight: 600; }
 .modchip .only { font-weight: 400; color: var(--muted); }
 .rule-add { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.sendkey { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 6px 6px 12px;
-  border: 1px solid var(--line); border-radius: 10px; }
-.sendkey > .combofield { flex: 1; }
+/* One of your own Send keys: the combination, what it does, remove. On a
+   narrow screen what it does goes under the combination. */
+.sendkey { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 8px;
+  padding: 6px 6px 6px 12px; border: 1px solid var(--line); border-radius: 10px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px 0 6px; border-radius: 999px;
   font-size: 12px; color: var(--ink-2); border: 1px dashed var(--line); }
 .chip:hover { color: var(--ink); background: var(--hover); }
@@ -188,6 +189,9 @@ button.origin:hover { text-decoration: underline; }
   .s-tab { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0 8px; font-size: 11px; }
   #s-body { padding: 0 16px 20px; }
   #s-head { padding-left: 16px; }
+  .sendkey { grid-template-columns: minmax(0, 1fr) auto; padding: 8px 6px 8px 12px; }
+  .sendkey > .sinput { grid-column: 1; grid-row: 2; width: 100%; }
+  .sendkey > .tb.icon { grid-column: 2; grid-row: 1 / span 2; }
 }
 .host-actions { display: grid; gap: 8px; }
 .host-actions + .vtext { margin-top: 8px; }
