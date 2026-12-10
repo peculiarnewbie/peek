@@ -87,3 +87,7 @@ export const [scrollStrip, setScrollStrip] = createSignal(store.get('scroll-stri
 export const [isTouch, setIsTouch] = createSignal(matchMedia('(pointer: coarse)').matches);
 /** The toolbar, opened by a tap; there is no hover to open it on a touch screen. */
 export const [barOpen, setBarOpen] = createSignal(false);
+/** The toolbar's Send keys menu (components/SendKeys.tsx). */
+export const [keysMenu, setKeysMenu] = createSignal(false);
+/** What the machine said of the last Ctrl+Alt+Del: sent, or why not. */
+export const [sasReply, setSasReply] = createSignal<{ ok: boolean; why?: string } | null>(null);

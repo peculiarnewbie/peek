@@ -1,7 +1,10 @@
 mod capture;
 mod desktop;
 pub mod input;
+mod sas;
 pub mod service;
+
+pub use sas::{sas_state, send_sas};
 
 use std::collections::HashMap;
 use std::path::Path;

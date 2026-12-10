@@ -26,6 +26,18 @@
     to leave.</li>
   <li><strong>More keys:</strong> F13 to F24, volume and media keys, the browser's back and forward keys, and Japanese and Korean
     keys.</li>
+  <li><strong>Send keys menu</strong> in the toolbar: combinations your own desktop keeps for itself, pressed on the machine
+    with a click (Alt+Tab, Win or Super, Alt+F4, Print Screen, Task Manager on Windows), and your own (Settings, Keyboard).
+    On a Windows machine running as a service it also sends <strong>Ctrl+Alt+Del</strong>, once Windows' policy lets
+    services; the README says how.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+  <li><strong>AltGr from Windows:</strong> Windows sends AltGr as a Ctrl nobody pressed plus Right Alt, and the machine saw Ctrl
+    held: wrong characters with European layouts, or a Ctrl+Alt shortcut. That Ctrl is now left out.</li>
+  <li><strong>Stuck modifiers:</strong> a Ctrl, Shift, Alt or Super let go of while the browser was not told (your desktop
+    took the key-up, a screenshot shortcut, another window) is let go of on the machine with the next key or mouse
+    move.</li>
 </ul>
 
 <h2 id="0.4.7"><a href="#0.4.7">0.4.7</a><span class="date">10 December 2026</span><span class="latest">Latest</span></h2>

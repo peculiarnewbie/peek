@@ -32,6 +32,10 @@ export interface Machine {
   /** The peek version it runs, and a newer one it can update itself to. */
   version?: string;
   update?: string | null;
+  /** Its OS (`windows`, `linux`), and on Windows whether it takes
+   *  Ctrl+Alt+Del (`ready`; `policy`, `service`: why not). From /api/about. */
+  os?: string;
+  sas?: string;
   /** Its plugins, as it last listed them (plugins.ts). */
   plugins?: PluginList;
 }
@@ -164,6 +168,7 @@ export class ProbeError extends Error {
 export interface About {
   id: string; name: string; protocol: number; providers?: ProviderAbout[];
   version?: string; update?: string | null;
+  os?: string; sas?: string;
 }
 
 /** A machine's providers and version as it says them now, kept if they changed. */
@@ -177,6 +182,9 @@ export function learn(m: Machine, a: About): Machine {
   const version = typeof a.version === 'string' ? a.version : undefined;
   const update = typeof a.update === 'string' ? a.update : null;
   if (version !== m.version || update !== (m.update ?? null)) updateMachine(m.id, { version, update });
+  const os = typeof a.os === 'string' ? a.os : undefined;
+  const sas = typeof a.sas === 'string' ? a.sas : undefined;
+  if (os !== m.os || sas !== m.sas) updateMachine(m.id, { os, sas });
   return list.find(o => o.id === m.id) ?? m;
 }
 

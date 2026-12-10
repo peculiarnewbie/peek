@@ -3,7 +3,7 @@
 // page knows of no other). Each layer holds only what was set in it, so a
 // setting shows where its value comes from and can be put back.
 import { createSignal, createStore, snapshot } from 'solid-js';
-import type { KeyRule, ShortcutRule } from './keymap';
+import type { Combo, KeyRule, ShortcutRule } from './keymap';
 import { MOD_OF, MODS, type Mod } from './keynames';
 import { store } from './util';
 
@@ -38,12 +38,14 @@ export interface Settings {
   metaKey: MetaKey;
   keyMap: KeyRule[];
   shortcuts: ShortcutRule[];
+  /** Combinations of the user's own in the toolbar's Send keys menu. */
+  sendKeys: Combo[];
 }
 export type SettingKey = keyof Settings;
 
 export const DEFAULTS: Readonly<Settings> = {
   quality: 'med', scale: 'auto', soft: false, lossless: true, fps: 60, clipImages: true,
-  lockKeys: true, metaKey: 'fullscreen', keyMap: [], shortcuts: [],
+  lockKeys: true, metaKey: 'fullscreen', keyMap: [], shortcuts: [], sendKeys: [],
 };
 
 /** Where settings are being changed: all machines (null), or one, by id. */
@@ -66,6 +68,7 @@ const VALID: { [K in SettingKey]: (v: unknown) => boolean } = {
   metaKey: v => v === 'fullscreen' || v === 'always' || v === 'never',
   keyMap: v => Array.isArray(v) && v.every(r => r && isCode(r.from) && isCode(r.to)),
   shortcuts: v => Array.isArray(v) && v.every(r => r && isCombo(r.from) && isCombo(r.to) && !MOD_OF[r.from.key]),
+  sendKeys: v => Array.isArray(v) && v.length <= 32 && v.every(isCombo),
 };
 
 function clean(raw: unknown): Layer {

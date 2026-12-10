@@ -1069,6 +1069,10 @@ fn core_in_service() -> Arc<provider::Link> {
         screen: server::Screen::Provider(screen.clone()),
         plugins: plugins(&args),
         view_only: args.view_only,
+        // This core runs only as the service (core_in_service is called
+        // from the service's main), so it may send Ctrl+Alt+Del.
+        service: true,
+        sas_sent: Mutex::new(None),
         serve_target: pairing::serve_target(args.bind, args.port),
         listen: SocketAddr::new(args.bind, args.port),
         next_id: AtomicU64::new(1),
@@ -1285,6 +1289,17 @@ fn main() {
         screen: server::Screen::Here(screen::start(args.view_only, !args.no_clipboard, args.verbose, args.fps)),
         plugins: plugins(&args),
         view_only: args.view_only,
+        service: {
+            #[cfg(windows)]
+            {
+                args.service
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        },
+        sas_sent: Mutex::new(None),
         next_id: AtomicU64::new(1),
         clip_offers: Default::default(),
     });

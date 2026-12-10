@@ -4,6 +4,8 @@
 import { createSignal } from 'solid-js';
 import { createStore } from 'solid-js';
 import { send } from './connection';
+import type { Combo } from './keymap';
+import { setSasReply } from './state';
 
 /** Which face of the dock is showing. The dock itself is always there on a
  *  touch screen; the phone's keyboard only opens when the field is tapped. */
@@ -94,4 +96,25 @@ export function keyUp() {
   send({ t: 'k', c: repeat.code, d: 0 });
   repeat = null;
   releaseLatched();
+}
+
+// ---- the Send keys menu (components/SendKeys.tsx) ----
+
+const LEFT = { ctrl: 'ControlLeft', alt: 'AltLeft', shift: 'ShiftLeft', meta: 'MetaLeft' } as const;
+
+/** Presses a combination on the host and lets go of it, as given: no remap
+ *  applies, and nothing here is held while it goes. */
+export function sendCombo(c: Combo) {
+  const mods = c.mods.map(m => LEFT[m]).filter(code => code !== c.key);
+  for (const code of mods) send({ t: 'k', c: code, d: 1 });
+  send({ t: 'k', c: c.key, d: 1 });
+  send({ t: 'k', c: c.key, d: 0 });
+  for (const code of [...mods].reverse()) send({ t: 'k', c: code, d: 0 });
+}
+
+/** Ctrl+Alt+Del: never keys (Windows ignores pressed ones), but asked of
+ *  the machine, which answers `{t:'sas'}` (connection.ts). */
+export function sendSas() {
+  setSasReply(null);
+  if (!send({ t: 'sas' })) setSasReply({ ok: false, why: 'Not connected.' });
 }
