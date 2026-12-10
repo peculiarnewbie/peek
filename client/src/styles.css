@@ -65,13 +65,108 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 .tb[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
 .tb.icon { width: 30px; padding: 0; justify-content: center; }
 
-/* ---- settings ---- */
-#settings { position: fixed; top: 52px; left: 50%; transform: translateX(-50%); z-index: 3;
-  width: min(340px, calc(100vw - 16px)); box-sizing: border-box;
-  max-height: calc(100vh - 60px); overflow-y: auto; scrollbar-width: thin; padding: 6px 16px 14px; display: none; }
-#settings.show { display: block; }
-.group { padding-top: 12px; }
-.group + .group { border-top: 1px solid var(--line); margin-top: 12px; }
+/* ---- settings (components/Settings.tsx) ---- */
+#settings-back { position: fixed; inset: 0; z-index: 4; background: rgba(0, 0, 0, .45); }
+#settings { position: fixed; z-index: 4; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex;
+  width: min(1100px, calc(100vw - 48px)); height: min(860px, calc(100vh - 48px)); box-sizing: border-box; overflow: hidden;
+  border-radius: 16px; }
+#s-nav { flex: none; box-sizing: border-box; width: 240px; padding: 10px; border-right: 1px solid var(--line); display: flex;
+  flex-direction: column; gap: 4px; background: rgba(255, 255, 255, .025); }
+.s-tab { display: flex; align-items: center; gap: 10px; text-align: left; height: 34px; padding: 0 10px; border-radius: 8px;
+  color: var(--ink-2); font-size: 14px; font-weight: 500; white-space: nowrap; }
+.s-tab svg.i { color: var(--muted); }
+.s-tab:hover { background: var(--hover); color: var(--ink); }
+.s-tab[aria-current="page"] { background: var(--raised); color: var(--ink); }
+.s-tab[aria-current="page"] svg.i { color: var(--ink); }
+#s-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+#s-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 48px;
+  padding: 0 10px 0 28px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 14px; }
+#s-head .crumb { color: var(--muted); font-weight: 400; }
+#s-body { flex: 1; overflow-y: auto; scrollbar-width: thin; padding: 12px 28px 32px; container-type: inline-size; }
+.scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0 12px; margin-bottom: 4px;
+  color: var(--ink-2); border-bottom: 1px solid var(--line); }
+.sselect, .keysel, .sinput { font: inherit; color: var(--ink); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 8px; height: 30px; padding: 0 6px; max-width: 100%; box-sizing: border-box; }
+.sinput { padding: 0 10px; width: 160px; }
+.sinput:focus { outline: 1px solid var(--s1); }
+/* A row: what it is on the left, its control on the right; the control goes
+   below when the page is narrow, or for a list (`wide`). No rules between
+   rows: the space does it. */
+.srow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 24px; padding: 10px 0; }
+.srow.wide { grid-template-columns: minmax(0, 1fr); }
+@container (max-width: 460px) { .srow { grid-template-columns: minmax(0, 1fr); } }
+.srow-ctl { min-width: 0; }
+.srow-ctl .seg { min-width: 260px; }
+.srow-ctl .seg button { flex: 1 1 0; padding: 0 8px; }
+.srow-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 22px; }
+.srow-title { color: var(--ink); font-size: 14px; font-weight: 500; }
+.srow-head .val { color: var(--muted); font-size: 12px; }
+.srow-desc { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; max-width: 62ch; }
+.sgroup { display: flex; align-items: baseline; gap: 8px; margin: 18px 0 2px; font-size: 11px; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.sgroup span { font-weight: 400; letter-spacing: 0; text-transform: none; }
+.preset-pick, .preset-save { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.preset-pick .sselect { min-width: 150px; }
+/* Settings' Plugins section (SettingsPlugins.tsx). */
+/* On a machine's own page, its plugins page fills the section and scrolls itself. */
+#s-body.flush { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.sp-frame { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sp-frame iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: transparent; }
+.sp-wait { flex: 1; display: grid; place-items: center; color: var(--muted); padding: 16px; text-align: center; }
+.sp-hosted { padding-top: 8px; }
+.sp-hosted .phead { flex-direction: column; }
+.sp-hosted .pgrid th, .sp-hosted .pgrid td { padding: 8px; }
+/* Settings' Machines section (SettingsMachines.tsx). */
+#s-body .fleet-updates { margin-top: 10px; }
+.sm-machine { padding: 12px 0; }
+.sm-machine + .sm-machine { border-top: 1px solid var(--line); }
+.sm-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sm-name { color: var(--ink); font-weight: 600; }
+.sm-host { flex: 1 1 auto; min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sm-status { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
+.sm-machine .sm-version { margin-top: 4px; color: var(--muted); }
+.sm-machine .sm-actions { flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.sm-machine .vtext.busy, .sm-machine .vtext.wrong { margin-top: 8px; }
+.sm-machine .srow { margin-top: 4px; padding-bottom: 0; }
+.sm-empty { padding: 14px 0; }
+/* Where a value comes from (set here, from all machines), and the way back. */
+.origin { font-size: 11px; line-height: 18px; color: var(--muted); padding: 0 7px; border-radius: 999px;
+  background: rgba(255, 255, 255, .06); white-space: nowrap; }
+.origin.set { color: var(--s1-hover); background: rgba(57, 135, 229, .15); }
+.origin.over { color: var(--warning); background: rgba(250, 178, 25, .12); }
+button.origin:hover { text-decoration: underline; }
+.reset { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; color: var(--muted); }
+.reset:hover { background: var(--hover); color: var(--ink); }
+.reset svg.i { width: 14px; height: 14px; }
+/* Remaps: a row per rule, what is pressed here -> what the machine gets. */
+.rules { display: grid; gap: 8px; }
+.rule { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 12px;
+  padding: 8px 6px 8px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.rule .side { color: var(--muted); font-size: 12px; }
+.rule > .tb.icon { grid-row: span 2; align-self: center; }
+.keyfield, .combofield { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.press { display: inline-grid; place-items: center; height: 30px; min-width: 30px; padding: 0 8px; border-radius: 8px;
+  color: var(--ink-2); white-space: nowrap; }
+.press:hover { background: var(--hover); color: var(--ink); }
+.press.on { color: var(--s1-hover); background: rgba(57, 135, 229, .15); }
+.modchip { height: 26px; padding: 0 8px; border-radius: 6px; font-size: 12px; color: var(--muted); border: 1px solid var(--line); }
+.modchip:hover { color: var(--ink); }
+.modchip[aria-pressed="true"] { color: var(--ink); background: var(--raised); border-color: transparent; font-weight: 600; }
+.rule-add { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px 0 6px; border-radius: 999px;
+  font-size: 12px; color: var(--ink-2); border: 1px dashed var(--line); }
+.chip:hover { color: var(--ink); background: var(--hover); }
+.chip svg.i { width: 14px; height: 14px; }
+@media (max-width: 640px) {
+  /* The whole screen, with the sections as tabs along the bottom. */
+  #settings { inset: 0; transform: none; width: auto; height: auto; border-radius: 0; border: 0; flex-direction: column-reverse; }
+  #s-nav { width: auto; flex-direction: row; overflow-x: auto; border-right: 0; border-top: 1px solid var(--line);
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
+  #s-nav { gap: 2px; background: none; }
+  .s-tab { flex: 1; flex-direction: column; justify-content: center; gap: 2px; height: 46px; padding: 0 8px; font-size: 11px; }
+  #s-body { padding: 0 16px 20px; }
+  #s-head { padding-left: 16px; }
+}
 .host-actions { display: grid; gap: 8px; }
 .host-actions + .vtext { margin-top: 8px; }
 .label { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 7px;
@@ -237,6 +332,7 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 #devices { position: fixed; inset: 0; z-index: 6; overflow-y: auto; background: var(--page);
   padding: max(28px, env(safe-area-inset-top)) 16px 28px; box-sizing: border-box; scrollbar-width: thin; }
 #devices > * { max-width: 760px; margin-left: auto; margin-right: auto; }
+#devices > #settings, #devices > #settings-back { max-width: none; }
 /* The welcome the site is built with, while a browser with machines paired
    loads its list (site/routes/_app.tsx). */
 .paired #devices.static .intro, .paired #devices.static .dadd { visibility: hidden; }

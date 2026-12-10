@@ -8,6 +8,7 @@ import {
   parseLink, PLUGINS_PATH, probeAll, reach, repairHost, screenPath, setFavorite, setRepairHost, updateMachine, type Machine,
 } from '../hosted';
 import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
+import { showSettings } from '../actions';
 import { tabHidden } from '../state';
 import { checkUpdate, upgrade, updating } from '../update';
 import { cardError, cardItems, cardStale, press, pressing } from '../views';
@@ -15,6 +16,7 @@ import { Icon } from './Icons';
 import { AddForm, Foot, Header, Intro } from './Intro';
 import { canScan, QrScan } from './QrScan';
 import { PluginsOverview } from './Plugins';
+import { Settings } from './Settings';
 import { ItemView } from './View';
 
 const [error, setError] = createSignal('');
@@ -65,8 +67,8 @@ const STATUS = {
   changed: 'Host changed · pair again',
   checking: 'Checking…',
 } as const;
-const baseFor = (m: Machine) => `https://${m.host}`;
-const upgradeMachine = (m: Machine) => upgrade(baseFor(m), m.token, a => learn(m, a));
+export const baseFor = (m: Machine) => `https://${m.host}`;
+export const upgradeMachine = (m: Machine) => upgrade(baseFor(m), m.token, a => learn(m, a));
 
 function Card(props: { m: Machine }) {
   const state = () => reach[props.m.id] ?? 'checking';
@@ -126,7 +128,7 @@ function CardUpdate(props: { m: Machine }) {
   );
 }
 
-function FleetUpdates() {
+export function FleetUpdates() {
   const online = () => machines().filter(m => reach[m.id] === 'up');
   const updates = () => online().filter(m => m.update);
   const [working, setWorking] = createSignal(false);
@@ -286,6 +288,11 @@ export function MachinesPage(props: { plugins?: boolean }) {
             <Icon name="plus" /><span>Add a machine</span>
           </button>
         </Show>
+        <Show when={machines().length}>
+          <button class="tb" tabindex={-1} title="Settings" aria-label="Settings" onClick={() => showSettings(true)}>
+            <Icon name="sliders" /><span>Settings</span>
+          </button>
+        </Show>
       </Header>
       <Show when={localAccess() === 'denied'}>
         <p class="err banner">{BLOCKED_HELP}</p>
@@ -329,6 +336,7 @@ export function MachinesPage(props: { plugins?: boolean }) {
         </Show>
       </Show>
       <Foot />
+      <Settings />
     </main>
   );
 }

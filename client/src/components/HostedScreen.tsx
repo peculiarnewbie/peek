@@ -3,7 +3,7 @@
 // names, and lets go when it changes or the page closes.
 import { createEffect, createMemo, onSettled, untrack } from 'solid-js';
 import { App } from '../App';
-import { showSettings } from '../actions';
+import { showSettings, syncCfg } from '../actions';
 import { boot } from '../boot';
 import { connect, disconnect, onFirstFrame } from '../connection';
 import { about, current, learn, navigate, onScreenPage } from '../hosted';
@@ -31,6 +31,8 @@ export function HostedScreen() {
       return;
     }
     const m = current()!;
+    // Its own settings, if it has any, from the first frame.
+    syncCfg();
     setMessage(`Connecting to ${m.name}…`);
     let disposed = false;
     const timer = setTimeout(fetchAbout, 400);

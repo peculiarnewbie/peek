@@ -6,6 +6,7 @@
 <title>Plugins</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0d0d0d; --surface: #161615; --raised: #262624; --hover: #1f1f1d; --ink: #f0efec; --ink-2: #c3c2b7;
     --muted: #898781; --line: rgba(255,255,255,.08); --line-2: rgba(255,255,255,.14); --accent: #3987e5;
     --good: #2fb344; --warn: #fab219; --bad: #f08a6b;
@@ -150,7 +151,18 @@
     .facts { grid-template-columns: 1fr; gap: 2px; }
     .facts dd { margin-bottom: 6px; }
   }
+
+  /* Inside the client's Settings (#embed=1 with the ticket): its section
+     title already says Plugins, and its panel shows through. */
+  html.embed { scrollbar-width: thin; }
+  html.embed, html.embed body { background: transparent; }
+  html.embed .wrap { max-width: none; padding: 20px 28px 32px; }
+  html.embed header { align-items: center; margin-bottom: 14px; }
+  html.embed header h1 { display: none; }
+  html.embed .group { background: transparent; }
+  @media (max-width: 640px) { html.embed .wrap { padding: 12px 16px 28px; } }
 </style>
+<script>if (new URLSearchParams(location.hash.slice(1)).get('embed') === '1') document.documentElement.classList.add('embed');</script>
 </head>
 <body>
 <div class="wrap">

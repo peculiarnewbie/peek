@@ -1,10 +1,12 @@
 // Things the UI and input handling both do.
-import { flush } from 'solid-js';
+import { createEffect, createRoot, flush, untrack } from 'solid-js';
 import { send, sendCfg } from './connection';
+import { current, HOSTED } from './hosted';
 import { field, keyUp, releaseModifiers, setDock } from './keyboard';
+import { resolve, same, setSetting, type Scope, type SettingKey, type Settings } from './settings';
 import {
   active, cfg, COPY_IMAGES, kbdOpen, pinned, setAutoSlept, setCfg, setKbdOpen, setPinned, setSettingsOpen, setSleeping,
-  setScrollStrip, setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type Cfg, type StatsMode,
+  setScrollStrip, setStatsMode, setStatsPinned, setTouchMode, sleeping, statsPinned, touchMode, type StatsMode,
 } from './state';
 import { focusScreen } from './screen';
 import { store } from './util';
@@ -23,19 +25,48 @@ export function setSleep(v: boolean, auto = false) {
   if (!v) focusScreen();
 }
 
-export function applyCfg(change: Partial<Cfg>) {
-  // (A store's new values are read only after the update lands, so from `next`.)
-  const next: Cfg = { ...cfg, ...change };
-  setCfg(s => { Object.assign(s, change); });
-  store.set('q', next.quality); store.set('scale', next.scale); store.set('soft', next.soft ? 1 : 0);
-  store.set('lossless', next.lossless ? 1 : 0);
-  store.set('fps', next.fps); store.set('mon', next.mon); store.set('pause', next.autoSleep ? 1 : 0);
-  store.set('clipimg', next.clipImages ? 1 : 0);
-  sendCfg(next);
-  if ('clipImages' in change) send({ t: 'clipimg', on: next.clipImages && COPY_IMAGES });
+/** The machine shown, whose own settings apply (null on a machine's own page,
+ *  which knows of no other machine). */
+export const shownId = (): Scope => HOSTED ? current()?.id ?? null : null;
+
+const STREAM: SettingKey[] = ['quality', 'scale', 'soft', 'lossless', 'fps'];
+
+/** Make `cfg` what the settings say for the machine shown, and tell the host
+ *  what changed. Called before connecting, and whenever a setting changes. */
+export function syncCfg() {
+  const next = resolve(shownId());
+  const streamChanged = STREAM.some(k => !same(cfg[k], next[k]));
+  const clipChanged = cfg.clipImages !== next.clipImages;
+  setCfg(s => { Object.assign(s, next); });
+  if (streamChanged) sendCfg({ ...next, mon: cfg.mon, autoSleep: cfg.autoSleep });
+  if (clipChanged) send({ t: 'clipimg', on: next.clipImages && COPY_IMAGES });
+}
+createRoot(() => {
+  createEffect(() => JSON.stringify(resolve(shownId())), () => untrack(syncCfg));
+  createEffect(() => cfg.lockKeys, () => lockKeys());
+});
+
+/** Set several settings at once, at `scope`. */
+export function change(scope: Scope, values: Partial<Settings>) {
+  for (const [k, v] of Object.entries(values)) setSetting(scope, k as SettingKey, v as never);
+}
+
+/** Pause while this window is in the background: this browser's choice, for every machine. */
+export function setAutoSleep(v: boolean) {
+  setCfg(s => { s.autoSleep = v; });
+  store.set('pause', v ? 1 : 0);
+}
+
+/** The monitor shown: this browser's choice, remembered per machine by the connection. */
+export function pickMonitor(mon: number) {
+  setCfg(s => { s.mon = mon; });
+  store.set('mon', mon);
+  sendCfg(cfg);
 }
 
 export function showSettings(open: boolean) {
+  // Keys typed while it is open are for it, not the host.
+  if (open) release.all();
   setSettingsOpen(open);
   focusScreen();
 }
@@ -85,9 +116,20 @@ export function toggleStatsPin() {
 export async function toggleFullscreen() {
   if (document.fullscreenElement) await document.exitFullscreen();
   else {
-    await document.documentElement.requestFullscreen();
-    const kb = (navigator as Navigator & { keyboard?: { lock?: () => Promise<void> } }).keyboard;
-    kb?.lock?.().catch(() => {});
+    // Firefox and Safari: Escape and the browser's own shortcuts (Ctrl+W)
+    // come to the page; Esc held down leaves. Chromium ignores the option.
+    await document.documentElement.requestFullscreen({ keyboardLock: cfg.lockKeys ? 'browser' : 'none' } as FullscreenOptions);
+    lockKeys();
   }
   focusScreen();
+}
+
+type KeyboardLock = { lock?: () => Promise<void>; unlock?: () => void };
+const keyboardApi = () => (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
+/** Chromium: the keys this computer's desktop would take (Alt+Tab, Super)
+ *  come to the page while it is fullscreen. Asked for once, it applies
+ *  every time the page goes fullscreen, until let go. */
+export function lockKeys() {
+  if (cfg.lockKeys) keyboardApi()?.lock?.().catch(() => {});
+  else keyboardApi()?.unlock?.();
 }

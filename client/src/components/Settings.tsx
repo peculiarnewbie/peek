@@ -1,168 +1,208 @@
+// Settings: a page over the screen (or the hosted site's list of machines),
+// in sections. On the hosted site a setting can be changed for all machines
+// or for one; each shows where its value comes from and how to put it back.
+// The parts of a row are in SettingsRow.tsx; bigger sections have files of
+// their own.
 import { SCREEN_PLUGIN } from '../plugin-mode';
-import { createSignal, For, Show } from 'solid-js';
-import { applyCfg, showScrollStrip, showSettings } from '../actions';
-import { focusScreen } from '../screen';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import {
-  cfg, clipboardOn, COPY_IMAGES, FPS_STEPS, isTouch, MAX_CLIP_IMAGE, monitors, QUALITY, scrollStrip, sentScale, settingsOpen,
-  viewOnly, type Cfg,
+  change, pickMonitor, setAutoSleep, shownId, showScrollStrip, showSettings, toggleStatsPin, togglePin, toggleTouchMode,
+} from '../actions';
+import {
+  cfg, clipboardOn, COPY_IMAGES, isTouch, MAX_CLIP_IMAGE, monitors, pinned, recordingKeys, scrollStrip, sentScale, settingsOpen,
+  statsPinned, touchMode, viewOnly,
 } from '../state';
-import { machine } from '../connection';
-import { current, HOSTED, learn, updateMachine } from '../hosted';
-import { checkUpdate, restartHost, upgrade, updating } from '../update';
-import { own, setOwn } from '../views';
-import { hasPlugins, openPage, PLUGINS } from './Frame';
-import { PairDevice } from './PairDevice';
+import {
+  deletePreset, FPS_STEPS, presets, QUALITY, same, savePreset, STREAM_KEYS, valueAt, type StreamValues,
+} from '../settings';
+import { current, HOSTED, machines, path } from '../hosted';
+import { own } from '../views';
+import { Icon, type IconName } from './Icons';
+import { KeyboardSection } from './SettingsKeyboard';
+import { MachinesSection } from './SettingsMachines';
+import { PluginsSection } from './SettingsPlugins';
+import { Choice, Group, ON_OFF, Row, scope, Segmented, setScope } from './SettingsRow';
+import { hasPlugins } from './Frame';
 
-const PRESETS: [string, Partial<Cfg>][] = [
-  ['Saver', { quality: 'low', scale: 'auto', soft: true, fps: 30 }],
-  ['Balanced', { quality: 'med', scale: 'auto', soft: false, fps: 60 }],
-  ['Crisp', { quality: 'high', scale: 1, soft: false, fps: 60 }],
+type Section = 'stream' | 'keyboard' | 'general' | 'plugins' | 'machines';
+interface SectionInfo { id: Section; label: string; icon: IconName; scoped?: boolean }
+const SECTIONS = (): SectionInfo[] => [
+  { id: 'stream', label: 'Stream', icon: 'picture', scoped: true },
+  { id: 'keyboard', label: 'Keyboard', icon: 'keyboard', scoped: true },
+  { id: 'general', label: 'General', icon: 'gear', scoped: true },
+  ...(SCREEN_PLUGIN || (!HOSTED && !hasPlugins()) ? [] : [{ id: 'plugins' as const, label: 'Plugins', icon: 'puzzle' as const }]),
+  ...(SCREEN_PLUGIN ? [] : [{ id: 'machines' as const, label: HOSTED ? 'Machines' : 'This machine', icon: 'monitor' as const }]),
 ];
+const [section, setSection] = createSignal<Section>('stream');
 
-interface Control<K extends keyof Cfg = keyof Cfg> {
-  key: K;
-  label: string;
-  options: () => [Cfg[K], string][];
-  value: () => string;
-  hidden?: () => boolean;
-}
-// One entry per setting; each is applied as soon as it is picked.
-const CONTROLS: Control[] = [
-  { key: 'quality', label: 'Quality',
-    options: () => [['lowest', 'Lowest'], ['low', 'Low'], ['med', 'Medium'], ['high', 'High']],
-    value: () => `JPEG ${QUALITY[cfg.quality][0]} → ${QUALITY[cfg.quality][1]}` },
-  { key: 'scale', label: 'Resolution', options: () => [['auto', 'Auto'], [2, 'Half'], [1, 'Full']],
-    value: () => {
-      const m = monitors()[cfg.mon];
-      // Auto: what the host is sending now.
-      const s = cfg.scale === 'auto' ? sentScale() : cfg.scale;
-      return m ? `${Math.ceil(m.w / s)} × ${Math.ceil(m.h / s)}${cfg.scale === 'auto' && s === 2 ? ' (half)' : ''}` : '';
-    } },
-  { key: 'soft', label: 'Motion', options: () => [[false, 'Sharp'], [true, 'Soft']], value: () => '' },
-  { key: 'lossless', label: 'Lossless text', options: () => [[false, 'Off'], [true, 'On']],
-    value: () => cfg.lossless ? 'photos stay JPEG' : '' },
-  { key: 'fps', label: 'Frame rate', options: () => FPS_STEPS.map(f => [f, String(f)]), value: () => '' },
-  { key: 'mon', label: 'Monitor', options: () => monitors().map((_, i) => [i, String(i + 1)]),
-    value: () => { const m = monitors()[cfg.mon]; return m ? `${m.w} × ${m.h}` : ''; },
-    hidden: () => monitors().length < 2 },
-  { key: 'autoSleep', label: 'Pause when unfocused', options: () => [[false, 'Off'], [true, 'On']], value: () => '' },
-  { key: 'clipImages', label: 'Clipboard images', options: () => [[false, 'Off'], [true, 'On']],
-    // Over plain HTTP the browser lets no page put an image on its clipboard.
-    value: () => `up to ${MAX_CLIP_IMAGE >> 20} MB${COPY_IMAGES ? '' : ', paste only'}`,
-    hidden: () => !clipboardOn() },
-];
+// ---- stream ----
 
-function Segmented<T>(props: { options: [T, string][]; selected: (v: T) => boolean; pick: (v: T) => void }) {
-  return (
-    <div class="seg" role="radiogroup">
-      <For each={props.options}>{([value, text]) =>
-        <button tabindex={-1} role="radio" aria-checked={props.selected(value) ? 'true' : 'false'}
-          onClick={() => { props.pick(value); focusScreen(); }}>{text}</button>
-      }</For>
-    </div>
-  );
-}
-
-/** The peek this machine runs, and controls for updating or restarting it. */
-function Version() {
-  const about = () => HOSTED ? current() : own();
-  const base = () => machine()?.base ?? '';
-  const [error, setError] = createSignal('');
-  const [checked, setChecked] = createSignal<string | null>(null);
-  const check = () => {
-    const m = machine();
-    if (!m) return;
-    const shown = HOSTED ? current() : null;
-    setError('');
-    setChecked(null);
-    checkUpdate(m.base, m.token, ({ version, update }) => {
-      if (shown) updateMachine(shown.id, { version, update });
-      if (!HOSTED) setOwn(a => ({ ...a, version, update }));
-      if (!update) setChecked(m.base);
-    }).catch(e => setError(`Could not check for updates: ${e?.message ?? e}`));
-  };
-  const go = () => {
-    const m = machine();
-    if (!m) return;
-    const shown = HOSTED ? current() : null;
-    setError('');
-    setChecked(null);
-    upgrade(m.base, m.token, a => {
-      if (shown) learn(shown, a);
-      if (!HOSTED) location.reload();
-    }).catch(e => setError(`Not updated: ${e?.message ?? e}`));
-  };
-  const restart = () => {
-    const m = machine();
-    if (!m) return;
-    setError('');
-    restartHost(m.base, m.token).catch(e => setError(`Could not restart: ${e?.message ?? e}`));
+/** Presets: a list to pick from, and the values shown now saved under a name. */
+function PresetRow() {
+  const values = (): StreamValues => Object.fromEntries(STREAM_KEYS.map(k => [k, valueAt(scope(), k)])) as StreamValues;
+  const matching = () => presets().find(p => (Object.keys(p.values) as (keyof StreamValues)[]).every(k => same(p.values[k], values()[k])));
+  const [naming, setNaming] = createSignal(false);
+  const [name, setName] = createSignal('');
+  let field!: HTMLInputElement;
+  const save = () => {
+    if (!name().trim()) return;
+    savePreset(name(), values());
+    setNaming(false);
   };
   return (
-    <Show when={about()?.version}>
-      <Group label="peek" value={about()!.version!}>
-        <Show when={!viewOnly()}>
-          <div class="host-actions">
-            <button class="btn wide alt" tabindex={-1} disabled={!!updating[base()]} onClick={() => about()?.update ? go() : check()}>
-              {updating[base()] ?? (about()?.update ? `Update to ${about()!.update}` : 'Check for updates')}
+    <Row title="Preset" desc="Quality, resolution, motion and frame rate together. Yours are kept in this browser.">
+      <Show when={!naming()} fallback={
+        <form class="preset-save" onSubmit={e => { e.preventDefault(); save(); }}>
+          <input ref={field} class="sinput" placeholder="Name" maxlength={40} value={name()} onInput={e => setName(e.currentTarget.value)}
+            onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); setNaming(false); } }} />
+          <button class="btn small" type="submit" tabindex={-1} disabled={!name().trim()}>Save</button>
+          <button class="btn small alt" type="button" tabindex={-1} onClick={() => setNaming(false)}>Cancel</button>
+        </form>
+      }>
+        <div class="preset-pick">
+          <select class="sselect" aria-label="Preset" value={matching()?.name ?? ''}
+            onChange={e => { const p = presets().find(x => x.name === e.currentTarget.value); if (p) change(scope(), p.values); }}>
+            <Show when={!matching()}><option value="" disabled>Custom</option></Show>
+            <For each={presets()}>{p => <option value={p.name}>{p.name}</option>}</For>
+          </select>
+          <Show when={matching()?.own}>
+            <button class="tb icon" tabindex={-1} title={`Delete the preset ${matching()!.name}`} onClick={() => deletePreset(matching()!.name)}>
+              <Icon name="x" />
             </button>
-            <button class="btn wide alt" tabindex={-1} disabled={!!updating[base()]} onClick={restart}>Restart peek</button>
-          </div>
-          <Show when={!updating[base()] && !about()?.update && checked() === base()}><p class="vtext" role="status">Up to date</p></Show>
-        </Show>
-        <Show when={error()}><p class="vtext wrong" style={{ 'margin-top': '8px' }}>{error()}</p></Show>
-      </Group>
-    </Show>
+          </Show>
+          <Show when={!matching()}>
+            <button class="btn small alt" tabindex={-1} title="Save these values as a preset of your own"
+              onClick={() => { setName(''); setNaming(true); queueMicrotask(() => field?.focus()); }}>Save as preset</button>
+          </Show>
+        </div>
+      </Show>
+    </Row>
   );
 }
 
-function Group(props: { label: string; value: string; children: any }) {
+function resolution() {
+  const m = monitors()[cfg.mon];
+  // Auto: what the host is sending now.
+  const s = cfg.scale === 'auto' ? sentScale() : cfg.scale;
+  return m && (!HOSTED || scope() === shownId())
+    ? `${Math.ceil(m.w / s)} × ${Math.ceil(m.h / s)}${cfg.scale === 'auto' && s === 2 ? ' (half)' : ''}` : '';
+}
+
+function StreamSection() {
+  const quality = () => QUALITY[valueAt(scope(), 'quality')];
   return (
-    <div class="group">
-      <div class="label"><span>{props.label}</span><span class="val">{props.value}</span></div>
-      {props.children}
+    <>
+      <PresetRow />
+      <Choice key="fps" title="Frame rate" options={FPS_STEPS.map(f => [f, String(f)])} desc="At most, per second." />
+      <Choice key="quality" title="Quality" options={[['lowest', 'Fastest'], ['low', 'Fast'], ['med', 'Medium'], ['high', 'High']]}
+        desc={`JPEG ${quality()[0]} while changing, ${quality()[1]} once still.`} />
+      <Choice key="scale" title="Resolution" options={[['auto', 'Auto'], [2, 'Half'], [1, 'Full']]}
+        desc="Auto: half where the window shows the screen much smaller than it is." value={resolution()} />
+      <Choice key="soft" title="Motion" options={[[false, 'Sharp'], [true, 'Soft']]} desc="Soft: changing parts at half resolution." />
+      <Choice key="lossless" title="Lossless text" options={ON_OFF} desc="Text and flat UI exact; photos stay JPEG." />
+      <Show when={monitors().length > 1}>
+        <Row title="Monitor" desc={`This browser's choice, kept for each machine. ${(() => { const m = monitors()[cfg.mon]; return m ? `${m.w} × ${m.h}.` : ''; })()}`}>
+          <Segmented options={monitors().map((_, i) => [i, String(i + 1)])} selected={v => cfg.mon === v} pick={pickMonitor} />
+        </Row>
+      </Show>
+    </>
+  );
+}
+
+// ---- general ----
+
+function GeneralSection() {
+  return (
+    <>
+      <Choice key="clipImages" title="Clipboard images" options={ON_OFF}
+        // Over plain HTTP the browser lets no page put an image on its clipboard.
+        desc={`Images copied on either side, up to ${MAX_CLIP_IMAGE >> 20} MB${COPY_IMAGES ? '' : '. Pasting only: this page is not HTTPS'}.${clipboardOn() || !current() && HOSTED ? '' : ' The machine shown has the clipboard turned off.'}`} />
+      <Group title="This browser" note="the same for every machine" />
+      <Row title="Pause when unfocused" desc="Stop the picture while this window is in the background.">
+        <Segmented options={ON_OFF} selected={v => cfg.autoSleep === v} pick={setAutoSleep} />
+      </Row>
+      <Row title="Pin the toolbar" desc="Keep it open instead of a dot until hovered.">
+        <Segmented options={ON_OFF} selected={v => pinned() === v} pick={v => { if (v !== pinned()) togglePin(); }} />
+      </Row>
+      <Row title="Pin the stats" desc="Keep the stats panel open over the screen.">
+        <Segmented options={ON_OFF} selected={v => statsPinned() === v} pick={v => { if (v !== statsPinned()) toggleStatsPin(); }} />
+      </Row>
+      <Show when={isTouch()}>
+        <Row title="Touch" desc="Trackpad: a finger moves the pointer, tap to click. Direct: tap where you want to click.">
+          <Segmented options={[['trackpad', 'Trackpad'], ['direct', 'Direct']]} selected={v => touchMode() === v}
+            pick={v => { if (v !== touchMode()) toggleTouchMode(); }} />
+        </Row>
+        <Show when={!viewOnly()}>
+          <Row title="Scroll strip" desc="One finger scrolls at the right edge.">
+            <Segmented options={ON_OFF} selected={v => scrollStrip() === v} pick={showScrollStrip} />
+          </Row>
+        </Show>
+      </Show>
+    </>
+  );
+}
+
+// ---- the page ----
+
+/** "Changing settings for [All machines]": the hosted site only. */
+function ScopePicker() {
+  return (
+    <div class="scope">
+      <span>Changing settings for</span>
+      <select class="sselect" aria-label="Which machines these settings are for" value={scope() ?? ''}
+        onChange={e => setScope(e.currentTarget.value || null)}>
+        <option value="">All machines</option>
+        <For each={machines()}>{m =>
+          <option value={m.id}>{m.name}{m.id === shownId() ? ' (shown)' : ''}</option>
+        }</For>
+      </select>
+      <Show when={scope() !== null && !machines().some(m => m.id === scope())}>
+        <span class="origin over">That machine is no longer paired.</span>
+      </Show>
     </div>
   );
 }
 
 export function Settings() {
-  const preset = () => PRESETS.find(([, p]) =>
-    (Object.keys(p) as (keyof Cfg)[]).every(k => p[k] === cfg[k]));
+  const info = () => SECTIONS().find(s => s.id === section()) ?? SECTIONS()[0];
+  // Another page (a machine's plugins, say) takes over: settings close.
+  if (HOSTED) createEffect(path, () => showSettings(false));
+  // Esc closes it (on the screen, input.ts already has, first).
+  createEffect(settingsOpen, open => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !recordingKeys()) showSettings(false); };
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  });
+  const crumb = () => info().id === 'machines' && !HOSTED && own()?.name ? `${info().label}: ${own()!.name}` : info().label;
   return (
-    <div id="settings" class={['panel', { show: settingsOpen() }]} role="dialog" aria-label="Stream settings">
-      <Group label="Preset" value={preset() ? '' : 'custom'}>
-        <Segmented options={PRESETS.map(([name]) => [name, name])}
-          selected={name => preset()?.[0] === name}
-          pick={name => applyCfg(PRESETS.find(([n]) => n === name)![1])} />
-      </Group>
-      <For each={CONTROLS}>{c =>
-        <Show when={!c.hidden?.()}>
-          <Group label={c.label} value={c.value()}>
-            <Segmented options={c.options()} selected={v => cfg[c.key] === v}
-              pick={v => applyCfg({ [c.key]: v })} />
-          </Group>
-        </Show>
-      }</For>
-      <Show when={isTouch() && !viewOnly()}>
-        <Group label="Scroll strip" value={scrollStrip() ? 'one finger, at the right edge' : ''}>
-          <Segmented options={[[false, 'Off'], [true, 'On']]} selected={v => scrollStrip() === v} pick={showScrollStrip} />
-        </Group>
-      </Show>
-      <Show when={!SCREEN_PLUGIN && hasPlugins()}>
-        <Group label="Plugins" value="">
-          <button class="btn wide alt" tabindex={-1} onClick={() => { showSettings(false); openPage(PLUGINS); }}>
-            Manage plugins
-          </button>
-        </Group>
-      </Show>
-      <Show when={!SCREEN_PLUGIN}>
-        <Version />
-      </Show>
-      <Show when={!SCREEN_PLUGIN && !viewOnly()}>
-        <Group label="Pair a device" value="">
-          <PairDevice />
-        </Group>
-      </Show>
-    </div>
+    <Show when={settingsOpen()}>
+      <div id="settings-back" onClick={() => showSettings(false)} />
+      <div id="settings" class="panel" role="dialog" aria-label="Settings">
+        <nav id="s-nav" aria-label="Settings sections">
+          <For each={SECTIONS()}>{s =>
+            <button class="s-tab" tabindex={-1} aria-current={info().id === s.id ? 'page' : undefined} onClick={() => setSection(s.id)}>
+              <Icon name={s.icon} /><span>{s.label}</span>
+            </button>
+          }</For>
+        </nav>
+        <div id="s-main">
+          <div id="s-head">
+            <span>Settings <span class="crumb">/ {crumb()}</span></span>
+            <button class="tb icon" tabindex={-1} title="Close" aria-label="Close settings" onClick={() => showSettings(false)}><Icon name="x" /></button>
+          </div>
+          <div id="s-body" class={{ flush: info().id === 'plugins' && !HOSTED }}>
+            <Show when={HOSTED && info().scoped}><ScopePicker /></Show>
+            <Show when={!info().scoped || scope() === null || machines().some(m => m.id === scope())}>
+              <Show when={info().id === 'stream'}><StreamSection /></Show>
+              <Show when={info().id === 'keyboard'}><KeyboardSection /></Show>
+              <Show when={info().id === 'general'}><GeneralSection /></Show>
+              <Show when={info().id === 'plugins'}><PluginsSection /></Show>
+              <Show when={info().id === 'machines'}><MachinesSection /></Show>
+            </Show>
+          </div>
+        </div>
+      </div>
+    </Show>
   );
 }

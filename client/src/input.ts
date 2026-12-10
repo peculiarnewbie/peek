@@ -4,10 +4,12 @@ import { release, setSleep, showSettings } from './actions';
 import { BIN_CLIPBOARD_PNG, hooks, send, sendBinary } from './connection';
 import { cv, focusScreen, shownRect } from './screen';
 import {
-  active, autoSlept, cfg, clipboardOn, isTouch, live, MAX_CLIP_IMAGE, onPage, settingsOpen, sleeping, viewOnly,
+  active, autoSlept, cfg, clipboardOn, isTouch, live, MAX_CLIP_IMAGE, onPage, recordingKeys, settingsOpen, sleeping, viewOnly,
 } from './state';
 import { clamp01 } from './util';
 import { current, HOSTED } from './hosted';
+import { createKeymap } from './keymap';
+import { CLIENT_OS } from './keynames';
 
 // ---- mouse ----
 function pos(e: PointerEvent): [number, number] {
@@ -40,6 +42,7 @@ export function sendMove(x: number, y: number) {
 /** b: 0 left, 1 middle, 2 right. A press or release also places the pointer, so a pending move is dropped. */
 export function sendButton(b: number, down: boolean, x: number, y: number) {
   pendingMove = null;
+  if (down) keys.flush();
   send({ t: 'b', b, d: down ? 1 : 0, x, y });
 }
 // Diffing `buttons` (rather than trusting pointerdown/up) handles chorded
@@ -56,6 +59,7 @@ function pointer(e: PointerEvent) {
   const now = e.type === 'pointerup' || e.type === 'pointercancel' ? e.buttons & held : e.buttons;
   if (now !== held) {
     pendingMove = null;
+    if (now & ~held) keys.flush();
     for (const [bit, b] of BUTTON_BITS) {
       if ((now ^ held) & bit) send({ t: 'b', b, d: now & bit ? 1 : 0, x, y });
     }
@@ -94,6 +98,7 @@ function sendWheel() {
   const dx = Math.trunc(wheelX), dy = Math.trunc(wheelY);
   if (!dx && !dy) return false;
   wheelX -= dx; wheelY -= dy;
+  keys.flush();
   send({ t: 'w', dx, dy });
   return true;
 }
@@ -160,21 +165,28 @@ function copyViaSelection(text: string) {
 const PASTE_WAIT = 300;
 /** As the host's limits (server.rs): anything larger is not sent. */
 const MAX_CLIP_TEXT = 1 << 20;
-let pasteTimer: ReturnType<typeof setTimeout> | null = null, swallowV = false;
-/** A Mac pastes with Cmd+V. Cmd stays here, so the host, which pastes on
- *  Ctrl+V, gets Ctrl pressed around the V. Not tried on a Mac yet. */
-const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
-/** The paste awaited came from Cmd+V: no Ctrl is held on the host. */
+let pasteTimer: ReturnType<typeof setTimeout> | null = null;
+/** The V of a paste, pressed on the host when the paste comes: its key-up stays here. */
+let swallowV = false;
+const MAC = CLIENT_OS === 'mac' || CLIENT_OS === 'ios';
+/** The paste awaited came from Cmd+V with Cmd kept in this browser: the host,
+ *  which pastes on Ctrl+V, gets Ctrl pressed around the V. Not tried on a Mac yet. */
 let cmdPaste = false;
-function pressV(ctrl = cmdPaste) {
-  if (ctrl) send({ t: 'k', c: 'ControlLeft', d: 1 });
-  send({ t: 'k', c: 'KeyV', d: 1 }); send({ t: 'k', c: 'KeyV', d: 0 });
-  if (ctrl) send({ t: 'k', c: 'ControlLeft', d: 0 });
+function pressV() {
+  if (cmdPaste) {
+    send({ t: 'k', c: 'ControlLeft', d: 1 });
+    send({ t: 'k', c: 'KeyV', d: 1 }); send({ t: 'k', c: 'KeyV', d: 0 });
+    send({ t: 'k', c: 'ControlLeft', d: 0 });
+  } else {
+    // As any other key: through remaps, with the modifiers held on the host.
+    keys.down('KeyV', false, metaStaysHere);
+    keys.up('KeyV');
+  }
 }
 /** The browser fires `paste` for the key just pressed; if it does not (empty
  *  or non-text clipboard), the timer presses V anyway. */
-function awaitPaste(ctrl: boolean) {
-  cmdPaste = ctrl;
+function awaitPaste(cmd: boolean) {
+  cmdPaste = cmd;
   if (!pasteTimer) pasteTimer = setTimeout(() => { pasteTimer = null; pressV(); }, PASTE_WAIT);
 }
 /** Typing in this page's own text fields (the keyboard bar's, the machine
@@ -189,17 +201,16 @@ document.addEventListener('paste', e => {
   if (!pasteTimer) return;                       // not a paste we are waiting for
   clearTimeout(pasteTimer); pasteTimer = null;
   const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
-  const ctrl = cmdPaste;
   // Text wins when there is both: copied spreadsheet cells come with a
   // picture of themselves.
   const image = !text && cfg.clipImages ? pastedImage(e.clipboardData) : null;
   if (image) {
     // Pressed even if the image could not be sent: the host pastes what it has.
-    void sendImage(image).finally(() => pressV(ctrl));
+    void sendImage(image).finally(pressV);
     return;
   }
   if (text && text.length <= MAX_CLIP_TEXT) send({ t: 'clip', s: text });
-  pressV(ctrl);
+  pressV();
 });
 
 function pastedImage(data: DataTransfer | null): File | null {
@@ -228,19 +239,37 @@ async function sendImage(file: File) {
 }
 
 // ---- keyboard ----
-// The Windows key only goes to the host in fullscreen; otherwise the client's
-// own Start menu opens too and both machines react.
+// Keys go by where they are on the keyboard (`code`): the host's layout
+// decides what they type. Remaps (Settings, Keyboard) apply on the way:
+// keymap.ts.
 const META = new Set(['MetaLeft', 'MetaRight']);
+const keys = createKeymap((c, d) => { send({ t: 'k', c, d: d ? 1 : 0 }); }, MAC);
+createRoot(() => createEffect(() => JSON.stringify([cfg.keyMap, cfg.shortcuts]), () => {
+  // Keys held under the old remaps would be let go as the new ones say.
+  release.all();
+  keys.configure(cfg.keyMap, cfg.shortcuts);
+}));
+/** Super (Win, Cmd) stays in this browser unless set to go: by default it
+ *  goes only in fullscreen, where the desktop here does not also act on it.
+ *  Keys pressed with it held stay here too (Cmd+R, Cmd+W on a Mac). */
+function metaStaysHere(code: string) {
+  return META.has(code) && (cfg.metaKey === 'never' || (cfg.metaKey === 'fullscreen' && !document.fullscreenElement));
+}
 /** A key handled here (wake, close settings); its release stays here too. */
 let swallowKey: string | null = null;
-/** Keys pressed while a Meta key that stays here was held (Cmd+R, Cmd+W on
- *  a Mac): left to the browser, and their releases too. */
-const heldBack = new Set<string>();
+/** Whether this is the browser's paste shortcut, so the paste can bring this
+ *  computer's clipboard along. */
+function pasteKeys(e: KeyboardEvent) {
+  if (e.code !== 'KeyV' || e.altKey || e.shiftKey || !clipboardOn() || viewOnly()) return false;
+  return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
 function key(e: KeyboardEvent, down: boolean) {
   if (!e.code || e.code === 'Unidentified' || ownField(e) || (HOSTED && !current()) || onPage()) return;
   if (!down && e.code === swallowKey) { swallowKey = null; e.preventDefault(); return; }
-  if (down && settingsOpen() && e.code === 'Escape') {
-    e.preventDefault(); swallowKey = e.code; showSettings(false); return;
+  if (settingsOpen()) {
+    // Keys are for the settings (recording a remap), not the host.
+    if (down && e.code === 'Escape' && !recordingKeys()) { e.preventDefault(); swallowKey = e.code; showSettings(false); }
+    return;
   }
   if (sleeping()) {
     // Nothing goes to the host while asleep; browser shortcuts keep working.
@@ -250,38 +279,26 @@ function key(e: KeyboardEvent, down: boolean) {
     return;
   }
   // Nothing to send to, so leave every key to the browser (F5, Ctrl+R).
-  if (!live()) { swallowV = false; heldBack.clear(); return; }
-  if (!down && heldBack.delete(e.code)) return;
-  if (down && e.metaKey && !META.has(e.code) && !document.fullscreenElement) {
-    // Meta itself is not sent, so the key alone would be: Cmd+C on a Mac
-    // would type a c on the host.
-    heldBack.add(e.code);
-    // Cmd+V alone is a paste. The key is not prevented, so `paste` fires.
-    if (MAC && e.code === 'KeyV' && !e.ctrlKey && !e.altKey && !e.shiftKey && !viewOnly()) {
-      if (clipboardOn()) awaitPaste(true); else pressV(true);
-    }
+  if (!live()) { swallowV = false; keys.reset(); return; }
+  if (down && !e.repeat && pasteKeys(e)) {
+    // Not prevented, so the browser fires `paste`; V is pressed on the host then.
+    keys.flush();
+    swallowV = true;
+    awaitPaste(MAC && metaStaysHere('MetaLeft'));
     return;
   }
-  // (macOS sends no keyup for a key released while Cmd is down.)
-  if (down) heldBack.delete(e.code);
-  if (e.code === 'KeyV' && clipboardOn() && !viewOnly()) {
-    if (down && e.ctrlKey && !e.altKey) {
-      // Not prevented, so the browser fires `paste`.
-      swallowV = true;
-      awaitPaste(false);
-      return;
-    }
-    if (!down && swallowV) { swallowV = false; e.preventDefault(); return; }
+  if (e.code === 'KeyV' && swallowV) {
+    if (!down) swallowV = false;
+    e.preventDefault();
+    return;
   }
-  e.preventDefault();
-  if (META.has(e.code) && !document.fullscreenElement) return;
-  send({ t: 'k', c: e.code, d: down ? 1 : 0 });
+  const outcome = down ? keys.down(e.code, e.repeat, metaStaysHere) : keys.up(e.code);
+  if (outcome === 'host') e.preventDefault();
 }
 addEventListener('keydown', e => key(e, true), true);
 addEventListener('keyup', e => key(e, false), true);
-
 // ---- focus ----
-release.all = () => { clearPointerInput(); held = 0; swallowV = false; heldBack.clear(); send({ t: 'rel' }); };
+release.all = () => { clearPointerInput(); held = 0; swallowV = false; keys.reset(); send({ t: 'rel' }); };
 addEventListener('blur', () => {
   release.all();
   // Into a provider's page (Frame.tsx): still this window, so no pause.

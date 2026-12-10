@@ -1,47 +1,19 @@
 // State shared by the UI and the connection. Plain signals, so imperative
 // code (input, the socket) and components read and write the same values.
 import { createSignal, createStore, flush } from 'solid-js';
+import { current, HOSTED } from './hosted';
+import { resolve, type Settings } from './settings';
 import { store } from './util';
 
-/** JPEG quality while changing / once still, per setting (mirrors engine.rs). */
-export const QUALITY = { lowest: [30, 65], low: [45, 75], med: [70, 90], high: [85, 95] } as const;
-export type Quality = keyof typeof QUALITY;
-export const FPS_STEPS = [60, 30, 15, 10];
+export { FPS_STEPS, QUALITY, type Quality, type Scale } from './settings';
 
-/** Full or half resolution, or 'auto': half where the window shows the
- *  screen much smaller than it is (screen.ts, effectiveScale), plus adaptive
- *  quarter-res motion under congestion on the host (`auto` flag). */
-export type Scale = 'auto' | 1 | 2;
-
-export interface Cfg {
-  quality: Quality;
-  scale: Scale;
-  /** Changing regions at half resolution. */
-  soft: boolean;
-  /** Text and flat UI as lossless WebP; photo-like regions stay JPEG. */
-  lossless: boolean;
-  fps: number;
-  mon: number;
-  /** Pause while the window is in the background. This browser only; never sent to the host. */
-  autoSleep: boolean;
-  /** Images through the clipboard: Ctrl+V with one here puts it on the host's
-   *  clipboard, and one copied there comes here (HTTPS only). This browser only. */
-  clipImages: boolean;
-}
-
-const savedQuality = store.get('q');
-const savedScale = store.get('scale');
+/** The settings in effect for the machine shown (settings.ts), its monitor,
+ *  and this browser's own: whether to pause while in the background. */
+export type Cfg = Settings & { mon: number; autoSleep: boolean };
 export const [cfg, setCfg] = createStore<Cfg>({
-  quality: savedQuality && savedQuality in QUALITY ? savedQuality as Quality : 'med',
-  scale: savedScale === '2' ? 2 : savedScale === '1' ? 1 : 'auto',
-  soft: store.get('soft') === '1',
-  lossless: store.get('lossless') !== '0',
-  fps: FPS_STEPS.includes(Number(store.get('fps'))) ? Number(store.get('fps')) : 60,
+  ...resolve(HOSTED ? current()?.id ?? null : null),
   mon: parseInt(store.get('mon') ?? '', 10) || 0,
-  // Saved as 'pause' since it became the default: every settings change used to
-  // save 'autosleep' too, as off, whether or not anyone had picked it.
   autoSleep: store.get('pause') !== '0',
-  clipImages: store.get('clipimg') !== '0',
 });
 
 /** The largest image sent either way, as PNG (MAX_CLIPBOARD_IMAGE in server.rs). */
@@ -92,6 +64,8 @@ export const active = () => !tabHidden() && !sleeping() && !onPage();
 
 // Panels.
 export const [settingsOpen, setSettingsOpen] = createSignal(false);
+/** Settings is waiting for a key to be pressed (a remap being set up). */
+export const [recordingKeys, setRecordingKeys] = createSignal(false);
 export const [pinned, setPinned] = createSignal(store.get('pin') === '1');
 export type StatsMode = 'off' | 'open';
 // An older 'folded' (from before hover) counts as open.
