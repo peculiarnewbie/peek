@@ -188,3 +188,14 @@ export function ProviderPage() {
     </Show>
   );
 }
+
+/** A provider's page filling the box it is put in, without taking over the
+ *  screen behind it (no `setOnPage`): the plugins page inside Settings. */
+export function EmbeddedPage(props: { name: string }) {
+  const { src, error, renew } = useTicket(() => props.name);
+  return (
+    <Show when={src()} keyed fallback={<div class="sp-wait">{error() || 'Opening…'}</div>}>
+      {opened => <PageFrame name={props.name} src={{ ...opened, url: `${opened.url}&embed=1` }} renew={renew} />}
+    </Show>
+  );
+}

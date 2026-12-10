@@ -8,6 +8,7 @@ import { createStore } from 'solid-js';
 import { clearPendingPlugins, refreshPlugins, type PluginList } from './plugins';
 import { dropCards, onAgain, refreshCards, type ProviderAbout } from './views';
 import { cleanHost } from './links';
+import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
 import { store } from './util';
 
@@ -79,7 +80,7 @@ export function favoritePath() {
   const m = list.find(m => m.id === favorite());
   return m ? screenPath(m) : '/';
 }
-const [path, setPath] = createSignal(location.pathname);
+export const [path, setPath] = createSignal(location.pathname);
 siteRouter()?.subscribe('onBeforeLoad', e => setPath(e.toLocation.pathname));
 export function navigate(to: string, replace = false) {
   if (to === location.pathname) return;
@@ -118,6 +119,7 @@ export function requestRepair(host: string) {
 
 export function forget(id: string) {
   setMachines(list.filter(m => m.id !== id));
+  forgetMachine(id);
   dropCards(id);
   clearPendingPlugins(id);
   if (favorite() === id) setFavorite(null);

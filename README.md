@@ -595,7 +595,10 @@ With `--no-token`:
   client is watching.
 - GNOME and KDE Plasma lack the wlroots protocols peek uses on Linux.
 - The Windows key, Alt+Tab and Ctrl+W are taken by the client's own browser
-  and OS. The Fullscreen button captures them, but only on an HTTPS page.
+  and OS. The Fullscreen button captures them in Chrome and Edge, but only on
+  an HTTPS page; Firefox and Safari pass on only Esc and their own shortcuts.
+  A key remap (Settings, Keyboard) can stand in for the rest: Right Alt as
+  Super, say.
 - On a plain-HTTP page, text copied on the host reaches the local clipboard
   only right after a key press or click in the client, which a copy on the
   remote normally is.
