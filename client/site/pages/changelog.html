@@ -7,6 +7,15 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
+<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h3>Fixed</h3>
+<ul>
+  <li><strong>Accurate icons and buttons in lossless text:</strong> palette-compressed tiles are now strictly bit-exact
+    instead of projecting colors onto a two-color ramp (which could wash out colored icons to grey or hide small symbols
+    like a white stop square inside a red button). Flat UI and text tiles with more than 16 colors now fall back to
+    lossless WebP rather than lossy JPEG.</li>
+</ul>
+
 <h2 id="0.5.0"><a href="#0.5.0">0.5.0</a><span class="date">11 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>

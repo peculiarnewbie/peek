@@ -1,10 +1,11 @@
-//! ClearType de-subpixeling + bit-packed palette-indexed tiles compressed into
-//! a single raw DEFLATE stream (`DecompressionStream('deflate-raw')` in browser).
+//! Bit-packed exact palette-indexed tiles compressed into a single raw DEFLATE
+//! stream (`DecompressionStream('deflate-raw')` in browser).
 //!
-//! For flat/text UI tiles with <= 64 distinct colors (after neutralizing RGB
-//! subpixel fringes onto the dominant bg->fg line), this is 3-4x smaller than
-//! JPEG q70, 4-6x smaller than RLE-only VP8L, pixel-sharp in a single pass,
-//! and decodes ~3x faster than JPEG `createImageBitmap` in Chromium.
+//! For flat/text UI tiles with <= 16 distinct exact colors, this is 3-4x smaller
+//! than JPEG q70, 4-6x smaller than RLE-only VP8L, bit-exact in a single pass,
+//! and decodes ~3x faster than JPEG `createImageBitmap` in Chromium. Tiles with
+//! more than 16 distinct colors are left untouched so they fall through to
+//! lossless VP8L or JPEG/WebP without altering any pixels.
 
 use std::io::Write;
 
@@ -16,20 +17,19 @@ use crate::engine::TILE;
 
 const MAX_PALETTE: usize = 16;
 
-/// Encode all `candidates` tiles that fit in <= 64 colors (after per-tile ClearType
-/// de-subpixeling) into one raw DEFLATE batch.
+/// Encode all `candidates` tiles that fit bit-exactly in <= 16 colors into one
+/// raw DEFLATE batch.
 ///
 /// Binary stream inside the DEFLATE payload (little-endian), repeated per tile:
 /// - `u16 cx, u16 cy`: destination top-left on the canvas
 /// - `u8 bw, u8 bh`: tile width and height on the canvas (`1..=64`)
-/// - `u8 n_colors`: palette size (`1..=64`)
+/// - `u8 n_colors`: palette size (`1..=16`)
 /// - `n_colors * 3` bytes: RGB24 palette entries
 /// - packed pixel indices (row-major, `bw * bh` pixels):
 ///   - `n_colors <= 1`: 0 bytes (solid fill)
 ///   - `n_colors <= 2`: 1 bit/pixel, LSB-first, packed into bytes
 ///   - `n_colors <= 4`: 2 bits/pixel, LSB-first
 ///   - `n_colors <= 16`: 4 bits/pixel, low nibble first
-///   - `n_colors <= 64`: 8 bits/pixel
 ///
 /// Returns `(compressed_batch, encoded_mask)` where `encoded_mask[t]` is true
 /// for every tile included in the batch.
@@ -129,11 +129,11 @@ fn encode_one_tile(
         }
     }
 
-    let pix = &mut rgb[..count];
-    desubpixel_tile(pix);
+    let pix = &rgb[..count];
 
-    // Build palette (<= MAX_PALETTE=16 distinct colors, max 4-bit packed so deflate
-    // always beats Lossy WebP / 4:4:4 JPEG; >16-color tiles fall through to WebP/JPEG).
+    // Build exact palette (<= MAX_PALETTE=16 distinct colors, max 4-bit packed so
+    // deflate always beats Lossy WebP / 4:4:4 JPEG; >16-color tiles fall through
+    // to lossless VP8L or WebP/JPEG untouched).
     let mut palette = [[0u8; 3]; MAX_PALETTE];
     let mut pal_len = 0usize;
     let mut keys = [u32::MAX; 32];
@@ -211,124 +211,6 @@ fn encode_one_tile(
         out.extend_from_slice(idx);
     }
     Some(out)
-}
-
-/// Neutralize ClearType RGB subpixel fringes on duotone/monochrome text tiles by
-/// projecting pixels onto the dominant `bg -> fg` line using perceptual luma,
-/// quantized to 16 smooth alpha levels. Skips multi-hue syntax/icon tiles so real
-/// colors are never desaturated.
-fn desubpixel_tile(pix: &mut [[u8; 3]]) {
-    let mut keys = [u32::MAX; 512];
-    let mut counts = [0u16; 512];
-    let mut distinct = 0usize;
-
-    for &[r, g, b] in pix.iter() {
-        let key = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-        let mut slot = ((key.wrapping_mul(0x9E37_79B1)) >> 23) as usize & 511;
-        loop {
-            if keys[slot] == key {
-                counts[slot] = counts[slot].saturating_add(1);
-                break;
-            } else if keys[slot] == u32::MAX {
-                if distinct >= 256 {
-                    return;
-                }
-                keys[slot] = key;
-                counts[slot] = 1;
-                distinct += 1;
-                break;
-            }
-            slot = (slot + 1) & 511;
-        }
-    }
-    if distinct <= 2 {
-        return;
-    }
-
-    let mut bg_key = 0u32;
-    let mut bg_cnt = 0u16;
-    for i in 0..512 {
-        if counts[i] > bg_cnt {
-            bg_cnt = counts[i];
-            bg_key = keys[i];
-        }
-    }
-    let total = pix.len() as u32;
-    if (bg_cnt as u32) * 100 < total * 35 {
-        return;
-    }
-    let bg = [(bg_key & 0xFF) as f32, ((bg_key >> 8) & 0xFF) as f32, ((bg_key >> 16) & 0xFF) as f32];
-
-    let mut best_fg: Option<([f32; 3], f32)> = None;
-    for i in 0..512 {
-        let cnt = counts[i];
-        if cnt < 8 || keys[i] == bg_key {
-            continue;
-        }
-        let k = keys[i];
-        let c = [(k & 0xFF) as f32, ((k >> 8) & 0xFF) as f32, ((k >> 16) & 0xFF) as f32];
-        let d2 = (c[0] - bg[0]).powi(2) + (c[1] - bg[1]).powi(2) + (c[2] - bg[2]).powi(2);
-        if d2 < 900.0 {
-            continue;
-        }
-        let score = (cnt as f32) * d2.sqrt();
-        if best_fg.is_none_or(|(_, s)| score > s) {
-            best_fg = Some((c, score));
-        }
-    }
-    let Some((fg, _)) = best_fg else {
-        return;
-    };
-    let v = [fg[0] - bg[0], fg[1] - bg[1], fg[2] - bg[2]];
-    if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 900.0 {
-        return;
-    }
-
-    let box_min = [bg[0].min(fg[0]) - 6.0, bg[1].min(fg[1]) - 6.0, bg[2].min(fg[2]) - 6.0];
-    let box_max = [bg[0].max(fg[0]) + 6.0, bg[1].max(fg[1]) + 6.0, bg[2].max(fg[2]) + 6.0];
-    let mut out_of_box = 0usize;
-    for i in 0..512 {
-        let cnt = counts[i];
-        if cnt == 0 {
-            continue;
-        }
-        let k = keys[i];
-        let c = [(k & 0xFF) as f32, ((k >> 8) & 0xFF) as f32, ((k >> 16) & 0xFF) as f32];
-        if c[0] < box_min[0]
-            || c[0] > box_max[0]
-            || c[1] < box_min[1]
-            || c[1] > box_max[1]
-            || c[2] < box_min[2]
-            || c[2] > box_max[2]
-        {
-            out_of_box += cnt as usize;
-        }
-    }
-    if out_of_box * 100 > (total as usize) * 2 {
-        return;
-    }
-
-    let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    let l_bg = luma(bg);
-    let l_span = luma(fg) - l_bg;
-    if l_span.abs() < 20.0 {
-        return;
-    }
-    let inv_span = 15.0 / l_span;
-    let mut lut = [[0u8; 3]; 16];
-    for (k, entry) in lut.iter_mut().enumerate() {
-        let a = k as f32 / 15.0;
-        *entry = [
-            (bg[0] + v[0] * a).round().clamp(0.0, 255.0) as u8,
-            (bg[1] + v[1] * a).round().clamp(0.0, 255.0) as u8,
-            (bg[2] + v[2] * a).round().clamp(0.0, 255.0) as u8,
-        ];
-    }
-    for p in pix.iter_mut() {
-        let yv = 0.299 * (p[0] as f32) + 0.587 * (p[1] as f32) + 0.114 * (p[2] as f32);
-        let q = ((yv - l_bg) * inv_span).round().clamp(0.0, 15.0) as usize;
-        *p = lut[q];
-    }
 }
 
 #[cfg(test)]
@@ -437,19 +319,36 @@ mod tests {
     }
 
     #[test]
-    fn cleartype_subpixel_tile_neutralizes_into_small_palette() {
-        let (w, h) = (64, 64);
+    fn preserves_small_contrast_icons_and_rejects_over_16_colors_without_altering_pixels() {
+        // Tile 0: dark background, red circle, and a small white stop square (<2% of tile) -> 3 exact colors.
+        // Tile 1: dark background, white text, and an orange/blue icon (>16 distinct colors) -> rejected for VP8L/JPEG.
+        let (w, h) = (128, 64);
         let mut buf = vec![0u8; w * h * 4];
+        let mut want_t0 = vec![[0u8; 3]; 64 * 64];
         for y in 0..h {
             for x in 0..w {
-                let rgb = if y % 12 < 8 && x % 8 == 3 {
-                    [220, 220, 220]
-                } else if y % 12 < 8 && (x % 8 == 2 || x % 8 == 4) {
-                    // 120 distinct ClearType RGB triples inside [bg, fg] box
-                    let k = ((x * 7 + y * 13) % 120) as u16;
-                    [(30 + k) as u8, (24 + (k * 3 / 2).min(180)) as u8, (35 + (k / 2)) as u8]
+                let rgb = if x < 64 {
+                    let dx = x as isize - 32;
+                    let dy = y as isize - 32;
+                    let c = if (28..36).contains(&x) && (28..36).contains(&y) {
+                        [255, 255, 255] // 8x8 white stop square (64 px = 1.56% of tile)
+                    } else if dx * dx + dy * dy <= 20 * 20 {
+                        [230, 60, 65] // red button
+                    } else {
+                        [15, 15, 15] // dark background
+                    };
+                    want_t0[y * 64 + x] = c;
+                    c
                 } else {
-                    [18, 24, 31]
+                    let lx = x - 64;
+                    if (8..24).contains(&lx) && (8..24).contains(&y) {
+                        // Colored icon with >16 distinct shades inside [15..240]^3
+                        [(200 + ((lx + y) % 30)) as u8, (100 + (lx % 20) * 3) as u8, (40 + (y % 20) * 4) as u8]
+                    } else if y % 12 < 8 && lx > 30 && lx % 4 == 0 {
+                        [240, 240, 240] // white text
+                    } else {
+                        [15, 15, 15] // dark background
+                    }
                 };
                 let off = (y * w + x) * 4;
                 buf[off] = rgb[2];
@@ -458,8 +357,13 @@ mod tests {
                 buf[off + 3] = 255;
             }
         }
-        let (comp, mask) = encode_batch(&buf, w, h, 1, 1, &[true]);
-        assert_eq!(mask, vec![true], "de-subpixeling collapses >64 ClearType shades into <=16 palette entries");
-        assert!(comp.len() < 600, "compressed size {} bytes", comp.len());
+        let (comp, mask) = encode_batch(&buf, w, h, 2, 1, &[true, true]);
+        assert_eq!(mask, vec![true, false]);
+        let got = decode_batch(&comp, w, h);
+        for y in 0..h {
+            for x in 0..64 {
+                assert_eq!(got[y * w + x], want_t0[y * 64 + x], "stop button pixel ({x},{y})");
+            }
+        }
     }
 }
