@@ -461,7 +461,7 @@ test('async refresh coalesces bursts and drops results for a closed channel', as
   ]);
 });
 
-for (const example of ['screen-blank', 'frame']) {
+for (const example of ['screen-blank', 'frame', 'drop']) {
   test(`the standalone ${example} folder ships the current provider SDK`, () => {
     const local = new URL(`../../examples/provider/${example}/peek.mjs`, import.meta.url);
     assert.deepEqual(readFileSync(local), readFileSync(new URL('../peek.mjs', import.meta.url)));
@@ -493,6 +493,42 @@ const remoteWrite = frame(9, 9, {
 const remoteTextAlias = frame(3, 9, {
   t: 'operation', contract: 'peek.jobs.v1', name: 'runNext', effect: 'write', args: null,
 });
+
+const fileJs = `
+  import { definePlugin } from './peek.mjs';
+  await definePlugin({ remote: { contract: 'example.v1', operations: {
+    save: { label: 'Save', effect: 'write', file: true, run: (args, file) => [args.tag, file.name, file.size] },
+  } } });
+`;
+const filePy = `
+from peek import define_plugin
+define_plugin(remote={"contract": "example.v1", "operations": {
+    "save": {"label": "Save", "effect": "write", "file": True,
+             "run": lambda args, file: [args["tag"], file["name"], file["size"]]},
+}})
+`;
+for (const command of [
+  [process.execPath, '--input-type=module', '-e', fileJs],
+  ['bun', '-e', fileJs],
+  [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', filePy],
+]) {
+  test(command[0] + ' handles a file only in a dedicated, writable operation frame', async () => {
+    const request = { t: 'operation', contract: 'example.v1', name: 'save', effect: 'write', args: { tag: 'test' } };
+    const file = { name: 'paper.pdf', size: 23, path: '/host/private/upload' };
+    const input = Buffer.concat([
+      remoteChannelOpen, frame(3, 9, { ...request, file }),
+      frame(9, 9, { ...request, args: { ...request.args, file } }),
+      frame(9, 9, { ...request, file: { ...file, path: '' } }),
+      frame(9, 9, { ...request, file }),
+    ]);
+    const [about, ...output] = await run(command, input);
+    assert.deepEqual(about[2].remote.operations.save, { label: 'Save', effect: 'write', file: true });
+    assert.deepEqual(output.map(([, , msg]) => msg.t), ['error', 'error', 'error', 'result']);
+    assert.deepEqual(output[3][2].value, ['test', 'paper.pdf', 23]);
+    const locked = await run(command, input, true);
+    assert.ok(locked.slice(1).every(([, , msg]) => msg.t === 'error'));
+  });
+}
 
 for (const command of remoteRuntimes) {
   test(command[0] + ' exposes remote operation metadata and isolates the operation frame', async () => {

@@ -23,6 +23,7 @@ const count: number = await link.call('add', 2, { timeoutMs: 1000 });
 await link.call('reset');
 const file: FileOffer = await link.query('report', 'today');
 const result = await link.request<{ ok: boolean }>({ t: 'status' });
+await link.invokeMachine('handle', null, { file: new File([], 'test.txt') });
 await publishBinary(new Uint8Array([1]));
 await publishBinary(() => new Uint8Array([2]));
 await publishBinary(async () => new Uint8Array([3]));
@@ -40,6 +41,7 @@ await definePlugin({
     contract: 'peek.jobs.v1',
     operations: {
       summary: { label: 'Queue totals', effect: 'read', run: () => ({ waiting: count }) },
+      receive: { label: 'Save file', effect: 'write', file: true, run: (_, file) => file.size },
     },
   },
   stats: () => ({ items: [text(result.ok)], again: 1 }),

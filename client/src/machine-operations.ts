@@ -9,7 +9,14 @@ interface Operation {
   name: string;
   label: string;
   effect: Effect;
+  file: boolean;
 }
+type FileInfo = Pick<File, 'name' | 'size'>;
+type HostRequest =
+  | { t: 'describe'; ticket?: string }
+  | { t: 'grant'; source: string; contract: string; installation: string; operation: string;
+      effect: Effect; args: unknown; file?: FileInfo }
+  | { t: 'invoke'; source: string; grant: string; file?: File };
 interface Destination { machine: Machine; operation: Operation }
 interface Selection {
   handle: string;
@@ -26,7 +33,7 @@ interface RequestInfo {
 }
 export interface Picker {
   choose(info: RequestInfo, candidates: { machine: Machine; check: Promise<Choice> }[]): Promise<Destination>;
-  approve(info: RequestInfo, target: Destination, args: unknown): Promise<void>;
+  approve(info: RequestInfo, target: Destination, args: unknown, file?: FileInfo): Promise<void>;
 }
 
 interface Page {
@@ -46,12 +53,21 @@ const expired = () => new Error('Selection expired. Choose a machine again.');
 
 // Only a fixed host endpoint is reachable. Drop redirects and never relay
 // network diagnostics, operation catalogs or grant responses into the page.
-async function request(machine: Machine, provider: string, body: object, signal: AbortSignal, ms = 5000) {
-  const response = await fetch(`https://${machine.host}/api/operations/${provider}`, {
+async function request(machine: Machine, provider: string, body: HostRequest, signal: AbortSignal) {
+  const url = `https://${machine.host}/api/operations/${provider}`;
+  const upload = body.t === 'invoke' && body.file ? body : undefined;
+  const headers = new Headers({ authorization: 'Bearer ' + machine.token });
+  headers.set('content-type', upload ? 'application/octet-stream' : 'application/json');
+  if (upload) {
+    headers.set('x-peek-grant', upload.grant);
+    headers.set('x-peek-source', upload.source);
+  }
+  const ms = upload ? 90000 : body.t === 'invoke' ? 12000 : 5000;
+  const response = await fetch(upload ? url + '/file' : url, {
     method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'omit',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + machine.token },
+    headers,
     signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]),
-    body: JSON.stringify(body),
+    body: upload?.file ?? JSON.stringify(body),
   });
   if (!response.ok) throw new Error('Request refused.');
   const result = await response.json();
@@ -69,7 +85,10 @@ async function describe(machine: Machine, provider: string, name: string, signal
       /[\x00-\x1f\x7f-\x9f]/.test(item.label) || (item.effect !== 'read' && item.effect !== 'write')) {
     throw new Error('Operation unavailable.');
   }
-  const operation: Operation = { contract, installation, name, label: item.label, effect: item.effect };
+  if (item.file !== undefined && (typeof item.file !== 'boolean' || (item.file && item.effect !== 'write'))) {
+    throw new Error('Invalid file operation.');
+  }
+  const operation: Operation = { contract, installation, name, label: item.label, effect: item.effect, file: item.file === true };
   return { operation, viewOnly };
 }
 
@@ -77,7 +96,9 @@ async function candidate(info: RequestInfo, machine: Machine): Promise<Choice> {
   const { provider, operation: source, signal } = info;
   try {
     const { operation, viewOnly } = await describe(machine, provider, source.name, signal);
-    if (source.contract !== operation.contract || source.effect !== operation.effect) return { reason: 'Incompatible' };
+    if (source.contract !== operation.contract || source.effect !== operation.effect || source.file !== operation.file) {
+      return { reason: 'Incompatible' };
+    }
     if (source.effect === 'write' && viewOnly) return { reason: 'View only' };
     return { destination: { machine, operation } };
   } catch {
@@ -139,7 +160,7 @@ export function machineSession(page: Page, picker: Picker) {
     return handle;
   }
 
-  async function invoke(handle: string, args: unknown, signal: AbortSignal) {
+  async function invoke(handle: string, args: unknown, signal: AbortSignal, file?: File) {
     const choice = selected;
     if (!choice || choice.handle !== handle) throw expired();
     selected = undefined; // Consume before the first await, including cancellation or failure.
@@ -147,23 +168,29 @@ export function machineSession(page: Page, picker: Picker) {
     if (!validArgs(args)) throw new Error('Expected at most 4 KiB of JSON.');
     const { target } = choice;
     const { machine, operation } = target;
+    if (operation.file !== (file !== undefined)) throw new Error('File does not match the selected operation.');
+    if (file && (!file.name || file.name === '.' || file.name === '..' || /[\\/:\x00-\x1f\x7f-\x9f]/.test(file.name) ||
+        new TextEncoder().encode(file.name).length > 255 || file.size > 64 * 1024 * 1024)) {
+      throw new Error('Choose a file with a valid name and a size of at most 64 MiB.');
+    }
+    const metadata = file ? { name: file.name, size: file.size } : undefined;
     if (operation.effect === 'write' || args !== null) {
-      await picker.approve({ provider, source, operation, signal }, target, args);
+      await picker.approve({ provider, source, operation, signal }, target, args, metadata);
       check(signal, choice);
     }
     // Recheck the source ticket after any user interaction. The destination
     // checks its live installation and declaration when issuing and spending.
     const fresh = await sourceOperation(operation.name, signal);
     if (fresh.installation !== choice.source.installation || fresh.contract !== operation.contract ||
-        fresh.effect !== operation.effect) throw expired();
+        fresh.effect !== operation.effect || fresh.file !== operation.file) throw expired();
     check(signal, choice);
     const issued = await request(machine, provider, {
       t: 'grant', source: source.id, contract: operation.contract, installation: operation.installation,
-      operation: operation.name, effect: operation.effect, args,
+      operation: operation.name, effect: operation.effect, args, file: metadata,
     }, signal).catch(() => { throw expired(); });
     check(signal, choice);
     if (issued.t !== 'grant' || typeof issued.grant !== 'string' || !issued.grant) throw expired();
-    const answer = await request(machine, provider, { t: 'invoke', source: source.id, grant: issued.grant }, signal, 12000)
+    const answer = await request(machine, provider, { t: 'invoke', source: source.id, grant: issued.grant, file }, signal)
       .catch(() => { throw new Error('No reply. Check the destination before trying again.'); });
     check(signal);
     if (answer.t !== 'result' || !Object.hasOwn(answer, 'value') || size(answer.value) > 16384) {
@@ -198,9 +225,11 @@ export function machineSession(page: Page, picker: Picker) {
           typeof operation === 'string' && operationName.test(operation)) {
         if (!activated) throw new Error('Choose a machine from a click or tap.');
         value = await pick(operation, signal);
-      } else if (t === 'peek-invoke-machine' && Object.keys(data).length === 4 &&
+      } else if (t === 'peek-invoke-machine' && Object.hasOwn(data, 'args') &&
+                 Object.keys(data).length === (data.file === undefined ? 4 : 5) &&
+                 (data.file === undefined || data.file instanceof File) &&
                  typeof handle === 'string' && /^[a-f0-9]{32}$/.test(handle)) {
-        value = await invoke(handle, args, signal);
+        value = await invoke(handle, args, signal, data.file);
       } else throw new Error('Invalid machine request.');
       if (!signal.aborted && page.active()) reply({ value });
     } catch (error) {

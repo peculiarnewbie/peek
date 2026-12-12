@@ -192,6 +192,21 @@ The hosted client makes three kinds of request. The app uses the
    the receiver or replacing its declaration invalidates the grant. An
    operation already accepted may finish even if the page goes away.
 
+A write operation can declare `"file": true`. Its grant must include
+`"file": {"name": "report.pdf", "size": 1234}` beside `args`. The filename
+is a plain display name of up to 255 UTF-8 bytes and the size is in bytes
+(up to 64 MiB). The hosted client spends that grant only by posting the raw
+bytes to `/api/operations/<provider>/file` with the same Origin and bearer
+token, `Content-Type: application/octet-stream`, `X-Peek-Grant` and
+`X-Peek-Source`. A normal JSON invocation cannot spend a file grant.
+
+The receiver checks the exact length and rechecks the pairing and running
+provider after upload. Its kind 9 frame includes a top-level `file` object
+with `name`, `size` and a host-created temporary `path`. Consume that file
+before replying. The temporary copy is deleted when the operation finishes.
+Only the recorded arguments and a host-issued attachment reach the handler.
+Never use a display name as a destination path. See [Drop](../examples/provider/drop/).
+
 **On the client's socket**, for as long as the client wants:
 
 ```json
