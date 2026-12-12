@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Processes</title>
 <style>
-  :root { --bg: #0d0d0d; --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
-    --line: rgba(255,255,255,.10); --accent: #3987e5; --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif;
+  :root { --bg: var(--page, #0d0d0d); --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --line: rgba(255,255,255,.10); --accent: var(--s1, #3987e5); --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif;
     --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, monospace; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
@@ -83,9 +83,9 @@
 </tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty">Reading…</div></div>
 <div id="ask" class="ask" hidden></div>
 <footer><span id="count"></span><span id="status"></span><span class="keys">↑ ↓ select · Del end · / filter · G group</span></footer>
-<script>
-const name = location.pathname.split('/')[2];
-const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') || '';
+<script type="module">
+import { connect } from '/p/_sdk.js';
+
 const $ = id => document.getElementById(id);
 // Every process, by pid, as the provider said: see the `tick` in src/lib.rs.
 const procs = new Map();
@@ -94,19 +94,17 @@ const machine = { cpu: null, mem: [0, 0] };
 const history = [];
 const ui = { sort: 'cpu', desc: true, filter: '', group: false, nosys: false, sel: null };
 const rows = new Map();
-let ws, order = [], nextRef = 1, pending = null;
+let order = [], nextRef = 1, pending = null;
 
-function connect() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/${name}/ws?ticket=${ticket}`);
-  ws.onopen = () => { status(''); watch(); };
-  ws.onclose = e => {
+const { send } = connect({
+  onOpen() { status(''); watch(); },
+  onClose(e) {
+    closeAsk();
     status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true);
-    if (e.code !== 4403) setTimeout(connect, 2000);
-    else if (parent !== window) parent.postMessage({ t: 'renew-ticket' }, '*');
-  };
-  ws.onmessage = e => receive(JSON.parse(e.data));
-}
-const send = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
+  },
+  onJson: receive,
+  onTheme: spark,
+});
 // Read only while someone looks.
 const watch = () => send({ t: document.hidden ? 'pause' : 'watch' });
 document.addEventListener('visibilitychange', watch);
@@ -286,16 +284,7 @@ addEventListener('keydown', e => {
     if (order.length) select(order[i < 0 ? 0 : n]);
   } else if (e.key === 'Delete' || e.key === 'Backspace') askEnd();
 });
-// The client's colours, if it sends them.
-addEventListener('message', e => {
-  if (e.source !== parent || e.data?.t !== 'theme') return;
-  const vars = e.data.vars || {}, mine = { '--bg': '--page', '--surface': '--surface', '--raised': '--raised', '--ink': '--ink',
-    '--ink-2': '--ink-2', '--muted': '--muted', '--line': '--line', '--accent': '--s1', '--sans': '--sans' };
-  for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
-  spark();
-});
 addEventListener('resize', spark);
-connect();
 </script>
 </body>
 </html>

@@ -992,9 +992,10 @@ async fn frame_client(socket: &mut WebSocket, shared: &Shared, link: &Link, id: 
                 last_read = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let acting = serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| acts(&m));
-                        if shared.view_only && acting {
-                            Message::Text(serde_json::json!({"t":"error", "why":VIEW_ONLY}).to_string().into())
+                        if shared.view_only && let Ok(ask) = serde_json::from_str::<serde_json::Value>(&text) && acts(&ask) {
+                            let mut error = serde_json::json!({"t":"error", "why":VIEW_ONLY});
+                            if let Some(id) = ask.get("ref") { error["ref"] = id.clone(); }
+                            Message::Text(error.to_string().into())
                         } else { link.text(id, &text); continue; }
                     }
                     Some(Ok(Message::Binary(bytes))) if !shared.view_only => { link.binary(id, &bytes); continue; }

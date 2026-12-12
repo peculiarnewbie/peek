@@ -2,7 +2,7 @@
 //! plugin.
 //!
 //! Peek builds it in as its own `processes` app, off by default, and serves
-//! `PAGE` itself. It has nothing of peek's in it, so it also builds alone as
+//! `PAGE` itself. It uses the small provider SDK and also builds as
 //! a plugin (`src/main.rs`), as `apps/files` does.
 //!
 //! Nothing is read while nobody looks:
@@ -37,26 +37,17 @@
 //! Manager's Memory column). `sys` marks the system's own processes.
 
 use std::collections::HashMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use peek_provider::{Event, Pipe, events};
 use serde_json::{Value, json};
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod sys;
 
-// What a message on the pipe is: u32 length, u8 kind, u64 channel
-// (little-endian), then the payload.
-const OPEN: u8 = 1;
-const CLOSE: u8 = 2;
-const TEXT: u8 = 3;
-const STATE: u8 = 5;
-const LOG: u8 = 6;
-const ABOUT: u8 = 7;
-const HEADER: usize = 13;
-/// More than a page has to ask.
 const MAX_ASK: usize = 64 << 10;
 
 /// How often a watching page hears.
@@ -221,30 +212,6 @@ impl Watcher {
     }
 }
 
-struct Pipe(BufWriter<io::Stdout>);
-
-impl Pipe {
-    fn send(&mut self, kind: u8, channel: u64, payload: &[u8]) {
-        let mut head = [0u8; HEADER];
-        head[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        head[4] = kind;
-        head[5..].copy_from_slice(&channel.to_le_bytes());
-        // Peek has gone if this fails, and stdin ends next.
-        let _ = self.0.write_all(&head).and_then(|_| self.0.write_all(payload)).and_then(|_| self.0.flush());
-    }
-    fn json(&mut self, kind: u8, channel: u64, value: Value) {
-        self.send(kind, channel, value.to_string().as_bytes());
-    }
-    fn log(&mut self, line: &str) {
-        self.send(LOG, 0, format!("processes: {line}").as_bytes());
-    }
-}
-
-enum Event {
-    Text(u64, Value),
-    Close(u64),
-}
-
 /// What may be ended, and by whom.
 pub(crate) struct Policy {
     /// The system's and other users' processes too.
@@ -254,16 +221,20 @@ pub(crate) struct Policy {
 }
 
 pub fn run(page: Option<std::path::PathBuf>) {
-    let mut pipe = Pipe(BufWriter::new(io::stdout()));
-    let settings: Value = std::env::var("PEEK_SETTINGS").ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-    let view_only = std::env::var("PEEK_VIEW_ONLY").is_ok_and(|v| v == "1");
+    if let Err(error) = serve(page) { eprintln!("processes: {error}"); }
+}
+
+fn serve(page: Option<std::path::PathBuf>) -> io::Result<()> {
+    let mut pipe = Pipe::stdout();
+    let settings = peek_provider::settings();
+    let view_only = peek_provider::view_only();
     let policy = Policy { any: settings["end_any"].as_bool().unwrap_or(false), keep: [std::process::id(), sys::parent()] };
 
     let mut about = json!({ "places": ["card"] });
     if let Some(page) = page { about["page"] = page.display().to_string().into(); }
-    pipe.json(ABOUT, 0, about);
+    pipe.about(about)?;
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(16);
     std::thread::spawn(move || read(tx));
 
     let mut sampler = Sampler { last: None, cores: sys::cores() };
@@ -281,27 +252,27 @@ pub fn run(page: Option<std::path::PathBuf>) {
                     let w = watchers.entry(ch).or_default();
                     if !w.on {
                         // A replacement child gets this as OPEN, even on an existing page socket.
-                        pipe.json(STATE, ch, json!({"watch": true}));
+                        pipe.state(ch, json!({"watch": true}))?;
                         w.on = true;
                         w.sent.clear();
                         let fresh = sampler.last.as_ref().is_some_and(|s| s.at.elapsed() <= FRESH);
                         if !fresh { sampler.sample(); }
                         let s = sampler.last.as_ref().unwrap();
                         let tick = w.tick(s, &extra);
-                        pipe.json(TEXT, ch, tick);
+                        pipe.text(ch, tick)?;
                         let soon = Instant::now() + if s.cpu.is_none() { SOON } else { EVERY };
                         next = Some(next.map_or(soon, |n| n.min(soon)));
                     }
                 }
                 Some("pause") => {
-                    pipe.json(STATE, ch, json!({"watch": false}));
+                    pipe.state(ch, json!({"watch": false}))?;
                     if let Some(w) = watchers.get_mut(&ch) { w.on = false; w.sent.clear(); }
                 }
                 // The page's heartbeat: peek closes a page socket that says nothing for 15 s.
                 Some("alive") => {}
                 Some("view") => {
                     let view = card(sampler.for_card());
-                    pipe.json(TEXT, ch, json!({ "t": "view", "place": ask["place"], "view": view }));
+                    pipe.text(ch, json!({ "t": "view", "place": ask["place"], "view": view }))?;
                 }
                 Some("do") => {
                     let reply = if view_only {
@@ -313,11 +284,11 @@ pub fn run(page: Option<std::path::PathBuf>) {
                         Ok(pid) => json!({ "t": "ended", "pid": pid, "ref": ask["do"]["ref"] }),
                         Err(why) => json!({ "t": "error", "why": why, "ref": ask["do"]["ref"] }),
                     };
-                    pipe.json(TEXT, ch, reply);
+                    pipe.text(ch, reply)?;
                 }
-                _ => pipe.json(TEXT, ch, json!({ "t": "error", "why": "processes does not know that" })),
+                _ => pipe.text(ch, json!({ "t": "error", "why": "processes does not know that" }))?,
             },
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if next.is_some_and(|n| Instant::now() >= n) {
@@ -325,7 +296,7 @@ pub fn run(page: Option<std::path::PathBuf>) {
                 let s = sampler.sample();
                 for (ch, w) in watchers.iter_mut().filter(|(_, w)| w.on) {
                     let tick = w.tick(s, &extra);
-                    pipe.json(TEXT, *ch, tick);
+                    pipe.text(*ch, tick)?;
                 }
                 next = Some(Instant::now() + EVERY);
             } else {
@@ -333,33 +304,15 @@ pub fn run(page: Option<std::path::PathBuf>) {
             }
         }
     }
-    pipe.log("stdin ended");
+    Ok(())
 }
 
-/// Peek's messages, until it closes the pipe.
-fn read(tx: mpsc::Sender<Event>) {
-    let mut input = BufReader::new(io::stdin().lock());
-    let mut head = [0u8; HEADER];
-    while input.read_exact(&mut head).is_ok() {
-        let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
-        let kind = head[4];
-        let channel = u64::from_le_bytes(head[5..].try_into().unwrap());
-        if length > MAX_ASK {
-            if io::copy(&mut (&mut input).take(length as u64), &mut io::sink()).is_err() { break; }
-            continue;
-        }
-        let mut payload = vec![0; length];
-        if input.read_exact(&mut payload).is_err() { break; }
-        let event = match kind {
-            OPEN => match serde_json::from_slice::<Value>(&payload) {
-                Ok(state) if state["watch"] == true => Event::Text(channel, json!({"t": "watch"})),
-                _ => continue,
-            },
-            TEXT => match serde_json::from_slice::<Value>(&payload) {
-                Ok(ask) => Event::Text(channel, ask),
-                Err(_) => continue,
-            },
-            CLOSE => Event::Close(channel),
+/// A replacement provider resumes a watch, never an action.
+fn read(tx: mpsc::SyncSender<Event>) {
+    for event in events(MAX_ASK) {
+        let event = match event {
+            Event::Open(ch, state) if state["watch"] == true => Event::Text(ch, json!({"t": "watch"})),
+            Event::Text(..) | Event::Close(_) => event,
             _ => continue,
         };
         if tx.send(event).is_err() { break; }

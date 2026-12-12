@@ -2,8 +2,7 @@
 //! machine, and download their files (a spike: see docs/frames.md).
 //!
 //! Peek builds it in as its own `files` app, off by default, and serves
-//! `PAGE` itself. It has nothing of peek's in it, so it also builds alone
-//! as a plugin (`src/main.rs`): peek starts that in the plugin's folder and
+//! `PAGE` itself. It also builds as a standalone plugin (`src/main.rs`): peek starts that in the plugin's folder and
 //! talks to it over its stdin and stdout; the page in `page/` talks to it
 //! through peek.
 //!
@@ -23,44 +22,18 @@
 //! Read-only.
 
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use peek_provider::{Event, Pipe, events};
 use serde_json::{Value, json};
 
-// What a message on the pipe is: u32 length, u8 kind, u64 channel
-// (little-endian), then the payload.
-const TEXT: u8 = 3;
-const LOG: u8 = 6;
-const ABOUT: u8 = 7;
-const OFFER: u8 = 8;
-const HEADER: usize = 13;
-/// More than a browser has to ask of a file explorer.
 const MAX_ASK: usize = 64 << 10;
 /// The most entries one folder lists.
 const MAX_LIST: usize = 5000;
 /// Never listed, nor given.
 const SKIP: [&str; 7] = ["$recycle.bin", "system volume information", "desktop.ini", "thumbs.db", "pagefile.sys", "hiberfil.sys", "swapfile.sys"];
-
-struct Pipe(BufWriter<io::Stdout>);
-
-impl Pipe {
-    fn send(&mut self, kind: u8, channel: u64, payload: &[u8]) {
-        let mut head = [0u8; HEADER];
-        head[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        head[4] = kind;
-        head[5..].copy_from_slice(&channel.to_le_bytes());
-        // Peek has gone if this fails, and stdin ends next.
-        let _ = self.0.write_all(&head).and_then(|_| self.0.write_all(payload)).and_then(|_| self.0.flush());
-    }
-    fn json(&mut self, kind: u8, channel: u64, value: Value) {
-        self.send(kind, channel, value.to_string().as_bytes());
-    }
-    fn log(&mut self, line: &str) {
-        self.send(LOG, 0, format!("files: {line}").as_bytes());
-    }
-}
 
 /// A shared folder, as the machine's owner named it.
 struct Root {
@@ -72,10 +45,14 @@ struct Root {
 pub const PAGE: &str = include_str!("../page/index.html");
 
 pub fn run(page: Option<PathBuf>) {
-    let mut pipe = Pipe(BufWriter::new(io::stdout()));
+    if let Err(error) = serve(page) { eprintln!("files: {error}"); }
+}
+
+fn serve(page: Option<PathBuf>) -> io::Result<()> {
+    let mut pipe = Pipe::stdout();
 
     // From the plugin's settings (PEEK_SETTINGS), or the arguments.
-    let settings: Value = std::env::var("PEEK_SETTINGS").ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let settings = peek_provider::settings();
     let mut asked: Vec<String> = settings["folders"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     if asked.is_empty() && page.is_some() {
         asked = std::env::args().skip(1).collect();
@@ -88,44 +65,26 @@ pub fn run(page: Option<PathBuf>) {
                 label: path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
                 real: path,
             }),
-            Ok(_) => pipe.log(&format!("not sharing {folder}: not a folder")),
-            Err(e) => pipe.log(&format!("not sharing {folder}: {e}")),
+            Ok(_) => pipe.log(&format!("files: not sharing {folder}: not a folder"))?,
+            Err(e) => pipe.log(&format!("files: not sharing {folder}: {e}"))?,
         }
     }
 
     let mut about = json!({ "places": [] });
     if let Some(page) = page { about["page"] = page.display().to_string().into(); }
-    pipe.json(ABOUT, 0, about);
+    pipe.about(about)?;
     let shared: Vec<String> = roots.iter().map(|r| r.real.display().to_string()).collect();
-    pipe.log(&format!("sharing {}", if shared.is_empty() { "nothing".into() } else { shared.join(", ") }));
+    pipe.log(&format!("files: sharing {}", if shared.is_empty() { "nothing".into() } else { shared.join(", ") }))?;
 
-    let mut input = BufReader::new(io::stdin().lock());
-    let mut head = [0u8; HEADER];
-    // Until peek closes the pipe.
-    while input.read_exact(&mut head).is_ok() {
-        let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
-        let kind = head[4];
-        let channel = u64::from_le_bytes(head[5..].try_into().unwrap());
-        if length > MAX_ASK {
-            // Not something a page asks: pass over it.
-            if io::copy(&mut (&mut input).take(length as u64), &mut io::sink()).is_err() {
-                break;
-            }
-            continue;
+    for event in events(MAX_ASK) {
+        if let Event::Text(channel, ask) = event {
+            answer(&mut pipe, &roots, channel, &ask)?;
         }
-        let mut payload = vec![0; length];
-        if input.read_exact(&mut payload).is_err() {
-            break;
-        }
-        if kind != TEXT {
-            continue;
-        }
-        let Ok(ask) = serde_json::from_slice::<Value>(&payload) else { continue };
-        answer(&mut pipe, &roots, channel, &ask);
     }
+    Ok(())
 }
 
-fn answer(pipe: &mut Pipe, roots: &[Root], channel: u64, ask: &Value) {
+fn answer(pipe: &mut Pipe, roots: &[Root], channel: u64, ask: &Value) -> io::Result<()> {
     let root = ask["root"].as_str().unwrap_or("");
     let path = ask["path"].as_str().unwrap_or("");
     let done = match ask["t"].as_str() {
@@ -135,16 +94,16 @@ fn answer(pipe: &mut Pipe, roots: &[Root], channel: u64, ask: &Value) {
             Ok(file) if file.is_file() => {
                 // Peek makes a link that downloads it once, and sends it on this channel.
                 let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                pipe.json(OFFER, channel, json!({ "path": file.display().to_string(), "name": name, "ref": ask["ref"] }));
-                return;
+                return pipe.offer(channel, &file, &name, &ask["ref"]);
             }
             Ok(_) => Err("not a file".to_string()),
             Err(e) => Err(e),
         },
         _ => Err("files does not know that".to_string()),
     };
-    let reply = done.unwrap_or_else(|why| json!({ "t": "error", "ref": ask["ref"], "why": why }));
-    pipe.json(TEXT, channel, reply);
+    let mut reply = done.unwrap_or_else(|why| json!({ "t": "error", "why": why }));
+    if let Some(id) = ask.get("ref") { reply["ref"] = id.clone(); }
+    pipe.text(channel, reply)
 }
 
 fn root_of<'a>(roots: &'a [Root], id: &str) -> Result<&'a Root, String> {

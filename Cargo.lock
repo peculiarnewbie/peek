@@ -831,6 +831,7 @@ dependencies = [
 name = "peek-files"
 version = "0.1.0"
 dependencies = [
+ "peek-provider",
  "serde_json",
 ]
 
@@ -839,8 +840,16 @@ name = "peek-processes"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "peek-provider",
  "serde_json",
  "windows",
+]
+
+[[package]]
+name = "peek-provider"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

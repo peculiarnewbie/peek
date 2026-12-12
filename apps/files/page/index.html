@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Files</title>
 <style>
-  :root { --bg: #0d0d0d; --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
-    --line: rgba(255,255,255,.10); --accent: #3987e5; --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif; }
+  :root { --bg: var(--page, #0d0d0d); --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --line: rgba(255,255,255,.10); --accent: var(--s1, #3987e5); --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
   body { background: var(--bg); color: var(--ink); font: 13px/1.4 var(--sans); display: grid; grid-template-columns: 200px 1fr; }
@@ -53,24 +53,20 @@
   </tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty" hidden></div></div>
   <footer><span id="count"></span><span id="status"></span></footer>
 </main>
-<script>
-const name = location.pathname.split('/')[2];
-const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') || '';
+<script type="module">
+import { connect } from '/p/_sdk.js';
+
 const $ = id => document.getElementById(id);
 const state = { roots: [], root: null, path: '', entries: [], sort: 'name', desc: false, filter: '' };
-let ws, nextRef = 1;
-
-function connect() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/${name}/ws?ticket=${ticket}`);
-  ws.onopen = () => { status(''); ask({ t: 'roots' }); };
-  ws.onclose = e => {
-    status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true);
-    if (e.code !== 4403) setTimeout(connect, 2000);
-    else if (parent !== window) parent.postMessage({ t: 'renew-ticket' }, '*');
-  };
-  ws.onmessage = e => receive(JSON.parse(e.data));
+const link = connect({
+  onOpen() { status(''); ask({ t: 'roots' }); },
+  onClose: e => status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true),
+  onJson: receive,
+});
+function ask(message) {
+  if (!link.request) return link.send(message);
+  link.request(message).then(receive, error => status(error.message, true));
 }
-const ask = m => ws.readyState === 1 && ws.send(JSON.stringify(m));
 function status(text, bad) { const s = $('status'); s.textContent = text; s.className = bad ? 'bad' : ''; }
 
 function receive(m) {
@@ -95,7 +91,7 @@ function open(root, path) {
   if (root != null) { status('Loading…'); ask({ t: 'list', root, path }); }
 }
 const enter = e => open(state.root, state.path ? `${state.path}/${e.name}` : e.name);
-const download = e => { status(`Preparing ${e.name}…`); ask({ t: 'get', root: state.root, path: state.path ? `${state.path}/${e.name}` : e.name, ref: nextRef++ }); };
+const download = e => { status(`Preparing ${e.name}…`); ask({ t: 'get', root: state.root, path: state.path ? `${state.path}/${e.name}` : e.name }); };
 
 function drawRoots() {
   $('roots').replaceChildren(...state.roots.map(r => {
@@ -153,14 +149,6 @@ document.querySelectorAll('th[data-k]').forEach(th => th.onclick = () => {
 addEventListener('keydown', e => {
   if (e.key === 'Backspace' && document.activeElement?.tagName !== 'INPUT' && state.path) open(state.root, state.path.split('/').slice(0, -1).join('/'));
 });
-// The client's colours, if it sends them.
-addEventListener('message', e => {
-  if (e.source !== parent || e.data?.t !== 'theme') return;
-  const vars = e.data.vars || {}, mine = { '--bg': '--page', '--surface': '--surface', '--raised': '--raised', '--ink': '--ink',
-    '--ink-2': '--ink-2', '--muted': '--muted', '--line': '--line', '--accent': '--s1', '--sans': '--sans' };
-  for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
-});
-connect();
 </script>
 </body>
 </html>

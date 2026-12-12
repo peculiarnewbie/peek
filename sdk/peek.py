@@ -1,0 +1,193 @@
+"""Peek provider protocol v1. Keep stdout for frames."""
+import json
+import os
+import struct
+import sys
+from dataclasses import dataclass
+
+_HEADER = struct.Struct("<IBQ")
+_MAX_REQUEST = 1024 * 1024
+_OPEN, _CLOSE, _TEXT, _BINARY, _LOG, _ABOUT, _OFFER = 1, 2, 3, 4, 6, 7, 8
+settings = json.loads(os.environ.get("PEEK_SETTINGS", "{}"))
+data_dir = os.environ.get("PEEK_DATA_DIR")
+view_only = os.environ.get("PEEK_VIEW_ONLY") == "1"
+
+
+def text(value):
+    return {"kind": "text", "text": str(value)}
+
+
+def button(label, action, args=None):
+    command = {"t": action}
+    if args is not None:
+        command["args"] = args
+    return {"kind": "button", "label": label, "do": command}
+
+
+@dataclass
+class _Download:
+    path: str
+    name: str
+
+
+def offer(path, name=None):
+    return _Download(os.fspath(path), name)
+
+
+def log(line):
+    _send(_LOG, 0, str(line).encode())
+
+
+def _send(kind, channel, message):
+    payload = message if isinstance(message, bytes) else json.dumps(message, allow_nan=False).encode()
+    if kind == _ABOUT and len(payload) > 4096:
+        raise ValueError("ABOUT exceeds 4096 bytes.")
+    sys.stdout.buffer.write(_HEADER.pack(len(payload), kind, channel) + payload)
+    sys.stdout.buffer.flush()
+
+
+def _frames(stream):
+    while True:
+        header = stream.read(_HEADER.size)
+        if len(header) < _HEADER.size:
+            return
+        size, kind, channel = _HEADER.unpack(header)
+        if size > _MAX_REQUEST:
+            while size:
+                chunk = stream.read(min(size, 65536))
+                if not chunk:
+                    return
+                size -= len(chunk)
+            continue
+        payload = stream.read(size)
+        if len(payload) != size:
+            return
+        yield kind, channel, payload
+
+
+# A provider process runs one plugin. Events go only to its open app pages.
+_channels = {}
+
+
+def publish(event):
+    for channel, place in _channels.items():
+        if place == "app":
+            _send(_TEXT, channel, event)
+
+
+def define_plugin(*, card=None, stats=None, app=None, actions=None, queries=None,
+                  on_screen=None, on_shutdown=None):
+    views = {"card": card, "page": stats}
+    about = {"places": [key for key, render in views.items() if render]}
+    if app is not None:
+        about["page"] = app.get("directory", "page")
+    if on_screen:
+        about["events"] = ["screen"]
+    _send(_ABOUT, 0, about)
+
+    def reply(channel, value, message):
+        if "ref" in message:
+            value["ref"] = message["ref"]
+        _send(_TEXT, channel, value)
+
+    def render(channel, place, message):
+        result = views[place]()
+        view = {"items": result} if isinstance(result, list) else dict(result)
+        if view_only:
+            view["items"] = [item for item in view["items"] if item["kind"] != "button"]
+        response = {"t": "view", "place": place, "view": view}
+        for key in ("again", "record"):
+            if key in view:
+                response[key] = view.pop(key)
+        reply(channel, response, message)
+
+    def refresh():
+        for channel, place in _channels.items():
+            try:
+                if place == "app" and app.get("snapshot"):
+                    _send(_TEXT, channel, app["snapshot"]())
+                elif place == "page":
+                    render(channel, place, {})
+            except Exception as error:
+                log(error)
+                _send(_TEXT, channel, {"t": "error", "why": "Could not refresh view."})
+
+    def receive(kind, channel, message):
+        def refuse(why):
+            reply(channel, {"t": "error", "why": why}, message)
+
+        if not channel:
+            if (kind == _TEXT and on_screen and message.get("t") == "event"
+                    and message.get("screen") in ("active", "idle")):
+                on_screen(message["screen"])
+            return
+        if kind == _OPEN:
+            page = app is not None and message.get("from") == "page"
+            _channels[channel] = "app" if page else "card"
+            if page and app.get("snapshot"):
+                _send(_TEXT, channel, app["snapshot"]())
+            return
+        place = _channels.get(channel)
+        if not place:
+            return
+        if kind == _BINARY:
+            if not view_only and place == "app" and app.get("on_binary"):
+                data = app["on_binary"](message)
+                if data is not None:
+                    _send(_BINARY, channel, data)
+            return
+        if message.get("t") == "view":
+            target = message.get("place", "card")
+            if target not in ("card", "page") or not views[target]:
+                return refuse("Unknown view.")
+            if place != "app":
+                _channels[channel] = target
+            return render(channel, target, message)
+
+        write = message.get("t") == "do"
+        if write and view_only:
+            return refuse("This machine is view-only.")
+        if not write and (place != "app" or message.get("t") != "query"):
+            return refuse("Unknown request.")
+        methods = actions if write else queries
+        call = message.get("do" if write else "query")
+        method = call.get("t") if isinstance(call, dict) else None
+        if not isinstance(method, str) or not methods or method not in methods:
+            return refuse("Unknown request.")
+        value = methods[method](call.get("args"))
+        if place == "app" and isinstance(value, _Download):
+            reply_data = {"path": value.path, "name": value.name, "ref": message.get("ref")}
+            _send(_OFFER, channel, reply_data)
+        elif place == "card" and card:
+            render(channel, "card", message)
+        elif place != "page":
+            reply(channel, {"t": "result", "value": value if place == "app" else None}, message)
+        if write:
+            refresh()
+
+    try:
+        for kind, channel, payload in _frames(sys.stdin.buffer):
+            if kind == _CLOSE:
+                _channels.pop(channel, None)
+                continue
+            if kind not in (_OPEN, _TEXT, _BINARY):
+                continue
+            message = payload
+            if kind != _BINARY:
+                try:
+                    message = json.loads(payload)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+            try:
+                receive(kind, channel, message)
+            except Exception as error:
+                log(error)
+                if channel:
+                    reply(channel, {"t": "error", "why": "Provider failed."},
+                          message if isinstance(message, dict) else {})
+    finally:
+        _channels.clear()
+        if on_shutdown:
+            on_shutdown()

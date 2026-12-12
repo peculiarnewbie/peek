@@ -168,8 +168,12 @@ peek plugin update &lt;name&gt;
 peek plugin remove &lt;name&gt;    # --purge also deletes what it kept</code></pre>
 <p>A plugin is a program that runs with peek's rights (SYSTEM under the Windows service), so install only ones you
 trust. To keep paired browsers from installing, removing or changing plugins, run
-<code>peek plugin remote-install off</code> on the machine; they can then still turn plugins on and off. To write
-one, see <a href="https://github.com/peculiarnewbie/peek/blob/main/docs/plugin-release.md">the plugin contract</a>
+<code>peek plugin remote-install off</code> on the machine. Paired browsers can still toggle or restart plugins.</p>
+<p>To build your own, run <code>peek plugin init my-plugin</code> and then
+<code>peek plugin add --link ./my-plugin</code>. The default uses JavaScript with Node.
+Choose <code>--lang ts</code> for TypeScript with Bun or <code>--lang py</code> for Python.
+See the <a href="https://github.com/peculiarnewbie/peek/tree/main/sdk">SDK guide</a>,
+<a href="https://github.com/peculiarnewbie/peek/blob/main/docs/plugin-release.md">the plugin contract</a>
 and <a href="https://github.com/peculiarnewbie/peek/blob/main/docs/frames.md">the page protocol</a>.</p>
 <h3>Every machine at once</h3>
 <p>On <a href="/">Machines</a>, choose an app marked ↗ to open its page. The star on that page sets the
