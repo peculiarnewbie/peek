@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { decode, frame } from './frames.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('v1.json', import.meta.url)));
 const js = `
@@ -106,27 +107,6 @@ define_plugin(
     }},
 )
 `;
-
-function frame(kind, channel, data) {
-  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data === null ? '' : JSON.stringify(data));
-  const header = Buffer.alloc(13);
-  header.writeUInt32LE(bytes.length);
-  header[4] = kind;
-  header.writeBigUInt64LE(BigInt(channel), 5);
-  return Buffer.concat([header, bytes]);
-}
-
-function decode(bytes) {
-  const messages = [];
-  while (bytes.length) {
-    const size = bytes.readUInt32LE(), kind = bytes[4], channel = String(bytes.readBigUInt64LE(5));
-    const payload = bytes.subarray(13, 13 + size);
-    assert.equal(payload.length, size);
-    messages.push([kind, channel, kind === 6 ? payload.toString() : kind === 4 ? payload : JSON.parse(payload)]);
-    bytes = bytes.subarray(13 + size);
-  }
-  return messages;
-}
 
 const runtimes = [
   [process.execPath, '--input-type=module', '-e', js], ['bun', '-e', js],
@@ -263,6 +243,90 @@ for (const command of runtimes) {
   });
 }
 
+const refreshJs = `
+  import { definePlugin, refresh, text, button } from './peek.mjs';
+  let state = 'initial';
+  await definePlugin({
+    card: () => [], toolbar: () => [],
+    stats: () => [text(state), button('Write', 'write')],
+    app: { snapshot: () => ({ t: 'status', state }) },
+    onScreen(next) { state = next; return refresh(); },
+    onShutdown: refresh,
+  });
+`;
+const refreshPy = `
+from peek import define_plugin, refresh, text, button
+state = 'initial'
+def change(next_state):
+    global state
+    state = next_state
+    refresh()
+define_plugin(
+    card=lambda: [], toolbar=lambda: [],
+    stats=lambda: [text(state), button("Write", "write")],
+    app={"snapshot": lambda: {"t": "status", "state": state}},
+    on_screen=change, on_shutdown=refresh)
+`;
+for (const command of [
+  [process.execPath, '--input-type=module', '-e', refreshJs], ['bun', '-e', refreshJs],
+  [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', refreshPy],
+]) {
+  test(command[0] + ' refreshes only open Stats and app subscriptions and preserves view-only', async () => {
+    const event = screen => frame(3, 0, { t: 'event', screen });
+    const subscribe = (id, place) => Buffer.concat([frame(1, id, {}), frame(3, id, { t: 'view', place })]);
+    const input = Buffer.concat([
+      subscribe(1, 'card'), subscribe(2, 'toolbar'), subscribe(3, 'page'), frame(1, 4, { from: 'page' }),
+      event('active'), frame(2, 4, null), event('idle'), frame(2, 3, null), event('active'),
+    ]);
+    const stats = text => [3, '3', { t: 'view', place: 'page', view: { items: [{ kind: 'text', text }] } }];
+    const app = state => [3, '4', { t: 'status', state }];
+    const output = await run(command, input, true);
+    assert.deepEqual(output.slice(3), [
+      stats('initial'), app('initial'), stats('active'), app('active'), stats('idle'),
+    ]);
+  });
+}
+
+test('async refresh coalesces bursts and drops results for a closed channel', async () => {
+  const provider = `
+    import { definePlugin, refresh, text } from './peek.mjs';
+    let release, pass = 0, pending;
+    const gate = new Promise(resolve => { release = resolve; });
+    await definePlugin({
+      async stats() {
+        const current = ++pass;
+        if (current === 3) await gate;
+        return [text(current)];
+      },
+      async onScreen(screen) {
+        if (screen === 'active') {
+          pending = refresh();
+          await Promise.resolve();
+          pending = Promise.all([pending, refresh(), refresh()]);
+        } else {
+          release();
+          await pending;
+        }
+      },
+    });
+  `;
+  const input = Buffer.concat([
+    frame(1, 1, {}), frame(3, 1, { t: 'view', place: 'page' }),
+    frame(1, 2, {}), frame(3, 2, { t: 'view', place: 'page' }),
+    frame(3, 0, { t: 'event', screen: 'active' }), frame(2, 1, null),
+    frame(3, 0, { t: 'event', screen: 'idle' }),
+  ]);
+  const output = await run([process.execPath, '--input-type=module', '-e', provider], input);
+  assert.deepEqual(output.slice(1).map(([, id, m]) => [id, m.view.items[0].text]), [
+    ['1', '1'], ['2', '2'], ['2', '4'], ['2', '5'],
+  ]);
+});
+
+test('the standalone Screen Blank folder ships the current provider SDK', () => {
+  const local = new URL('../../examples/provider/screen-blank/peek.mjs', import.meta.url);
+  assert.deepEqual(readFileSync(local), readFileSync(new URL('../peek.mjs', import.meta.url)));
+});
+
 test('screen-blank offers an explicit, confirmed toolbar action without touching the display', async () => {
   const command = [process.execPath, fileURLToPath(new URL('../../examples/provider/screen-blank/index.mjs', import.meta.url))];
   const input = Buffer.concat([frame(1, 1, {}), frame(3, 1, { t: 'view', place: 'toolbar' })]);
@@ -273,7 +337,7 @@ test('screen-blank offers an explicit, confirmed toolbar action without touching
     assert.equal(action.active, false);
     assert.equal(!!action.disabled, viewOnly);
     assert.ok(action.confirm);
-    assert.deepEqual(action.do, { t: 'blank', on: true });
+    assert.deepEqual(action.do, { t: 'blank', args: { on: true } });
   }
 });
 

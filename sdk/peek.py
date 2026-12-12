@@ -4,6 +4,7 @@ import os
 import re
 import struct
 import sys
+import threading
 from dataclasses import dataclass
 
 _HEADER = struct.Struct("<IBQ")
@@ -128,12 +129,28 @@ def _frames(stream):
 
 # A provider process runs one plugin. Events go only to its open app pages.
 _channels = {}
+# A timer can call refresh while the main thread reads stdin. Screen events
+# and actions can also call refresh directly from inside a callback.
+_dispatch = threading.RLock()
 
 
 def publish(event):
-    for channel, place in _channels.items():
-        if place == "app":
-            _send(_TEXT, channel, event)
+    with _dispatch:
+        for channel, (place, _) in _channels.items():
+            if place == "app":
+                _send(_TEXT, channel, event)
+
+
+def refresh():
+    """Redraw open Stats views and app snapshots after an external change."""
+    with _dispatch:
+        for channel, (_, snapshot) in _channels.items():
+            if snapshot:
+                try:
+                    _send(_TEXT, channel, snapshot())
+                except Exception as error:
+                    log(error)
+                    _send(_TEXT, channel, {"t": "error", "why": "Could not refresh view."})
 
 
 def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None, queries=None, remote=None,
@@ -158,7 +175,7 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             value["ref"] = message["ref"]
         _send(_TEXT, channel, value)
 
-    def render(channel, place, message):
+    def render(place):
         result = views[place]()
         view = {"items": result} if isinstance(result, list) else dict(result)
         if view_only and place == "toolbar":
@@ -173,18 +190,7 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
         for key in ("again", "record"):
             if key in view:
                 response[key] = view.pop(key)
-        reply(channel, response, message)
-
-    def refresh():
-        for channel, place in _channels.items():
-            try:
-                if place == "app" and app.get("snapshot"):
-                    _send(_TEXT, channel, app["snapshot"]())
-                elif place == "page":
-                    render(channel, place, {})
-            except Exception as error:
-                log(error)
-                _send(_TEXT, channel, {"t": "error", "why": "Could not refresh view."})
+        return response
 
     def receive(kind, channel, message):
         def refuse(why):
@@ -197,11 +203,11 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             return
         if kind == _OPEN:
             page = app is not None and message.get("from") == "page"
-            _channels[channel] = "app" if page else "card"
+            _channels[channel] = ("app", app.get("snapshot")) if page else ("card", None)
             if page and app.get("snapshot"):
                 _send(_TEXT, channel, app["snapshot"]())
             return
-        place = _channels.get(channel)
+        place, _ = _channels.get(channel, (None, None))
         if not place:
             return
         if kind == _OPERATION:
@@ -240,8 +246,8 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             if target not in ("card", "page", "toolbar") or not views[target]:
                 return refuse("Unknown view.")
             if place != "app":
-                _channels[channel] = target
-            return render(channel, target, message)
+                _channels[channel] = (target, (lambda: render("page")) if target == "page" else None)
+            return reply(channel, render(target), message)
 
         write = message.get("t") == "do"
         if write and view_only:
@@ -258,7 +264,7 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             reply_data = {"path": value.path, "name": value.name, "ref": message.get("ref")}
             _send(_OFFER, channel, reply_data)
         elif place in ("card", "toolbar") and views[place]:
-            render(channel, place, message)
+            reply(channel, render(place), message)
         elif place != "page":
             reply(channel, {"t": "result", "value": value if place == "app" else None}, message)
         if write:
@@ -267,7 +273,8 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
     try:
         for kind, channel, payload in _frames(sys.stdin.buffer):
             if kind == _CLOSE:
-                _channels.pop(channel, None)
+                with _dispatch:
+                    _channels.pop(channel, None)
                 continue
             if kind not in (_OPEN, _TEXT, _BINARY, _OPERATION):
                 continue
@@ -280,13 +287,15 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
                 if not isinstance(message, dict):
                     continue
             try:
-                receive(kind, channel, message)
+                with _dispatch:
+                    receive(kind, channel, message)
             except Exception as error:
                 log(error)
                 if channel:
                     reply(channel, {"t": "error", "why": "Provider failed."},
                           message if isinstance(message, dict) else {})
     finally:
-        _channels.clear()
+        with _dispatch:
+            _channels.clear()
         if on_shutdown:
             on_shutdown()

@@ -142,6 +142,36 @@ return an event such as `{ t: 'counter', count }` from `app.snapshot`. Peek
 sends it on open and refreshes open apps and Stats views after each successful
 action. An active Stats view is requested again after a provider restart.
 
+### Refresh after an external change
+
+Call `await refresh()` in JavaScript or TypeScript, or `refresh()` in Python,
+when a timer, file watcher or host event changes what people are looking at.
+It runs `stats` and `app.snapshot` for open subscriptions. With no subscribers
+it does no rendering. Cards and toolbar shortcuts update on their next
+request. Successful actions and remote writes already refresh automatically.
+
+```js
+import { definePlugin, refresh, text } from './peek.mjs';
+
+let watching = false;
+await definePlugin({
+  stats: () => [text(watching ? 'Viewing' : 'Idle')],
+  onScreen(state) {
+    watching = state === 'active';
+    return refresh();
+  },
+});
+```
+
+In Python, import `refresh` from `peek` and call it after updating state in
+`on_screen`. JavaScript combines overlapping calls into one queued refresh.
+Python serializes refreshes with provider callbacks. Keep render functions
+free of side effects and stop timers in `onShutdown` (`on_shutdown`).
+For a single app event, use `publish` instead.
+
+The [Screen Blank example](../examples/provider/screen-blank/) updates Stats
+both when viewing stops and when its idle timer turns the display off.
+
 ### App links and toolbar shortcuts
 
 Give your app a page and link to it from a card or Stats with
