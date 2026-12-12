@@ -121,3 +121,85 @@ test('only the negotiated parent supplies context and receives app-scoped naviga
   link.close();
   assert.equal(link.setRoute('later'), false);
 });
+
+test('hosted machine operations use a pinned parent and return only opaque handles', async () => {
+  const { link, messages, post } = page();
+  await assert.rejects(link.pickMachine('summary'), /unavailable/);
+  for (const operation of ['', '../other', 'a'.repeat(49), '9bad', false]) {
+    await assert.rejects(link.pickMachine(operation), /Invalid machine operation/);
+  }
+  const capabilities = { t: 'peek-capabilities', version: 1, client: 'hosted', features: ['machine-operations'] };
+  post(capabilities, {});
+  await assert.rejects(link.pickMachine('summary'), /unavailable/);
+  post({ ...capabilities, client: 'direct' });
+  await assert.rejects(link.pickMachine('summary'), /unavailable/);
+  post(capabilities);
+
+  const picking = link.pickMachine('summary');
+  const pickMessage = messages.at(-1);
+  assert.deepEqual({ ...pickMessage, ref: '<ref>' }, { t: 'peek-pick-machine', ref: '<ref>', operation: 'summary' });
+  assert.match(pickMessage.ref, /^remote:\d+$/);
+  post({ t: 'peek-machine-result', ref: pickMessage.ref, value: 'not-a-handle' }, parent, 'https://other.test');
+  post({ t: 'peek-machine-result', ref: pickMessage.ref, value: '0123456789abcdef0123456789abcdef' });
+  const handle = await picking;
+  assert.equal(handle, '0123456789abcdef0123456789abcdef');
+
+  const invoking = link.invokeMachine(handle, { amount: 2 });
+  const invokeMessage = messages.at(-1);
+  assert.deepEqual({ ...invokeMessage, ref: '<ref>' }, {
+    t: 'peek-invoke-machine', ref: '<ref>', handle, args: { amount: 2 },
+  });
+  post({ t: 'peek-machine-result', ref: invokeMessage.ref, value: { accepted: true } });
+  assert.deepEqual(await invoking, { accepted: true });
+  const noArgs = link.invokeMachine('fedcba9876543210fedcba9876543210');
+  const noArgsMessage = messages.at(-1);
+  assert.equal(noArgsMessage.args, null);
+  post({ t: 'peek-machine-result', ref: noArgsMessage.ref, value: null });
+  assert.equal(await noArgs, null);
+  link.close();
+});
+
+test('machine operation cancellation, timeout and close send one cancellation without replay', async () => {
+  const { link, messages, socket, sockets, post } = page();
+  post({ t: 'peek-capabilities', version: 1, client: 'hosted', features: ['machine-operations'] });
+
+  const controller = new AbortController();
+  const cancelled = link.pickMachine('summary', { signal: controller.signal });
+  const cancelledRef = messages.at(-1).ref;
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(messages.at(-1), { t: 'peek-cancel-machine', ref: cancelledRef });
+
+  const timed = link.pickMachine('summary', { timeoutMs: 1 });
+  const timedRef = messages.at(-1).ref;
+  await assert.rejects(timed, /timed out/);
+  assert.deepEqual(messages.at(-1), { t: 'peek-cancel-machine', ref: timedRef });
+
+  const disconnected = link.pickMachine('summary');
+  const disconnectedRef = messages.at(-1).ref;
+  socket.close(1012);
+  await assert.rejects(disconnected, /Disconnected/);
+  assert.deepEqual(messages.at(-1), { t: 'peek-cancel-machine', ref: disconnectedRef });
+  await new Promise(resolve => setTimeout(resolve, 550));
+  assert.equal(sockets.length, 2);
+  assert.deepEqual(sockets[1].sent, []);
+
+  const closed = link.pickMachine('summary');
+  const closedRef = messages.at(-1).ref;
+  link.close();
+  await assert.rejects(closed, /Disconnected/);
+  assert.deepEqual(messages.at(-1), { t: 'peek-cancel-machine', ref: closedRef });
+  post({ t: 'peek-machine-result', ref: closedRef, value: '0123456789abcdef0123456789abcdef' });
+});
+
+test('machine operation requests are bounded and reject stale or malformed replies', async () => {
+  const { link, messages, post } = page();
+  post({ t: 'peek-capabilities', version: 1, client: 'hosted', features: ['machine-operations'] });
+  const requests = Array.from({ length: 32 }, () => link.pickMachine('summary'));
+  await assert.rejects(link.pickMachine('summary'), /Too many pending machine operations/);
+  const first = messages.find(message => message.t === 'peek-pick-machine');
+  post({ t: 'peek-machine-result', ref: first.ref, value: 'bad' });
+  await assert.rejects(requests[0], /invalid machine handle/);
+  link.close();
+  await Promise.all(requests.slice(1).map(request => assert.rejects(request, /Disconnected/)));
+});

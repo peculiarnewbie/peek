@@ -1,0 +1,194 @@
+//! Browser-mediated plugin operations. Each announcement gets a new identity.
+//! No grants are persisted, sent to an app page or shared between pairings.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::pairing;
+
+pub const MAX_ARGS: usize = 4096;
+pub const MAX_RESPONSE: usize = 16384;
+const GRANT_FOR: Duration = Duration::from_secs(60);
+const MAX_GRANTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Read,
+    Write,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Operation {
+    label: String,
+    pub effect: Effect,
+}
+
+#[derive(Deserialize)]
+pub struct RemoteSpec {
+    #[serde(skip)]
+    pub installation: String,
+    pub contract: String,
+    pub operations: BTreeMap<String, Operation>,
+}
+
+impl RemoteSpec {
+    /// The host supplies the opaque identity, never the provider. An invalid
+    /// declaration disables this capability while leaving ordinary views alone.
+    pub fn parse(value: Value) -> Option<Arc<Self>> {
+        let mut spec: Self = serde_json::from_value(value).ok()?;
+        if !(1..=96).contains(&spec.contract.len())
+            || !spec.contract.as_bytes()[0].is_ascii_alphanumeric()
+            || !spec
+                .contract
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !(1..=32).contains(&spec.operations.len())
+        {
+            return None;
+        }
+        for (name, op) in &spec.operations {
+            if !(1..=48).contains(&name.len())
+                || !name.as_bytes()[0].is_ascii_alphabetic()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                || op.label.trim().is_empty()
+                || op.label.chars().count() > 80
+                || op.label.chars().any(char::is_control)
+            {
+                return None;
+            }
+        }
+        spec.installation = pairing::random_hex(16).ok()?;
+        Some(Arc::new(spec))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    Describe {
+        ticket: Option<String>,
+    },
+    Grant {
+        source: String,
+        installation: String,
+        contract: String,
+        operation: String,
+        effect: Effect,
+        args: Value,
+    },
+    Invoke {
+        grant: String,
+        source: String,
+    },
+}
+
+pub struct Grant {
+    pub spec: Arc<RemoteSpec>,
+    pub client: String,
+    pub source: String,
+    pub operation: String,
+    pub args: Value,
+}
+
+/// Bounded across all browsers. Get and remove under one lock, even when
+/// concurrent requests race to spend the same grant.
+#[derive(Default)]
+pub struct Grants(BTreeMap<String, (Instant, Grant)>);
+
+impl Grants {
+    pub fn issue(&mut self, grant: Grant) -> Option<String> {
+        let now = Instant::now();
+        self.0.retain(|_, (until, _)| *until > now);
+        if self.0.len() >= MAX_GRANTS {
+            return None;
+        }
+        let token = pairing::random_hex(24).ok()?;
+        self.0.insert(token.clone(), (now + GRANT_FOR, grant));
+        Some(token)
+    }
+
+    pub fn take(
+        &mut self,
+        token: &str,
+        client: &str,
+        source: &str,
+        spec: &Arc<RemoteSpec>,
+    ) -> Option<Grant> {
+        let (until, grant) = self.0.get(token)?;
+        if *until <= Instant::now()
+            || grant.client != client
+            || grant.source != source
+            || !Arc::ptr_eq(&grant.spec, spec)
+        {
+            return None;
+        }
+        self.0.remove(token).map(|(_, grant)| grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn declaration() -> Value {
+        json!({"contract":"peek.jobs.v1","operations":{"runNext":{"label":"Run next","effect":"write"}}})
+    }
+
+    #[test]
+    fn declarations_must_be_bounded_and_explicit() {
+        assert!(RemoteSpec::parse(declaration()).is_some());
+        for bad in ["", "_bad", "a/b", &"a".repeat(49)] {
+            let spec = json!({"contract":"v1","operations":{bad:{"label":"x","effect":"read"}}});
+            assert!(RemoteSpec::parse(spec).is_none(), "accepted {bad:?}");
+        }
+        for (key, value) in [
+            ("effect", "other"),
+            ("label", " "),
+            ("label", "first\nsecond"),
+        ] {
+            let mut spec = declaration();
+            spec["operations"]["runNext"][key] = value.into();
+            assert!(RemoteSpec::parse(spec).is_none());
+        }
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"t":"invoke","grant":"g","source":"a","args":1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn grants_bind_the_pairing_source_and_live_declaration_and_expire() {
+        let mut grants = Grants::default();
+        let spec = RemoteSpec::parse(declaration()).unwrap();
+        let other = RemoteSpec::parse(declaration()).unwrap();
+        let grant = || Grant {
+            spec: spec.clone(),
+            client: "browser".into(),
+            source: "desk".into(),
+            operation: "runNext".into(),
+            args: Value::Null,
+        };
+        let token = grants.issue(grant()).unwrap();
+        assert!(grants.take(&token, "browser", "desk", &other).is_none());
+        assert!(grants.take(&token, "browser", "other", &spec).is_none());
+        assert!(grants.take(&token, "other", "desk", &spec).is_none());
+        assert!(grants.take(&token, "browser", "desk", &spec).is_some());
+        assert!(grants.take(&token, "browser", "desk", &spec).is_none());
+        grants.0.insert(token.clone(), (Instant::now(), grant()));
+        assert!(grants.take(&token, "browser", "desk", &spec).is_none());
+        for _ in 0..MAX_GRANTS {
+            assert!(grants.issue(grant()).is_some());
+        }
+        assert!(grants.issue(grant()).is_none());
+    }
+}

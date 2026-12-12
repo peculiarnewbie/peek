@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::engine::Out;
+use crate::operations::{self, Effect};
 use crate::pairing::{self, Access, FrameScope, Pairing, RedeemError};
 use crate::plugins::{PLUGINS, Page, provider_page};
 use crate::provider::Link;
@@ -102,6 +103,9 @@ pub struct Shared {
     /// out of band (`clipurl=1`) to fetch them, so a big PNG does not hold
     /// up the screen's socket.
     pub clip_offers: ClipOffers,
+    /// One-use destination operation grants. Keeping this on the host means
+    /// grants disappear with a restart and never become provider state.
+    pub operations: Mutex<operations::Grants>,
 }
 
 /// One-time downloads of images copied on the host, by an unguessable id.
@@ -162,6 +166,7 @@ pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Resul
         .route("/.well-known/peek", get(about).options(preflight))
         .route("/api/pair", post(pair).options(preflight))
         .route("/api/provider/{name}", post(provider).options(preflight))
+        .route("/api/operations/{name}", post(operation).options(preflight))
         .route("/api/update", post(update).options(preflight))
         .route("/api/restart", post(restart).options(preflight))
         .route("/api/plugins", post(plugins_api).options(preflight))
@@ -547,6 +552,104 @@ async fn provider(
     }
 }
 
+/// Browser-mediated operations are deliberately a separate surface from the
+/// ordinary provider transport. They require a paired browser and the exact
+/// hosted Origin, and each write is represented by a one-use grant.
+async fn operation(
+    State(shared): State<Arc<Shared>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use operations::Request::*;
+    use serde_json::json;
+    let reply = |value| host_reply(&shared, &headers, StatusCode::OK, value);
+    let error = |status, why: &str| host_reply(&shared, &headers, status, json!({ "t": "error", "why": why }));
+    if !from_web(&shared, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin");
+    }
+    let Some(client) = bearer_token(&headers).and_then(|token| shared.pairing.check(token)) else {
+        return error(StatusCode::FORBIDDEN, "paired browser required");
+    };
+    let Ok(request) = serde_json::from_slice::<operations::Request>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "request");
+    };
+    let Some(link) = shared.plugins.get(&name) else {
+        return error(StatusCode::NOT_FOUND, "no such provider");
+    };
+    let Some(spec) = link.remote() else {
+        return error(StatusCode::NOT_FOUND, "provider has no operations");
+    };
+    match request {
+        Describe { ticket } => {
+            // The source page must still belong to this pairing and installation.
+            // Discovery on a destination does not require opening a page there.
+            if let Some(ticket) = ticket {
+                let scope = frame_scope(&shared, &name, Some(&link));
+                if !matches!(shared.pairing.frame_access(&ticket, scope), Some(Access::Paired(c)) if c.id == client.id) {
+                    return error(StatusCode::FORBIDDEN, "ticket");
+                }
+            }
+            reply(json!({
+                "t": "operations", "machine": shared.pairing.host_id, "viewOnly": shared.view_only,
+                "installation": spec.installation, "contract": spec.contract, "operations": spec.operations,
+            }))
+        }
+        Grant { source, installation, contract, operation, effect, args } => {
+            // The source ID scopes this browser's selection. It is never a
+            // credential. Authority on this host comes from its own pairing.
+            if source == shared.pairing.host_id || source.is_empty() || source.len() > 128
+                || !source.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return error(StatusCode::BAD_REQUEST, "source");
+            }
+            if installation != spec.installation || contract != spec.contract
+                || !spec.operations.get(&operation).is_some_and(|op| op.effect == effect)
+            {
+                return error(StatusCode::CONFLICT, "operation changed or unavailable");
+            }
+            if shared.view_only && effect == Effect::Write {
+                return error(StatusCode::FORBIDDEN, VIEW_ONLY);
+            }
+            if args.to_string().len() > operations::MAX_ARGS {
+                return error(StatusCode::BAD_REQUEST, "arguments too large");
+            }
+            let grant = operations::Grant { spec, client: client.id, source, operation, args };
+            match shared.operations.lock().unwrap().issue(grant) {
+                Some(token) => reply(json!({ "t": "grant", "grant": token })),
+                None => error(StatusCode::SERVICE_UNAVAILABLE, "could not issue grant"),
+            }
+        }
+        Invoke { grant, source } => {
+            let spent = shared.operations.lock().unwrap().take(&grant, &client.id, &source, &spec);
+            let Some(approved) = spent else {
+                return error(StatusCode::FORBIDDEN, "grant invalid, expired or already used");
+            };
+            let op = &spec.operations[&approved.operation];
+            if shared.view_only && op.effect == Effect::Write {
+                return error(StatusCode::FORBIDDEN, VIEW_ONLY);
+            }
+            let payload = json!({
+                "t": "operation", "contract": spec.contract, "name": approved.operation,
+                "effect": op.effect, "args": approved.args,
+            });
+            let channel = shared.next_id.fetch_add(1, Ordering::Relaxed);
+            let Some(answer) = link.operation(&spec, channel, &payload.to_string()).await else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+            };
+            if answer.len() > operations::MAX_RESPONSE {
+                return error(StatusCode::BAD_GATEWAY, "provider response too large");
+            }
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+            match answer["t"].as_str() {
+                Some("result") if answer.get("value").is_some() => reply(json!({ "t": "result", "value": answer["value"] })),
+                Some("error") => reply(json!({ "t": "error", "why": answer["why"].as_str().unwrap_or("operation failed") })),
+                _ => error(StatusCode::BAD_GATEWAY, "invalid provider response"),
+            }
+        }
+    }
+}
+
 fn host_reply(shared: &Shared, headers: &HeaderMap, status: StatusCode, body: serde_json::Value) -> Response {
     (status, cors(shared, headers), [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string())
         .into_response()
@@ -726,7 +829,8 @@ async fn frame_ticket(
     }
     let client = match &access { Access::Direct => None, Access::Paired(c) => Some(c) };
     let ticket = shared.pairing.frame_ticket(frame_scope(&shared, &name, link.as_deref()), client, TICKET_FOR);
-    reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/"), "viewOnly": shared.view_only }))
+    let remote = matches!(access, Access::Paired(_)) && link.as_ref().and_then(|l| l.remote()).is_some();
+    reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/"), "viewOnly": shared.view_only, "remote": remote }))
 }
 
 async fn page_sdk() -> impl IntoResponse {
@@ -1687,6 +1791,7 @@ mod tests {
             sas_sent: Mutex::new(None),
             next_id: AtomicU64::new(1),
             clip_offers: ClipOffers::default(),
+            operations: Default::default(),
         });
         let state = State(shared.clone());
         let mut web = HeaderMap::new();
@@ -1759,6 +1864,7 @@ mod tests {
             sas_sent: Mutex::new(None),
             next_id: AtomicU64::new(1),
             clip_offers: ClipOffers::default(),
+            operations: Default::default(),
         });
         let state = State(shared.clone());
         let mut web = HeaderMap::new();

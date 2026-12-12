@@ -12,6 +12,8 @@ const STATE: u8 = 5;
 const LOG: u8 = 6;
 const ABOUT: u8 = 7;
 const OFFER: u8 = 8;
+/// A host-originated remote operation. It is never decoded by `events`.
+const OPERATION: u8 = 9;
 
 pub fn settings() -> Value {
     std::env::var("PEEK_SETTINGS")
@@ -32,13 +34,39 @@ pub enum Event {
     Binary(u64, Vec<u8>),
 }
 
+/// Events returned by [`events_with_operations`]. The existing provider
+/// events remain nested so callers can keep their current `Event` match arms.
+#[derive(Debug, PartialEq)]
+pub enum EventOrOperation {
+    Event(Event),
+    Operation(u64, Value),
+}
+
 /// Reads until Peek closes stdin. Skip malformed and oversized messages without
 /// losing alignment. Choose a limit appropriate for the provider's requests.
 pub fn events(max_bytes: usize) -> impl Iterator<Item = Event> {
     read_events(BufReader::new(io::stdin().lock()), max_bytes)
 }
 
-fn read_events(mut input: impl Read, max_bytes: usize) -> impl Iterator<Item = Event> {
+/// Reads the normal provider events and the host-only operation frame.
+///
+/// Kind 9 is available only through this opt-in API. A JSON text message that
+/// happens to contain an operation-shaped object remains [`Event::Text`].
+pub fn events_with_operations(max_bytes: usize) -> impl Iterator<Item = EventOrOperation> {
+    read_events_with_operations(BufReader::new(io::stdin().lock()), max_bytes)
+}
+
+fn read_events(input: impl Read, max_bytes: usize) -> impl Iterator<Item = Event> {
+    read_events_with_operations(input, max_bytes).filter_map(|event| match event {
+        EventOrOperation::Event(event) => Some(event),
+        EventOrOperation::Operation(..) => None,
+    })
+}
+
+fn read_events_with_operations(
+    mut input: impl Read,
+    max_bytes: usize,
+) -> impl Iterator<Item = EventOrOperation> {
     std::iter::from_fn(move || {
         loop {
             let mut header = [0; HEADER];
@@ -52,18 +80,19 @@ fn read_events(mut input: impl Read, max_bytes: usize) -> impl Iterator<Item = E
             let mut bytes = vec![0; size];
             input.read_exact(&mut bytes).ok()?;
             return Some(match header[4] {
-                OPEN | TEXT => {
+                OPEN | TEXT | OPERATION => {
                     let Ok(value) = serde_json::from_slice(&bytes) else {
                         continue;
                     };
-                    if header[4] == OPEN {
-                        Event::Open(channel, value)
-                    } else {
-                        Event::Text(channel, value)
+                    match header[4] {
+                        OPEN => EventOrOperation::Event(Event::Open(channel, value)),
+                        TEXT => EventOrOperation::Event(Event::Text(channel, value)),
+                        OPERATION => EventOrOperation::Operation(channel, value),
+                        _ => unreachable!(),
                     }
                 }
-                CLOSE => Event::Close(channel),
-                BINARY => Event::Binary(channel, bytes),
+                CLOSE => EventOrOperation::Event(Event::Close(channel)),
+                BINARY => EventOrOperation::Event(Event::Binary(channel, bytes)),
                 _ => continue,
             });
         }
@@ -146,6 +175,48 @@ mod tests {
                 Event::Text(4, json!({"t":"view"})),
                 Event::Binary(4, vec![0, 255]),
                 Event::Close(u64::MAX)
+            ]
+        );
+    }
+
+    #[test]
+    fn operations_are_opt_in_and_text_stays_text() {
+        let mut pipe = Pipe(Vec::new());
+        pipe.send(OPERATION, 7, br#"{"t":"operation","name":"runNext"}"#)
+            .unwrap();
+        pipe.text(8, json!({"t":"operation", "name":"runNext"}))
+            .unwrap();
+        pipe.send(OPERATION, 9, &[b'{'; 17]).unwrap();
+        pipe.text(10, json!({"t":"after"})).unwrap();
+
+        assert_eq!(
+            read_events(&pipe.0[..], 64).collect::<Vec<_>>(),
+            [
+                Event::Text(8, json!({"t":"operation", "name":"runNext"})),
+                Event::Text(10, json!({"t":"after"}))
+            ]
+        );
+        assert_eq!(
+            read_events_with_operations(&pipe.0[..], 64).collect::<Vec<_>>(),
+            [
+                EventOrOperation::Operation(7, json!({"t":"operation", "name":"runNext"})),
+                EventOrOperation::Event(Event::Text(8, json!({"t":"operation", "name":"runNext"}))),
+                EventOrOperation::Event(Event::Text(10, json!({"t":"after"}))),
+            ]
+        );
+    }
+
+    #[test]
+    fn opted_in_operations_obey_the_same_size_limit_and_alignment() {
+        let mut pipe = Pipe(Vec::new());
+        pipe.send(OPERATION, 1, &[b'0'; 65]).unwrap();
+        pipe.send(OPERATION, 2, br#"{"ok":true}"#).unwrap();
+        pipe.text(3, json!({"t":"after"})).unwrap();
+        assert_eq!(
+            read_events_with_operations(&pipe.0[..], 64).collect::<Vec<_>>(),
+            [
+                EventOrOperation::Operation(2, json!({"ok":true})),
+                EventOrOperation::Event(Event::Text(3, json!({"t":"after"}))),
             ]
         );
     }

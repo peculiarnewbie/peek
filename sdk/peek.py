@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 _HEADER = struct.Struct("<IBQ")
 _MAX_REQUEST = 1024 * 1024
-_OPEN, _CLOSE, _TEXT, _BINARY, _LOG, _ABOUT, _OFFER = 1, 2, 3, 4, 6, 7, 8
+_OPEN, _CLOSE, _TEXT, _BINARY, _LOG, _ABOUT, _OFFER, _OPERATION = 1, 2, 3, 4, 6, 7, 8, 9
+_MAX_OPERATION_ARGS = 4096
+_MAX_OPERATION_RESULT = 16 * 1024
+_REMOTE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,47}$")
+_REMOTE_CONTRACT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 settings = json.loads(os.environ.get("PEEK_SETTINGS", "{}"))
 data_dir = os.environ.get("PEEK_DATA_DIR")
 view_only = os.environ.get("PEEK_VIEW_ONLY") == "1"
@@ -63,6 +67,38 @@ def log(line):
     _send(_LOG, 0, str(line).encode())
 
 
+def _validate_remote(remote):
+    if remote is None:
+        return None
+    if not isinstance(remote, dict) or not isinstance(remote.get("contract"), str) or not _REMOTE_CONTRACT.fullmatch(remote["contract"]):
+        raise TypeError("remote.contract must be 1-96 ASCII letters, digits, dots, underscores or dashes")
+    operations = remote.get("operations")
+    if not isinstance(operations, dict) or not 1 <= len(operations) <= 32:
+        raise TypeError("remote.operations must contain 1-32 operations")
+    checked = {}
+    for name, operation in operations.items():
+        label = operation.get("label") if isinstance(operation, dict) else None
+        effect = operation.get("effect") if isinstance(operation, dict) else None
+        run = operation.get("run") if isinstance(operation, dict) else None
+        if (not isinstance(name, str) or not _REMOTE_NAME.fullmatch(name) or
+                not isinstance(label, str) or not label.strip() or len(label) > 80 or
+                any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in label) or
+                effect not in ("read", "write") or not callable(run)):
+            raise TypeError(f"Invalid remote operation: {name}")
+        checked[name] = {"label": label, "effect": effect, "run": run}
+    return {"contract": remote["contract"], "operations": checked}
+
+
+def _bounded_json(value, limit, message):
+    try:
+        payload = json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ValueError(message)
+    if len(payload) > limit:
+        raise ValueError(message)
+    return payload
+
+
 def _send(kind, channel, message):
     payload = message if isinstance(message, bytes) else json.dumps(message, allow_nan=False).encode()
     if kind == _ABOUT and len(payload) > 4096:
@@ -100,14 +136,21 @@ def publish(event):
             _send(_TEXT, channel, event)
 
 
-def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None, queries=None,
+def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None, queries=None, remote=None,
                   on_screen=None, on_shutdown=None):
+    remote = _validate_remote(remote)
     views = {"card": card, "page": stats, "toolbar": toolbar}
     about = {"places": [key for key, render in views.items() if render]}
     if app is not None:
         about["page"] = app.get("directory", "page")
     if on_screen:
         about["events"] = ["screen"]
+    if remote:
+        about["remote"] = {
+            "contract": remote["contract"],
+            "operations": {name: {"label": operation["label"], "effect": operation["effect"]}
+                            for name, operation in remote["operations"].items()},
+        }
     _send(_ABOUT, 0, about)
 
     def reply(channel, value, message):
@@ -161,6 +204,31 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
         place = _channels.get(channel)
         if not place:
             return
+        if kind == _OPERATION:
+            if (not remote or message.get("t") != "operation" or message.get("contract") != remote["contract"] or
+                    not isinstance(message.get("name"), str)):
+                _send(_TEXT, channel, {"t": "error", "why": "Unknown operation."})
+                return
+            operation = remote["operations"].get(message["name"])
+            if not operation or message.get("effect") != operation["effect"]:
+                _send(_TEXT, channel, {"t": "error", "why": "Unknown operation."})
+                return
+            if operation["effect"] == "write" and view_only:
+                _send(_TEXT, channel, {"t": "error", "why": "This machine is view-only."})
+                return
+            try:
+                _bounded_json(message.get("args"), _MAX_OPERATION_ARGS, "Operation arguments too large.")
+                value = operation["run"](message.get("args"))
+                result = _bounded_json({"t": "result", "value": value}, _MAX_OPERATION_RESULT, "Operation result too large.")
+                _send(_TEXT, channel, result)
+                if operation["effect"] == "write":
+                    refresh()
+            except ValueError as error:
+                why = str(error) if str(error) in ("Operation arguments too large.", "Operation result too large.") else "Operation failed."
+                _send(_TEXT, channel, {"t": "error", "why": why})
+            except Exception:
+                _send(_TEXT, channel, {"t": "error", "why": "Operation failed."})
+            return
         if kind == _BINARY:
             if not view_only and place == "app" and app.get("on_binary"):
                 data = app["on_binary"](message)
@@ -201,7 +269,7 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             if kind == _CLOSE:
                 _channels.pop(channel, None)
                 continue
-            if kind not in (_OPEN, _TEXT, _BINARY):
+            if kind not in (_OPEN, _TEXT, _BINARY, _OPERATION):
                 continue
             message = payload
             if kind != _BINARY:

@@ -22,7 +22,13 @@ peek plugin add --link ./jobs
    machine still lets you review the queue and disables the shortcut.
 4. Choose **Plugin settings** in Jobs to change the queue title. The page
    shows this button and **Screen** when the client supports them.
+5. Pair a second machine running this same Jobs provider. In **Another
+   machine**, choose **Read queue totals** to pick it and read its totals, or
+   choose **Run next there** to request the write after Peek asks for approval.
+   The page receives only a one-use handle and the totals. It never receives
+   the other machine's name, host or token. A view-only source or destination
+   disables the write operation.
 
 See [the provider](provider.mjs) for the shared card and Stats view,
-toolbar callback and action. [The page](page/index.html) renders snapshots
-from the provider.
+toolbar callback, remote operation declarations and action. [The page](page/index.html)
+renders snapshots and uses `pickMachine` followed by `invokeMachine`.

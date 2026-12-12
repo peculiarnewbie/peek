@@ -1,8 +1,8 @@
 // Peek provider protocol v1. Keep stdout for frames.
 import { once } from 'node:events';
 
-const OPEN = 1, CLOSE = 2, TEXT = 3, BINARY = 4, LOG = 6, ABOUT = 7, OFFER = 8;
-const HEADER = 13, MAX_REQUEST = 1024 * 1024;
+const OPEN = 1, CLOSE = 2, TEXT = 3, BINARY = 4, LOG = 6, ABOUT = 7, OFFER = 8, OPERATION = 9;
+const HEADER = 13, MAX_REQUEST = 1024 * 1024, MAX_OPERATION_ARGS = 4096, MAX_OPERATION_RESULT = 16 * 1024;
 export const settings = JSON.parse(process.env.PEEK_SETTINGS || '{}');
 export const viewOnly = process.env.PEEK_VIEW_ONLY === '1';
 export const dataDir = process.env.PEEK_DATA_DIR;
@@ -17,6 +17,39 @@ export function button(label, action, args, options = {}) {
   return item;
 }
 const ROUTE = /^[A-Za-z0-9_-]{1,96}$/;
+const REMOTE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,47}$/;
+const REMOTE_CONTRACT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+const hasControl = value => /[\x00-\x1f\x7f-\x9f]/.test(value);
+
+function validateRemote(remote) {
+  if (remote === undefined || remote === null) return null;
+  if (!remote || typeof remote !== 'object' || Array.isArray(remote) || typeof remote.contract !== 'string' || !REMOTE_CONTRACT.test(remote.contract)) {
+    throw new TypeError('remote.contract must be 1–96 ASCII letters, digits, dots, underscores or dashes.');
+  }
+  const entries = remote.operations;
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries) || Object.keys(entries).length > 32) {
+    throw new TypeError('remote.operations must contain 1–32 operations.');
+  }
+  const operations = Object.create(null);
+  for (const [name, operation] of Object.entries(entries)) {
+    if (!REMOTE_NAME.test(name)) throw new TypeError(`Invalid remote operation name: ${name}.`);
+    if (!operation || typeof operation !== 'object' || Array.isArray(operation) ||
+        typeof operation.label !== 'string' || !operation.label.trim() || [...operation.label].length > 80 || hasControl(operation.label) ||
+        !['read', 'write'].includes(operation.effect) || typeof operation.run !== 'function') {
+      throw new TypeError(`Invalid remote operation: ${name}.`);
+    }
+    operations[name] = { label: operation.label, effect: operation.effect, run: operation.run };
+  }
+  if (!Object.keys(operations).length) throw new TypeError('remote.operations must contain at least one operation.');
+  return { contract: remote.contract, operations };
+}
+
+function boundedJson(value, max, message) {
+  let encoded;
+  try { encoded = JSON.stringify(value); } catch { throw new Error(message); }
+  if (encoded === undefined || Buffer.byteLength(encoded) > max) throw new Error(message);
+  return encoded;
+}
 /** A hosted app route is an opaque local token, never a URL or a path. */
 export function openApp(label, route) {
   if (typeof label !== 'string' || !label.trim() || label.length > 80) throw new TypeError('openApp needs a label of 1–80 characters.');
@@ -76,11 +109,16 @@ export async function publish(event) {
   }
 }
 
-export async function definePlugin({ card, stats, toolbar, app, actions, queries, onScreen, onShutdown }) {
+export async function definePlugin({ card, stats, toolbar, app, actions, queries, remote: configuredRemote, onScreen, onShutdown }) {
+  const remote = validateRemote(configuredRemote);
   const views = { card, page: stats, toolbar };
   const about = { places: Object.keys(views).filter(place => views[place]) };
   if (app) about.page = app.directory ?? 'page';
   if (onScreen) about.events = ['screen'];
+  if (remote) about.remote = {
+    contract: remote.contract,
+    operations: Object.fromEntries(Object.entries(remote.operations).map(([name, operation]) => [name, { label: operation.label, effect: operation.effect }])),
+  };
   await send(ABOUT, 0n, about);
 
   async function render(channel, place, ref) {
@@ -124,6 +162,34 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
     }
     const place = channels.get(channel);
     if (!place) return;
+    if (kind === OPERATION) {
+      if (!remote || message.t !== 'operation' || message.contract !== remote.contract || typeof message.name !== 'string') {
+        await send(TEXT, channel, { t: 'error', why: 'Unknown operation.' });
+        return;
+      }
+      const operation = remote.operations[message.name];
+      if (!operation || message.effect !== operation.effect) {
+        await send(TEXT, channel, { t: 'error', why: 'Unknown operation.' });
+        return;
+      }
+      if (operation.effect === 'write' && viewOnly) {
+        await send(TEXT, channel, { t: 'error', why: 'This machine is view-only.' });
+        return;
+      }
+      try {
+        const args = Object.hasOwn(message, 'args') ? message.args : null;
+        boundedJson(args, MAX_OPERATION_ARGS, 'Operation arguments too large.');
+        const value = await operation.run(args);
+        const result = boundedJson({ t: 'result', value: value ?? null }, MAX_OPERATION_RESULT, 'Operation result too large.');
+        await send(TEXT, channel, Buffer.from(result));
+        if (operation.effect === 'write') await refresh();
+      } catch (error) {
+        const why = error instanceof Error && (error.message === 'Operation arguments too large.' || error.message === 'Operation result too large.')
+          ? error.message : 'Operation failed.';
+        await send(TEXT, channel, { t: 'error', why });
+      }
+      return;
+    }
     if (kind === BINARY) {
       if (viewOnly || place !== 'app' || !app.onBinary) return;
       const bytes = await app.onBinary(message);
@@ -160,7 +226,7 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
   try {
     for await (const [kind, channel, payload] of frames()) {
       if (kind === CLOSE) { channels.delete(channel); continue; }
-      if (kind !== OPEN && kind !== TEXT && kind !== BINARY) continue;
+      if (kind !== OPEN && kind !== TEXT && kind !== BINARY && kind !== OPERATION) continue;
       let message = payload;
       if (kind !== BINARY) {
         try { message = JSON.parse(payload.toString()); } catch { continue; }

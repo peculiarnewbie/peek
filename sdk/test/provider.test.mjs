@@ -76,6 +76,37 @@ def toolbar():
 define_plugin(toolbar=toolbar, actions={"add": add})
 `;
 
+const remoteJs = `
+  import { definePlugin, text } from './peek.mjs';
+  let count = 3;
+  await definePlugin({
+    stats: () => [text('count ' + count)],
+    app: { snapshot: () => ({ t: 'total', count }) },
+    remote: { contract: 'peek.jobs.v1', operations: {
+      summary: { label: 'Queue totals', effect: 'read', run: args => ({ count, filter: args?.filter ?? null }) },
+      runNext: { label: 'Run next job', effect: 'write', run: () => --count },
+    } },
+  });
+`;
+const remotePy = `
+from peek import define_plugin, text
+count = 3
+def summary(args):
+    return {"count": count, "filter": args.get("filter") if isinstance(args, dict) else None}
+def run_next(_args):
+    global count
+    count -= 1
+    return count
+define_plugin(
+    stats=lambda: [text(f"count {count}")],
+    app={"snapshot": lambda: {"t": "total", "count": count}},
+    remote={"contract": "peek.jobs.v1", "operations": {
+        "summary": {"label": "Queue totals", "effect": "read", "run": summary},
+        "runNext": {"label": "Run next job", "effect": "write", "run": run_next},
+    }},
+)
+`;
+
 function frame(kind, channel, data) {
   const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data === null ? '' : JSON.stringify(data));
   const header = Buffer.alloc(13);
@@ -101,6 +132,38 @@ const runtimes = [
   [process.execPath, '--input-type=module', '-e', js], ['bun', '-e', js],
   [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', py],
 ];
+
+const remoteRuntimes = [
+  [process.execPath, '--input-type=module', '-e', remoteJs],
+  ['bun', '-e', remoteJs],
+  [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', remotePy],
+];
+
+const invalidRemoteJs = `
+  import { definePlugin } from './peek.mjs';
+  try {
+    await definePlugin({ remote: { contract: 'peek/bad', operations: {
+      summary: { label: 'Queue totals', effect: 'read', run: () => 1 },
+    } } });
+    process.exit(1);
+  } catch { process.exit(0); }
+`;
+const invalidRemotePy = `
+from peek import define_plugin
+try:
+    define_plugin(remote={"contract": "peek/bad", "operations": {
+        "summary": {"label": "Queue totals", "effect": "read", "run": lambda _: 1},
+    }})
+except TypeError:
+    raise SystemExit(0)
+raise SystemExit(1)
+`;
+
+async function expectDefinitionFailure([program, ...args]) {
+  const child = spawn(program, args, { cwd: new URL('../', import.meta.url), timeout: 10000 });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0);
+}
 
 async function run([program, ...args], input, viewOnly = false, dataDir = '/data') {
   const child = spawn(program, args, {
@@ -213,3 +276,61 @@ test('screen-blank offers an explicit, confirmed toolbar action without touching
     assert.deepEqual(action.do, { t: 'blank', on: true });
   }
 });
+
+const remoteOpen = frame(1, 3, { from: 'page' });
+const remoteChannelOpen = frame(1, 9, {});
+const remoteRead = frame(9, 9, {
+  t: 'operation', contract: 'peek.jobs.v1', name: 'summary', effect: 'read', args: { filter: 'ready' },
+});
+const remoteWrite = frame(9, 9, {
+  t: 'operation', contract: 'peek.jobs.v1', name: 'runNext', effect: 'write', args: null,
+});
+const remoteTextAlias = frame(3, 9, {
+  t: 'operation', contract: 'peek.jobs.v1', name: 'runNext', effect: 'write', args: null,
+});
+
+for (const command of remoteRuntimes) {
+  test(command[0] + ' exposes remote operation metadata and isolates the operation frame', async () => {
+    const input = Buffer.concat([
+      remoteOpen, remoteChannelOpen, remoteRead, remoteWrite, remoteTextAlias,
+      frame(2, 9, null), frame(2, 3, null),
+    ]);
+    const messages = await run(command, input);
+    assert.deepEqual(messages[0], [7, '0', {
+      places: ['page'], remote: { contract: 'peek.jobs.v1', operations: {
+        summary: { label: 'Queue totals', effect: 'read' }, runNext: { label: 'Run next job', effect: 'write' },
+      } }, page: 'page',
+    }]);
+    assert.deepEqual(messages.slice(1), [
+      [3, '3', { t: 'total', count: 3 }],
+      [3, '9', { t: 'result', value: { count: 3, filter: 'ready' } }],
+      [3, '9', { t: 'result', value: 2 }],
+      [3, '3', { t: 'total', count: 2 }],
+      [3, '9', { t: 'error', why: 'Unknown request.' }],
+    ]);
+  });
+
+  test(command[0] + ' refuses remote writes in view-only mode without invoking them', async () => {
+    const messages = await run(command, Buffer.concat([
+      remoteChannelOpen, remoteWrite, frame(2, 9, null),
+    ]), true);
+    assert.deepEqual(messages, [
+      [7, '0', {
+        places: ['page'], remote: { contract: 'peek.jobs.v1', operations: {
+          summary: { label: 'Queue totals', effect: 'read' }, runNext: { label: 'Run next job', effect: 'write' },
+        } }, page: 'page',
+      }],
+      [3, '9', { t: 'error', why: 'This machine is view-only.' }],
+    ]);
+  });
+}
+
+for (const command of [
+  [process.execPath, '--input-type=module', '-e', invalidRemoteJs],
+  ['bun', '-e', invalidRemoteJs],
+  [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', invalidRemotePy],
+]) {
+  test(command[0] + ' rejects malformed remote metadata before ABOUT', async () => {
+    await expectDefinitionFailure(command);
+  });
+}
