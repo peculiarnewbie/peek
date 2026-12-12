@@ -35,7 +35,8 @@ await link.call('add', '2');
 link.subscribe('missing', () => {});
 
 await definePlugin({
-  card: () => [text(count), openApp('Counter', 'detail'), button('Add one', 'add', 1)],
+  card: () => [text(count), openApp('Counter', 'detail'), button('Add one', 'add', 1),
+    { kind: 'thumbnail', jpeg: 'base64', alt: 'Preview' }],
   toolbar: () => [button('Add one', 'add', 1, { icon: 'plus', active: false })],
   remote: {
     contract: 'peek.jobs.v1',

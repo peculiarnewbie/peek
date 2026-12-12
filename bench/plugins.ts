@@ -479,6 +479,46 @@ try {
   inbox.close();
   console.log('PASS: Drop file, text and link delivery, one-use upload and download, limits, shared folder, persistence and deletion');
 
+  // Replace the capture module before installation. This test must never
+  // take a screenshot, even on a machine with real capture tools available.
+  const snapshots = join(temp, 'snapshots');
+  await cp(join(root, 'examples/provider/snapshots'), snapshots, { recursive: true });
+  const captures = join(temp, 'captures');
+  const blueJpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA4KCw0LCQ4NDA0QDw4RFiQXFhQUFiwgIRokNC43NjMuMjI6QVNGOj1OPjIySGJJTlZYXV5dOEVmbWVabFNbXVn/2wBDAQ8QEBYTFioXFypZOzI7WVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVn/wAARCAAIAAwDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABAf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCGAUQR/9k=';
+  await writeFile(join(snapshots, 'capture.mjs'), `
+    import { appendFileSync } from 'node:fs';
+    export function captureDesktop() {
+      appendFileSync(${JSON.stringify(captures)}, 'x');
+      return Buffer.from('${blueJpeg}', 'base64');
+    }
+    export const jpegBase64 = bytes => bytes.toString('base64');
+  `);
+  await a.cli('add', snapshots);
+  const snapshotCard = () => until(async () => {
+    const r = await fetch(a.base + '/api/provider/snapshots', {
+      method: 'POST', headers: { 'content-type': 'application/json', Origin: a.base },
+      body: JSON.stringify({ token: a.token, t: 'view', place: 'card' }),
+    });
+    const answer = await r.json() as any;
+    return answer.t === 'view' && answer.view.items;
+  }, 'Snapshots card');
+  assert.match((await snapshotCard())[0].text, /off/);
+  const enableSnapshots = async (pause: boolean) => {
+    const values = { enabled: true, refresh_seconds: '30', pause_when_idle: pause };
+    assert.equal((await a.api({ t: 'settings', name: 'snapshots', values })).body.t, 'ok');
+  };
+  await enableSnapshots(true);
+  assert.match((await snapshotCard())[0].text, /Paused/);
+  assert.equal(await Bun.file(captures).exists(), false);
+  await enableSnapshots(false);
+  for (let i = 0; i < 2; i++) {
+    const [thumbnail] = await snapshotCard();
+    assert.equal(thumbnail.kind, 'thumbnail');
+    assert.equal(thumbnail.jpeg, blueJpeg);
+  }
+  assert.equal(await readFile(captures, 'utf8'), 'x');
+  console.log('PASS: Snapshots defaults off, pauses without a viewer and shares one synthetic capture per interval');
+
   if (site || process.argv.includes('--browser')) {
     for (const builtin of ['files', 'processes']) {
       assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');

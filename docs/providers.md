@@ -305,8 +305,14 @@ and has `items`:
 | `open` | `label`; optional `route` | A link to this provider's page. The route is opaque and may be absent for the root |
 | `tiles` | `tiles`: `[{ "label", "value" }]` | Large figures. In `"12 %"`, what follows the space is set smaller |
 | `meters` | `meters`: `[{ "label", "fraction", "text" }]` | Bars, `fraction` from 0 to 1 |
+| `thumbnail` | `jpeg`, `alt` | A live JPEG card image, at most 320 × 200 pixels and 48 KiB encoded |
 
 Anything else is left out, so an older client shows what it knows.
+
+Thumbnails are validated as JPEGs before drawing. They are held only in live
+card state, never cached in browser storage or copied into machine records, and
+are hidden when the source machine is unavailable. Providers should omit them
+when capture is disabled or unavailable.
 
 An `open` item accepts only a nonblank `label` (up to 80 characters) and
 an optional `route` besides `kind`. Peek resolves the link against this

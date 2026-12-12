@@ -314,6 +314,8 @@ body.touch #bar:not(.open) #status-text { display: none; }
   #status-text { display: none; }
   #status { padding: 4px 8px; }
 }
+.thumbnail { margin: 0; max-width: 320px; max-height: 200px; overflow: hidden; border-radius: 8px; background: var(--raised); }
+.thumbnail img { display: block; width: min(100%, 320px); max-height: 200px; height: auto; object-fit: contain; }
 /* The pointer, drawn here: the host's capture has none, and a touch screen
    shows none of its own. Its tip is the element's top-left corner. */
 /* The scroll strip (components/ScrollStrip.tsx): below the toolbar's row, and clear of the

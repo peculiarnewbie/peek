@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import type { Machine } from '../src/hosted';
+import { clean, validThumbnail } from '../src/view-model';
 
 const desk: Machine = {
   id: 'desk', name: 'Desk', host: 'desk.test', token: 'first', added: 1,
@@ -7,11 +8,12 @@ const desk: Machine = {
 };
 const laptop = { ...desk, id: 'laptop', host: 'laptop.test' };
 const machines = [desk, laptop];
+const reach = { desk: 'up', laptop: 'up' };
 const updates: Partial<Machine>[] = [];
 const saved = new Map<string, string>();
 const original = { fetch: globalThis.fetch, document: globalThis.document, localStorage: globalThis.localStorage };
 mock.module('../src/hosted', () => ({
-  machines: () => machines, reach: { desk: 'up', laptop: 'up' }, updateMachine: (_id: string, patch: Partial<Machine>) => updates.push(patch),
+  machines: () => machines, reach, updateMachine: (_id: string, patch: Partial<Machine>) => updates.push(patch),
   about: async () => null, learn: () => {},
 }));
 Object.assign(globalThis, {
@@ -24,6 +26,10 @@ const { refreshPlugins, clearPendingPlugins, canOpen, canRestart, health, offers
 let stop: () => void;
 const requests: { url: string; body: Record<string, unknown>; reply: (answer: object) => void }[] = [];
 const view = (text: string, again?: number) => ({ t: 'view', place: 'card', view: { items: [{ kind: 'text', text }] }, again });
+const jpeg = (width: number, height: number) => btoa(String.fromCharCode(...Uint8Array.from([
+  0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, height >> 8, height & 255, width >> 8, width & 255, 3,
+  1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9,
+])));
 beforeEach(() => {
   requests.length = updates.length = 0;
   stop = watchCards(null);
@@ -165,6 +171,31 @@ test('quiet cards have a successful timestamp, distinct from a failed read', asy
   await Bun.sleep(0);
   expect(cardReport(desk.id, 'jobs')).toEqual({ at: expect.any(Number), failed: false });
   expect(cardReport(laptop.id, 'jobs')?.failed).toBe(true);
+  expect(cardItems(desk)).toEqual([]);
+});
+
+test('thumbnail items are bounded, live-only and hidden after disconnect', async () => {
+  const item = { kind: 'thumbnail', jpeg: jpeg(320, 200), alt: 'Desk preview' };
+  expect(validThumbnail(item)).toBe(true);
+  expect(validThumbnail({ ...item, jpeg: jpeg(321, 200) })).toBe(false);
+  expect(validThumbnail({ ...item, jpeg: jpeg(320, 201) })).toBe(false);
+  expect(validThumbnail({ ...item, jpeg: item.jpeg.slice(0, -1) })).toBe(false);
+  expect(validThumbnail({ ...item, jpeg: 'AAAA'.repeat(12289) })).toBe(false);
+  expect(validThumbnail({ ...item, jpeg: 'https://example.org/image.jpg' })).toBe(false);
+  expect(clean({ items: [item] }).items).toEqual([item]);
+
+  refreshCards(desk);
+  requests[0].reply({ t: 'view', view: { items: [item] }, record: { preview: item, state: 'ready' } });
+  await Bun.sleep(0);
+  expect(cardItems(desk).map(s => s.item)).toEqual([item]);
+  expect(saved.get('peek-cards')).not.toContain(item.jpeg);
+  expect(JSON.stringify(updates)).not.toContain(item.jpeg);
+
+  reach.desk = 'down';
+  expect(cardItems(desk)).toEqual([]);
+  reach.desk = 'up';
+  stop();
+  stop = watchCards(null);
   expect(cardItems(desk)).toEqual([]);
 });
 

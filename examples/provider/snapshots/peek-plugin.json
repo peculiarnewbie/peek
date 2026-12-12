@@ -1,0 +1,14 @@
+{
+  "manifest_version": 1,
+  "provider_protocol": 1,
+  "name": "snapshots",
+  "version": "0.1.0",
+  "description": "Opt-in desktop thumbnails on machine cards.",
+  "run": ["node", "provider.mjs"],
+  "needs": ["node"],
+  "settings": {
+    "enabled": { "kind": "switch", "label": "Capture snapshots", "default": false },
+    "refresh_seconds": { "kind": "text", "label": "Refresh interval in seconds", "default": "30" },
+    "pause_when_idle": { "kind": "switch", "label": "Pause when nobody is viewing the desktop", "default": false }
+  }
+}
