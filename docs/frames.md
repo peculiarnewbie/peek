@@ -204,6 +204,11 @@ a local SDK, a manifest and a page. Use `--lang ts` for TypeScript on Bun,
 `--lang py` for Python or `--dir <path>` to choose
 the target. Run [`peek plugin check ./my-plugin`](../sdk/README.md#check-a-plugin-before-linking-it)
 to check the manifest and local programs without executing the plugin.
+For trusted code, [`peek plugin dev ./my-plugin`](../sdk/README.md#preview-a-plugin-as-you-edit)
+previews the live provider and its page on loopback with temporary data.
+It reloads page edits, restarts on provider edits and reports errors in
+the live ABOUT. It has no paired machines or desktop.
+
 Run `peek plugin add --link ./my-plugin` to use the folder in
 place, with its runtime and dependencies already available. Reload the page
 after editing its assets, and restart the provider after editing its code.

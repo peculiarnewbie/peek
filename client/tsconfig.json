@@ -14,5 +14,5 @@
     "skipLibCheck": true,
     "types": ["vite/client", "node"]
   },
-  "include": ["src", "site", "vite.config.ts", "cloudflare.config.ts"]
+  "include": ["src", "site", "plugin-dev", "vite.config.ts", "cloudflare.config.ts"]
 }

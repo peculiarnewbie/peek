@@ -2,4 +2,5 @@ target/
 dist/
 examples/provider/files/bin/
 client/dist-screen/
+client/dist-plugin-dev/
 experiments/screen-plugin/package/

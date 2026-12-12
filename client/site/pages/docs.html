@@ -171,7 +171,10 @@ trust. To keep paired browsers from installing, removing or changing plugins, ru
 <code>peek plugin remote-install off</code> on the machine. Paired browsers can still toggle or restart plugins.</p>
 <p>To build your own, run <code>peek plugin init my-plugin</code>. Check the manifest and local
 programs with <code>peek plugin check ./my-plugin</code>. This runs no plugin code.
-When you're ready to run it, use <code>peek plugin add --link ./my-plugin</code>.
+For a plugin you trust, run <code>peek plugin dev ./my-plugin</code> and open the private
+local URL it prints. The program runs with your permissions. Saving page edits reloads the app,
+and saving provider edits restarts it. Press Ctrl+C to stop and remove the temporary data.
+To use the plugin on your machine, run <code>peek plugin add --link ./my-plugin</code>.
 The default uses JavaScript with Node.
 Choose <code>--lang ts</code> for TypeScript with Bun or <code>--lang py</code> for Python.
 See the <a href="https://github.com/peculiarnewbie/peek/tree/main/sdk">SDK guide</a>,

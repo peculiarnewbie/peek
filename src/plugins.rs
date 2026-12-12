@@ -29,6 +29,7 @@ use crate::provider::{Link, Program, Start};
 use crate::screen::Sink;
 
 mod check;
+pub mod dev;
 pub use check::check;
 
 pub const PROVIDERS_FILE: &str = "providers.json";
@@ -814,7 +815,7 @@ impl Plugins {
                 crate::log!("plugins: starting {} ({})", spec.name, spec.runs);
                 let installation = state.installation(&spec.name);
                 let active = !self.screen_viewers.lock().unwrap().is_empty();
-                let link = Link::spawn(&spec.name, spec.start, self.view_only, installation, active);
+                let link = Link::spawn(&spec.name, spec.start, self.view_only, installation, active, None);
                 for ((name, id), (owner, sink)) in self.watches.lock().unwrap().iter() {
                     if name == &spec.name && owner == installation {
                         link.watch_page(*id, sink.clone());

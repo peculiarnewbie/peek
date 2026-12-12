@@ -352,7 +352,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> Option<&'
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = header_str(headers, header::AUTHORIZATION)?.trim().split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
@@ -833,7 +833,7 @@ async fn frame_ticket(
     reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/"), "viewOnly": shared.view_only, "remote": remote }))
 }
 
-async fn page_sdk() -> impl IntoResponse {
+pub(crate) async fn page_sdk() -> impl IntoResponse {
     ([
         (header::CONTENT_TYPE, content_type("sdk.js")),
         (header::CACHE_CONTROL, "no-cache"),
@@ -852,8 +852,12 @@ async fn page_file(state: State<Arc<Shared>>, Path((name, path)): Path<(String, 
 /// A file of a provider's page. Only the hosted client, and this machine's
 /// own pages, may frame it.
 async fn page(State(shared): State<Arc<Shared>>, name: String, path: String) -> Response {
+    serve_page(current_page(&name, shared.plugins.get(&name).as_deref()), path, &shared.web).await
+}
+
+pub(crate) async fn serve_page(page: Option<Page>, path: String, web: &[String]) -> Response {
     let mime = content_type(&path);
-    let body = match current_page(&name, shared.plugins.get(&name).as_deref()) {
+    let body = match page {
         Some(Page::Builtin(page)) if path.is_empty() || path == "index.html" => page.as_bytes().to_vec(),
         Some(Page::Folder(dir)) => {
             let Ok(Ok(body)) = tokio::task::spawn_blocking(move || {
@@ -867,7 +871,7 @@ async fn page(State(shared): State<Arc<Shared>>, name: String, path: String) -> 
         }
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let ancestors = std::iter::once("frame-ancestors 'self'").chain(shared.web.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+    let ancestors = std::iter::once("frame-ancestors 'self'").chain(web.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -928,7 +932,11 @@ async fn clip_image(State(shared): State<Arc<Shared>>, Path(id): Path<String>, h
 /// A file a provider offered (`Link::offer`), streamed once as a download:
 /// the browser's own download manager takes it from there, however big.
 async fn frame_file(State(shared): State<Arc<Shared>>, Path((name, id)): Path<(String, String)>) -> Response {
-    let Some((path, file_name)) = shared.plugins.get(&name).and_then(|link| link.take_offer(&id)) else {
+    send_offer(shared.plugins.get(&name), name, id).await
+}
+
+pub(crate) async fn send_offer(link: Option<Arc<Link>>, name: String, id: String) -> Response {
+    let Some((path, file_name)) = link.and_then(|link| link.take_offer(&id)) else {
         return (StatusCode::NOT_FOUND, "This link is used or expired.").into_response();
     };
     let opened = tokio::task::spawn_blocking(move || {
@@ -1025,7 +1033,7 @@ async fn frame_ws(
             () = access.revoked() => true,
             () = async {
                 match &link {
-                    Some(link) => frame_client(&mut socket, &shared, link, id).await,
+                    Some(link) => frame_client(&mut socket, shared.view_only, link, id).await,
                     None => plugins_client(&mut socket, &shared).await,
                 }
             } => false,
@@ -1071,7 +1079,7 @@ async fn plugins_client(socket: &mut WebSocket, shared: &Shared) {
     }
 }
 
-async fn frame_client(socket: &mut WebSocket, shared: &Shared, link: &Link, id: u64) {
+pub(crate) async fn frame_client(socket: &mut WebSocket, view_only: bool, link: &Link, id: u64) {
     // Never let an unwatched or slow page accumulate an unlimited stream.
     // On overflow close the channel; silently dropping frames would lose ACKs.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Out>(8);
@@ -1096,13 +1104,13 @@ async fn frame_client(socket: &mut WebSocket, shared: &Shared, link: &Link, id: 
                 last_read = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if shared.view_only && let Ok(ask) = serde_json::from_str::<serde_json::Value>(&text) && acts(&ask) {
+                        if view_only && let Ok(ask) = serde_json::from_str::<serde_json::Value>(&text) && acts(&ask) {
                             let mut error = serde_json::json!({"t":"error", "why":VIEW_ONLY});
                             if let Some(id) = ask.get("ref") { error["ref"] = id.clone(); }
                             Message::Text(error.to_string().into())
                         } else { link.text(id, &text); continue; }
                     }
-                    Some(Ok(Message::Binary(bytes))) if !shared.view_only => { link.binary(id, &bytes); continue; }
+                    Some(Ok(Message::Binary(bytes))) if !view_only => { link.binary(id, &bytes); continue; }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => continue,
                 }

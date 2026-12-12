@@ -13,10 +13,12 @@ use crate::provider::MAX_ABOUT;
 
 #[derive(Default, Serialize)]
 pub struct Report {
-    name: Option<String>,
-    program: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) program: Option<String>,
+    #[serde(skip)]
+    pub(super) manifest: Option<Manifest>,
     pub errors: Vec<String>,
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
 }
 
 impl fmt::Display for Report {
@@ -45,12 +47,17 @@ impl fmt::Display for Report {
     }
 }
 
-pub fn check(dir: &Path, about: Option<&Path>) -> Report {
+pub(super) fn source(dir: &Path) -> Report {
     let mut report = Report::default();
     let manifest = dir.join(MANIFEST);
     if let Err(e) = read_bytes(&manifest, None).and_then(|bytes| report.source(dir, &bytes)) {
         report.errors.push(format!("{}: {e}", manifest.display()));
     }
+    report
+}
+
+pub fn check(dir: &Path, about: Option<&Path>) -> Report {
+    let mut report = source(dir);
     if let Some(file) = about {
         match read_bytes(file, Some(MAX_ABOUT))
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
@@ -126,11 +133,12 @@ impl Report {
         {
             self.warnings.push("package.json declares dependencies but node_modules is missing. Linked plugins must supply their own dependencies.".into());
         }
-        self.name = Some(m.name);
+        self.name = Some(m.name.clone());
+        self.manifest = Some(m);
         Ok(())
     }
 
-    fn about(&mut self, dir: &Path, mut about: Map<String, Value>) {
+    pub(super) fn about(&mut self, dir: &Path, mut about: Map<String, Value>) {
         for (key, known) in [
             ("places", &["card", "page", "toolbar"][..]),
             ("events", &["screen"][..]),

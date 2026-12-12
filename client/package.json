@@ -9,7 +9,8 @@
     "dev:hosted": "vite --mode hosted",
     "dev:tunnel": "node ../scripts/dev-tunnel.mjs",
     "deploy:hosted": "tsc --noEmit && vite build --mode hosted && cf deploy --prebuilt",
-    "build:screen-plugin": "tsc --noEmit && vite build --mode screen-plugin"
+    "build:screen-plugin": "tsc --noEmit && vite build --mode screen-plugin",
+    "build:plugin-dev": "vite build --mode plugin-dev"
   },
   "dependencies": {
     "@solidjs/web": "2.0.0-rc.22",

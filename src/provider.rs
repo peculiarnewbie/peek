@@ -187,6 +187,10 @@ struct Channel {
 
 const WATCH_PAGE: &[u8] = br#"{"t":"view","place":"page"}"#;
 
+/// Development sees each child start (None), then its original announcements
+/// before any private fields are removed for discovery.
+pub type AboutObserver = Box<dyn Fn(Option<&[u8]>) + Send + Sync>;
+
 /// The pipe to the provider, if there is one, and how many there have been.
 type Pipe = (u64, Option<Box<dyn Write + Send>>);
 
@@ -209,6 +213,7 @@ pub struct Link {
     channels: Mutex<HashMap<u64, Channel>>,
     /// What the current process announced, cleared when it leaves.
     about: Mutex<Option<serde_json::Map<String, serde_json::Value>>>,
+    observe_about: Option<AboutObserver>,
     screen_active: std::sync::atomic::AtomicBool,
     /// Files offered for download, by link: the file, its name, until when.
     offers: Mutex<HashMap<String, (std::path::PathBuf, String, Instant)>>,
@@ -225,11 +230,12 @@ impl Link {
     /// A link with no provider yet. Channels opened on it wait for one.
     #[cfg(any(windows, test))]
     pub fn new(name: &str) -> Arc<Link> {
-        Self::with_installation(name, "original", false)
+        Self::with_installation(name, "original", false, None)
     }
 
-    fn with_installation(name: &str, installation: &str, screen_active: bool) -> Arc<Link> {
+    fn with_installation(name: &str, installation: &str, screen_active: bool, observe_about: Option<AboutObserver>) -> Arc<Link> {
         Arc::new(Link {
+            observe_about,
             name: name.into(), installation: installation.into(), remote: Mutex::default(), screen_active: screen_active.into(),
             to: Mutex::new((0, None)), channels: Mutex::default(), about: Mutex::default(), offers: Mutex::default(),
             status: Mutex::default(), child: Mutex::default(), stopped: Default::default(), dir: Default::default(),
@@ -249,8 +255,8 @@ impl Link {
     /// A link to a provider started here as a child of this process, and
     /// started again whenever it ends. `view_only`: the host ignores what
     /// clients do, which the child is told (`PEEK_VIEW_ONLY=1`).
-    pub fn spawn(name: &str, start: Start, view_only: bool, installation: &str, screen_active: bool) -> Arc<Link> {
-        let link = Link::with_installation(name, installation, screen_active);
+    pub fn spawn(name: &str, start: Start, view_only: bool, installation: &str, screen_active: bool, observe_about: Option<AboutObserver>) -> Arc<Link> {
+        let link = Link::with_installation(name, installation, screen_active, observe_about);
         if let Start::Program(Program { dir: Some(dir), .. }) = &start {
             let _ = link.dir.set(dir.clone());
         }
@@ -385,6 +391,7 @@ impl Link {
             let mut child = command.spawn()?;
             let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
             *running = Some(child);
+            if let Some(observe) = &self.observe_about { observe(None); }
             self.note(|s| { s.running = true; s.starts += 1; });
             pipes
         };
@@ -416,7 +423,7 @@ impl Link {
                     return;
                 }
                 lines += 1;
-                if lines <= TO_LOG {
+                if lines <= TO_LOG || link.observe_about.is_some() {
                     crate::log!("{}: {text}", link.name);
                 } else if lines == TO_LOG + 1 {
                     crate::log!("{}: (more on stderr: see its Plugins page)", link.name);
@@ -542,7 +549,9 @@ impl Link {
                     sink(Out::Text(answer.to_string()));
                 }
             }
-            ABOUT if payload.len() <= MAX_ABOUT => {
+            ABOUT => {
+                if let Some(observe) = &self.observe_about { observe(Some(&payload)); }
+                if payload.len() > MAX_ABOUT { return; }
                 if let Ok(serde_json::Value::Object(mut about)) = serde_json::from_slice(&payload) {
                     self.place_page(&mut about);
                     let mut pipe = self.to.lock().unwrap();

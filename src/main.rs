@@ -264,6 +264,19 @@ enum PluginCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Run one trusted plugin with live previews and reload on edits
+    ///
+    /// Binds to 127.0.0.1 on a free port. Use --port to choose a port
+    /// other than the installed host's default. Ctrl+C stops the provider
+    /// and removes its temporary data. The program runs with your OS rights.
+    Dev {
+        /// Plugin folder containing peek-plugin.json
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Keep this session view-only, even after a restart
+        #[arg(long)]
+        view_only: bool,
+    },
     /// Install a plugin from a folder, a git repository or npm
     ///
     /// A folder on this machine, an https address of a git repository, or an
@@ -376,10 +389,15 @@ fn plugin_command(args: &Args, action: &PluginCommand) -> Result<(), String> {
         result
     };
     match action {
+        PluginCommand::Dev { dir, view_only } => {
+            let port = if args.port == 9182 { 0 } else { args.port };
+            plugins::dev::run(dir, port, args.view_only || *view_only)
+        }
         PluginCommand::Init { name, dir, lang } => {
             let dir = plugins::init(name, dir.as_deref(), *lang)?;
             println!("Created {name} in {}.", dir.display());
             println!("Check it with `peek plugin check \"{}\"`.", dir.display());
+            println!("Preview it with `peek plugin dev \"{}\"`.", dir.display());
             println!("Run `peek plugin add --link \"{}\"`, then open its page in peek.", dir.display());
             Ok(())
         }
