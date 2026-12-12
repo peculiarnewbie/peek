@@ -251,3 +251,18 @@ test('install from source requires confirmation and uses exactly the reviewed st
     await accepted;
   } finally { globalThis.confirm = confirm; }
 });
+
+test('app links stay local, survive view cleanup, and never use the button transport', async () => {
+  refreshCards(desk);
+  const open = { kind: 'open', label: 'Inspect job', route: 'job-42' } as const;
+  const items = [open, { ...open, about: laptop.id }, { ...open, route: '../other' }, { ...open, provider: 'other' },
+    { ...open, do: { t: 'delete' } }, { ...open, label: '' }, { kind: 'meters', meters: [null] }, { kind: 'tiles', tiles: [{}] }];
+  requests[0].reply({ t: 'view', place: 'card', view: { items } });
+  fromProvider('jobs', { t: 'view', place: 'page', view: { items } });
+  await Bun.sleep(0);
+  expect(cardItems(desk).map(s => s.item)).toEqual([open]);
+  expect(cardItems(laptop)).toEqual([]);
+  expect(pages.jobs.items).toEqual([open]);
+  await press(desk, cardItems(desk)[0]);
+  expect(requests).toHaveLength(1);
+});

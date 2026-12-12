@@ -108,7 +108,7 @@ To peek:
 Send kind 7 once, as you start:
 
 ```json
-{ "places": ["card", "page"], "peers": false, "events": ["screen"] }
+{ "places": ["card", "page", "toolbar"], "peers": false, "events": ["screen"] }
 ```
 
 - `places`: where you have something to show.
@@ -119,7 +119,7 @@ It appears, with your name, in the machine's `/.well-known/peek`:
 
 ```json
 { "id": "…", "name": "DESK", "protocol": 4,
-  "providers": [{ "name": "screen" }, { "name": "jobs", "places": ["card", "page"] }] }
+  "providers": [{ "name": "screen" }, { "name": "jobs", "places": ["card", "page", "toolbar"] }] }
 ```
 
 ## How a client reaches you
@@ -134,6 +134,8 @@ POST /api/provider/jobs
 { "token": "…", "t": "view", "place": "card" }
 ```
 
+Use `place: "toolbar"` for a one-shot toolbar read. The same endpoint is
+used for a pinned button's ordinary `do` request.
 You get the body without the token, on a channel of its own, and your first
 message on that channel is the answer. You have ten seconds.
 
@@ -202,6 +204,7 @@ The places:
 |---|---|---|
 | `card` | On the machine's card in the list of machines (the hosted client) | By request, every so often |
 | `page` | On the machine's own page, in the stats panel | On the socket, while the panel is open. Send a newer view on the same channel whenever it changes |
+| `toolbar` | An optional, user-pinned shortcut in the hosted toolbar | Settings → Shortcuts reads available actions. Opening the toolbar after the first frame reads pinned actions. No polling |
 
 A view may have a `title` and an `aside` (shown as a heading, on the page),
 and has `items`:
@@ -209,11 +212,19 @@ and has `items`:
 | `kind` | Fields | Drawn as |
 |---|---|---|
 | `text` | `text`; `tone`: `"hint"` or `"error"`; `busy`: true | A line. `busy` marks it as under way |
-| `button` | `label`; `do`; `confirm`; `note`; `style`: `"primary"` | A button, with `note` beside it. `confirm` is asked first |
+| `button` | `label`; `do`; `active`; `disabled`; `icon`; `confirm`; `note`; `style`: `"primary"` | A button, with `note` beside it. `confirm` is asked first |
+| `open` | `label`; optional `route` | A link to this provider's page. The route is opaque and may be absent for the root |
 | `tiles` | `tiles`: `[{ "label", "value" }]` | Large figures. In `"12 %"`, what follows the space is set smaller |
 | `meters` | `meters`: `[{ "label", "fraction", "text" }]` | Bars, `fraction` from 0 to 1 |
 
 Anything else is left out, so an older client shows what it knows.
+
+An `open` item accepts only a nonblank `label` (up to 80 characters) and
+an optional `route` besides `kind`. Peek resolves the link against this
+provider's own page on this machine. Omit the route for the root, or use
+one public segment of 1–96 ASCII letters, digits, underscores or dashes.
+Keep secrets out of it. Opening a route must never run an action.
+See [page context and navigation](frames.md#page-sdk).
 
 ### Buttons
 
@@ -225,6 +236,22 @@ When a button is pressed you get its `do` back:
 
 Answer with the view as it is now, or with an `error`, which the client
 shows under the button's name.
+
+On the hosted site a user can pin the first valid local button per provider
+and machine in this browser. Keep its action predictable. The toolbar ignores
+buttons with `first` or `about`. It displays `active` as a toggle state,
+`disabled` as a reason string, and `note` in the tooltip. `confirm` prompts
+before sending the action. Use a built-in `icon` name such as `play` or
+`monitor`. Other supported names are `check`, `download`, `gear`, `grid`,
+`list`, `pause`, `plus`, `puzzle` and `star`. Unknown icons are ignored.
+
+The toolbar sends a normal `do` on a new channel, then reads the toolbar
+view again after success. On view-only machines, the JS and Python SDKs
+set `disabled: "View only"` and the host refuses `do`. Check
+`PEEK_VIEW_ONLY=1` for your own custom commands.
+
+The [Jobs example](../examples/provider/jobs/README.md) is a small provider
+with a card link, two page routes and a toolbar shortcut.
 
 ## Other machines (provisional)
 

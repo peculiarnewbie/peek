@@ -9,7 +9,14 @@ export function Figure(props: { text: string }) {
   return <>{parts()[0]}<small>{parts().slice(1).join(' ')}</small></>;
 }
 
-export function ItemView(props: { item: Item; disabled?: boolean; onPress: (item: ButtonItem) => void }) {
+interface ItemActions {
+  disabled?: boolean;
+  onPress: (item: ButtonItem) => void;
+  onOpen?: (route?: string) => void;
+  href?: (route?: string) => string;
+}
+
+export function ItemView(props: ItemActions & { item: Item }) {
   return (
     <Switch>
       <Match when={props.item.kind === 'text' && props.item}>{i => (
@@ -19,9 +26,22 @@ export function ItemView(props: { item: Item; disabled?: boolean; onPress: (item
       )}</Match>
       <Match when={props.item.kind === 'button' && props.item}>{i => (
         <div class="vrow">
-          <button class={['btn small', { alt: i().style !== 'primary' }]} tabindex={-1} disabled={props.disabled}
+          <button class={['btn small', { alt: i().style !== 'primary' }]} tabindex={-1} disabled={props.disabled || !!i().disabled} title={i().disabled}
             onClick={() => props.onPress(i())}>{i().label}</button>
           <Show when={i().note}><span class="vtext quiet">{i().note}</span></Show>
+        </div>
+      )}</Match>
+      <Match when={props.item.kind === 'open' && props.onOpen && props.item}>{i => (
+        <div class="vrow">
+          <Show when={!props.disabled && props.href} fallback={
+            <button class="btn small alt" disabled={props.disabled} onClick={() => props.onOpen?.(i().route)}>{i().label} ↗</button>
+          }>
+            <a class="btn small alt" href={props.href?.(i().route)} onClick={e => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              props.onOpen?.(i().route);
+            }}>{i().label} ↗</a>
+          </Show>
         </div>
       )}</Match>
       <Match when={props.item.kind === 'tiles' && props.item}>{i => (
@@ -44,6 +64,6 @@ export function ItemView(props: { item: Item; disabled?: boolean; onPress: (item
   );
 }
 
-export function Items(props: { items: Item[]; disabled?: boolean; onPress: (item: ButtonItem) => void }) {
-  return <For each={props.items} keyed={false}>{item => <ItemView item={item()} disabled={props.disabled} onPress={props.onPress} />}</For>;
+export function Items(props: ItemActions & { items: Item[] }) {
+  return <For each={props.items} keyed={false}>{item => <ItemView item={item()} disabled={props.disabled} onPress={props.onPress} onOpen={props.onOpen} href={props.href} />}</For>;
 }

@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const fixture = JSON.parse(readFileSync(new URL('v1.json', import.meta.url)));
 const js = `
@@ -34,6 +35,47 @@ define_plugin(
     on_shutdown=lambda: log("done"))
 `;
 
+const toolbarJs = `
+  import { definePlugin, text, button, openApp } from './peek.mjs';
+  for (const bad of ['../other', 'https://example.org', 'x'.repeat(97), 12]) {
+    let refused = false;
+    try { openApp('View', bad); } catch { refused = true; }
+    if (!refused) throw new Error('Accepted invalid route');
+  }
+  let count = 0;
+  await definePlugin({
+    toolbar: () => ({
+      items: [
+        openApp('Open app', 'home'),
+        button('Add', 'add', 2, { active: true, disabled: 'Busy', icon: 'plus', confirm: 'Add?', note: 'One action' }),
+        text(\`count \${count}\`),
+      ],
+    }),
+    actions: { add(amount) { count += amount; return count; } },
+  });
+`;
+const toolbarPy = `
+from peek import define_plugin, text, button, open_app
+for bad in ['../other', 'https://example.org', 'x' * 97, 12]:
+    try:
+        open_app("View", bad)
+    except TypeError:
+        continue
+    raise ValueError("Accepted invalid route")
+count = 0
+def add(amount):
+    global count
+    count += amount
+    return count
+def toolbar():
+    return {"items": [
+        open_app("Open app", "home"),
+        button("Add", "add", 2, {"active": True, "disabled": "Busy", "icon": "plus", "confirm": "Add?", "note": "One action"}),
+        text(f"count {count}"),
+    ]}
+define_plugin(toolbar=toolbar, actions={"add": add})
+`;
+
 function frame(kind, channel, data) {
   const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data === null ? '' : JSON.stringify(data));
   const header = Buffer.alloc(13);
@@ -60,10 +102,10 @@ const runtimes = [
   [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', py],
 ];
 
-async function run([program, ...args], input, viewOnly = false) {
+async function run([program, ...args], input, viewOnly = false, dataDir = '/data') {
   const child = spawn(program, args, {
     cwd: new URL('../', import.meta.url), timeout: 10000,
-    env: { ...process.env, PEEK_SETTINGS: '{"label":"Hi"}', PEEK_DATA_DIR: '/data', PEEK_VIEW_ONLY: viewOnly ? '1' : '0' },
+    env: { ...process.env, PEEK_SETTINGS: '{"label":"Hi"}', PEEK_DATA_DIR: dataDir, PEEK_VIEW_ONLY: viewOnly ? '1' : '0' },
   });
   const output = [], errors = [];
   child.stderr.on('data', chunk => errors.push(chunk));
@@ -114,3 +156,60 @@ for (const runtime of runtimes) {
     ]);
   });
 }
+
+const toolbarInput = Buffer.concat([
+  frame(1, 3, {}),
+  frame(3, 3, { t: 'view', place: 'toolbar' }),
+  frame(3, 3, { t: 'do', do: { t: 'add', args: 2 }, ref: 'add' }),
+  frame(2, 3, null),
+]);
+const toolbarExpected = [
+  [7, '0', { places: ['toolbar'] }],
+  [3, '3', {
+    t: 'view', place: 'toolbar', view: { items: [
+      { kind: 'open', label: 'Open app', route: 'home' },
+      { kind: 'button', label: 'Add', do: { t: 'add', args: 2 }, active: true, disabled: 'Busy', icon: 'plus', confirm: 'Add?', note: 'One action' },
+      { kind: 'text', text: 'count 0' },
+    ] },
+  }],
+  [3, '3', {
+    t: 'view', place: 'toolbar', view: { items: [
+      { kind: 'open', label: 'Open app', route: 'home' },
+      { kind: 'button', label: 'Add', do: { t: 'add', args: 2 }, active: true, disabled: 'Busy', icon: 'plus', confirm: 'Add?', note: 'One action' },
+      { kind: 'text', text: 'count 2' },
+    ] }, ref: 'add',
+  }],
+];
+for (const command of runtimes) {
+  const runtime = [...command.slice(0, -1), command.at(-1) === py ? toolbarPy : toolbarJs];
+  test(runtime[0] + ' renders toolbar metadata and opaque open routes', async () => {
+    assert.deepEqual(await run(runtime, toolbarInput), toolbarExpected);
+  });
+  test(runtime[0] + ' keeps toolbar opens in view-only mode while disabling writes', async () => {
+    const input = Buffer.concat([
+      frame(1, 3, {}),
+      frame(3, 3, { t: 'view', place: 'toolbar' }),
+      frame(3, 3, { t: 'do', do: { t: 'add', args: 2 }, ref: 'denied' }),
+      frame(2, 3, null),
+    ]);
+    const messages = await run(runtime, input, true);
+    assert.equal(messages[0][2].places[0], 'toolbar');
+    assert.equal(messages[1][2].view.items[0].kind, 'open');
+    assert.equal(messages[1][2].view.items[1].disabled, 'View only');
+    assert.deepEqual(messages[2], [3, '3', { t: 'error', why: 'This machine is view-only.', ref: 'denied' }]);
+  });
+}
+
+test('screen-blank offers an explicit, confirmed toolbar action without touching the display', async () => {
+  const command = [process.execPath, fileURLToPath(new URL('../../examples/provider/screen-blank/index.mjs', import.meta.url))];
+  const input = Buffer.concat([frame(1, 1, {}), frame(3, 1, { t: 'view', place: 'toolbar' })]);
+  for (const viewOnly of [true, false]) {
+    const [about, result] = await run(command, input, viewOnly, '');
+    assert.ok(about[2].places.includes('toolbar'));
+    const [action] = result[2].view.items;
+    assert.equal(action.active, false);
+    assert.equal(!!action.disabled, viewOnly);
+    assert.ok(action.confirm);
+    assert.deepEqual(action.do, { t: 'blank', on: true });
+  }
+});

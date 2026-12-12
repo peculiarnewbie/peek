@@ -1,12 +1,22 @@
 /// <reference path="../page.d.ts" />
 import { connect, type FileOffer } from '/p/_sdk.js';
-import { definePlugin, text, button, offer } from '../peek.mjs';
+import { definePlugin, text, button, openApp, offer } from '../peek.mjs';
 
 const link = connect<
   { progress: { percent: number } },
   { add: (amount: number) => number; reset: () => void },
   { report: (id: string) => FileOffer }
->();
+>({
+  onContext({ route, visible, viewOnly }) {
+    if (visible && viewOnly === false) route?.toLowerCase();
+  },
+});
+link.setRoute('active', { replace: true });
+link.setRoute(null);
+link.openSettings();
+link.returnToScreen();
+// @ts-expect-error Navigation only accepts an opaque route or null.
+link.setRoute({ url: 'other' });
 const unsubscribe = link.subscribe('progress', event => event.percent.toFixed());
 unsubscribe();
 const count: number = await link.call('add', 2, { timeoutMs: 1000 });
@@ -21,7 +31,8 @@ await link.call('add', '2');
 link.subscribe('missing', () => {});
 
 await definePlugin({
-  card: () => [text(count), button('Add one', 'add', 1)],
+  card: () => [text(count), openApp('Counter', 'detail'), button('Add one', 'add', 1)],
+  toolbar: () => [button('Add one', 'add', 1, { icon: 'plus', active: false })],
   stats: () => ({ items: [text(result.ok)], again: 1 }),
   app: { snapshot: () => ({ t: 'progress', percent: 25 }) },
   queries: { report: () => offer('/data/report', file.name) },

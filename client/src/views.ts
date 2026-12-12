@@ -9,7 +9,7 @@ import { createSignal } from 'solid-js';
 //
 // Views have a place: `card`, on a machine's card in the list (asked for by
 // request, every so often), and `page`, on the machine's own page (sent on
-// its socket for as long as it is watched).
+// its socket for as long as it is watched), and `toolbar` (see toolbar.ts).
 //
 // Two things are provisional, and may change with the second provider to
 // use them:
@@ -23,6 +23,8 @@ import { createSignal } from 'solid-js';
 import { createStore, reconcile } from 'solid-js';
 import { machines, reach, updateMachine, type Machine } from './hosted';
 import { store } from './util';
+import { ask, type Answer } from './provider-request';
+import { isRoute } from './app-navigation';
 
 /** A line of text: plain, quieter (`hint`), or something that went wrong. */
 export interface TextItem { kind: 'text'; text: string; tone?: 'hint' | 'error'; busy?: boolean; about?: string }
@@ -33,6 +35,7 @@ export interface ButtonItem {
   /** Said beside it, quietly. */
   note?: string;
   style?: 'primary';
+  disabled?: string;
   /** Asked before anything happens. */
   confirm?: string;
   do: unknown;
@@ -41,11 +44,13 @@ export interface ButtonItem {
   first?: { peer: string; do: unknown };
   about?: string;
 }
+/** Navigation is always relative to this provider on this machine. */
+export interface OpenItem { kind: 'open'; label: string; route?: string; about?: never }
 /** Large figures, each with a label: "12 %". */
 export interface TilesItem { kind: 'tiles'; tiles: { label: string; value: string }[]; about?: string }
 /** Bars from 0 to 1, each with a label and what it stands for. */
 export interface MetersItem { kind: 'meters'; meters: { label: string; fraction: number; text: string }[]; about?: string }
-export type Item = TextItem | ButtonItem | TilesItem | MetersItem;
+export type Item = TextItem | ButtonItem | OpenItem | TilesItem | MetersItem;
 
 export interface View { title?: string; aside?: string; items: Item[] }
 
@@ -73,8 +78,6 @@ export async function refreshOwn() {
 export const frameProviders = (m: { providers?: ProviderAbout[] } | null | undefined) =>
   (m?.providers ?? []).filter(p => p.frame).map(p => p.name);
 
-interface Answer { t: string; why?: string; place?: string; view?: View; record?: unknown; again?: number | null }
-
 /** Anything may come from a provider: keep what can be drawn. */
 function clean(view: unknown): View {
   const v = (view ?? {}) as Partial<View>;
@@ -82,8 +85,12 @@ function clean(view: unknown): View {
     !!i && typeof i === 'object' && (
       (i.kind === 'text' && typeof i.text === 'string') ||
       (i.kind === 'button' && typeof i.label === 'string') ||
-      (i.kind === 'tiles' && Array.isArray(i.tiles)) ||
-      (i.kind === 'meters' && Array.isArray(i.meters))));
+      (i.kind === 'open' && typeof i.label === 'string' && i.label.trim().length > 0 && i.label.length <= 80 &&
+        (i.route === undefined || isRoute(i.route)) && Object.keys(i).every(k => k === 'kind' || k === 'label' || k === 'route')) ||
+      (i.kind === 'tiles' && Array.isArray(i.tiles) && i.tiles.every((tile: TilesItem['tiles'][number]) =>
+        tile && typeof tile.label === 'string' && (typeof tile.value === 'string' || typeof tile.value === 'number'))) ||
+      (i.kind === 'meters' && Array.isArray(i.meters) && i.meters.every((meter: MetersItem['meters'][number]) =>
+        meter && typeof meter.label === 'string' && Number.isFinite(meter.fraction) && typeof meter.text === 'string'))));
   return {
     title: typeof v.title === 'string' ? v.title : undefined,
     aside: typeof v.aside === 'string' ? v.aside : undefined,
@@ -92,19 +99,6 @@ function clean(view: unknown): View {
 }
 
 const withPlace = (m: Machine, place: string) => (m.providers ?? []).filter(p => p.places?.includes(place));
-
-async function ask(m: Machine, provider: string, body: object, ms = 12000, signal?: AbortSignal): Promise<Answer> {
-  const r = await fetch(`https://${m.host}/api/provider/${encodeURIComponent(provider)}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...body, token: m.token }),
-    cache: 'no-store',
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms),
-  });
-  const answer: Answer = await r.json().catch(() => ({ t: 'error', why: `HTTP ${r.status}` }));
-  if (answer.t === 'error') throw new Error(answer.why ?? 'it refused');
-  return answer;
-}
 
 /** The other machines with this provider, as it is told of them. */
 function peersOf(m: Machine, provider: ProviderAbout) {
@@ -341,7 +335,8 @@ export function cardItems(m: Machine, filter?: string | null): Shown[] {
 /** A button on `on`'s card was pressed. */
 export async function press(on: Machine, shown: Shown) {
   const { from, provider } = shown;
-  const item = shown.item as ButtonItem;
+  const item = shown.item;
+  if (item.kind !== 'button' || item.disabled) return;
   const key = `${from.id}/${provider}`;
   const pending = requests.get(key);
   if (pressing[on.id] || (pending && !pending.read) || (item.confirm && !confirm(item.confirm))) return;

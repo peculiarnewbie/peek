@@ -41,11 +41,13 @@ During restart backoff discovery drops `frame` and ticket requests return 404.
 ### Page SDK
 
 See the [SDK guide](../sdk/) for typed calls, read-only queries, subscriptions,
-file offers and TypeScript declarations. A page sends `{t:"peek-hello"}` on
-startup. A supporting parent checks the frame window and origin and replies
-to that origin with `{t:"peek-capabilities",version:1,client:"hosted"|"direct",
-features:["theme","renew-ticket","changed"]}`. An older parent can ignore the
-greeting. No socket waits for it, and no credentials are shared.
+app routes, toolbar shortcuts, file offers and TypeScript declarations. A page
+sends `{t:"peek-hello"}` on startup. A supporting parent checks the frame
+window and origin and replies to that origin with
+`{t:"peek-capabilities",version:1,client:"hosted"|"direct",features:[…]}`.
+Current features include `theme`, `renew-ticket`, `changed`, `context`,
+`route`, `screen` and `settings`. An older parent can ignore the greeting. No
+socket waits for it, and no credentials are shared.
 
 Import `connect` from `/p/_sdk.js` inside a plugin page. It uses the page's
 path and frame ticket, applies the client's theme variables, and reconnects
@@ -57,6 +59,7 @@ import { connect } from '/p/_sdk.js';
 const link = connect({
   onOpen: () => link.send({ t: 'view', place: 'page' }),
   onJson: message => console.log(message),
+  onContext: ({ route, visible, viewOnly }) => console.log(route, visible, viewOnly),
 });
 ```
 
@@ -65,15 +68,47 @@ const link = connect({
 whether the socket was open and the message was queued. Call `close()` to
 stop reconnecting, or `notifyChanged()` to ask the parent to refresh providers.
 
+When the page greets the parent and when route or tab visibility changes,
+the parent sends `{t:"peek-context",version:1,route,visible,viewOnly}` to
+the frame's origin. The SDK passes the last three fields to `onContext`.
+The root route is `null`. An older host can leave `viewOnly` unknown
+(`null`). Enforce permissions in the provider regardless of this hint.
+
+The parent checks the current frame window, origin and ticket request. It
+derives the provider and machine itself. The page may request three things.
+
+| SDK method | Message | Effect |
+|---|---|---|
+| `setRoute(route, {replace})` | `{t:"peek-navigate",to:"route",route,replace}` | Set a route or `null`. On the hosted site `replace` defaults to `false`, adding a history entry. |
+| `openSettings()` | `{t:"peek-navigate",to:"settings"}` | Open Plugins at this provider. |
+| `returnToScreen()` | `{t:"peek-navigate",to:"screen"}` | Show this machine's screen. |
+
+The parent ignores navigation from hidden tabs. Leaving the page requires
+recent user activation, so request settings or Screen from a click or tap.
+The methods return whether the SDK sent the request. Check capabilities
+and provide a fallback for older clients.
+
+```js
+tabs.completed.onclick = () => {
+  if (!link.setRoute?.('completed')) render('completed');
+};
+settings.onclick = () => { link.openSettings?.(); };
+```
+
+The hosted address is `/screen/<machine>/<provider>/<route>`. The app owns
+the final segment, which accepts 1–96 ASCII letters, digits, `_` or `-`.
+Treat it as public UI state. Keep secrets, paths and commands out of it.
+Changing the route reuses the open page and socket.
+
 ## Where a page shows
 
 - **In place of the screen,** at `/screen/<machine>/<provider>` on the hosted client.
   - A tab bar has Screen and each app with a page; the toolbar gets a button for each app too.
-  - Back, bookmarks and reloads work.
+  - Back, Forward, bookmarks, Favorite and reloads preserve the app route.
   - Opening an app directly takes a frame ticket and no desktop socket.
     Screen opens that socket on demand. Switching back to an app pauses
     the connected desktop until the user returns.
-- **In a panel over the screen,** on the client a machine serves itself, opened from a toolbar button for each app.
+- **In a panel over the screen,** on the client a machine serves itself, opened from a toolbar button for each app. Its route stays in memory until the panel closes.
 - **Manage** opens the Plugins page from the hosted machine list or plugin overview. Both clients also offer it under Settings.
 
 ## Downloads

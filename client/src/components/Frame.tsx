@@ -7,9 +7,10 @@
 // a token. Its box is always drawn with the provider's and the machine's
 // names, so nothing in it can pass for this client.
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack, type Accessor } from 'solid-js';
+import { isProvider, pageNavigation } from '../app-navigation';
 import { machine, send } from '../connection';
-import { about, current, favorite, home, learn, navigate, pagePath, screenPath, setFavorite, shownPage, HOSTED } from '../hosted';
-import { active, framed, live, onPage, setFramed } from '../state';
+import { about, current, favorite, home, learn, navigate, pagePath, screenPath, setFavorite, shownPage, shownRoute, HOSTED } from '../hosted';
+import { active, framed, live, onPage, setFramed, tabHidden } from '../state';
 import { frameProviders, own, refreshOwn } from '../views';
 import { Icon } from './Icons';
 
@@ -18,15 +19,20 @@ export const PLUGINS = 'plugins';
 /** The machine shown now, as its descriptor says. */
 const shown = () => HOSTED ? current() : own();
 /** Pages of the machine's apps (files, say), for the toolbar. */
-export const appPages = () => frameProviders(shown()).filter(p => p !== PLUGINS);
+export const appPages = () => frameProviders(shown()).filter(p => isProvider(p) && p !== PLUGINS);
 /** Whether the machine has the plugins page. */
 export const hasPlugins = () => frameProviders(shown()).includes(PLUGINS);
 
-/** Open a provider's page: in place of the screen on the hosted client, in a panel otherwise. */
-export function openPage(name: string) {
+// Panel navigation stays in memory on the direct client.
+const [panelRoute, setPanelRoute] = createSignal<string | null>(null);
+
+export function openPage(name: string, route?: string) {
   const m = current();
-  if (HOSTED && m) navigate(pagePath(m, name));
-  else setFramed(framed() === name ? null : name);
+  if (HOSTED && m) navigate(pagePath(m, name, route));
+  else {
+    setPanelRoute(route ?? null);
+    setFramed(framed() === name && !route ? null : name);
+  }
 }
 
 /** What the frame may do. Not: navigate this tab, open windows, or show dialogs. */
@@ -36,7 +42,13 @@ const ALLOW = 'fullscreen; clipboard-write';
 /** The colours sent to the page, so it can look like the client. */
 const THEME = ['--page', '--surface', '--raised', '--ink', '--ink-2', '--muted', '--line', '--s1', '--good', '--warning', '--sans'];
 
-interface Opened { url: string; origin: string; machine: string }
+interface Opened {
+  url: string;
+  origin: string;
+  machine: string;
+  viewOnly: boolean | null;
+  isCurrent: () => boolean;
+}
 
 /** A ticket for `name`'s page on the machine shown now, and the address to frame. */
 function useTicket(name: Accessor<string | null>) {
@@ -75,10 +87,14 @@ function useTicket(name: Accessor<string | null>) {
       body: JSON.stringify({ token: m.token }), cache: 'no-store',
     })
       .then(r => r.ok ? r.json() : r.json().then(b => Promise.reject(Object.assign(new Error(b.error || `HTTP ${r.status}`), { retryable: r.status === 404 || r.status >= 500 }))))
-      .then(({ ticket, path }) => {
+      .then(({ ticket, path, viewOnly }) => {
         if (ctl.signal.aborted) return;
         failures = 0;
-        setSrc({ url: `${m.base}${path}#ticket=${ticket}`, origin: new URL(m.base).origin, machine: m.name });
+        setSrc({
+          url: `${m.base}${path}#ticket=${ticket}`, origin: new URL(m.base).origin, machine: m.name,
+          viewOnly: typeof viewOnly === 'boolean' ? viewOnly : null,
+          isCurrent: () => !ctl.signal.aborted && target() === t,
+        });
       })
       .catch(e => {
         if (ctl.signal.aborted) return;
@@ -92,17 +108,54 @@ function useTicket(name: Accessor<string | null>) {
   return { src, error, renew };
 }
 
-function PageFrame(props: { name: string; src: Opened; renew: () => void }) {
+function PageFrame(props: { name: string; src: Opened; renew: () => void; route?: string | null }) {
   let frame!: HTMLIFrameElement;
+  const [ready, setReady] = createSignal(false);
+  const post = (message: object) => {
+    if (frame.isConnected && props.src.isCurrent()) frame.contentWindow?.postMessage(message, props.src.origin);
+  };
+  const context = () => ({
+    t: 'peek-context', version: 1, route: props.route ?? null, visible: !tabHidden(), viewOnly: props.src.viewOnly,
+  });
+  createEffect(() => ready() && props.name !== PLUGINS && context(), value => {
+    if (value) post(value);
+  });
+  createEffect(() => ready() && props.name === PLUGINS && props.route, name => {
+    if (isProvider(name)) post({ t: 'focus-plugin', name });
+  });
+
+  function navigateFromPage(data: unknown) {
+    if (tabHidden() || props.name === PLUGINS || !isProvider(props.name)) return;
+    const request = pageNavigation(data);
+    if (!request) return;
+    const m = current();
+    if (request.to === 'route') {
+      if (HOSTED && m) navigate(pagePath(m, props.name, request.route), request.replace);
+      else setPanelRoute(request.route);
+    } else {
+      // Leaving an app requires a user interaction in the visible tab.
+      if (!navigator.userActivation?.isActive) return;
+      if (request.to === 'settings') openPage(PLUGINS, props.name);
+      else if (HOSTED && m) navigate(screenPath(m));
+      else setFramed(null);
+    }
+  }
+
   // A page may say the machine's providers changed (the plugins page, after
   // an install): look at them again, now and once its providers have started.
   const onMessage = (e: MessageEvent) => {
-    if (e.source !== frame.contentWindow || e.origin !== props.src.origin) return;
+    if (!frame.isConnected || !props.src.isCurrent() || e.source !== frame.contentWindow || e.origin !== props.src.origin) return;
     if (e.data?.t === 'peek-hello') {
-      frame.contentWindow?.postMessage({
+      post({
         t: 'peek-capabilities', version: 1, client: HOSTED ? 'hosted' : 'direct',
-        features: ['theme', 'renew-ticket', 'changed'],
-      }, props.src.origin);
+        features: ['theme', 'renew-ticket', 'changed', 'context', 'route', 'screen', 'settings'],
+      });
+      if (ready()) post(context());
+      else setReady(true);
+      return;
+    }
+    if (e.data?.t === 'peek-navigate') {
+      navigateFromPage(e.data);
       return;
     }
     // A page can request a fresh ticket, never obtain the machine's token.
@@ -127,17 +180,18 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void }) {
     const css = getComputedStyle(document.documentElement);
     const vars = Object.fromEntries(THEME.map(k => [k, css.getPropertyValue(k).trim()]));
     // Only to the machine's origin: if the frame went elsewhere, it gets nothing.
-    frame.contentWindow?.postMessage({ t: 'theme', vars }, props.src.origin);
+    post({ t: 'theme', vars });
+    if (props.name === PLUGINS) setReady(true);
     if (props.name === PLUGINS && HOSTED) {
       const m = current();
       if (m?.plugins) {
-        frame.contentWindow?.postMessage({
+        post({
           t: 'preview',
           machine: m.name,
           items: m.plugins.items,
           view_only: m.plugins.viewOnly,
           remote_install: m.plugins.remoteInstall,
-        }, props.src.origin);
+        });
       }
     }
   }
@@ -157,7 +211,7 @@ export function Frame() {
           <button class="tb icon" title="Close" onClick={() => setFramed(null)}><Icon name="x" /></button>
         </div>
         <Show when={src()} keyed fallback={<div id="frame-wait">{error() || 'Opening…'}</div>}>
-          {opened => <PageFrame name={framed()!} src={opened} renew={renew} />}
+          {opened => <PageFrame name={framed()!} route={panelRoute()} src={opened} renew={renew} />}
         </Show>
       </div>
     </Show>
@@ -167,7 +221,7 @@ export function Frame() {
 /** A provider's page in place of the screen, with a tab for each and one back to the screen. */
 export function ProviderPage() {
   const name = () => HOSTED ? shownPage() : null;
-  const pinned = () => favorite() === `${current()?.id}/${name()}`;
+  const pinned = () => favorite() === [current()?.id, name(), shownRoute()].filter(Boolean).join('/');
   const { src, error, renew } = useTicket(name);
   // The machine stops sending the screen while it is not shown.
   createEffect(onPage, () => { send({ t: 'vis', v: untrack(active) }); });
@@ -186,7 +240,7 @@ export function ProviderPage() {
           <Show when={name() !== PLUGINS && src()}>
             <button class={['tb icon dfav', { on: pinned() }]} aria-pressed={pinned() ? 'true' : 'false'}
               title={pinned() ? 'Remove favorite' : 'Open this app with the Favorite shortcut'}
-              onClick={() => setFavorite(pinned() ? null : current()!.id, name()!)}>
+              onClick={() => setFavorite(pinned() ? null : current()!.id, name()!, shownRoute())}>
               <Icon name="star" />
             </button>
           </Show>
@@ -203,7 +257,7 @@ export function ProviderPage() {
             </Show>
           </div>
         </div>}>
-          {opened => <PageFrame name={name()!} src={opened} renew={renew} />}
+          {opened => <PageFrame name={name()!} route={shownRoute()} src={opened} renew={renew} />}
         </Show>
       </div>
     </Show>

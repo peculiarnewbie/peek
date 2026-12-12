@@ -1,5 +1,5 @@
 // Open a plugin page's socket and keep it connected while the page is open.
-export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, onCapabilities } = {}) {
+export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, onCapabilities, onContext } = {}) {
   const name = /^\/p\/([a-z0-9-]+)\//.exec(location.pathname)?.[1];
   if (!name) throw new Error('Open this page from peek at /p/<name>/.');
 
@@ -12,14 +12,30 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
   const listeners = new Map();
   let sequence = 0;
   let capabilities = null;
+  let context = null;
+  let parentOrigin;
+  const routeOK = route => route === null || (typeof route === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(route));
+  function navigate(to, options = {}) {
+    if (stopped || !capabilities?.features.includes(to)) return false;
+    parent.postMessage({ t: 'peek-navigate', to, ...options }, parentOrigin);
+    return true;
+  }
 
-  const fromParent = ({ source, data }) => {
-    if (source !== parent || parent === window) return;
+  const fromParent = ({ source, origin, data }) => {
+    if (source !== parent || parent === window || (parentOrigin && origin !== parentOrigin)) return;
     if (data?.t === 'peek-capabilities' && data.version === 1 &&
         ['hosted', 'direct'].includes(data.client) && Array.isArray(data.features) &&
         data.features.every(f => typeof f === 'string')) {
+      parentOrigin = origin;
       capabilities = { client: data.client, features: [...data.features] };
       onCapabilities?.(capabilities);
+      return;
+    }
+    if (data?.t === 'peek-context' && data.version === 1 && capabilities?.features.includes('context') &&
+        routeOK(data.route) && typeof data.visible === 'boolean' &&
+        (data.viewOnly === null || typeof data.viewOnly === 'boolean')) {
+      context = { route: data.route, visible: data.visible, viewOnly: data.viewOnly };
+      onContext?.(context);
       return;
     }
     if (data?.t !== 'theme' || !data.vars || typeof data.vars !== 'object') return;
@@ -129,6 +145,13 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
     call: (t, args, options) => invoke({ t: 'do', do: { t, args } }, options),
     query: (t, args, options) => invoke({ t: 'query', query: { t, args } }, options),
     get capabilities() { return capabilities; },
+    get context() { return context; },
+    setRoute(route, { replace = false } = {}) {
+      if (!routeOK(route) || typeof replace !== 'boolean') return false;
+      return navigate('route', { route, replace });
+    },
+    openSettings: () => navigate('settings'),
+    returnToScreen: () => navigate('screen'),
     subscribe(type, listener) {
       if (stopped) throw new Error('Disconnected.');
       if (!listeners.has(type)) listeners.set(type, new Set());
