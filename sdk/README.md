@@ -142,6 +142,13 @@ return an event such as `{ t: 'counter', count }` from `app.snapshot`. Peek
 sends it on open and refreshes open apps and Stats views after each successful
 action. An active Stats view is requested again after a provider restart.
 
+A card can show a live image with `{ kind: 'thumbnail', jpeg, alt: 'Desktop snapshot' }`.
+Use a base64 JPEG without a URL prefix, at most 320 × 200 pixels and 48 KiB
+encoded. Provide up to 160 characters of alt text. The hosted client omits
+thumbnail items from saved cards. Keep private pixels out of the persistent
+`record` and include a status line for older clients. See
+[Snapshots](../examples/provider/snapshots/) for a complete example.
+
 ### Refresh after an external change
 
 Call `await refresh()` in JavaScript or TypeScript, or `refresh()` in Python,

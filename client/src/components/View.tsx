@@ -60,6 +60,11 @@ export function ItemView(props: ItemActions & { item: Item }) {
           </>}</For>
         </div>
       )}</Match>
+      <Match when={props.item.kind === 'thumbnail' && props.item}>{i => (
+        <figure class="thumbnail">
+          <img src={'data:image/jpeg;base64,' + i().jpeg} alt={i().alt} width="320" height="200" loading="lazy" decoding="async" />
+        </figure>
+      )}</Match>
     </Switch>
   );
 }

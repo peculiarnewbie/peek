@@ -253,6 +253,12 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       const open = "a[href='/screen/desk/notes']";
       const manage = "a[href='/screen/desk/plugins']";
       await until(() => evaluate(`!!document.querySelector("${open}") && !!document.querySelector("${manage}")`), 'machine Open and Manage');
+      await until(() => evaluate("document.querySelector('.dviews .thumbnail img')?.naturalWidth === 12"), 'synthetic Snapshots thumbnail');
+      assert.equal(await evaluate(`(() => {
+        const jpeg = document.querySelector('.thumbnail img').src.split(',')[1];
+        return Object.values(localStorage).some(value => value.includes(jpeg));
+      })()`), false);
+      console.log('PASS: hosted Machines renders a synthetic JPEG and keeps it out of browser storage');
       await evaluate("[...document.querySelectorAll('.pfilter .pill')].find(b=>b.textContent.startsWith('vitals')).click()");
       await until(() => evaluate("document.querySelector('.dviews .pasof')?.textContent.startsWith('Updated')"), 'filtered card and timestamp');
       await evaluate("[...document.querySelectorAll('.dtabs button')].find(b=>b.textContent==='Plugins').click()");

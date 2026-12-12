@@ -538,6 +538,10 @@ Try [Drop](examples/provider/drop/) to send text, links and files between
 paired machines. The hosted site asks before each transfer. The receiver
 keeps its own inbox, also available through the machine’s direct page.
 
+[Snapshots](examples/provider/snapshots/) puts a small desktop preview on
+the machine’s hosted card. Capture starts off. Once enabled, paired viewers
+can see snapshots without opening the desktop.
+
 ## How it works
 
 - **Capture**: DXGI Desktop Duplication on Windows, wlr-screencopy on
