@@ -456,6 +456,7 @@ fn provider_command(args: &Args, action: &ProviderCommand) -> Result<(), String>
                 ));
             }
             // A new command for a provider that runs: stop the old one first.
+            plugins::Catalog::new(dir.clone(), vec![]).new_command(name)?;
             if all.remove(name).is_some() {
                 save(&all)?;
                 tell(true);
@@ -467,10 +468,10 @@ fn provider_command(args: &Args, action: &ProviderCommand) -> Result<(), String>
             Ok(())
         }
         ProviderCommand::Remove { name } => {
-            if all.remove(name).is_none() {
+            if !all.contains_key(name) {
                 return Err(format!("no provider is called {name} (see `peek provider list`)"));
             }
-            save(&all)?;
+            plugins::Catalog::new(dir.clone(), vec![]).remove(name, false)?;
             println!("Removed {name}.");
             tell(false);
             Ok(())

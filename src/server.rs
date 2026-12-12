@@ -3,7 +3,7 @@
 //! process, or in a provider's) and to the other providers.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::engine::Out;
-use crate::pairing::{self, Pairing, RedeemError};
+use crate::pairing::{self, FrameScope, Pairing, RedeemError};
+use crate::plugins::{PLUGINS, Page, provider_page};
 use crate::provider::Link;
 use crate::screen;
 
@@ -387,11 +388,14 @@ async fn about(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respons
     // something to show, for one).
     let mut providers = vec![serde_json::json!({ "name": "screen" })];
     for (name, link) in shared.plugins.running() {
-        let mut about = link.about();
+        let announced = link.about();
+        let frame = provider_page(&name, announced.as_ref()).is_some();
+        let mut about = announced.unwrap_or_default();
         // Where its page is stays here; the client hears only that there is one.
         about.remove("page");
         about.remove("events");
-        if page_available(&shared, &name) {
+        about.remove("frame");
+        if frame {
             about.insert("frame".into(), true.into());
         }
         about.insert("name".into(), name.as_str().into());
@@ -481,12 +485,21 @@ async fn pair(
     }
 }
 
-/// Whether `given` lets a client in: a paired browser's token or the
-/// host's. The hosted client always needs one, even on a host started with
-/// `--no-token`.
-fn token_ok(shared: &Shared, given: &str, web: bool) -> bool {
-    let needs_token = web || shared.token.is_some();
-    !needs_token || shared.pairing.check(given).is_some() || shared.token.as_deref().is_some_and(|t| token_matches(given, t))
+/// Keep the issuing identity for page tickets and connection logging.
+enum Access {
+    Direct,
+    Paired(pairing::Client),
+}
+
+/// The hosted client always needs a token, even on a host started with `--no-token`.
+fn authenticate(shared: &Shared, given: &str, web: bool) -> Option<Access> {
+    if let Some(client) = shared.pairing.check(given) {
+        Some(Access::Paired(client))
+    } else if shared.token.as_deref().map_or(!web, |token| token_matches(given, token)) {
+        Some(Access::Direct)
+    } else {
+        None
+    }
 }
 
 /// Whether a message to a provider asks it to act (`do`, or `peer`: the
@@ -523,7 +536,7 @@ async fn provider(
     };
     let body_token = req.remove("token");
     let given = bearer_token(&headers).or_else(|| body_token.as_ref().and_then(|t| t.as_str())).unwrap_or_default();
-    if !token_ok(&shared, given, web) {
+    if authenticate(&shared, given, web).is_none() {
         return error(StatusCode::FORBIDDEN, "token");
     }
     let Some(link) = shared.plugins.get(&name) else {
@@ -558,7 +571,7 @@ fn host_request(shared: &Shared, headers: &HeaderMap, body: &[u8]) -> Result<(bo
         return Err(error(StatusCode::BAD_REQUEST, "request"));
     };
     let given = bearer.or_else(|| req.get("token").and_then(|t| t.as_str())).unwrap_or_default();
-    if !local && !token_ok(shared, given, web) {
+    if !local && authenticate(shared, given, web).is_none() {
         return Err(error(StatusCode::FORBIDDEN, "token"));
     }
     if shared.view_only && !local {
@@ -647,7 +660,7 @@ async fn plugins_api(State(shared): State<Arc<Shared>>, headers: HeaderMap, body
     };
     let body_token = ask.remove("token");
     let given = bearer_token(&headers).or_else(|| body_token.as_ref().and_then(|t| t.as_str())).unwrap_or_default();
-    if !token_ok(&shared, given, web) {
+    if authenticate(&shared, given, web).is_none() {
         return error(StatusCode::FORBIDDEN, "token");
     }
     let plugins = shared.plugins.clone();
@@ -671,22 +684,18 @@ async fn plugins_api(State(shared): State<Arc<Shared>>, headers: HeaderMap, body
 
 /// How long a ticket lasts.
 const TICKET_FOR: Duration = Duration::from_secs(12 * 60 * 60);
-/// The plugins page: peek's own, served from peek itself.
-const PLUGINS: &str = "plugins";
-const PLUGINS_PAGE: &str = include_str!("plugins.html");
 
-enum Page { Builtin(&'static str), Folder(std::path::PathBuf) }
-
-fn provider_page(name: &str, link: Option<&crate::provider::Link>) -> Option<Page> {
-    const PAGES: &[(&str, &str)] = &[("plugins", PLUGINS_PAGE), ("files", peek_files::PAGE), ("processes", peek_processes::PAGE)];
-    if name == PLUGINS { return Some(Page::Builtin(PLUGINS_PAGE)); }
-    let link = link?;
-    if let Some((_, page)) = PAGES.iter().find(|(n, _)| *n == name) { return Some(Page::Builtin(page)); }
-    link.about().get("page")?.as_str().map(|p| Page::Folder(p.into()))
+fn current_page(name: &str, link: Option<&Link>) -> Option<Page> {
+    provider_page(name, link.and_then(Link::about).as_ref())
 }
 
-fn page_available(shared: &Shared, name: &str) -> bool {
-    provider_page(name, shared.plugins.get(name).as_deref()).is_some()
+fn frame_scope<'a>(shared: &'a Shared, name: &'a str, link: Option<&'a Link>) -> FrameScope<'a> {
+    FrameScope {
+        provider: name,
+        installation: link.map_or("manager", |l| &l.installation),
+        view_only: shared.view_only,
+        host_token: shared.token.as_deref(),
+    }
 }
 
 /// A ticket for a provider's page: asked for with a token, as a request to
@@ -714,13 +723,15 @@ async fn frame_ticket(
             req["token"].as_str().unwrap_or_default()
         }
     };
-    if !token_ok(&shared, given, web) {
+    let Some(access) = authenticate(&shared, given, web) else {
         return reply(StatusCode::FORBIDDEN, serde_json::json!({ "error": "token" }));
-    }
-    if !page_available(&shared, &name) {
+    };
+    let link = shared.plugins.get(&name);
+    if current_page(&name, link.as_deref()).is_none() {
         return reply(StatusCode::NOT_FOUND, serde_json::json!({ "error": "no page" }));
     }
-    let ticket = shared.pairing.frame_ticket(&name, TICKET_FOR);
+    let client = match &access { Access::Direct => None, Access::Paired(c) => Some(c) };
+    let ticket = shared.pairing.frame_ticket(frame_scope(&shared, &name, link.as_deref()), client, TICKET_FOR);
     reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/") }))
 }
 
@@ -744,7 +755,7 @@ async fn page_file(state: State<Arc<Shared>>, Path((name, path)): Path<(String, 
 /// own pages, may frame it.
 async fn page(State(shared): State<Arc<Shared>>, name: String, path: String) -> Response {
     let mime = content_type(&path);
-    let body = match provider_page(&name, shared.plugins.get(&name).as_deref()) {
+    let body = match current_page(&name, shared.plugins.get(&name).as_deref()) {
         Some(Page::Builtin(page)) if path.is_empty() || path == "index.html" => page.as_bytes().to_vec(),
         Some(Page::Folder(dir)) => {
             let Ok(Ok(body)) = tokio::task::spawn_blocking(move || {
@@ -890,7 +901,12 @@ async fn frame_ws(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let ticket = query.get("ticket").map_or("", String::as_str);
-    if !origin_ok(&headers, shared.token.is_none()) || !shared.pairing.frame_ticket_ok(ticket, &name) {
+    // Validate against exactly the link that will own the upgraded socket.
+    let link = shared.plugins.get(&name);
+    // A temporary stop during an update should trigger a retry, not renewal.
+    if name != PLUGINS && link.is_none() { return StatusCode::NOT_FOUND.into_response(); }
+    let scope = frame_scope(&shared, &name, link.as_deref());
+    if !origin_ok(&headers, shared.token.is_none()) || !shared.pairing.frame_ticket_ok(ticket, scope) {
         return upgrade.on_upgrade(|mut socket| async move {
             let _ = socket
                 .send(Message::Close(Some(CloseFrame { code: CLOSE_BAD_TOKEN, reason: "bad ticket".into() })))
@@ -900,9 +916,10 @@ async fn frame_ws(
     if name == PLUGINS {
         return upgrade.on_upgrade(move |socket| plugins_client(socket, shared));
     }
-    let Some(link) = shared.plugins.get(&name) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let Some(link) = link else { return StatusCode::NOT_FOUND.into_response() };
+    if current_page(&name, Some(&link)).is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     upgrade.on_upgrade(move |socket| frame_client(socket, shared, link))
 }
 
@@ -1227,14 +1244,13 @@ fn from_provider(name: &str, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> scr
 /// one, or the host's own), even on a host started with `--no-token`.
 async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<String, String>, addr: SocketAddr, web: bool) {
     let given = query.get("token").map_or("", String::as_str);
-    let paired = shared.pairing.check(given);
-    if !token_ok(&shared, given, web) {
+    let Some(access) = authenticate(&shared, given, web) else {
         crate::log!("bad token from {}", addr.ip());
         let _ = socket
             .send(Message::Close(Some(CloseFrame { code: CLOSE_BAD_TOKEN, reason: "bad token".into() })))
             .await;
         return;
-    }
+    };
 
     if query.get("v").map(String::as_str) != Some(PROTOCOL) {
         // A tab left open across a host upgrade: its script predates this protocol.
@@ -1254,7 +1270,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     let (tx, mut rx) = unbounded_channel::<Out>();
     let reply = tx.clone();
     // The providers this socket has a channel on.
-    let mut opened: HashSet<String> = HashSet::new();
+    let mut opened: HashMap<String, String> = HashMap::new();
     let mut session = match &shared.screen {
         Screen::Here(screen) => Some(screen::open(screen, id, &query, Arc::new(move |out| drop(tx.send(out))))),
         Screen::Provider(link) => {
@@ -1262,9 +1278,9 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
             None
         }
     };
-    match &paired {
-        Some(c) => crate::log!("client connected: {} ({})", addr.ip(), c.label),
-        None => crate::log!("client connected: {}", addr.ip()),
+    match access {
+        Access::Paired(c) => crate::log!("client connected: {} ({})", addr.ip(), c.label),
+        Access::Direct => crate::log!("client connected: {}", addr.ip()),
     }
 
     let (mut sink, mut stream) = socket.split();
@@ -1313,25 +1329,27 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         };
         match CoreMsg::parse(&text) {
             Some(CoreMsg::Open { p }) => {
-                if let Some(link) = shared.plugins.get(&p)
-                    && opened.insert(p.clone())
-                {
+                if let Some(link) = shared.plugins.get(&p) {
+                    opened.insert(p.clone(), link.installation.clone());
                     link.open(id, &HashMap::new(), from_provider(&p, reply.clone()));
                 }
             }
             Some(CoreMsg::To { p, m }) => {
-                if let (Some(link), true) = (shared.plugins.get(&p), opened.contains(&p)) {
-                    if shared.view_only && acts(&m) {
-                        let refused = serde_json::json!({ "t": "error", "why": VIEW_ONLY });
-                        from_provider(&p, reply.clone())(Out::Text(refused.to_string()));
-                    } else {
-                        link.text(id, &m.to_string());
-                    }
+                let Some(installation) = opened.get(&p) else { continue };
+                if shared.view_only && acts(&m) {
+                    let refused = serde_json::json!({ "t": "error", "why": VIEW_ONLY });
+                    from_provider(&p, reply.clone())(Out::Text(refused.to_string()));
+                } else if m == serde_json::json!({ "t": "view", "place": "page" }) {
+                    shared.plugins.watch_page(&p, id, installation, from_provider(&p, reply.clone()));
+                } else if let Some(link) = shared.plugins.get(&p).filter(|l| &l.installation == installation) {
+                    link.text(id, &m.to_string());
+                } else {
+                    from_provider(&p, reply.clone())(Out::Text(r#"{"t":"error","why":"provider changed or unavailable"}"#.into()));
                 }
             }
             Some(CoreMsg::Close { p }) => {
-                if let (Some(link), true) = (shared.plugins.get(&p), opened.remove(&p)) {
-                    link.close(id);
+                if opened.remove(&p).is_some() {
+                    shared.plugins.close_channel(p, id);
                 }
             }
             Some(CoreMsg::PairCode) => {
@@ -1428,10 +1446,8 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         (Screen::Here(_), None) => {}
     }
     shared.plugins.set_screen_visible(id, false);
-    for p in opened {
-        if let Some(link) = shared.plugins.get(&p) {
-            link.close(id);
-        }
+    for p in opened.into_keys() {
+        shared.plugins.close_channel(p, id);
     }
     writer.abort();
     crate::log!("client disconnected: {}", addr.ip());
@@ -1468,8 +1484,8 @@ mod tests {
     #[test]
     fn built_in_pages_require_a_running_provider() {
         assert!(provider_page("files", None).is_none());
-        let link = crate::provider::Link::new("files");
-        assert!(matches!(provider_page("files", Some(&link)), Some(Page::Builtin(p)) if p == peek_files::PAGE));
+        assert!(current_page("files", Some(&Link::new("files"))).is_none());
+        assert!(matches!(provider_page("files", Some(&serde_json::Map::new())), Some(Page::Builtin(p)) if p == peek_files::PAGE));
         assert!(matches!(provider_page("plugins", None), Some(Page::Builtin(_))));
     }
 
@@ -1676,6 +1692,18 @@ mod tests {
         bearer.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong-token"));
         let res = frame_ticket(state.clone(), Path(PLUGINS.into()), bearer, with_body).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // A manager ticket issued over HTTP must retain the paired identity.
+        let (client, token) = shared.pairing.redeem(&shared.pairing.new_code().unwrap(), "phone").ok().unwrap();
+        let body = Bytes::from(serde_json::json!({"token": token}).to_string());
+        let res = frame_ticket(state.clone(), Path(PLUGINS.into()), HeaderMap::new(), body).await;
+        let reply = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        let reply = serde_json::from_slice::<serde_json::Value>(&reply).unwrap();
+        let ticket = reply["ticket"].as_str().unwrap();
+        let scope = frame_scope(&shared, PLUGINS, None);
+        assert!(shared.pairing.frame_ticket_ok(ticket, scope));
+        assert!(shared.pairing.revoke(&client.id));
+        assert!(!shared.pairing.frame_ticket_ok(ticket, scope));
 
         let mut local = HeaderMap::new();
         local.insert(header::AUTHORIZATION, format!("Bearer {}", shared.pairing.local_secret).parse().unwrap());

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::provider::{Link, Program, Start};
+use crate::screen::Sink;
 
 pub const PROVIDERS_FILE: &str = "providers.json";
 const STATE_FILE: &str = "plugins.json";
@@ -37,6 +38,23 @@ const MANIFEST: &str = "peek-plugin.json";
 pub const OWN: [&str; 6] = ["screen", "vitals", "power", "plugins", "files", "processes"];
 /// How long a plugin fetched to be looked at waits to be installed.
 const STAGED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// The plugins page: peek's own, served from peek itself.
+pub const PLUGINS: &str = "plugins";
+const PLUGINS_PAGE: &str = include_str!("plugins.html");
+
+pub(crate) enum Page { Builtin(&'static str), Folder(PathBuf) }
+
+/// Discovery, management, assets and ticket issuance use the same announcement.
+pub(crate) fn provider_page(name: &str, about: Option<&Map<String, Value>>) -> Option<Page> {
+    if name == PLUGINS { return Some(Page::Builtin(PLUGINS_PAGE)); }
+    let about = about?;
+    match name {
+        "files" => Some(Page::Builtin(peek_files::PAGE)),
+        "processes" => Some(Page::Builtin(peek_processes::PAGE)),
+        _ => about.get("page")?.as_str().map(|p| Page::Folder(p.into())),
+    }
+}
 
 /// A name that can stand in an address and a message: short, lowercase
 /// letters, digits and dashes, and not one of peek's own.
@@ -96,6 +114,31 @@ struct State {
     sources: BTreeMap<String, String>,
     #[serde(default)]
     links: BTreeMap<String, String>,
+    /// Stable across restarts, renewed on a fresh install even if data was kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installations: BTreeMap<String, String>,
+}
+
+impl State {
+    fn installation(&self, name: &str) -> &str {
+        // Installations predating IDs retain their old identity until removed.
+        self.installations.get(name).map_or("original", String::as_str)
+    }
+
+    fn new_installation(&mut self, name: &str) -> Result<(), String> {
+        self.installations.insert(name.into(), crate::pairing::random_hex(16).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    fn set_on(&mut self, name: &str, on: bool) {
+        if on {
+            self.off.remove(name);
+            self.on.insert(name.into());
+        } else {
+            self.on.remove(name);
+            self.off.insert(name.into());
+        }
+    }
 }
 
 fn contract_version() -> u32 { 1 }
@@ -211,6 +254,15 @@ impl Catalog {
 
     pub fn is_linked(&self, name: &str) -> bool {
         self.state().links.contains_key(name)
+    }
+
+    pub fn new_command(&self, name: &str) -> Result<(), String> {
+        let mut state = self.state();
+        if state.links.contains_key(name) || self.plugins_dir().join(name).exists() {
+            return Err(format!("{name} is already installed as a plugin"));
+        }
+        state.new_installation(name)?;
+        self.save(&state)
     }
 
     /// Everything there is, on or off.
@@ -346,6 +398,7 @@ impl Catalog {
         state.on.remove(name);
         state.settings.remove(name);
         state.sources.remove(name);
+        state.installations.remove(name);
         self.save(&state)
     }
 
@@ -362,7 +415,7 @@ impl Catalog {
             return Err(format!("{name} cannot be turned on or off here"));
         }
         let mut state = self.state();
-        if on { state.off.remove(name); state.on.insert(name.into()); } else { state.on.remove(name); state.off.insert(name.into()); }
+        state.set_on(name, on);
         self.save(&state)
     }
 
@@ -470,8 +523,9 @@ impl Catalog {
             }
             self.prepare(&staged)?;
             let dest = self.plugins_dir().join(&name);
-            fs::rename(&staged.root, &dest).map_err(|e| format!("cannot move it into {}: {e}", dest.display()))?;
             let mut state = self.state();
+            state.new_installation(&name)?;
+            fs::rename(&staged.root, &dest).map_err(|e| format!("cannot move it into {}: {e}", dest.display()))?;
             state.off.remove(&name);
             state.on.remove(&name);
             state.sources.insert(name.clone(), staged.from.clone());
@@ -504,11 +558,18 @@ impl Catalog {
                 return Err(linked_update_error(&name));
             }
             if staged.until <= Instant::now() { return Err("look at it again first: the staged plugin expired".into()); }
-            if !self.specs().iter().any(|s| s.name == name && s.kind == Kind::Plugin) {
+            let Some(previous) = self.specs().into_iter().find(|s| s.name == name && s.kind == Kind::Plugin) else {
                 return Err(format!("{name} is not installed: install it instead"));
-            }
+            };
             self.prepare(&staged)?;
             let dest = self.plugins_dir().join(&name);
+            let mut state = self.state();
+            // A new default applies only to fresh installs. A change of source
+            // preserves settings and enablement, but requires fresh page access.
+            state.set_on(&name, is_on(&state, &previous));
+            if state.sources.get(&name) != Some(&staged.from) {
+                state.new_installation(&name)?;
+            }
             let old = staged.dir.join("old");
             let until = Instant::now() + std::time::Duration::from_secs(2);
             loop {
@@ -522,7 +583,6 @@ impl Catalog {
                 fs::rename(&old, &dest).map_err(|restore| format!("cannot move it into {}: {e}; cannot restore old plugin: {restore}", dest.display()))?;
                 return Err(format!("cannot move it into {}: {e}", dest.display()));
             }
-            let mut state = self.state();
             if let Some(settings) = state.settings.get_mut(&name) {
                 settings.retain(|key, value| staged.manifest.settings.get(key).is_some_and(|def| check_setting(key, def, value).is_ok()));
             }
@@ -599,6 +659,7 @@ impl Catalog {
             return Err(format!("plugin program not found: {program}"));
         }
         let path = dir.into_os_string().into_string().map_err(|_| format!("cannot store the path to {source:?} as text"))?;
+        state.new_installation(&name)?;
         say(&format!("{name}: {}", manifest.description));
         say(&format!("  runs:  {} (as this machine's peek user, with its full rights)", manifest.run.join(" ")));
         state.off.remove(&name);
@@ -632,6 +693,9 @@ pub struct Plugins {
     view_only: bool,
     running: RwLock<BTreeMap<String, Arc<Link>>>,
     staged: Mutex<HashMap<String, Staged>>,
+    /// Stats subscriptions outlive a manual restart, but never an installation.
+    /// Lock after running, so a close cannot race a replacement opening the watch.
+    watches: Mutex<HashMap<(String, u64), (String, Sink)>>,
     /// One change at a time. Set to true during shutdown.
     changing: Mutex<bool>,
     /// Client ids currently watching the screen (`vis: true`).
@@ -646,6 +710,7 @@ impl Plugins {
             view_only,
             running: RwLock::default(),
             staged: Mutex::default(),
+            watches: Mutex::default(),
             changing: Mutex::default(),
             screen_viewers: Mutex::default(),
         });
@@ -668,14 +733,31 @@ impl Plugins {
             (was_active != is_active).then_some(is_active)
         };
         if let Some(active) = transition {
-            let state = if active { "active" } else { "idle" };
-            let msg = json!({ "t": "event", "screen": state }).to_string();
             for (_, link) in self.running() {
-                if link.wants_event("screen") {
-                    link.event(&msg);
-                }
+                link.screen_visible(active);
             }
         }
+    }
+
+    pub fn watch_page(&self, name: &str, id: u64, installation: &str, sink: Sink) {
+        let link = {
+            let running = self.running.read().unwrap();
+            self.watches.lock().unwrap().insert((name.into(), id), (installation.into(), sink.clone()));
+            running.get(name).cloned()
+        };
+        if let Some(link) = link.filter(|l| l.installation == installation) {
+            link.watch_page(id, sink);
+        }
+    }
+
+    pub fn close_channel(&self, name: String, id: u64) {
+        let link = {
+            let running = self.running.read().unwrap();
+            let link = running.get(&name).cloned();
+            self.watches.lock().unwrap().remove(&(name, id));
+            link
+        };
+        if let Some(link) = link { link.close(id); }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Link>> {
@@ -705,9 +787,12 @@ impl Plugins {
         let wanted: Vec<Spec> = self.catalog.specs().into_iter().filter(|s| is_on(&state, s)).collect();
         let mut running = self.running.write().unwrap();
         let gone: Vec<String> = running
-            .keys()
-            .filter(|n| !wanted.iter().any(|s| &s.name == *n) || again == Some(n.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(name, link)| {
+                again == Some(name.as_str()) || link.installation != state.installation(name)
+                    || !wanted.iter().any(|s| &s.name == *name)
+            })
+            .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
             if let Some(link) = running.remove(&name) {
@@ -716,7 +801,7 @@ impl Plugins {
             }
         }
         for spec in wanted {
-            if !running.contains_key(&spec.name) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = running.entry(spec.name.clone()) {
                 if spec.manifest.is_some() {
                     let dir = self.catalog.data_dir(&spec.name);
                     if let Err(e) = fs::create_dir_all(&dir) {
@@ -724,7 +809,15 @@ impl Plugins {
                     }
                 }
                 crate::log!("plugins: starting {} ({})", spec.name, spec.runs);
-                running.insert(spec.name.clone(), Link::spawn(&spec.name, spec.start, self.view_only));
+                let installation = state.installation(&spec.name);
+                let active = !self.screen_viewers.lock().unwrap().is_empty();
+                let link = Link::spawn(&spec.name, spec.start, self.view_only, installation, active);
+                for ((name, id), (owner, sink)) in self.watches.lock().unwrap().iter() {
+                    if name == &spec.name && owner == installation {
+                        link.watch_page(*id, sink.clone());
+                    }
+                }
+                slot.insert(link);
             }
         }
     }
@@ -836,6 +929,7 @@ impl Plugins {
         }))
         .chain(self.catalog.specs().into_iter().map(|s| {
             let link = self.get(&s.name);
+            let snapshot = link.as_ref().map(|l| l.snapshot()).unwrap_or_default();
             let mut item = json!({
                 "name": s.name,
                 "kind": s.kind.word(),
@@ -844,8 +938,8 @@ impl Plugins {
                 "on": is_on(&state, &s),
                 "removable": s.kind != Kind::Own,
                 "linked": s.linked,
-                "status": link.as_ref().map(|l| l.status()),
-                "page": link.as_ref().is_some_and(|l| l.about().contains_key("page")),
+                "status": snapshot.status,
+                "page": provider_page(&s.name, snapshot.about.as_ref()).is_some(),
             });
             if let Some(m) = &s.manifest {
                 item["version"] = json!(m.version);
@@ -1110,13 +1204,13 @@ mod tests {
         let plugins = Plugins::start(Catalog::new(root.clone(), vec![]), false);
         let link = plugins.get("sample").unwrap();
         let until = Instant::now() + Duration::from_secs(3);
-        while link.status()["running"] == false && Instant::now() < until {
+        while link.snapshot().status["running"] == false && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(link.status()["running"], true);
+        assert_eq!(link.snapshot().status["running"], true);
         plugins.stop_all();
-        assert_eq!(link.status()["running"], false);
-        assert_eq!(link.status()["ended"], "stopped");
+        assert_eq!(link.snapshot().status["running"], false);
+        assert_eq!(link.snapshot().status["ended"], "stopped");
         plugins.reconcile();
         assert!(plugins.running().is_empty());
         fs::remove_dir_all(root).unwrap();
@@ -1394,6 +1488,33 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_manifest_default_does_not_toggle_an_existing_installation() {
+        let root = std::env::temp_dir().join(format!("peek-default-{}", crate::pairing::random_hex(6).unwrap()));
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join(if cfg!(windows) { "app.exe" } else { "app" }), "app").unwrap();
+        let write = |on| fs::write(source.join(MANIFEST), json!({
+            "name": "sample", "run": ["./app"], "on_by_default": on
+        }).to_string()).unwrap();
+        let catalog = Catalog::new(root.join("config"), Vec::new());
+        let mut last = String::new();
+        for initial in [false, true] {
+            write(initial);
+            catalog.add(source.to_str().unwrap(), |_| {}).unwrap();
+            let id = catalog.state().installation("sample").to_owned();
+            assert_ne!(id, last);
+            assert_eq!(catalog.list()[0].3, initial);
+            write(!initial);
+            catalog.update_from("sample", None, |_| {}).unwrap();
+            assert_eq!(catalog.list()[0].3, initial);
+            assert_eq!(catalog.state().installation("sample"), id);
+            catalog.remove("sample", false).unwrap();
+            last = id;
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn update_preserves_state_and_rejects_invalid_replacements() {
         let root = std::env::temp_dir().join(format!("peek-update-{}", crate::pairing::random_hex(6).unwrap()));
         let source = root.join("source");
@@ -1417,7 +1538,9 @@ mod tests {
         fs::write(source.join("bin").join(if cfg!(windows) { "app.exe" } else { "app" }), "two").unwrap();
         let replacement = root.join("replacement");
         copy_dir(&source, &replacement).unwrap();
+        let id = catalog.state().installation("sample").to_owned();
         catalog.update_from("sample", Some(replacement.to_str().unwrap()), |_| {}).unwrap();
+        assert_ne!(catalog.state().installation("sample"), id);
         assert_eq!(read_manifest(&catalog.plugins_dir().join("sample")).unwrap().version, "2");
         assert_eq!(catalog.state().settings["sample"].get("keep"), Some(&json!(true)));
         assert!(!catalog.state().settings["sample"].contains_key("drop"));
@@ -1558,6 +1681,7 @@ mod tests {
 
         let received = sub_out.lock().unwrap().clone();
         let expected = [
+            frame(3, 0, br#"{"screen":"idle","t":"event"}"#),
             frame(3, 0, br#"{"screen":"active","t":"event"}"#),
             frame(3, 0, br#"{"screen":"idle","t":"event"}"#),
         ].concat();

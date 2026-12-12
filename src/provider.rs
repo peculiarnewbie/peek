@@ -174,19 +174,33 @@ struct Channel {
     /// query at first, then whatever the provider last sent as `STATE`.
     open: Vec<u8>,
     sink: Sink,
+    /// Only the standard Stats subscription can be replayed as a read.
+    watch_page: bool,
 }
+
+const WATCH_PAGE: &[u8] = br#"{"t":"view","place":"page"}"#;
 
 /// The pipe to the provider, if there is one, and how many there have been.
 type Pipe = (u64, Option<Box<dyn Write + Send>>);
 
+/// Management reads the process status and its announcement together. With
+/// no supervised process the default status serializes as null.
+#[derive(Default)]
+pub struct Snapshot {
+    pub status: serde_json::Value,
+    pub about: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 /// A provider's channels, and the process serving them at the moment.
 pub struct Link {
     name: String,
+    pub installation: String,
     /// Locked before `channels`, always.
     to: Mutex<Pipe>,
     channels: Mutex<HashMap<u64, Channel>>,
-    /// What the provider last said of itself.
+    /// What the current process announced, cleared when it leaves.
     about: Mutex<Option<serde_json::Map<String, serde_json::Value>>>,
+    screen_active: std::sync::atomic::AtomicBool,
     /// Files offered for download, by link: the file, its name, until when.
     offers: Mutex<HashMap<String, (std::path::PathBuf, String, Instant)>>,
     status: Mutex<Status>,
@@ -200,22 +214,29 @@ pub struct Link {
 
 impl Link {
     /// A link with no provider yet. Channels opened on it wait for one.
+    #[cfg(any(windows, test))]
     pub fn new(name: &str) -> Arc<Link> {
-        Arc::new(Link { name: name.into(), to: Mutex::new((0, None)), channels: Mutex::default(), about: Mutex::default(), offers: Mutex::default(),
-            status: Mutex::default(), child: Mutex::default(), stopped: Default::default(), dir: Default::default() })
+        Self::with_installation(name, "original", false)
     }
 
-    /// What the provider says of itself, for `/.well-known/peek`: empty
-    /// until it has said, and for one that never does.
-    pub fn about(&self) -> serde_json::Map<String, serde_json::Value> {
-        self.about.lock().unwrap().clone().unwrap_or_default()
+    fn with_installation(name: &str, installation: &str, screen_active: bool) -> Arc<Link> {
+        Arc::new(Link {
+            name: name.into(), installation: installation.into(), screen_active: screen_active.into(),
+            to: Mutex::new((0, None)), channels: Mutex::default(), about: Mutex::default(), offers: Mutex::default(),
+            status: Mutex::default(), child: Mutex::default(), stopped: Default::default(), dir: Default::default(),
+        })
+    }
+
+    /// None until the current process sends ABOUT. Even an empty object counts.
+    pub fn about(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.about.lock().unwrap().clone()
     }
 
     /// A link to a provider started here as a child of this process, and
     /// started again whenever it ends. `view_only`: the host ignores what
     /// clients do, which the child is told (`PEEK_VIEW_ONLY=1`).
-    pub fn spawn(name: &str, start: Start, view_only: bool) -> Arc<Link> {
-        let link = Link::new(name);
+    pub fn spawn(name: &str, start: Start, view_only: bool, installation: &str, screen_active: bool) -> Arc<Link> {
+        let link = Link::with_installation(name, installation, screen_active);
         if let Start::Program(Program { dir: Some(dir), .. }) = &start {
             let _ = link.dir.set(dir.clone());
         }
@@ -228,6 +249,7 @@ impl Link {
                 let ended = match keep.start_child(&start, view_only) {
                     Ok(()) => {
                         let ended = keep.wait_child();
+                        keep.detach(None);
                         keep.note(|s| s.running = false);
                         ended
                     }
@@ -290,7 +312,7 @@ impl Link {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.to.lock().unwrap().1 = None;
+        self.detach(None);
         // End page sockets too. Otherwise a restarted plugin leaves its pages
         // attached to this stopped link instead of reconnecting to the new one.
         self.channels.lock().unwrap().clear();
@@ -299,9 +321,13 @@ impl Link {
 
     /// Whether it runs, how often it started, how it last ended, and its
     /// last log lines.
-    pub fn status(&self) -> serde_json::Value {
+    pub fn snapshot(&self) -> Snapshot {
         let s = self.status.lock().unwrap();
-        serde_json::json!({ "running": s.running, "starts": s.starts, "ended": s.ended, "log": s.log })
+        let about = self.about();
+        let status = serde_json::json!({
+            "running": s.running, "ready": about.is_some(), "starts": s.starts, "ended": s.ended, "log": s.log,
+        });
+        Snapshot { status, about }
     }
 
     fn start_child(self: &Arc<Self>, start: &Start, view_only: bool) -> io::Result<()> {
@@ -405,10 +431,14 @@ impl Link {
                 return;
             }
             pipe.0 += 1;
+            self.about.lock().unwrap().take();
             let mut to: Box<dyn Write + Send> = Box::new(to);
             let channels = self.channels.lock().unwrap();
             for (id, channel) in channels.iter() {
                 let _ = write_frame(&mut to, OPEN, *id, &channel.open);
+                if channel.watch_page {
+                    let _ = write_frame(&mut to, TEXT, *id, WATCH_PAGE);
+                }
             }
             if !channels.is_empty() {
                 crate::log!("{}: the new provider took over {} open connection(s)", self.name, channels.len());
@@ -424,7 +454,7 @@ impl Link {
                 match read_frame(&mut from) {
                     Ok((kind, channel, payload)) => {
                         frames += 1;
-                        link.receive(kind, channel, payload);
+                        link.receive(generation, kind, channel, payload);
                     }
                     Err(e) => break e,
                 }
@@ -442,18 +472,22 @@ impl Link {
                 crate::log!("{line}");
                 link.note(|s| s.log.push_back(line));
             }
-            let mut pipe = link.to.lock().unwrap();
-            // Unless another provider has taken over since.
-            if pipe.0 == generation {
-                pipe.1 = None;
-            }
+            link.detach(Some(generation));
         });
         if let Err(e) = reader {
             crate::log!("{}: cannot read from the provider ({e})", self.name);
         }
     }
 
-    fn receive(&self, kind: u8, channel: u64, payload: Vec<u8>) {
+    fn detach(&self, generation: Option<u64>) {
+        let mut pipe = self.to.lock().unwrap();
+        if generation.is_none_or(|g| g == pipe.0) {
+            pipe.1 = None;
+            self.about.lock().unwrap().take();
+        }
+    }
+
+    fn receive(&self, generation: u64, kind: u8, channel: u64, payload: Vec<u8>) {
         match kind {
             TEXT | BINARY => {
                 let out = match kind {
@@ -472,6 +506,8 @@ impl Link {
             STATE => {
                 if let Some(c) = self.channels.lock().unwrap().get_mut(&channel) {
                     c.open = payload;
+                    // Provider-supplied STATE takes precedence over a fresh view request.
+                    c.watch_page = false;
                 }
             }
             LOG => {
@@ -489,7 +525,13 @@ impl Link {
             ABOUT if payload.len() <= MAX_ABOUT => {
                 if let Ok(serde_json::Value::Object(mut about)) = serde_json::from_slice(&payload) {
                     self.place_page(&mut about);
+                    let mut pipe = self.to.lock().unwrap();
+                    if pipe.0 != generation || pipe.1.is_none() { return; }
+                    let subscribed = self.wants_event("screen");
                     *self.about.lock().unwrap() = Some(about);
+                    if !subscribed && self.wants_event("screen") {
+                        self.send_screen_state(&mut pipe);
+                    }
                 }
             }
             _ => {}
@@ -558,8 +600,23 @@ impl Link {
     pub fn open(&self, channel: u64, query: &HashMap<String, String>, sink: Sink) {
         let open = serde_json::to_vec(query).unwrap_or_default();
         let mut pipe = self.to.lock().unwrap();
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) { return; }
+        // Register before writing OPEN. The child can answer immediately.
+        {
+            let mut channels = self.channels.lock().unwrap();
+            if channels.contains_key(&channel) { return; }
+            channels.insert(channel, Channel { open: open.clone(), sink, watch_page: false });
+        }
         Self::send(&mut pipe, OPEN, channel, &open);
-        self.channels.lock().unwrap().insert(channel, Channel { open, sink });
+    }
+
+    pub fn watch_page(&self, channel: u64, sink: Sink) {
+        self.open(channel, &HashMap::new(), sink);
+        let mut pipe = self.to.lock().unwrap();
+        if let Some(c) = self.channels.lock().unwrap().get_mut(&channel) {
+            c.watch_page = true;
+        } else { return; }
+        Self::send(&mut pipe, TEXT, channel, WATCH_PAGE);
     }
 
     /// The same, for a socket's queue.
@@ -583,9 +640,17 @@ impl Link {
             .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(event)))
     }
 
-    /// Send an unsolicited host event on channel 0.
-    pub fn event(&self, text: &str) {
-        Self::send(&mut self.to.lock().unwrap(), TEXT, 0, text.as_bytes());
+    /// Serialize transitions with the first snapshot on subscription.
+    pub fn screen_visible(&self, active: bool) {
+        if self.screen_active.swap(active, std::sync::atomic::Ordering::Relaxed) != active && self.wants_event("screen") {
+            self.send_screen_state(&mut self.to.lock().unwrap());
+        }
+    }
+
+    fn send_screen_state(&self, pipe: &mut Pipe) {
+        let state = if self.screen_active.load(std::sync::atomic::Ordering::Relaxed) { "active" } else { "idle" };
+        let msg = serde_json::json!({ "t": "event", "screen": state });
+        Self::send(pipe, TEXT, 0, msg.to_string().as_bytes());
     }
 
     /// The same, for binary: a provider's own page, or an image pasted on
@@ -596,13 +661,14 @@ impl Link {
 
     pub fn close(&self, channel: u64) {
         let mut pipe = self.to.lock().unwrap();
-        self.channels.lock().unwrap().remove(&channel);
-        Self::send(&mut pipe, CLOSE, channel, &[]);
+        let removed = self.channels.lock().unwrap().remove(&channel);
+        if removed.is_some() { Self::send(&mut pipe, CLOSE, channel, &[]); }
     }
 
     /// One message on a channel of its own, for a request: the provider's
     /// first answer, or None if it gives none in time.
     pub async fn ask(&self, channel: u64, text: &str) -> Option<String> {
+        self.to.lock().unwrap().1.as_ref()?;
         // Closing also on cancellation matters when an HTTP client goes away.
         struct Request<'a>(&'a Link, u64);
         impl Drop for Request<'_> {
@@ -762,6 +828,9 @@ mod tests {
     #[tokio::test]
     async fn cancelled_requests_close_their_provider_channels() {
         let link = Link::new("sample");
+        assert!(link.ask(9, "{}").await.is_none());
+        let (_keep, never) = std::sync::mpsc::channel::<u8>();
+        link.attach(Sent::default(), Blocked(never));
         assert!(tokio::time::timeout(Duration::from_millis(10), link.ask(9, "{}")).await.is_err());
         assert!(link.channels.lock().unwrap().is_empty());
     }
@@ -773,7 +842,48 @@ mod tests {
         link.open_to(1, &HashMap::new(), tx);
         link.stop();
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
-        assert_eq!(link.status()["running"], false);
+        assert_eq!(link.snapshot().status["running"], false);
+    }
+
+    #[test]
+    fn a_late_screen_subscriber_gets_the_current_state_once() {
+        let link = Link::new("sample");
+        link.screen_visible(true);
+        let sent = Sent::default();
+        let (_keep, wait) = std::sync::mpsc::channel();
+        link.attach(sent.clone(), Blocked(wait));
+        for _ in 0..2 {
+            link.receive(1, ABOUT, 0, br#"{"events":["screen"]}"#.to_vec());
+        }
+        assert_eq!(sent.frames(), vec![(TEXT, 0, r#"{"screen":"active","t":"event"}"#.into())]);
+    }
+
+    #[test]
+    fn restart_restores_a_watch_once_and_never_replays_an_action() {
+        let link = Link::new("sample");
+        let sink: Sink = Arc::new(|_| {});
+        link.watch_page(1, sink.clone());
+        link.watch_page(2, sink);
+        let first = Sent::default();
+        let (_hold, wait) = std::sync::mpsc::channel();
+        link.attach(first.clone(), Blocked(wait));
+        link.receive(1, STATE, 2, br#"{"watch":true}"#.to_vec());
+        link.text(1, r#"{"t":"do"}"#);
+        let next = Sent::default();
+        let (_hold_next, wait_next) = std::sync::mpsc::channel();
+        link.attach(next.clone(), Blocked(wait_next));
+        link.receive(1, ABOUT, 0, br#"{"places":["card"]}"#.to_vec());
+        assert!(link.about().is_none());
+        link.receive(2, ABOUT, 0, b"{}".to_vec());
+        link.detach(Some(1));
+        assert!(link.about().is_some());
+        let mut frames = next.frames();
+        frames.sort_by_key(|f| f.1);
+        assert_eq!(frames, vec![
+            (OPEN, 1, "{}".into()),
+            (TEXT, 1, r#"{"t":"view","place":"page"}"#.into()),
+            (OPEN, 2, r#"{"watch":true}"#.into()),
+        ]);
     }
 
     #[test]
@@ -907,7 +1017,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Out::Text(t)) if t == "hello"));
         assert!(matches!(rx.try_recv(), Ok(Out::Binary(b)) if b == [1, 2, 3]));
         assert!(rx.try_recv().is_err(), "nothing from a channel that is not open");
-        assert_eq!(link.about()["places"][0], "card");
+        assert!(link.about().is_none(), "a dead process cannot advertise a view");
 
         // With no provider, what the client says goes nowhere, and the
         // socket's end of the channel stays open.
