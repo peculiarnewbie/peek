@@ -394,6 +394,13 @@ and save only read subscriptions in `state`.
 it to each channel in the iterator. Track subscriptions with `Event::Open`
 and `Event::Close` so work stops when the last viewer leaves.
 
+[Power](../src/power.rs) requests the [provisional peer list](../docs/providers.md#other-machines-provisional)
+with `"peers": true` in its `about` frame. Use `peers::<Record>(&request)`
+to decode the browser's list into `Vec<Peer<Record>>`. Each provider defines
+its own deserializable record. A peer may have no record, and a malformed
+entry is skipped independently. Check permissions locally for every action,
+including requests from another machine.
+
 `events_with_operations` yields `EventOrOperation::Operation` for dedicated
 kind 9 frames. The normal `events` iterator ignores that kind, so ordinary
 provider text stays text. Reply with `Pipe::text(channel,
