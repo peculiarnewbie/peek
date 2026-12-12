@@ -52,12 +52,18 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     await call('Page.bringToFront');
     await call('Emulation.setFocusEmulationEnabled', { enabled: true });
     await call('Page.addScriptToEvaluateOnNewDocument', { source: "localStorage.setItem('peek-pause','0')" });
+    await call('Page.addScriptToEvaluateOnNewDocument', { source: `
+      addEventListener('message', e => {
+        if (e.source === parent && e.data?.t === 'peek-capabilities') window.peekClient = e.data.client;
+      });
+    ` });
     if (!site || process.argv.includes('--browser')) {
       await call('Page.navigate', { url: `${host.base}/#${host.token}` });
       await until(() => evaluate("document.querySelector('#screen')?.width > 16"), 'built-in screen renders').catch(async error => { console.log('Browser diagnostics:', await evaluate("({message:document.querySelector('#msg')?.textContent,sleep:document.querySelector('#sleep')?.className,canvas:document.querySelector('#screen')?.width,ready:document.readyState,focused:document.hasFocus(),hidden:document.hidden,live:!document.body.classList.contains('stale')})"), errors); throw error; });
       await until(() => evaluate("[...document.querySelectorAll('.pages button')].some(b=>b.textContent==='notes')"), 'plugin page navigation');
       await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='notes').click()");
       await until(() => evaluate("!!document.querySelector('#frame iframe')?.contentDocument?.querySelector('#note')"), 'notes frame');
+      await until(() => evaluate("document.querySelector('#frame iframe')?.contentWindow?.peekClient === 'direct'"), 'page capabilities');
       // Restart the host while the same browser tab and frame are open. Its old
       // ticket is now invalid; the parent must acquire and load a new one.
       await restart();
@@ -67,6 +73,24 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await until(() => evaluate("document.querySelector('#frame iframe')?.contentDocument?.querySelector('#status')?.textContent?.toLowerCase().includes('live')"), 'renewed page socket');
       await evaluate("document.querySelector('#frame-head button').click()");
       await until(() => evaluate("!document.querySelector('#frame iframe')"), 'frame closes');
+      const inside = "document.querySelector('#frame iframe')?.contentDocument";
+      for (const app of ['files', 'processes', 'sdk-demo']) {
+        const button = `[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='${app}')`;
+        await until(() => evaluate(`!!${button}`), app + ' toolbar button');
+        await evaluate(`${button}.click()`);
+        if (app === 'sdk-demo') {
+          await until(() => evaluate(`${inside}?.querySelector('#status')?.textContent === 'Connected'`), 'TypeScript starter');
+          await evaluate(`${inside}.querySelector('#increment').click()`);
+          await until(() => evaluate(`${inside}?.querySelector('#counter')?.textContent === 'Count: 1'`), 'counter update');
+          await evaluate(`{ const doc = ${inside}; doc.querySelector('#message').value = 'hello'; doc.querySelector('#send').click(); }`);
+          await until(() => evaluate(`${inside}?.querySelector('#reply')?.textContent === 'hello'`), 'correlated echo');
+        } else {
+          await until(() => evaluate(`${inside}?.querySelector('#rows tr') != null`), app + ' data');
+        }
+        await evaluate("document.querySelector('#frame-head button').click()");
+        await until(() => evaluate("!document.querySelector('#frame iframe')"), app + ' closes');
+      }
+      console.log('PASS: Files, Processes and the TypeScript starter use the page SDK in Chromium');
       if (screenPlugin) {
         await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='screen-experiment').click()");
         await until(() => evaluate("document.querySelector('#frame iframe')?.contentDocument?.querySelector('#screen')?.width > 16"), 'screen plugin renders');

@@ -40,6 +40,13 @@ During restart backoff discovery drops `frame` and ticket requests return 404.
 
 ### Page SDK
 
+See the [SDK guide](../sdk/) for typed calls, read-only queries, subscriptions,
+file offers and TypeScript declarations. A page sends `{t:"peek-hello"}` on
+startup. A supporting parent checks the frame window and origin and replies
+to that origin with `{t:"peek-capabilities",version:1,client:"hosted"|"direct",
+features:["theme","renew-ticket","changed"]}`. An older parent can ignore the
+greeting. No socket waits for it, and no credentials are shared.
+
 Import `connect` from `/p/_sdk.js` inside a plugin page. It uses the page's
 path and frame ticket, applies the client's theme variables, and reconnects
 after a drop. If the ticket is refused, it asks the parent for a fresh one.
@@ -79,7 +86,7 @@ A provider can hand peek a file. On the pipe, `OFFER` (kind 8) is sent on the pa
 
 The frame needs `allow-downloads` for this. Which files a provider may offer is its own business: it runs as peek's user, and could send the bytes itself.
 
-`apps/files` is a file explorer built into peek, off by default. Turn it on and choose folders on the Plugins page. It is also buildable alone as an example plugin in its own Rust crate (with only `serde_json`, nothing of peek's):
+`apps/files` is a file explorer built into peek, off by default. Turn it on and choose folders on the Plugins page. It is also buildable alone as an example plugin in its own Rust crate (with `serde_json` and the Rust provider SDK):
 - the machine's owner names the shared folders in its settings;
 - the browser can't add a folder;
 - paths are checked after links and junctions are followed;
@@ -129,7 +136,8 @@ From a folder on the machine, an https git address, or an npm package:
 Peek can't hold a plugin to what it says it does; the page says so.
 
 For local development, `peek plugin init my-plugin` generates a Node provider,
-a manifest and a page. Use `--lang py` for Python or `--dir <path>` to choose
+a local SDK, a manifest and a page. Use `--lang ts` for TypeScript on Bun,
+`--lang py` for Python or `--dir <path>` to choose
 the target. Run `peek plugin add --link ./my-plugin` to use the folder in
 place, with its runtime and dependencies already available. Reload the page
 after editing its assets, and restart the provider after editing its code.

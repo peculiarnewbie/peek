@@ -1,0 +1,35 @@
+export const settings: Readonly<Record<string, string | boolean | string[]>>;
+export const dataDir: string | undefined;
+export const viewOnly: boolean;
+export function publish(event: { t: string; [key: string]: unknown }): Promise<void>;
+export function log(line: unknown): Promise<void>;
+export function text(value: unknown): { kind: 'text'; text: string };
+export function button(label: string, action: string, args?: unknown): {
+  kind: 'button'; label: string; do: { t: string; args?: unknown };
+};
+export function offer(path: string, name?: string): { path: string; name?: string };
+
+export type Item =
+  | (ReturnType<typeof text> & { tone?: 'hint' | 'error'; busy?: boolean })
+  | (ReturnType<typeof button> & { confirm?: string; note?: string; style?: 'primary' })
+  | { kind: 'tiles'; tiles: { label: string; value: string }[] }
+  | { kind: 'meters'; meters: { label: string; fraction: number; text: string }[] };
+export type View = Item[] | {
+  items: Item[]; title?: string; aside?: string; again?: number; record?: unknown;
+};
+type Async<T> = T | Promise<T>;
+type Handler = (args: unknown) => unknown;
+export type Plugin = {
+  card?: () => Async<View>;
+  stats?: () => Async<View>;
+  app?: {
+    directory?: string;
+    snapshot?: () => Async<{ t: string; [key: string]: unknown }>;
+    onBinary?: (data: Uint8Array) => Async<Uint8Array | void>;
+  };
+  actions?: Record<string, Handler>;
+  queries?: Record<string, Handler>;
+  onScreen?: (state: 'active' | 'idle') => Async<void>;
+  onShutdown?: () => Async<void>;
+};
+export function definePlugin(plugin: Plugin): Promise<void>;

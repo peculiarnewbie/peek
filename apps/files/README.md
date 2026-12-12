@@ -1,7 +1,7 @@
 # Files: a native Peek plugin
 
-This example has its own program and page, with no dependency on Peek's Rust
-code. It exposes only the shared folders configured by the machine's owner.
+This example has its own program and page. It uses the [provider SDK](../../sdk/)
+and exposes only the shared folders configured by the machine's owner.
 
 Build from this directory, then place the binary where the manifest expects:
 
@@ -21,4 +21,4 @@ OS and architecture. No Node runtime is required.
 In Peek's Plugins page, set my-files' shared folders and save. Open my-files
 from the Pages section. It supports browsing and one-time downloads; it is read-only.
 
-The manifest and protocol contract are in [plugin-release.md](../../../docs/plugin-release.md).
+The manifest and protocol contract are in [plugin-release.md](../../docs/plugin-release.md).

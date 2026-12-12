@@ -322,6 +322,15 @@ try {
   console.log('PASS: view-only and remote-install policies, on the page and over /api/plugins');
 
   if (site || process.argv.includes('--browser')) {
+    if (process.argv.includes('--browser')) {
+      for (const builtin of ['files', 'processes']) {
+        assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');
+        await a.ready(builtin);
+      }
+      const starter = join(temp, 'sdk-demo');
+      await a.cli('init', 'sdk-demo', '--lang', 'ts', '--dir', starter);
+      await a.cli('add', '--link', starter); await a.ready('sdk-demo');
+    }
     const screen = process.argv.includes('--screen');
     if (screen) { await a.cli('add', join(root, 'experiments/screen-plugin/package')); await a.ready('screen-experiment'); }
     const { verifyBrowser } = await import('./browser-client');
@@ -344,7 +353,7 @@ try {
   await until(async () => fresh.messages.find(m => m.t === 'notes'), 'fresh authorization');
   console.log('PASS: host restart preserves tickets, same-name reinstall invalidates them');
 
-  for (const lang of ['js', 'py']) {
+  for (const lang of ['js', 'ts', 'py']) {
     if (lang === 'py' && !Bun.which(process.platform === 'win32' ? 'python' : 'python3')) continue;
     const counter = `counter-${lang}`, dir = join(temp, counter);
     await b.cli('init', counter, '--lang', lang, '--dir', dir);
@@ -353,7 +362,18 @@ try {
     await until(async () => page.messages.find(m => m.t === 'counter' && m.viewOnly), 'read-only starter');
     const view = await page.answer({ t: 'view', place: 'card' }, 'view');
     assert.ok(view.view.items.every((i: any) => i.kind !== 'button'));
-    assert.equal((await page.answer({ t: 'do', do: { t: 'increment' } }, 'error')).why, 'this machine is view-only');
+    const denied = await page.answer({ t: 'do', do: { t: 'increment' }, ref: 'test' }, 'error');
+    assert.equal(denied.why, 'this machine is view-only');
+    assert.equal(denied.ref, 'test');
+    const echo = await page.answer({ t: 'query', query: { t: 'echo', args: 'hello' }, ref: 'echo' }, 'result');
+    assert.deepEqual(echo, { t: 'result', value: 'hello', ref: 'echo' });
+    await a.cli('add', '--link', dir); await a.ready(counter);
+    const app = await a.page(counter);
+    await until(async () => app.messages.find(m => m.t === 'counter' && m.count === 0), 'initial app state');
+    const result = await app.answer({ t: 'do', do: { t: 'increment' }, ref: 'first' }, 'result');
+    assert.equal(result.ref, 'first');
+    await until(async () => app.messages.find(m => m.t === 'counter' && m.count === 1), 'app update');
+    app.close(); page.close();
     console.log(`PASS: ${lang} starter hides view-only actions and refuses writes`);
   }
 
@@ -363,7 +383,7 @@ try {
   await a.cli('init', counter, '--dir', dir);
   const script = join(dir, 'provider.mjs');
   await writeFile(script, (await readFile(script, 'utf8')).replace(
-    'if (kind === OPEN) {', "if (message.t === 'exit-test') process.exit(0); if (kind === OPEN) {"));
+    'actions: {', "actions: { exitTest() { process.exit(0); },"));
   await a.cli('add', '--link', dir); await a.ready(counter);
   const stats = await a.desktop(da.protocol);
   stats.send({ t: 'open', p: counter });
@@ -374,7 +394,7 @@ try {
   assert.equal((await a.api({ t: 'restart', name: counter })).body.t, 'ok');
   await snapshot();
   stats.messages.length = 0;
-  stats.send({ t: 'to', p: counter, m: { t: 'exit-test' } });
+  stats.send({ t: 'to', p: counter, m: { t: 'do', do: { t: 'exitTest' } } });
   await until(async () => {
     const item = (await a.api({ t: 'list' })).body.items.find((i: any) => i.name === counter);
     return item.on && !item.status.running && !item.status.ready && !item.page;

@@ -11,6 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
+peek-provider = { path = "../../sdk/rust" }
 serde_json = "1.0.154"
 
 [profile.release]

@@ -522,7 +522,9 @@ optional page. Settings → Manage plugins installs one from a folder, a
 `.tgz`, an HTTPS git address or npm, and starts, stops, updates and removes
 it without restarting peek. A plugin is a program that runs with peek's
 rights (SYSTEM under the Windows service), so install only ones you trust.
-See [the plugin contract](docs/plugin-release.md) and
+Run `peek plugin init my-plugin` to start with JavaScript, or add `--lang ts`
+for TypeScript or `--lang py` for Python. See the [SDK guide](sdk/),
+[the plugin contract](docs/plugin-release.md) and
 [the page protocol](docs/frames.md). The default screen stays built in;
 [screen as a plugin](experiments/screen-plugin/README.md) is an opt-in
 viability experiment.

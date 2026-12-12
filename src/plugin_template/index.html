@@ -32,25 +32,40 @@
   const send = document.getElementById('send');
   const reply = document.getElementById('reply');
 
+  function showCounter(message) {
+    counter.textContent = `${message.label}: ${message.count}`;
+    status.textContent = message.viewOnly ? 'View-only' : 'Connected';
+    increment.disabled = !!message.viewOnly;
+    send.disabled = input.disabled = false;
+  }
+
   const link = connect({
     onClose({ code }) {
       status.textContent = code === 4403 ? 'Waiting for a fresh ticket…' : 'Reconnecting…';
       increment.disabled = send.disabled = input.disabled = true;
     },
     onJson(message) {
-      if (message.t === 'counter') {
-        counter.textContent = `${message.label}: ${message.count}`;
-        status.textContent = message.viewOnly ? 'View-only' : 'Connected';
-        increment.disabled = send.disabled = input.disabled = !!message.viewOnly;
-      }
-      if (message.t === 'echo') reply.textContent = message.text;
+      // Earlier hosts have send() and onJson() only.
+      if (!link.subscribe && message.t === 'counter') showCounter(message);
+      if (message.t === 'result' && message.ref === 'echo') reply.textContent = message.value;
       if (message.t === 'error') reply.textContent = message.why;
     },
   });
-  increment.onclick = () => link.send({ t: 'do', do: { t: 'increment' } });
-  form.onsubmit = event => {
+  link.subscribe?.('counter', showCounter);
+
+  increment.onclick = async () => {
+    if (!link.call) return link.send({ t: 'do', do: { t: 'increment' } });
+    try { await link.call('increment'); }
+    catch (error) { reply.textContent = error.message; }
+  };
+  form.onsubmit = async event => {
     event.preventDefault();
-    if (link.send({ t: 'do', do: { echo: input.value } })) input.value = '';
+    const value = input.value;
+    try {
+      if (link.query) reply.textContent = await link.query('echo', value);
+      else if (!link.send({ t: 'query', query: { t: 'echo', args: value }, ref: 'echo' })) return;
+      if (input.value === value) input.value = '';
+    } catch (error) { reply.textContent = error.message; }
   };
 </script>
 </html>

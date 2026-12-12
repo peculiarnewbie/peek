@@ -1,5 +1,8 @@
 # Providers
 
+For a working starting point, see the [SDK guide](../sdk/). The SDKs are
+optional. This document describes the underlying version 1 protocol.
+
 For installable packages, compatibility, current verification, and remaining
 release gates, see [plugin-release.md](plugin-release.md). Custom page and
 binary socket support is described in [frames.md](frames.md).

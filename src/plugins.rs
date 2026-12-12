@@ -979,6 +979,7 @@ impl Plugins {
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Language {
     Js,
+    Ts,
     Py,
 }
 
@@ -989,6 +990,7 @@ pub fn init(name: &str, dir: Option<&Path>, lang: Language) -> Result<PathBuf, S
     let dir = std::path::absolute(dir.unwrap_or_else(|| Path::new(name))).map_err(|e| format!("cannot find target directory: {e}"))?;
     let (runtime, script, template) = match lang {
         Language::Js => ("node", "provider.mjs", include_str!("plugin_template/provider.mjs")),
+        Language::Ts => ("bun", "provider.ts", include_str!("plugin_template/provider.mjs")),
         Language::Py => (if cfg!(windows) { "python" } else { "python3" }, "provider.py", include_str!("plugin_template/provider.py")),
     };
     let manifest = json!({
@@ -1009,11 +1011,23 @@ pub fn init(name: &str, dir: Option<&Path>, lang: Language) -> Result<PathBuf, S
         }
         fs::create_dir(dir.join("page"))?;
         let manifest = format!("{manifest:#}\n");
-        for (path, body) in [
+        let mut files = vec![
             (MANIFEST, manifest.as_str()),
             (script, template),
             ("page/index.html", include_str!("plugin_template/index.html")),
-        ] {
+            ("page.d.ts", include_str!("../sdk/page.d.ts")),
+        ];
+        match lang {
+            Language::Js | Language::Ts => files.extend([
+                ("peek.mjs", include_str!("../sdk/peek.mjs")),
+                ("peek.d.mts", include_str!("../sdk/peek.d.mts")),
+            ]),
+            Language::Py => files.push(("peek.py", include_str!("../sdk/peek.py"))),
+        }
+        if matches!(lang, Language::Ts) {
+            files.push(("tsconfig.json", include_str!("plugin_template/tsconfig.json")));
+        }
+        for (path, body) in files {
             fs::File::create_new(dir.join(path))?.write_all(body.as_bytes())?;
         }
         Ok(())
@@ -1233,10 +1247,11 @@ mod tests {
     }
 
     #[test]
-    fn init_scaffolds_js_and_python_plugins_without_overwriting() {
+    fn init_scaffolds_local_sdks_without_overwriting() {
         let root = std::env::temp_dir().join(format!("peek-init-{}", crate::pairing::random_hex(6).unwrap()));
         for (name, lang, runtime, script) in [
             ("hello-js", Language::Js, "node", "provider.mjs"),
+            ("hello-ts", Language::Ts, "bun", "provider.ts"),
             ("hello-py", Language::Py, if cfg!(windows) { "python" } else { "python3" }, "provider.py"),
         ] {
             let dir = root.join(name);
@@ -1252,6 +1267,13 @@ mod tests {
             assert_eq!(manifest.needs, [runtime]);
             assert_eq!(manifest.settings["label"]["default"], "Count");
             assert!(dir.join(script).is_file());
+            assert!(dir.join("page.d.ts").is_file());
+            if matches!(lang, Language::Py) {
+                assert!(dir.join("peek.py").is_file());
+            } else {
+                assert!(dir.join("peek.mjs").is_file());
+                assert!(dir.join("peek.d.mts").is_file());
+            }
             assert!(fs::read_to_string(dir.join("page/index.html")).unwrap().contains("from '/p/_sdk.js'"));
             let original = fs::read(dir.join(MANIFEST)).unwrap();
             assert!(init("another", Some(&dir), lang).unwrap_err().contains("not empty"));

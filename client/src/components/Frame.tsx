@@ -98,6 +98,13 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void }) {
   // an install): look at them again, now and once its providers have started.
   const onMessage = (e: MessageEvent) => {
     if (e.source !== frame.contentWindow || e.origin !== props.src.origin) return;
+    if (e.data?.t === 'peek-hello') {
+      frame.contentWindow?.postMessage({
+        t: 'peek-capabilities', version: 1, client: HOSTED ? 'hosted' : 'direct',
+        features: ['theme', 'renew-ticket', 'changed'],
+      }, props.src.origin);
+      return;
+    }
     // A page can request a fresh ticket, never obtain the machine's token.
     if (e.data?.t === 'renew-ticket') { props.renew(); return; }
     if (e.data?.t !== 'changed') return;

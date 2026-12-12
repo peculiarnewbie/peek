@@ -1,0 +1,12 @@
+[package]
+name = "peek-provider"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Read and write Peek provider protocol v1 frames"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde_json = "1.0.154"

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Notes</title>
 <style>
-  :root { --bg: #fff; --ink: #1d1d1f; --muted: #6e6e73; --line: #e3e3e6; --accent: #2f6bff; --ok: #1a7f37; --bad: #c62828;
+  :root { --bg: var(--page, #fff); --ink: #1d1d1f; --muted: #6e6e73; --line: #e3e3e6; --accent: var(--s1, #2f6bff); --ok: var(--good, #1a7f37); --bad: #c62828;
     --sans: system-ui, sans-serif; }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); }
@@ -38,42 +38,33 @@
 <p><button class="quiet" id="takeover">Try to take over the tab</button>
    <button class="quiet" id="popup">Try to open a window</button></p>
 
-<script>
-// The provider's name and ticket: /p/<name>/#ticket=…
-const name = location.pathname.split('/')[2];
-const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') || '';
+<script type="module">
+import { connect } from '/p/_sdk.js';
 
-// ---- the provider, on a socket of the page's own ----
-let ws, samples = new Float32Array(0), history = [];
-function connect() {
-  const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/${name}/ws?ticket=${ticket}`;
-  ws = new WebSocket(url);
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = () => setStatus('live');
-  ws.onclose = e => { setStatus(e.code === 4403 ? 'refused: bad ticket' : 'reconnecting…'); if (e.code !== 4403) setTimeout(connect, 2000); };
-  ws.onmessage = e => {
-    if (e.data instanceof ArrayBuffer) {
-      samples = new Float32Array(e.data);
-      history.push(samples[samples.length - 1]);
-      if (history.length > 300) history.shift();
-      bytesIn += e.data.byteLength;
-      return;
-    }
-    const m = JSON.parse(e.data);
+let samples = new Float32Array(0), history = [];
+const link = connect({
+  onOpen: () => setStatus('live'),
+  onClose: e => setStatus(e.code === 4403 ? 'refused: bad ticket' : 'reconnecting…'),
+  onBinary(data) {
+    samples = new Float32Array(data);
+    history.push(samples[samples.length - 1]);
+    if (history.length > 300) history.shift();
+    bytesIn += data.byteLength;
+  },
+  onJson(m) {
     if (m.t === 'notes') showNotes(m.notes);
     if (m.t === 'error') setStatus(m.why);
-  };
-}
+  },
+});
 let bytesIn = 0, rate = 0;
 setInterval(() => { rate = bytesIn; bytesIn = 0; }, 1000);
 const setStatus = s => document.getElementById('status').textContent = '· ' + s;
-connect();
 
 // ---- notes: typing, which the stock pieces cannot do ----
 document.getElementById('form').onsubmit = e => {
   e.preventDefault();
   const input = document.getElementById('note');
-  if (input.value.trim() && ws.readyState === 1) ws.send(JSON.stringify({ t: 'do', do: { note: input.value } }));
+  if (input.value.trim()) link.send({ t: 'do', do: { note: input.value } });
   input.value = '';
 };
 function showNotes(notes) {
@@ -102,14 +93,6 @@ function draw() {
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
-
-// ---- the client's colours, if it sends them ----
-addEventListener('message', e => {
-  if (e.source !== parent || e.data?.t !== 'theme') return;
-  const vars = e.data.vars || {}, mine = { '--bg': '--page', '--ink': '--ink', '--muted': '--muted', '--line': '--line',
-    '--accent': '--s1', '--ok': '--good', '--sans': '--sans' };
-  for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
-});
 
 // ---- the limits ----
 function check(label, attempt) {
