@@ -8,6 +8,7 @@ import sys
 HEADER = struct.Struct("<IBQ")
 OPEN, CLOSE, TEXT, ABOUT = 1, 2, 3, 7
 label = json.loads(os.environ.get("PEEK_SETTINGS", "{}")).get("label", "Count")
+view_only = os.environ.get("PEEK_VIEW_ONLY") == "1"
 pages = set()
 count = 0
 
@@ -19,14 +20,14 @@ def send(kind, channel, message):
 
 
 def card(place="card"):
-    return {"t": "view", "place": place, "view": {"items": [
-        {"kind": "text", "text": f"{label}: {count}"},
-        {"kind": "button", "label": "Increment", "do": {"t": "increment"}},
-    ]}}
+    items = [{"kind": "text", "text": f"{label}: {count}"}]
+    if not view_only:
+        items.append({"kind": "button", "label": "Increment", "do": {"t": "increment"}})
+    return {"t": "view", "place": place, "view": {"items": items}}
 
 
 def counter():
-    return {"t": "counter", "label": label, "count": count}
+    return {"t": "counter", "label": label, "count": count, "viewOnly": view_only}
 
 
 def receive(kind, channel, payload):
@@ -51,6 +52,8 @@ def receive(kind, channel, payload):
             send(TEXT, channel, counter())
     elif message.get("t") == "view":
         send(TEXT, channel, card(message.get("place", "card")))
+    elif view_only:
+        send(TEXT, channel, {"t": "error", "why": "This machine is view-only."})
     elif message.get("t") == "do" and action.get("t") == "increment":
         count += 1
         for page in pages:

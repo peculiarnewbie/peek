@@ -316,7 +316,7 @@ fn answer(text: &str, view_only: bool, state: &Mutex<State>) -> (Value, Then) {
 fn act(req: &Value, view_only: bool) -> (Value, Then) {
     match req["t"].as_str().unwrap_or("") {
         "info" => (info(), Then::Nothing),
-        "sleep" if view_only => (error("this machine is view-only"), Then::Nothing),
+        "sleep" | "wake" if view_only => (error("this machine is view-only"), Then::Nothing),
         "sleep" => match platform::can_sleep() {
             Some(_) => (json!({ "t": "sleeping" }), Then::Sleep { test: req["test"].as_bool().unwrap_or(false) }),
             None => (error("this machine cannot sleep"), Then::Nothing),
@@ -1103,11 +1103,15 @@ mod tests {
     }
 
     #[test]
-    fn a_view_only_machine_will_not_sleep() {
+    fn a_view_only_machine_neither_sleeps_nor_wakes_another() {
         let state = Mutex::default();
-        for request in [r#"{"t":"sleep"}"#, r#"{"t":"sleep","test":true}"#, r#"{"t":"do","do":{"t":"sleep"}}"#] {
+        for request in [
+            r#"{"t":"sleep"}"#, r#"{"t":"sleep","test":true}"#, r#"{"t":"do","do":{"t":"sleep"}}"#,
+            r#"{"t":"wake"}"#, r#"{"t":"wake","after":10}"#, r#"{"t":"do","do":{"t":"wake"}}"#,
+            r#"{"t":"peer","do":{"t":"wake"}}"#,
+        ] {
             let (answer, then) = super::answer(request, true, &state);
-            assert_eq!(answer["t"], "error");
+            assert_eq!(answer["why"], "this machine is view-only");
             assert_eq!(then, Then::Nothing);
         }
         let (answer, _) = super::answer(r#"{"t":"wake","mac":"0a:1b:2c:3d:4e:5f"}"#, false, &state);

@@ -3,6 +3,7 @@
 const OPEN = 1, CLOSE = 2, TEXT = 3, ABOUT = 7;
 const HEADER = 13;
 const { label = 'Count' } = JSON.parse(process.env.PEEK_SETTINGS || '{}');
+const viewOnly = process.env.PEEK_VIEW_ONLY === '1';
 const pages = new Set();
 let count = 0;
 
@@ -16,14 +17,13 @@ function send(kind, channel, message) {
 }
 
 function card(place = 'card') {
-  return { t: 'view', place, view: { items: [
-    { kind: 'text', text: `${label}: ${count}` },
-    { kind: 'button', label: 'Increment', do: { t: 'increment' } },
-  ] } };
+  const items = [{ kind: 'text', text: `${label}: ${count}` }];
+  if (!viewOnly) items.push({ kind: 'button', label: 'Increment', do: { t: 'increment' } });
+  return { t: 'view', place, view: { items } };
 }
 
 function counter() {
-  return { t: 'counter', label, count };
+  return { t: 'counter', label, count, viewOnly };
 }
 
 function receive(kind, channel, payload) {
@@ -41,6 +41,8 @@ function receive(kind, channel, payload) {
     }
   } else if (message?.t === 'view') {
     send(TEXT, channel, card(message.place));
+  } else if (viewOnly) {
+    send(TEXT, channel, { t: 'error', why: 'This machine is view-only.' });
   } else if (message?.t === 'do' && message.do?.t === 'increment') {
     count++;
     for (const page of pages) send(TEXT, page, counter());
