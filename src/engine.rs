@@ -118,6 +118,9 @@ const MIN_REFINE_TILES: usize = 16;
 /// dips (video at 15 fps or more has shorter gaps than this) yet still snaps
 /// sharp right after pausing.
 const LARGE_MOTION_REFINE_HOLD: Duration = Duration::from_millis(80);
+/// One 60 Hz refresh plus timer slack. An odd half-scale scroll gets at
+/// most this long to become a whole-pixel copy on a bandwidth-limited link.
+const SCROLL_PAIR_WAIT: Duration = Duration::from_millis(18);
 /// Short capture wait when there is no way to interrupt the OS call.
 const ACQUIRE_WAIT: Duration = Duration::from_millis(10);
 #[cfg(target_os = "linux")]
@@ -133,7 +136,8 @@ const IDLE_RELEASE: Duration = Duration::from_secs(5);
 const STALL: Duration = Duration::from_secs(8);
 /// Pause between attempts while capture is failing (lock screen, UAC prompt).
 const RETRY: Duration = Duration::from_millis(300);
-/// Past this many rectangles per frame, fall back to coarser ones.
+/// Past this many rectangles, budget one span per dirty row and use the
+/// remaining slots to keep the widest gaps clear.
 const MAX_RECTS: usize = 48;
 /// Tall rectangles are split into pieces this high and encoded in parallel.
 const CHUNK_ROWS: usize = 256;
@@ -1191,6 +1195,9 @@ struct Session {
     /// When the link will have delivered every frame sent so far, at
     /// `bw_bps`; None with nothing in flight or no measure yet.
     link_free: Option<Instant>,
+    /// Briefly pace even the first few frames in flight after a moving
+    /// frame waited in the queue. Ordinary high RTT alone never arms this.
+    pace_until: Option<Instant>,
     /// Smoothed bytes per tile of sharp (fresh and refine) frames.
     tile_bytes: Option<f64>,
     /// Smoothed bytes per tile of moving frames at full, half and quarter of
@@ -1209,6 +1216,8 @@ struct Session {
     canvas_gen: Option<u64>,
     /// A scroll to send as a copy with the next moving frame.
     pending_copy: Option<PendingCopy>,
+    /// Time and direction of the last odd vertical scroll at half scale.
+    last_odd_scroll: Option<(Instant, isize)>,
     /// What the next `stat` reports, and when the last went out.
     diag: Diag,
     last_stat: Option<Instant>,
@@ -1233,6 +1242,9 @@ struct PendingCopy {
     /// False when held briefly at `scale > 1` on an odd displacement so a second
     /// scroll can compose (`odd + odd = even`) before the next frame leaves.
     ready_for_scale: bool,
+    /// A single opportunity to compose. A second capture ends the wait
+    /// even if the resulting displacement is still odd.
+    compose_until: Option<Instant>,
 }
 
 /// How often a session's `stat` goes out while frames flow, at most. A
@@ -1341,6 +1353,7 @@ impl Session {
             last_ack_at: None,
             bw_bps: None,
             link_free: None,
+            pace_until: None,
             tile_bytes: None,
             motion_bytes: [None; 3],
             sent_at: [None; SENT_RING],
@@ -1351,6 +1364,7 @@ impl Session {
             blocked: false,
             canvas_gen: None,
             pending_copy: None,
+            last_odd_scroll: None,
             diag: Diag::default(),
             last_stat: None,
             jpeg_primed: HashSet::new(),
@@ -1358,11 +1372,21 @@ impl Session {
         }
     }
 
+    /// A pending copy depends on both the old screen and the client's
+    /// canvas. Forget it when either is released or changes size.
+    fn reset_canvas(&mut self) {
+        self.dims = (0, 0);
+        self.pending_since = None;
+        self.canvas_gen = None;
+        self.pending_copy = None;
+        self.last_odd_scroll = None;
+    }
+
     /// Take in a capture that changed `screen` from generation `prev_gen`:
     /// as a copy (possibly composed with a pending copy not yet sent) plus
     /// what is left, when this client's canvas is known to show `prev_gen`,
     /// or else as changed tiles.
-    fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
+    fn note_capture(&mut self, screen: &Screen, prev_gen: u64, captured: Instant, host_interval: Duration) {
         match screen.probe {
             Probe::None => {}
             Probe::NoMatch => self.diag.missed += 1,
@@ -1430,29 +1454,45 @@ impl Session {
             return;
         }
 
-        let fits_all = sc.copies.iter().all(|op| op.copy.fits(self.view.scale, screen.width, screen.height));
-        if fits_all {
-            self.tiles.dirty.copy_from_slice(&sc.residual);
-            self.pending_copy = Some(PendingCopy {
-                copies: sc.copies.clone(),
-                residual: sc.residual.clone(),
-                fallback: screen.changed.clone(),
-                gen_after: screen.generation,
-                ready_for_scale: true,
-            });
+        let ready_for_scale = sc.copies.iter().all(|op| op.copy.fits(self.view.scale, screen.width, screen.height));
+        let compose_until = if ready_for_scale {
+            None
         } else {
-            // Odd displacement at `scale > 1`: hold as a pending composition base so a
-            // second odd scroll before `next_frame` can turn it even. Meanwhile `tiles.dirty`
-            // holds `screen.changed`, so if `next_frame` runs first it sends tiles cleanly.
-            self.tiles.dirty.copy_from_slice(&screen.changed);
-            self.pending_copy = Some(PendingCopy {
-                copies: sc.copies.clone(),
-                residual: sc.residual.clone(),
-                fallback: screen.changed.clone(),
-                gen_after: screen.generation,
-                ready_for_scale: false,
-            });
+            self.scroll_pair_deadline(sc, captured, host_interval)
+        };
+        self.tiles.dirty.copy_from_slice(if ready_for_scale { &sc.residual } else { &screen.changed });
+        self.pending_copy = Some(PendingCopy {
+            copies: sc.copies.clone(),
+            residual: sc.residual.clone(),
+            fallback: screen.changed.clone(),
+            gen_after: screen.generation,
+            ready_for_scale,
+            compose_until,
+        });
+    }
+
+    /// Two odd vertical steps can share one exact canvas copy. Only wait
+    /// during continuous scrolling, when a redraw would cost more than the
+    /// wait and another capture can arrive in time. Never round a position.
+    fn scroll_pair_deadline(&mut self, sc: &ScreenScroll, captured: Instant, host_interval: Duration) -> Option<Instant> {
+        let dy = sc.copies.first()?.dy;
+        if dy % 2 == 0 || !sc.copies.iter().all(|op| op.dx == 0 && op.dy == dy) {
+            return None;
         }
+        let (last, direction) = self.last_odd_scroll.replace((captured, dy.signum()))?;
+        if direction != dy.signum()
+            || captured.saturating_duration_since(last) > SCROLL_PAIR_WAIT * 4
+            || host_interval > SCROLL_PAIR_WAIT
+            || self.moving_interval().is_some_and(|iv| iv > SCROLL_PAIR_WAIT)
+        {
+            return None;
+        }
+        // Keep every refresh when a soft redraw (half of the half-sized
+        // canvas) fits the normal motion budget.
+        let budget = self.bw_bps? / MOTION_FPS as f64;
+        let bytes = self.motion_tile_bytes(2)?;
+        let tiles: usize = sc.copies.iter().map(|op| op.copy.dst_tiles().area()).sum();
+        (tiles as f64 * bytes > budget).then_some(captured + SCROLL_PAIR_WAIT)
     }
 
     /// Drop a copy not yet sent; its changes go out as tiles instead.
@@ -1466,7 +1506,7 @@ impl Session {
 
     /// Something for a moving frame to send.
     fn has_motion(&self) -> bool {
-        self.pending_copy.as_ref().is_some_and(|p| p.ready_for_scale) || self.tiles.dirty.contains(&true)
+        self.copy_ready() || self.tiles.dirty.contains(&true)
     }
 
     fn in_flight(&self) -> u32 {
@@ -1509,7 +1549,12 @@ impl Session {
     /// after `STALL` without acks.
     fn send_ready_at(&self, now: Instant) -> Option<Instant> {
         if self.in_flight() < self.max_inflight() {
-            return None;
+            // After queueing, leave up to one motion frame on the wire
+            // before capturing the next. A tighter limit here can skip
+            // cheap intermediate scrolls and make the next frame larger.
+            let until = self.pace_until.filter(|&until| now < until)?;
+            let at = self.link_free?.checked_sub(MOVING_WIRE)?;
+            return (at > now).then_some(at.min(until));
         }
         let stall = self.last_send + STALL;
         match self.paced_at(now) {
@@ -1529,12 +1574,15 @@ impl Session {
         self.bw_bps.map_or(Duration::ZERO, |bw| Duration::from_secs_f64(bytes as f64 / bw))
     }
 
-    /// Whether a capture may update this session now: when it can send what
-    /// the capture finds. Not while a copy waits to go out: another capture
-    /// would replace it with all it changed as tiles.
+    /// Protect a usable copy until sent. An unaligned one already has a
+    /// tile fallback, and a newer capture can make the copy usable.
+    fn copy_ready(&self) -> bool {
+        self.pending_copy.as_ref().is_some_and(|p| p.ready_for_scale)
+    }
+
     fn can_capture(&self, now: Instant) -> bool {
         self.visible
-            && (self.dims == (0, 0) || (self.pending_copy.is_none() && self.send_ready_at(now).is_none_or(|at| at <= now)))
+            && (self.dims == (0, 0) || (!self.copy_ready() && self.send_ready_at(now).is_none_or(|at| at <= now)))
     }
 
     fn moving_interval(&self) -> Option<Duration> {
@@ -1542,7 +1590,8 @@ impl Session {
     }
 
     fn moving_ready_at(&self) -> Option<Instant> {
-        self.last_moving.zip(self.moving_interval()).map(|(last, interval)| last + interval)
+        let slot = self.last_moving.zip(self.moving_interval()).map(|(last, interval)| last + interval);
+        slot.max(self.pending_copy.as_ref().and_then(|p| p.compose_until))
     }
 
     /// Record when a moving frame was paced: on the steady cadence slot when
@@ -1688,7 +1737,13 @@ impl Session {
         self.inflight_bytes += bytes;
         if self.bw_bps.is_some() {
             let start = self.link_free.map_or(at, |free| free.max(at));
-            self.link_free = Some(start + self.wire_time(bytes));
+            let free = start + self.wire_time(bytes);
+            self.link_free = Some(free);
+            // Don't wait a whole round trip to respond when a second
+            // moving frame already extends a queue past two frame slots.
+            if pass == Pass::Moving && !behind_fresh && start > at && free > at + MOVING_WIRE * 2 {
+                self.pace_until = Some(at + CLEAN_HOLD);
+            }
         }
     }
 
@@ -1737,6 +1792,7 @@ impl Session {
         self.acked = self.seq;
         self.inflight_bytes = 0;
         self.link_free = None;
+        self.pace_until = None;
         self.congested = true;
         if self.last_recover_at.is_some_and(|at| now.saturating_duration_since(at) < BACKOFF_FLAP_WINDOW) {
             self.recover_hold = (self.recover_hold * 2).min(BACKOFF_RECOVER_MAX);
@@ -1786,6 +1842,15 @@ impl Session {
         let Some(baseline) = baseline else { return };
         let excess = rtt.saturating_sub(baseline);
         self.diag.ack(excess);
+        // Subtract the full estimated wire time here. A large frame may
+        // need lower quality without any other frame queued ahead of it.
+        if sent.pass == Pass::Moving
+            && !sent.behind_fresh
+            && !wire.is_zero()
+            && excess.saturating_sub(wire) >= MOVING_WIRE
+        {
+            self.pace_until = Some(now + CLEAN_HOLD);
+        }
         // Frames are sized and paced to the measured link, so a frame's own
         // time on the wire is expected: only waiting beyond it is queueing.
         // (A link slower than measured shows as queueing until the estimate
@@ -1860,20 +1925,24 @@ impl Session {
             self.dims = (screen.width, screen.height);
             self.tiles.reset(screen.cols * screen.rows, screen.cols, now);
             self.pending_copy = None;
+            self.last_odd_scroll = None;
             self.tile_cache.reset();
         }
 
         let moving_ready = self.moving_ready_at().is_none_or(|at| at <= now);
+        // Even a refine sent from an ACK wakeup would change the canvas
+        // underneath the pending copy.
+        if self.pending_copy.is_some() && !moving_ready {
+            return None;
+        }
         // If an odd-delta copy at `scale > 1` wasn't composed to even before the
         // frame leaves, drop it now and count `Refusal::Scale` (tiles.dirty already
         // holds its fallback tiles).
         let ready_copies: Option<Vec<CopyOp>> = match self.pending_copy.as_ref() {
             Some(p) if p.ready_for_scale => Some(p.copies.clone()),
             Some(_) => {
-                if moving_ready {
-                    self.pending_copy = None;
-                    self.diag.refused[Refusal::Scale as usize] += 1;
-                }
+                self.pending_copy = None;
+                self.diag.refused[Refusal::Scale as usize] += 1;
                 None
             }
             None => None,
@@ -1881,9 +1950,6 @@ impl Session {
         // A pending copy goes out with the next moving frame, even one with
         // nothing else in it, and nothing may change the canvas before it.
         let (tiles, pass, before) = if ready_copies.is_some() {
-            if !moving_ready {
-                return None;
-            }
             let before = self.tiles.lossy.clone();
             (self.tiles.take_moving(now), Pass::Moving, Some(before))
         } else {
@@ -1906,7 +1972,6 @@ impl Session {
         let use_webp_lossy = self.view.webp && webp_lossy::AVAILABLE && pass == Pass::Moving;
         let use_cache = self.view.cache && tiles.len() <= u16::MAX as usize;
         let mut encode_tiles = tiles;
-        let mut cache_hit = Vec::new();
         let mut cache_ctx = if use_cache {
             let reset = self.tile_cache.take_reset();
             let dirty_idx: Vec<usize> = encode_tiles
@@ -1920,13 +1985,11 @@ impl Session {
                 .collect();
             let mut hashes = vec![None; encode_tiles.len()];
             let mut hits = Vec::new();
-            cache_hit.resize(encode_tiles.len(), false);
             for (t, h) in hashed {
                 hashes[t] = Some(h);
                 if let Some(slot) = self.tile_cache.get(h) {
                     hits.push(CacheOp { tile: t as u16, slot });
                     encode_tiles[t] = false;
-                    cache_hit[t] = true;
                 }
             }
             Some(CacheCtx {
@@ -1935,7 +1998,6 @@ impl Session {
                 allow_all_drawn: pass != Pass::Moving,
                 hits,
                 hashes,
-                hit_mask: &cache_hit,
             })
         } else {
             None
@@ -2253,8 +2315,8 @@ fn merge(tiles: &[bool], cols: usize, rows: usize, width: usize, height: usize) 
     merge_with_coalesce(tiles, cols, rows, width, height, false)
 }
 
-/// Like [`merge`], optionally coalescing nearby fragmented rectangles so
-/// video/scrolling does not send dozens of tiny JPEGs with repeated headers.
+/// Like [`merge`], optionally coalescing nearby fragments of a moving image
+/// so video and scrolling don't need dozens of browser decodes.
 fn merge_with_coalesce(tiles: &[bool], cols: usize, rows: usize, width: usize, height: usize, do_coalesce: bool) -> Vec<Rect> {
     let mut rects = stack_tiles(tiles, cols, rows, false);
     if rects.len() > MAX_RECTS {
@@ -2266,8 +2328,8 @@ fn merge_with_coalesce(tiles: &[bool], cols: usize, rows: usize, width: usize, h
     rects.into_iter().map(|r| r.to_pixels(width, height)).collect()
 }
 
-/// Merge nearby tile rectangles when dropping an extra JPEG header (~630 B),
-/// seam, and browser decode call costs less than encoding a few unchanged tiles.
+/// Stripped JPEG and moving WebP have little per-rectangle overhead. Bridge
+/// a single clean tile, or a larger gap only inside an already dense region.
 fn coalesce(rects: &mut Vec<TileRect>) {
     loop {
         let mut best: Option<(usize, usize, usize)> = None;
@@ -2275,7 +2337,7 @@ fn coalesce(rects: &mut Vec<TileRect>) {
             for j in (i + 1)..rects.len() {
                 let u = rects[i].union(rects[j]);
                 let extra = rects[i].extra_tiles(rects[j]);
-                if extra <= 4 || (extra <= 24 && extra * 5 <= u.area()) {
+                if extra <= 1 || (extra <= 24 && extra * 5 <= u.area()) {
                     if best.is_none_or(|(b_extra, _, _)| extra < b_extra) {
                         best = Some((extra, i, j));
                         if extra == 0 {
@@ -2294,8 +2356,7 @@ fn coalesce(rects: &mut Vec<TileRect>) {
     }
 }
 
-/// Rectangles of flagged tiles: runs per tile row (`coarse`: one run from the
-/// first flagged tile to the last), stacked while consecutive rows match.
+/// Rectangles of flagged tiles, stacked while consecutive rows match.
 fn stack(tiles: &[bool], cols: usize, rows: usize, width: usize, height: usize, coarse: bool) -> Vec<Rect> {
     stack_tiles(tiles, cols, rows, coarse)
         .into_iter()
@@ -2303,17 +2364,53 @@ fn stack(tiles: &[bool], cols: usize, rows: usize, width: usize, height: usize, 
         .collect()
 }
 
+/// Only for fragmented frames. One extra run can skip one gap, so spending
+/// those runs on the widest gaps saves the most tiles. Leave single-tile
+/// holes in dense video filled so matching rows can still stack.
+fn widest_gaps(tiles: &[bool], cols: usize) -> Vec<(usize, usize, usize)> {
+    let mut room = MAX_RECTS;
+    let mut gaps = Vec::new();
+    for (r, row) in tiles.chunks_exact(cols).enumerate() {
+        let mut end = 0;
+        for (c, &dirty) in row.iter().enumerate() {
+            if !dirty {
+                continue;
+            }
+            if end == 0 {
+                room -= 1;
+                if room == 0 {
+                    return Vec::new();
+                }
+            } else if c > end + 1 {
+                gaps.push((r, end, c));
+            }
+            end = c + 1;
+        }
+    }
+    if gaps.len() > room {
+        gaps.select_nth_unstable_by_key(room, |&(_, start, end)| std::cmp::Reverse(end - start));
+        gaps.truncate(room);
+        gaps.sort_unstable(); // back to row order
+    }
+    gaps
+}
+
 fn stack_tiles(tiles: &[bool], cols: usize, rows: usize, coarse: bool) -> Vec<TileRect> {
+    let mut gaps = coarse.then(|| widest_gaps(tiles, cols).into_iter().peekable());
     let mut done: Vec<TileRect> = Vec::new();
     let mut open: Vec<(usize, usize, usize)> = Vec::new(); // (col0, col1, row0)
     for r in 0..=rows {
         let mut runs: Vec<(usize, usize)> = Vec::new();
         if r < rows {
             let row = &tiles[r * cols..(r + 1) * cols];
-            if coarse {
+            if let Some(gaps) = &mut gaps {
                 let first = row.iter().position(|&t| t);
                 let last = row.iter().rposition(|&t| t);
-                if let (Some(a), Some(b)) = (first, last) {
+                if let (Some(mut a), Some(b)) = (first, last) {
+                    while let Some((_, start, end)) = gaps.next_if(|&(row, _, _)| row == r) {
+                        runs.push((a, start));
+                        a = end;
+                    }
                     runs.push((a, b + 1));
                 }
             } else {
@@ -2630,6 +2727,7 @@ fn compose_pending(prev: &PendingCopy, sc: &ScreenScroll, screen: &Screen, scale
         fallback,
         gen_after: screen.generation,
         ready_for_scale,
+        compose_until: None,
     })
 }
 
@@ -2801,7 +2899,6 @@ struct CacheCtx<'a> {
     allow_all_drawn: bool,
     hits: Vec<CacheOp>,
     hashes: Vec<Option<u64>>,
-    hit_mask: &'a [bool],
 }
 
 /// Optional bandwidth features negotiated for a single frame build.
@@ -2975,16 +3072,13 @@ fn frame_message_with_factor(
                 delta.puts.push(CacheOp { tile: t as u16, slot });
             }
         }
-        // Merge cache hits into `covered` and `exact` so Session marks them clean and sharp.
-        if ctx.hit_mask.iter().any(|&h| h) {
-            if exact.len() < covered.len() {
-                exact.resize(covered.len(), false);
-            }
-            for (t, &hit) in ctx.hit_mask.iter().enumerate() {
-                if hit {
-                    covered[t] = true;
-                    exact[t] = true;
-                }
+        // Only hits actually sent are sharp. A discarded hit may now be
+        // under a lossy merged rectangle and must be eligible for refinement.
+        if !delta.hits.is_empty() {
+            exact.resize(covered.len(), false);
+            for hit in &delta.hits {
+                covered[hit.tile as usize] = true;
+                exact[hit.tile as usize] = true;
             }
         }
         if !delta.is_empty() {
@@ -3131,6 +3225,11 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
                 Err(RecvTimeoutError::Timeout) => {
                     e.cap.release();
                     e.screens.clear();
+                    // A ready copy would block the first capture on resume,
+                    // with no screen left from which to send it.
+                    for s in &mut e.sessions {
+                        s.reset_canvas();
+                    }
                     e.last_capture = None;
                     match rx.recv() {
                         Ok(cmd) => cmd,
@@ -3251,7 +3350,7 @@ impl Engine {
 
     /// When pacing next lets a session that may not capture now take a frame.
     fn paced_capture_at(&self, now: Instant) -> Option<Instant> {
-        self.sessions.iter().filter(|s| s.visible && s.pending_copy.is_none()).filter_map(|s| s.send_ready_at(now)).min()
+        self.sessions.iter().filter(|s| s.visible && !s.copy_ready()).filter_map(|s| s.send_ready_at(now)).min()
     }
 
     /// The next pending send, including a capture-independent refine.
@@ -3305,10 +3404,7 @@ impl Engine {
         let monitors = self.shared.monitors.read().unwrap().clone();
         let s = &mut self.sessions[index];
         s.mon = s.view.mon.min(monitors.len().saturating_sub(1));
-        s.dims = (0, 0);
-        s.pending_since = None;
-        s.canvas_gen = None;
-        s.pending_copy = None;
+        s.reset_canvas();
         let list: Vec<_> = monitors
             .iter()
             .map(|m| serde_json::json!({ "w": m.width, "h": m.height }))
@@ -3361,9 +3457,9 @@ impl Engine {
                     // Acks can only move forward (seq wraps after 4 billion frames).
                     let mut unblocked = false;
                     if (seq.wrapping_sub(s.acked) as i32) > 0 && (s.seq.wrapping_sub(seq) as i32) >= 0 {
-                        let was_blocked = s.in_flight() >= s.max_inflight();
+                        let was_blocked = s.send_ready_at(now).is_some();
                         s.ack(seq, now);
-                        unblocked = s.visible && was_blocked && s.in_flight() < s.max_inflight();
+                        unblocked = s.visible && was_blocked && s.send_ready_at(now).is_none();
                         self.poll_capture |= unblocked;
                     }
                     // If this client was backed up (so capture was paused), let the
@@ -3382,6 +3478,7 @@ impl Engine {
                     s.visible = visible;
                     // Changes from while it was asleep are not latency.
                     s.pending_since = None;
+                    s.last_odd_scroll = None;
                     if visible && !was_visible {
                         self.flush_fresh(i, was_watching, Instant::now());
                     }
@@ -3422,6 +3519,7 @@ impl Engine {
                         s.quality_backoff = 0;
                         s.slow_acks = 0;
                         s.moderate_acks = 0;
+                        s.pace_until = None;
                         s.clear_since = None;
                         s.recover_hold = BACKOFF_RECOVER;
                         s.last_recover_at = None;
@@ -3470,7 +3568,7 @@ impl Engine {
                     if screen.changed.contains(&true) {
                         for s in self.sessions.iter_mut().filter(|s| s.mon == mon) {
                             if s.dims == (screen.width, screen.height) {
-                                s.note_capture(screen, prev_gen);
+                                s.note_capture(screen, prev_gen, captured, self.interval);
                             }
                             if s.visible {
                                 s.pending_since.get_or_insert(captured);
@@ -3747,6 +3845,26 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserves_the_widest_gaps_when_over_budget() {
+        // 49 isolated tiles in alternating columns prevent vertical stacking.
+        // Joining just the one two-tile gap leaves all three-tile gaps clean.
+        let (cols, rows) = (26, 7);
+        let mut tiles = vec![false; cols * rows];
+        for r in 0..rows {
+            for c in 0..7 {
+                tiles[r * cols + 4 * c + r % 2] = true;
+            }
+        }
+        tiles.swap(23, 24);
+        let rects = merge(&tiles, cols, rows, cols * TILE, rows * TILE);
+        assert_eq!(rects.len(), MAX_RECTS);
+        let mut covered = vec![false; tiles.len()];
+        cover(&rects, cols, &mut covered);
+        tiles[21..23].fill(true);
+        assert_eq!(covered, tiles);
+    }
+
+    #[test]
     fn frame_message_layout() {
         let mut s = screen(200, 150);
         let data = frame(150, 800, &[(5, 5)]);
@@ -3912,6 +4030,29 @@ mod tests {
         sparse[rows * cols - 1] = true;
         let sparse_merged = merge_with_coalesce(&sparse, cols, rows, 1920, 1080, true);
         assert_eq!(sparse_merged.len(), 2);
+
+        // A short row of unrelated icons is sparse too.
+        let icons = [true, false, false, true, false, false, true];
+        let merged = merge_with_coalesce(&icons, 7, 1, 7 * TILE, TILE, true);
+        assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn merging_over_a_cache_hit_does_not_suppress_its_refine() {
+        let t0 = Instant::now();
+        let mut sess = session(Quality::Med, false, t0);
+        sess.view.cache = true;
+        sess.view.lossless = false;
+        let mut s = painted(5 * TILE, TILE, |x, _| [(x / TILE) as u8; 3]);
+        sess.next_frame(&s, t0).unwrap();
+        sess.acked = sess.seq;
+
+        // Tiles 1 and 4 recall the old tile 0, but the merged rectangle for
+        // tiles 0 and 2 paints over tile 1. Only tile 4 actually uses the cache.
+        capture_for(&mut s, &mut [&mut sess], |x, _| [[10, 0, 12, 3, 0][x / TILE]; 3]);
+        let moving = sess.next_frame(&s, t0 + Duration::from_millis(20)).unwrap();
+        assert_eq!(moving.frame.exact, [false, false, false, false, true]);
+        assert_eq!(sess.tiles.lossy, [true, true, true, false, false]);
     }
 
     fn session(quality: Quality, soft: bool, t0: Instant) -> Session {
@@ -4214,6 +4355,7 @@ mod tests {
             fallback: vec![false; 2],
             gen_after: 0,
             ready_for_scale: true,
+            compose_until: None,
         });
         assert!(!s.can_capture(at(420)));
         s.pending_copy = None;
@@ -4230,6 +4372,67 @@ mod tests {
         assert_eq!(s.send_ready_at(at(600)), Some(at(last) + STALL));
         // A stall still counts, from the last send.
         assert!(s.can_capture(at(last) + STALL));
+    }
+
+    #[test]
+    fn measured_queue_paces_motion_below_the_cap_without_relaxing_other_limits() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        s.dims = (640, 512);
+        round_trip(&mut s, at(0), 150, 1000, Pass::Moving);
+        s.bw_bps = Some(500_000.0);
+        // High baseline RTT and a 50 ms transmission alone do not mean
+        // anything queued behind another frame.
+        round_trip(&mut s, at(200), 200, 25_000, Pass::Moving);
+        assert!(s.pace_until.is_none());
+        // 150 ms RTT + 20 ms transfer + 40 ms of actual backlog.
+        round_trip(&mut s, at(500), 210, 10_000, Pass::Moving);
+        assert!(s.pace_until.is_some(), "queue should tighten pacing");
+        assert_eq!(s.send_ready_at(at(710)), None, "nothing in flight");
+        send(&mut s, at(720), 25_000, Pass::Moving);
+        assert!(s.in_flight() < s.max_inflight());
+        let due = at(770) - MOVING_WIRE;
+        assert_eq!(s.send_ready_at(at(721)), Some(due));
+        assert_eq!(s.refine_room_at(at(721)), Some(at(770) - PACE_LEAD));
+        assert!(!s.can_capture(at(721)));
+        assert!(s.can_capture(due));
+        send(&mut s, due, 25_000, Pass::Moving);
+        assert_eq!(s.in_flight(), s.max_inflight());
+        assert_eq!(s.send_ready_at(due), Some(at(820) - PACE_LEAD));
+        s.ack(s.seq, at(970));
+        assert_eq!(s.send_ready_at(at(970)), None);
+        let until = s.pace_until.unwrap();
+        send(&mut s, until, 25_000, Pass::Moving);
+        assert_eq!(s.send_ready_at(until), None, "normal pipeline returns");
+    }
+
+    #[test]
+    fn predicted_backlog_tightens_pacing_before_the_first_motion_ack() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        s.bw_bps = Some(200_000.0);
+        send(&mut s, at(0), 10_000, Pass::Moving);
+        assert_eq!(s.send_ready_at(at(17)), None);
+        send(&mut s, at(17), 10_000, Pass::Moving);
+        assert_eq!(s.max_inflight(), MAX_INFLIGHT_SMALL);
+        assert_eq!(s.send_ready_at(at(34)), Some(at(100) - MOVING_WIRE));
+        s.stalled(at(17) + STALL);
+        assert!(s.pace_until.is_none());
+    }
+
+    #[test]
+    fn waiting_behind_the_first_frame_does_not_arm_queue_pacing() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = session(Quality::Med, false, t0);
+        s.bw_bps = Some(500_000.0);
+        round_trip(&mut s, at(0), 30, 1000, Pass::Moving);
+        send(&mut s, at(100), 40_000, Pass::Fresh);
+        send(&mut s, at(110), 5000, Pass::Moving);
+        s.ack(s.seq, at(220));
+        assert!(s.pace_until.is_none());
     }
 
     #[test]
@@ -4940,7 +5143,7 @@ mod tests {
         capture(s, w, h, true, paint);
         if s.changed.contains(&true) {
             for session in sessions.iter_mut().filter(|session| session.dims == (w, h)) {
-                session.note_capture(s, prev);
+                session.note_capture(s, prev, Instant::now(), Duration::from_secs_f64(1.0 / 60.0));
             }
         }
     }
@@ -5706,6 +5909,118 @@ mod tests {
     }
 
     #[test]
+    fn releasing_an_idle_screen_clears_the_copy_blocking_recapture() {
+        let t0 = Instant::now();
+        let mut s = Screen::default();
+        capture(&mut s, 640, 512, true, doc);
+        let mut c = copy_session(t0, 2, true);
+        c.next_frame(&s, t0).unwrap();
+        capture_for(&mut s, &mut [&mut c], |x, y| doc(x, y + 16));
+        assert!(c.copy_ready());
+        assert!(!c.can_capture(t0));
+        c.reset_canvas();
+        assert!(c.can_capture(t0));
+        assert_eq!(c.next_frame(&s, t0).unwrap().pass, Pass::Fresh);
+    }
+
+    #[test]
+    fn half_scale_waits_one_refresh_only_for_repeated_expensive_odd_scrolls() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut half = copy_session(t0, 2, true);
+        let mut full = copy_session(t0, 1, true);
+        for c in [&mut half, &mut full] {
+            c.view.fps = 60;
+            c.bw_bps = Some(200_000.0);
+            c.motion_bytes = [None, Some(600.0), Some(200.0)];
+            c.next_frame(&s, t0).unwrap();
+            c.acked = c.seq;
+        }
+
+        let scroll = |s: &mut Screen, half: &mut Session, full: &mut Session, ms, offset| {
+            let prev = s.generation;
+            capture(s, w, h, true, |x, y| doc(x, y + offset));
+            for c in [half, full] {
+                c.note_capture(s, prev, at(ms), interval);
+            }
+        };
+        // A lone step is immediate. Only the full-size client can copy it.
+        scroll(&mut s, &mut half, &mut full, 100, 15);
+        let first = half.next_frame(&s, at(100)).unwrap();
+        assert_eq!(first.frame.msg[16] & FLAG_COPY, 0);
+        half.note_moving(at(100), None);
+        half.acked = half.seq;
+        assert!(full.next_frame(&s, at(100)).unwrap().frame.msg[16] & FLAG_COPY != 0);
+        let shown = s.buf.clone();
+
+        scroll(&mut s, &mut half, &mut full, 117, 30);
+        assert!(full.next_frame(&s, at(117)).is_some(), "other viewers never wait for the pair");
+        assert_eq!(half.moving_ready_at(), Some(at(117) + SCROLL_PAIR_WAIT));
+        assert!(half.next_frame(&s, at(117)).is_none());
+        assert!(half.can_capture(at(134)), "a lone viewer can get the next refresh");
+        scroll(&mut s, &mut half, &mut full, 134, 45);
+        assert!(!half.can_capture(at(134)), "protect the composed copy");
+        let p = half.pending_copy.as_ref().unwrap();
+        let composed = ScreenScroll { copies: p.copies.clone(), residual: half.tiles.dirty.clone() };
+        assert!(same_rgb(&replay(&shown, &s, &composed), &s.buf));
+        let paired = half.next_frame(&s, at(134)).unwrap();
+        assert_ne!(paired.frame.msg[16] & FLAG_COPY, 0);
+        half.note_moving(at(134), None);
+        half.acked = half.seq;
+
+        // If capture goes idle, the send deadline itself flushes the last
+        // odd step. An intervening ACK cannot send a refine before then.
+        scroll(&mut s, &mut half, &mut full, 151, 60);
+        let deadline = at(151) + SCROLL_PAIR_WAIT;
+        assert_eq!(half.moving_ready_at(), Some(deadline));
+        assert!(half.next_frame(&s, deadline - Duration::from_millis(1)).is_none());
+        let last = half.next_frame(&s, deadline).unwrap();
+        assert_eq!(last.pass, Pass::Moving);
+        assert_eq!(last.frame.msg[16] & FLAG_COPY, 0);
+        assert_eq!(half.canvas_gen, Some(s.generation));
+        assert!(half.pending_copy.is_none());
+        assert!(!half.tiles.dirty.contains(&true));
+    }
+
+    #[test]
+    fn odd_scroll_wait_is_bounded_and_does_not_delay_fast_links_or_reversals() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let mut s = Screen::default();
+        capture(&mut s, 640, 512, true, doc);
+        let mut c = copy_session(t0, 2, true);
+        c.next_frame(&s, t0).unwrap();
+        let first = s.generation;
+        capture(&mut s, 640, 512, true, |x, y| doc(x, y + 15));
+        let sc = s.scroll.as_ref().unwrap();
+        c.motion_bytes = [None, Some(600.0), Some(200.0)];
+        c.last_odd_scroll = Some((t0, -1));
+        assert_eq!(c.scroll_pair_deadline(sc, t0, interval), None, "unmeasured");
+        c.bw_bps = Some(FAST_LINK_BPS);
+        assert_eq!(c.scroll_pair_deadline(sc, t0, interval), None, "cheap redraw");
+        c.bw_bps = Some(200_000.0);
+        c.view.fps = 30;
+        assert_eq!(c.scroll_pair_deadline(sc, t0, interval), None, "slow client cadence");
+        c.view.fps = 60;
+        assert_eq!(c.scroll_pair_deadline(sc, t0, interval * 2), None, "slow host cadence");
+        c.last_odd_scroll = Some((t0, 1));
+        assert_eq!(c.scroll_pair_deadline(sc, t0, interval), None, "direction changed");
+        c.note_capture(&s, first, t0, interval);
+        assert_eq!(c.moving_ready_at(), Some(t0 + SCROLL_PAIR_WAIT));
+        let prev = s.generation;
+        capture(&mut s, 640, 512, true, |x, y| doc(x, y + 31));
+        c.note_capture(&s, prev, t0 + interval, interval);
+        assert!(c.moving_ready_at().is_none(), "odd + even gets no second wait");
+        let fallback = c.next_frame(&s, t0 + interval).unwrap();
+        assert_eq!(fallback.frame.msg[16] & FLAG_COPY, 0);
+        assert_eq!(c.canvas_gen, Some(s.generation));
+    }
+
+    #[test]
     fn jpeg_header_stripping_primes_and_reconstructs_bit_exact() {
         let mut s = Screen::default();
         // Tall enough (640x640) to split into 3 JPEG chunks (256 + 256 + 128).
@@ -6009,7 +6324,7 @@ mod tests {
                         true,
                     );
                     if screen.changed.contains(&true) && sess.dims == (w, h) {
-                        sess.note_capture(&screen, prev_gen);
+                        sess.note_capture(&screen, prev_gen, now, Duration::from_millis(16));
                     }
                     if let Some(built) = sess.next_frame(&screen, now) {
                         let dt = start.elapsed().as_secs_f64() * 1000.0;
