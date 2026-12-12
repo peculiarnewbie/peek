@@ -76,6 +76,14 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='notes').click()");
       await until(() => evaluate("!!document.querySelector('#frame iframe')?.contentDocument?.querySelector('#note')"), 'notes frame');
       await until(() => evaluate("document.querySelector('#frame iframe')?.contentWindow?.peekClient === 'direct'"), 'page capabilities');
+      const notesDoc = "document.querySelector('#frame iframe')?.contentDocument";
+      await until(() => evaluate(`${notesDoc}?.querySelector('#status')?.textContent.includes('live') && !${notesDoc}?.querySelector('#note')?.disabled`), 'writable Notes page');
+      await evaluate(`(() => {
+        const doc = ${notesDoc};
+        doc.querySelector('#note').value = 'from Chromium';
+        doc.querySelector('#form').requestSubmit();
+      })()`);
+      await until(() => evaluate(`${notesDoc}?.querySelector('#notes')?.textContent.includes('from Chromium') && !${notesDoc}?.querySelector('#note')?.value`), 'Notes action and live snapshot');
       // Restart the host while the same browser tab and frame are open. Its old
       // ticket is now invalid; the parent must acquire and load a new one.
       await restart();

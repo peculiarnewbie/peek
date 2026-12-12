@@ -1,6 +1,6 @@
 /// <reference path="../page.d.ts" />
 import { connect, type FileOffer } from '/p/_sdk.js';
-import { definePlugin, text, button, openApp, offer, refresh } from '../peek.mjs';
+import { definePlugin, text, button, openApp, offer, refresh, publishBinary } from '../peek.mjs';
 
 const link = connect<
   { progress: { percent: number } },
@@ -23,6 +23,9 @@ const count: number = await link.call('add', 2, { timeoutMs: 1000 });
 await link.call('reset');
 const file: FileOffer = await link.query('report', 'today');
 const result = await link.request<{ ok: boolean }>({ t: 'status' });
+await publishBinary(new Uint8Array([1]));
+await publishBinary(() => new Uint8Array([2]));
+await publishBinary(async () => new Uint8Array([3]));
 // @ts-expect-error Only actions can be called.
 await link.call('report', 'yesterday');
 // @ts-expect-error Actions check argument types.
@@ -40,7 +43,10 @@ await definePlugin({
     },
   },
   stats: () => ({ items: [text(result.ok)], again: 1 }),
-  app: { snapshot: () => ({ t: 'progress', percent: 25 }) },
+  app: {
+    snapshot: () => ({ t: 'progress', percent: 25 }),
+    onBinary: data => ({ t: 'got', bytes: data.byteLength }),
+  },
   queries: { report: () => offer('/data/report', file.name) },
   actions: { add: n => typeof n === 'number' && count + n },
   onScreen(state) { state satisfies 'active' | 'idle'; return refresh(); },
