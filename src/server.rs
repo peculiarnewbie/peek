@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::engine::Out;
-use crate::pairing::{self, FrameScope, Pairing, RedeemError};
+use crate::pairing::{self, Access, FrameScope, Pairing, RedeemError};
 use crate::plugins::{PLUGINS, Page, provider_page};
 use crate::provider::Link;
 use crate::screen;
@@ -485,12 +485,6 @@ async fn pair(
     }
 }
 
-/// Keep the issuing identity for page tickets and connection logging.
-enum Access {
-    Direct,
-    Paired(pairing::Client),
-}
-
 /// The hosted client always needs a token, even on a host started with `--no-token`.
 fn authenticate(shared: &Shared, given: &str, web: bool) -> Option<Access> {
     if let Some(client) = shared.pairing.check(given) {
@@ -906,26 +900,49 @@ async fn frame_ws(
     // A temporary stop during an update should trigger a retry, not renewal.
     if name != PLUGINS && link.is_none() { return StatusCode::NOT_FOUND.into_response(); }
     let scope = frame_scope(&shared, &name, link.as_deref());
-    if !origin_ok(&headers, shared.token.is_none()) || !shared.pairing.frame_ticket_ok(ticket, scope) {
+    let access = if origin_ok(&headers, shared.token.is_none()) {
+        shared.pairing.frame_access(ticket, scope)
+    } else { None };
+    let Some(access) = access else {
         return upgrade.on_upgrade(|mut socket| async move {
             let _ = socket
                 .send(Message::Close(Some(CloseFrame { code: CLOSE_BAD_TOKEN, reason: "bad ticket".into() })))
                 .await;
         });
-    }
-    if name == PLUGINS {
-        return upgrade.on_upgrade(move |socket| plugins_client(socket, shared));
-    }
-    let Some(link) = link else { return StatusCode::NOT_FOUND.into_response() };
-    if current_page(&name, Some(&link)).is_none() {
+    };
+    if current_page(&name, link.as_deref()).is_none() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    upgrade.on_upgrade(move |socket| frame_client(socket, shared, link))
+    upgrade.on_upgrade(move |mut socket| async move {
+        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+        // Interrupt an idle socket, a blocked send or a pending management reply.
+        let revoked = tokio::select! {
+            biased;
+            () = access.revoked() => true,
+            () = async {
+                match &link {
+                    Some(link) => frame_client(&mut socket, &shared, link, id).await,
+                    None => plugins_client(&mut socket, &shared).await,
+                }
+            } => false,
+        };
+        if revoked { close_revoked(&mut socket).await; }
+        // Release the network connection before writing CLOSE to a provider pipe.
+        drop(socket);
+        if let Some(link) = link { link.close(id); }
+    })
+}
+
+/// Stop retrying on an unpaired browser, even if other output was queued.
+async fn close_revoked(socket: &mut (impl futures_util::Sink<Message> + Unpin)) {
+    let close = Message::Close(Some(CloseFrame { code: CLOSE_BAD_TOKEN, reason: "unpaired".into() }));
+    // A non-reading peer must not keep the connection alive.
+    let _ = tokio::time::timeout(Duration::from_millis(250), socket.send(close)).await;
 }
 
 /// The plugins page's socket: pushes the current list immediately on connect,
 /// then answers each request in turn.
-async fn plugins_client(mut socket: WebSocket, shared: Arc<Shared>) {
+async fn plugins_client(socket: &mut WebSocket, shared: &Shared) {
     let plugins = shared.plugins.clone();
     let initial = tokio::task::spawn_blocking(move || plugins.answer(&serde_json::json!({ "t": "list" })))
         .await
@@ -950,8 +967,7 @@ async fn plugins_client(mut socket: WebSocket, shared: Arc<Shared>) {
     }
 }
 
-async fn frame_client(mut socket: WebSocket, shared: Arc<Shared>, link: Arc<Link>) {
-    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+async fn frame_client(socket: &mut WebSocket, shared: &Shared, link: &Link, id: u64) {
     // Never let an unwatched or slow page accumulate an unlimited stream.
     // On overflow close the channel; silently dropping frames would lose ACKs.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Out>(8);
@@ -991,7 +1007,6 @@ async fn frame_client(mut socket: WebSocket, shared: Arc<Shared>, link: Arc<Link
         let closing = matches!(msg, Message::Close(_));
         if !matches!(tokio::time::timeout(DEAD_AFTER, socket.send(msg)).await, Ok(Ok(()))) || closing { break; }
     }
-    link.close(id);
 }
 
 /// A new pairing code, with the link that uses it.
@@ -1278,14 +1293,22 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
             None
         }
     };
-    match access {
+    match &access {
         Access::Paired(c) => crate::log!("client connected: {} ({})", addr.ip(), c.label),
         Access::Direct => crate::log!("client connected: {}", addr.ip()),
     }
 
-    let (mut sink, mut stream) = socket.split();
+    let (sink, stream) = socket.split();
+    let revoked = access.revoked();
+    tokio::pin!(revoked);
+    let mut stream = stream.take_until(revoked);
+    // The writer owns the sink for its whole lifetime. On revocation we
+    // abort it and reclaim the sink, bypassing queued frames and blocked sends.
+    let sink = Arc::new(tokio::sync::Mutex::new(sink));
+    let output = sink.clone();
     let clips = shared.clone();
     let writer = tokio::spawn(async move {
+        let mut sink = output.lock().await;
         let mut ping = tokio::time::interval(PING_EVERY);
         loop {
             let msg = tokio::select! {
@@ -1440,16 +1463,20 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         }
     }
 
+    writer.abort();
     match (&shared.screen, session) {
         (Screen::Here(screen), Some(session)) => session.close(screen),
         (Screen::Provider(link), _) => link.close(id),
         (Screen::Here(_), None) => {}
     }
+    if stream.is_stopped() {
+        close_revoked(&mut *sink.lock().await).await;
+    }
+    drop((stream, sink));
     shared.plugins.set_screen_visible(id, false);
     for p in opened.into_keys() {
         shared.plugins.close_channel(p, id);
     }
-    writer.abort();
     crate::log!("client disconnected: {}", addr.ip());
 }
 
@@ -1701,9 +1728,9 @@ mod tests {
         let reply = serde_json::from_slice::<serde_json::Value>(&reply).unwrap();
         let ticket = reply["ticket"].as_str().unwrap();
         let scope = frame_scope(&shared, PLUGINS, None);
-        assert!(shared.pairing.frame_ticket_ok(ticket, scope));
+        assert!(shared.pairing.frame_access(ticket, scope).is_some());
         assert!(shared.pairing.revoke(&client.id));
-        assert!(!shared.pairing.frame_ticket_ok(ticket, scope));
+        assert!(shared.pairing.frame_access(ticket, scope).is_none());
 
         let mut local = HeaderMap::new();
         local.insert(header::AUTHORIZATION, format!("Bearer {}", shared.pairing.local_secret).parse().unwrap());

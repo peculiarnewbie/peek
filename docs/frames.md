@@ -24,8 +24,9 @@ and automatic frame-ticket recovery after a host restart.
 6. **The client sends its colours** once the frame loads (`{"t":"theme","vars":{…}}`), only to the machine's origin.
 
 Peek checks the issuing pairing on every new socket, including the Plugins
-page. Unpairing blocks reconnections. Already open sessions continue until
-they disconnect. Tickets issued with direct host access follow the host token
+page. Unpairing closes that browser's desktop, plugin and management sockets
+with code `4403` and blocks reconnections. Work already accepted by the host
+may finish. Tickets issued with direct host access follow the host token
 or tokenless mode. A change to view-only mode, a different install source or
 a reinstall under the same name requires a fresh ticket. The page SDK requests
 one from its parent on close code `4403`. Pages using the old ticket format

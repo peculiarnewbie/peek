@@ -460,7 +460,9 @@ Then pair each browser with each machine:
   device** shows the same QR code, for a phone to scan.
 
 The browser trades the code for a token of its own. `peek clients` lists
-the paired browsers and `peek unpair <id>` removes one.
+the paired browsers and `peek unpair <id>` disconnects one immediately.
+This closes all desktop and plugin connections using that pairing, including
+the Plugins manager. Other paired browsers and direct host access stay connected.
 
 On the machine's side:
 

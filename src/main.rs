@@ -164,7 +164,7 @@ enum Command {
     },
     /// List the browsers paired with this machine
     Clients,
-    /// Unpair a browser, by the id `peek clients` shows
+    /// Disconnect and unpair a browser by the id `peek clients` shows
     Unpair { id: String },
     /// Show what the running peek has logged recently
     Logs {
@@ -974,7 +974,7 @@ fn run_command(args: &Args, command: &Command) -> Result<(), String> {
         }
         Command::Unpair { id } => match local_request(args, "POST", "/api/clients/revoke", id)?.0 {
             204 => {
-                println!("Unpaired {id}. It can no longer connect; a session it has open stays until it disconnects.");
+                println!("Unpaired {id}. Its open connections are closing and it cannot reconnect.");
                 Ok(())
             }
             _ => Err(format!("no paired browser has the id {id} (see `peek clients`)")),

@@ -59,12 +59,13 @@ class Host {
     });
     return { status: r.status, body: await r.json() };
   }
-  async cli(...args: string[]) {
-    const p = Bun.spawn([exe, '--port', String(this.port), 'plugin', ...args], {
+  cli(...args: string[]) { return this.command('plugin', ...args); }
+  async command(...args: string[]) {
+    const p = Bun.spawn([exe, '--port', String(this.port), ...args], {
       env: { ...process.env, PEEK_CONFIG_DIR: this.config }, stdout: 'pipe', stderr: 'pipe',
     });
     const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    assert.equal(code, 0, `plugin ${args[0]} failed: ${err}`);
+    assert.equal(code, 0, `${args[0]} failed: ${err}`);
     return out;
   }
   async ready(name: string) {
@@ -78,7 +79,14 @@ class Host {
   }
   async page(name: string, ticket?: string) {
     ticket ??= (await (await this.ticket(name)).json() as any).ticket;
-    const page = new PageSocket(`${this.base.replace('http', 'ws')}/api/frame/${name}/ws?ticket=${ticket}`, this.base);
+    return this.socket(`/api/frame/${name}/ws?ticket=${ticket}`);
+  }
+  // The main socket with the screen hidden. No desktop stream or input.
+  desktop(protocol: number, token = this.token) {
+    return this.socket(`/ws?v=${protocol}&vis=0&token=${token}`);
+  }
+  private async socket(path: string) {
+    const page = new PageSocket(this.base.replace('http', 'ws') + path, this.base);
     sockets.push(page);
     await page.opened;
     return page;
@@ -112,12 +120,13 @@ class PageSocket {
 try {
   const a = new Host('a'), b = new Host('b', true);
   hosts.push(a, b);
-  // Seed a pairing in the temporary host. No Tailscale configuration is needed.
-  const phone = randomBytes(24).toString('hex');
+  // Seed two independent pairings with the same label in the temporary host.
+  const phone = randomBytes(24).toString('hex'), other = randomBytes(24).toString('hex');
+  const pairing = (id: string, token: string) => ({
+    id, label: 'test phone', hash: createHash('sha256').update(token).digest('hex'), created: 1, last_seen: 1,
+  });
   await mkdir(a.config);
-  await writeFile(join(a.config, 'clients.json'), JSON.stringify([{
-    id: 'deadbeef', label: 'test phone', hash: createHash('sha256').update(phone).digest('hex'), created: 1, last_seen: 1,
-  }]));
+  await writeFile(join(a.config, 'clients.json'), JSON.stringify([pairing('deadbeef', phone), pairing('cafecafe', other)]));
   await a.start(); await b.start();
   const da = await (await fetch(`${a.base}/.well-known/peek`)).json() as any;
   const db = await (await fetch(`${b.base}/.well-known/peek`)).json() as any;
@@ -125,21 +134,6 @@ try {
   assert.equal((await a.ticket('plugins', 'wrong')).status, 403);
   assert.equal((await a.ticket('plugins', b.token)).status, 403);
   console.log('PASS: independent host identities and authentication');
-
-  const grant = (await (await a.ticket('plugins', phone)).json() as any).ticket;
-  const connected = await a.page('plugins', grant);
-  await until(async () => connected.messages.find(m => m.t === 'list'), 'paired manager');
-  const local = (await readFile(join(a.config, 'local-secret'), 'utf8')).trim();
-  const revoke = await fetch(`${a.base}/api/clients/revoke`, {
-    method: 'POST', headers: { authorization: `Bearer ${local}` }, body: 'deadbeef',
-  });
-  assert.equal(revoke.status, 204);
-  assert.equal((await a.ticket('plugins', phone)).status, 403);
-  const denied = await a.page('plugins', grant);
-  await denied.expectClose(4403);
-  assert.equal((await connected.answer({ t: 'list' }, 'list')).t, 'list');
-  connected.close();
-  console.log('PASS: unpairing blocks a new manager socket but preserves an existing session');
 
   const manager = await a.page('plugins');
   const source = join(temp, 'notes-source');
@@ -157,6 +151,36 @@ try {
   const oldTicket = (await (await a.ticket(name)).json() as any).ticket;
   const notes = await a.page(name, oldTicket);
   await until(async () => notes.messages.find(m => m.t === 'notes'), 'initial notes');
+  // Revoke a pairing with several tabs already open, leaving another browser
+  // and the host-token sessions connected to the very same providers.
+  const ticketFor = async (provider: string, token: string) => {
+    const response = await a.ticket(provider, token);
+    assert.equal(response.status, 200);
+    return (await response.json() as { ticket: string }).ticket;
+  };
+  const [grant, pageGrant, otherGrant, otherPageGrant] = await Promise.all([
+    ticketFor('plugins', phone), ticketFor(name, phone), ticketFor('plugins', other), ticketFor(name, other),
+  ]);
+  const [desktop, tab, pairedManager, pairedPage, otherDesktop, otherManager, otherPage] = await Promise.all([
+    a.desktop(da.protocol, phone), a.desktop(da.protocol, phone), a.page('plugins', grant), a.page(name, pageGrant),
+    a.desktop(da.protocol, other), a.page('plugins', otherGrant), a.page(name, otherPageGrant),
+  ]);
+  for (const socket of [desktop, tab, otherDesktop]) await socket.answer({ t: 'ping', n: 1 }, 'pong');
+  for (const socket of [pairedManager, otherManager]) await until(async () => socket.messages.find(m => m.t === 'list'), 'paired manager');
+  for (const socket of [pairedPage, otherPage]) await until(async () => socket.messages.find(m => m.t === 'notes'), 'paired page');
+  await a.command('unpair', 'deadbeef');
+  await Promise.all([desktop, tab, pairedManager, pairedPage].map(socket => socket.expectClose(4403)));
+  assert.equal((await otherDesktop.answer({ t: 'ping', n: 2 }, 'pong')).n, 2);
+  await otherManager.answer({ t: 'list' }, 'list');
+  await otherPage.answer({ t: 'do', do: { note: 'still connected' } }, 'notes');
+  await until(async () => notes.messages.find(m => m.notes?.at(-1)?.text === 'still connected'), 'direct page still connected');
+  assert.equal((await a.ticket('plugins', phone)).status, 403);
+  await (await a.desktop(da.protocol, phone)).expectClose(4403);
+  await (await a.page('plugins', grant)).expectClose(4403);
+  await (await a.page(name, pageGrant)).expectClose(4403);
+  otherDesktop.close(); otherManager.close(); otherPage.close();
+  console.log('PASS: unpair closes every desktop tab, page and manager, blocks reuse and leaves another pairing connected');
+
   const result = await notes.answer({ t: 'do', do: { note: 'hello from integration test' } }, 'notes');
   assert.equal(result.notes.at(-1).text, 'hello from integration test');
   await until(async () => notes.binary.length > 0, 'binary samples');
@@ -333,8 +357,7 @@ try {
   await writeFile(script, (await readFile(script, 'utf8')).replace(
     'if (kind === OPEN) {', "if (message.t === 'exit-test') process.exit(0); if (kind === OPEN) {"));
   await a.cli('add', '--link', dir); await a.ready(counter);
-  const stats = new PageSocket(`${a.base.replace('http', 'ws')}/ws?v=${da.protocol}&vis=0&token=${a.token}`, a.base);
-  sockets.push(stats); await stats.opened;
+  const stats = await a.desktop(da.protocol);
   stats.send({ t: 'open', p: counter });
   stats.send({ t: 'to', p: counter, m: { t: 'view', place: 'page' } });
   const snapshot = () => until(async () => stats.messages.find(m => m.p === counter && m.m?.place === 'page'), 'Stats snapshot');
