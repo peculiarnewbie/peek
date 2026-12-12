@@ -726,7 +726,7 @@ async fn frame_ticket(
     }
     let client = match &access { Access::Direct => None, Access::Paired(c) => Some(c) };
     let ticket = shared.pairing.frame_ticket(frame_scope(&shared, &name, link.as_deref()), client, TICKET_FOR);
-    reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/") }))
+    reply(StatusCode::OK, serde_json::json!({ "ticket": ticket, "path": format!("/p/{name}/"), "viewOnly": shared.view_only }))
 }
 
 async fn page_sdk() -> impl IntoResponse {

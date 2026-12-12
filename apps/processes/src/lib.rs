@@ -347,14 +347,39 @@ fn card(s: &Sample) -> Value {
     if by_cpu.first().is_some_and(|(_, g)| g.0 >= CARD_BUSY) {
         let named: Vec<String> = by_cpu.iter().take(3).filter(|(_, g)| g.0 >= CARD_ALSO).map(|(n, g)| format!("{n} {}", percent(g.0))).collect();
         items.push(json!({ "kind": "text", "text": format!("Busy: {}", named.join(", ")) }));
+        let busiest = *by_cpu[0].0;
+        if let Some((pid, process)) = s.procs.iter().filter(|(_, p)| p.meta.name == busiest).max_by(|(a_pid, a), (b_pid, b)| {
+            a.cpu.unwrap_or(0).cmp(&b.cpu.unwrap_or(0))
+                .then(a.mem.cmp(&b.mem))
+                .then_with(|| b_pid.cmp(a_pid))
+        }) {
+            items.push(json!({
+                "kind": "open",
+                "label": "Inspect CPU",
+                "route": process_route("cpu", *pid, process.start),
+            }));
+        }
     }
     let (used, total) = s.mem;
     if total > 0 && used as f64 / total as f64 >= CARD_MEMORY {
-        let top = groups.iter().max_by_key(|(_, g)| g.1);
+        let top = groups.iter().max_by_key(|(name, g)| (g.1, *name));
         let most = top.map(|(n, g)| format!(", most by {n} ({})", size(g.1))).unwrap_or_default();
         items.push(json!({ "kind": "text", "tone": "error", "text": format!("Memory {} used{most}", percent((used as f64 / total as f64 * 1000.0) as u32)) }));
+        if let Some((pid, process)) = s.procs.iter().filter(|(_, p)| top.is_some_and(|(name, _)| p.meta.name == *name)).max_by(|(a_pid, a), (b_pid, b)| {
+            a.mem.cmp(&b.mem).then_with(|| b_pid.cmp(a_pid))
+        }) {
+            items.push(json!({
+                "kind": "open",
+                "label": "Inspect memory",
+                "route": process_route("memory", *pid, process.start),
+            }));
+        }
     }
     json!({ "items": items })
+}
+
+fn process_route(kind: &str, pid: u32, start: u64) -> String {
+    format!("{kind}-{pid}-{start}")
 }
 
 fn percent(tenths: u32) -> String {
@@ -386,7 +411,13 @@ mod tests {
         let busy = sample(vec![(1, proc("chrome", 100, 1 << 30)), (2, proc("chrome", 100, 1 << 30)), (3, proc("chrome", 100, 0)), (4, proc("rustc", 120, 0)), (5, proc("x", 5, 0))], (95, 100));
         let items = card(&busy)["items"].clone();
         assert_eq!(items[0]["text"], "Busy: chrome 30 %, rustc 12 %");
-        assert_eq!(items[1]["text"], "Memory 95 % used, most by chrome (2.0 GB)");
+        assert_eq!(items[1]["kind"], "open");
+        assert_eq!(items[1]["label"], "Inspect CPU");
+        assert_eq!(items[1]["route"], "cpu-1-1");
+        assert_eq!(items[2]["text"], "Memory 95 % used, most by chrome (2.0 GB)");
+        assert_eq!(items[3]["kind"], "open");
+        assert_eq!(items[3]["label"], "Inspect memory");
+        assert_eq!(items[3]["route"], "memory-1-1");
     }
 
     #[test]

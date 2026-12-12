@@ -8,7 +8,7 @@ import { boot } from '../boot';
 import { connect, disconnect, onFirstFrame } from '../connection';
 import { about, current, learn, navigate, onScreenPage, shownPage } from '../hosted';
 import { focusScreen } from '../screen';
-import { setMessage } from '../state';
+import { setDesktopReady, setMessage } from '../state';
 
 export function HostedScreen() {
   // (The connection code reads the state it needs as it goes: untracked here,
@@ -49,16 +49,16 @@ export function HostedScreen() {
       return () => { disposed = true; };
     }
     setMessage(`Connecting to ${m.name}…`);
-    const timer = setTimeout(fetchAbout, 400);
-    const stopWaiting = onFirstFrame(fetchAbout);
-    function fetchAbout() {
+    let discovered = false;
+    const timer = setTimeout(() => { discovered = true; discover(); }, 400);
+    const stopWaiting = onFirstFrame(() => {
       clearTimeout(timer);
-      stopWaiting();
-      discover();
-    }
+      setDesktopReady(true);
+      if (!discovered) discover();
+    });
     connect();
     focusScreen();
-    return () => { disposed = true; clearTimeout(timer); stopWaiting(); };
+    return () => { disposed = true; setDesktopReady(false); clearTimeout(timer); stopWaiting(); };
   }));
   return <App />;
 }

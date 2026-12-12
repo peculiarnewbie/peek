@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jobs</title>
+<style>
+  body { margin: 0 auto; max-width: 660px; padding: 32px 20px; font: 15px/1.5 var(--sans, system-ui); background: var(--page, #161616); color: var(--ink, white); }
+  header, nav, footer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin-right: auto; }
+  button { background: var(--raised, #333); color: inherit; border: none; border-radius: 7px; padding: 8px 14px; cursor: pointer; font: inherit; }
+  button[aria-pressed=true], #run { background: var(--s1, #2870c5); color: white; }
+  button:disabled { opacity: .6; cursor: default; }
+  ul { padding: 0; list-style: none; }
+  li { padding: 12px 0; border-bottom: 1px solid var(--line, #444); }
+  p { color: var(--ink-2, #bbb); }
+</style>
+<header><h1>Jobs</h1><button id="settings" hidden>Plugin settings</button><button id="screen" hidden>Screen</button></header>
+<nav><button id="queue">Queue</button><button id="completed">Completed</button></nav>
+<ul></ul>
+<footer><button id="run" disabled>Run next</button><p role="status">Connecting…</p></footer>
+<script type="module">
+  import { connect } from '/p/_sdk.js';
+
+  const $ = selector => document.querySelector(selector);
+  let jobs, selected = 'queue', busy = false;
+  function draw() {
+    for (const tab of ['queue', 'completed']) {
+      $('#' + tab).setAttribute('aria-pressed', String(tab === selected));
+    }
+    if (!jobs) return;
+    $('h1').textContent = jobs.label;
+    $('ul').replaceChildren(...jobs[selected].map(name => {
+      const li = document.createElement('li');
+      li.textContent = name;
+      return li;
+    }));
+    $('#run').hidden = jobs.viewOnly || selected !== 'queue';
+    $('#run').disabled = busy || !jobs.queue.length;
+    $('p').textContent = (jobs.viewOnly ? 'View only · ' : '') + jobs[selected].length + ' jobs';
+  }
+  const link = connect({
+    onCapabilities({ features }) {
+      $('#settings').hidden = !features.includes('settings');
+      $('#screen').hidden = !features.includes('screen');
+    },
+    onContext({ route }) {
+      selected = route === 'completed' ? 'completed' : 'queue';
+      draw();
+    },
+    onJson(message) {
+      if (message.t === 'jobs') { jobs = message; draw(); }
+      if (message.t === 'error') $('p').textContent = message.why;
+    },
+    onClose() { jobs = null; $('#run').disabled = true; $('p').textContent = 'Reconnecting…'; },
+  });
+  for (const tab of ['queue', 'completed']) {
+    $('#' + tab).onclick = () => {
+      if (!link.setRoute?.(tab)) { selected = tab; draw(); }
+    };
+  }
+  $('#settings').onclick = () => link.openSettings();
+  $('#screen').onclick = () => link.returnToScreen();
+  $('#run').onclick = async () => {
+    if (!jobs || jobs.viewOnly || busy) return;
+    if (!link.call) return link.send({ t: 'do', do: { t: 'run' } });
+    busy = true;
+    $('#run').disabled = true;
+    try { await link.call('run'); }
+    catch (error) { $('p').textContent = error.message; }
+    finally { busy = false; $('#run').disabled = !jobs?.queue.length; }
+  };
+</script>
+</html>

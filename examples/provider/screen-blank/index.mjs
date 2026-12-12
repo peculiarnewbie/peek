@@ -226,7 +226,22 @@ function onScreenEvent(mode) {
 }
 
 function view(place) {
+  if (place === 'toolbar') {
+    const blank = !state.blanked;
+    const action = {
+      kind: 'button', icon: 'monitor', active: state.blanked,
+      label: blank ? 'Blank screen' : 'Restore screen',
+      do: { t: 'blank', on: blank },
+      confirm: blank ? 'Turn off the laptop backlight while viewing remotely?' : undefined,
+      disabled: viewOnly ? 'View only' : undefined,
+    };
+    return { t: 'view', place, view: { items: [action] } };
+  }
   const info = readBrightness();
+  if (viewOnly) {
+    const text = state.blanked ? 'Laptop screen blanked' : info ? `${info.pct}% backlight` : 'Backlight on';
+    return { t: 'view', place, view: { items: [{ kind: 'text', text }] } };
+  }
   if (state.blanked) {
     const note = !settings.dpms
       ? 'backlight off'
@@ -263,10 +278,10 @@ function pushPages() {
 
 function answer(channel, ask) {
   if (channel === 0n && ask.t === 'event' && (ask.screen === 'active' || ask.screen === 'idle')) {
-    onScreenEvent(ask.screen);
+    if (!viewOnly) onScreenEvent(ask.screen);
     return null;
   }
-  if (ask.t === 'view' && (ask.place === 'card' || ask.place === 'page')) {
+  if (ask.t === 'view' && ['card', 'page', 'toolbar'].includes(ask.place)) {
     if (ask.place === 'page') pageChannels.add(channel);
     return view(ask.place);
   }
@@ -282,7 +297,7 @@ function answer(channel, ask) {
   return { t: 'error', why: 'screen-blank does not know that' };
 }
 
-send(ABOUT, 0n, { places: ['card', 'page'], events: ['screen'] });
+send(ABOUT, 0n, { places: ['card', 'page', 'toolbar'], events: ['screen'] });
 
 let pending = Buffer.alloc(0);
 process.stdin.on('data', chunk => {

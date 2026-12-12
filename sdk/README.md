@@ -63,6 +63,7 @@ an update or restart. Define settings in [the manifest](../docs/plugin-release.m
 | --- | --- | --- |
 | `card` | Machines on the hosted site | `places: ["card"]` |
 | `stats` | Stats while the panel is open | `places: ["page"]` |
+| `toolbar` | One optional shortcut in the hosted toolbar | `places: ["toolbar"]` |
 | `app` | A separate page on either client | `page: "page"` or `app.directory` |
 
 Return an array of [items](../docs/providers.md#views) or an object with
@@ -72,14 +73,47 @@ return an event such as `{ t: 'counter', count }` from `app.snapshot`. Peek
 sends it on open and refreshes open apps and Stats views after each successful
 action. An active Stats view is requested again after a provider restart.
 
+### App links and toolbar shortcuts
+
+Give your app a page and link to it from a card or Stats with
+`openApp('Review queue', 'queue')` or Python's `open_app("Review queue", "queue")`.
+Omit the route to open the app's root. A route is a single public segment of
+1–96 ASCII letters, digits, underscores or dashes. It can appear in browser
+history and bookmarks. Keep secrets, file paths and private data out of it.
+
+Add a `toolbar` callback to offer a hosted shortcut. The SDK advertises it
+automatically. In **Settings → Shortcuts**, the user can pin the first valid
+button per provider and machine. The desktop reads pinned views when the
+toolbar opens after the first frame, and refreshes the action after use.
+There is no polling.
+
+```js
+import { button, definePlugin, openApp, text } from './peek.mjs';
+
+const queue = ['Build thumbnails', 'Index photos'];
+await definePlugin({
+  card: () => [text(`${queue.length} waiting`), openApp('Review queue', 'queue')],
+  app: { snapshot: () => ({ t: 'jobs', queue }) },
+  toolbar: () => [button('Run next', 'run', undefined, {
+    icon: 'play', note: queue[0], disabled: queue.length ? undefined : 'Queue empty',
+  })],
+  actions: { run() { queue.shift(); } },
+});
+```
+
+In Python, use `toolbar=lambda: [button("Run next", "run", icon="play")]`.
+See [button options and icons](../docs/providers.md#buttons) and the
+[complete Jobs example](../examples/provider/jobs/README.md) with its page.
+
 ## Reads, writes and events
 
 - Register writes under `actions`. A button's third argument or a page's
   `call` argument reaches the handler as one value. In Python the handler
   receives `None` for an omitted argument. Validate inputs before using them.
 - A page can also call `queries`. Keep them read-only. A view-only machine
-  still allows queries, hides buttons and refuses actions and inbound binary
-  data. Use `viewOnly` (`view_only`) to disable write controls in your own page.
+  still allows queries and app links. The SDK hides card and Stats buttons,
+  disables toolbar actions and refuses writes and inbound binary data.
+  Use `viewOnly` (`view_only`) to disable write controls in your own page.
   The SDK can't make your own query implementation read-only.
 - Call `await publish({ t: 'progress', percent: 25 })` from a JavaScript handler
   to send an update to every open app page. Python uses
@@ -141,6 +175,27 @@ report their client and available features through `onCapabilities`. Older
 parents can ignore the greeting. For older hosts, the generated page shows
 how to fall back to `send` and `onJson`. See [page lifecycle and tickets](../docs/frames.md).
 
+`link.context` starts as `null`. The parent sends `onContext` the route, tab
+visibility and view-only state. Older hosts may report `viewOnly: null`.
+Use `setRoute(route, { replace })` for an app view or pass `null` for the root.
+Call `openSettings()` and `returnToScreen()` directly from a click or tap.
+The parent checks for a user gesture and a visible tab.
+
+```js
+const link = connect({
+  onContext: ({ route, viewOnly }) => render(route, viewOnly),
+});
+
+queueTab.onclick = () => {
+  if (!link.setRoute?.('queue')) render('queue');
+};
+settingsButton.onclick = () => { link.openSettings?.(); };
+```
+
+A return value of `true` means the SDK sent the request. Wait for context
+to confirm a route change. Older parents may omit these features, so keep a
+local fallback and hide controls that need unavailable capabilities.
+
 ## Rust and other languages
 
 Add `peek-provider = { path = "path/to/peek/sdk/rust" }` and `serde_json`
@@ -162,3 +217,6 @@ node --test sdk/test/*.test.mjs
 client/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --target es2022 --module esnext --moduleResolution bundler sdk/test/types.ts
 cargo test --locked --manifest-path sdk/rust/Cargo.toml
 ```
+
+The complete Jobs example demonstrates these pieces. See
+[examples/provider/jobs](../examples/provider/jobs/README.md).

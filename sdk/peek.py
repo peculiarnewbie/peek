@@ -1,6 +1,7 @@
 """Peek provider protocol v1. Keep stdout for frames."""
 import json
 import os
+import re
 import struct
 import sys
 from dataclasses import dataclass
@@ -17,11 +18,35 @@ def text(value):
     return {"kind": "text", "text": str(value)}
 
 
-def button(label, action, args=None):
+_BUTTON_OPTIONS = {"active", "disabled", "icon", "confirm", "note", "style"}
+
+def button(label, action, args=None, options=None, **kwargs):
     command = {"t": action}
     if args is not None:
         command["args"] = args
-    return {"kind": "button", "label": label, "do": command}
+    merged = {}
+    if options is not None:
+        if not isinstance(options, dict):
+            raise TypeError("button options must be a dictionary")
+        merged.update(options)
+    merged.update(kwargs)
+    return {
+        "kind": "button", "label": label, "do": command,
+        **{key: value for key, value in merged.items() if key in _BUTTON_OPTIONS},
+    }
+
+
+_ROUTE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+
+def open_app(label, route=None):
+    if not isinstance(label, str) or not label.strip() or len(label) > 80:
+        raise TypeError("open_app needs a label of 1–80 characters")
+    if route is not None and (not isinstance(route, str) or not _ROUTE.fullmatch(route)):
+        raise TypeError("open_app route must be 1-96 letters, digits, underscores or dashes")
+    item = {"kind": "open", "label": label}
+    if route is not None:
+        item["route"] = route
+    return item
 
 
 @dataclass
@@ -75,9 +100,9 @@ def publish(event):
             _send(_TEXT, channel, event)
 
 
-def define_plugin(*, card=None, stats=None, app=None, actions=None, queries=None,
+def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None, queries=None,
                   on_screen=None, on_shutdown=None):
-    views = {"card": card, "page": stats}
+    views = {"card": card, "page": stats, "toolbar": toolbar}
     about = {"places": [key for key, render in views.items() if render]}
     if app is not None:
         about["page"] = app.get("directory", "page")
@@ -93,7 +118,13 @@ def define_plugin(*, card=None, stats=None, app=None, actions=None, queries=None
     def render(channel, place, message):
         result = views[place]()
         view = {"items": result} if isinstance(result, list) else dict(result)
-        if view_only:
+        if view_only and place == "toolbar":
+            view["items"] = [
+                {**item, "disabled": "View only"}
+                if item.get("kind") == "button" else item
+                for item in view["items"]
+            ]
+        elif view_only:
             view["items"] = [item for item in view["items"] if item["kind"] != "button"]
         response = {"t": "view", "place": place, "view": view}
         for key in ("again", "record"):
@@ -138,7 +169,7 @@ def define_plugin(*, card=None, stats=None, app=None, actions=None, queries=None
             return
         if message.get("t") == "view":
             target = message.get("place", "card")
-            if target not in ("card", "page") or not views[target]:
+            if target not in ("card", "page", "toolbar") or not views[target]:
                 return refuse("Unknown view.")
             if place != "app":
                 _channels[channel] = target
@@ -158,8 +189,8 @@ def define_plugin(*, card=None, stats=None, app=None, actions=None, queries=None
         if place == "app" and isinstance(value, _Download):
             reply_data = {"path": value.path, "name": value.name, "ref": message.get("ref")}
             _send(_OFFER, channel, reply_data)
-        elif place == "card" and card:
-            render(channel, "card", message)
+        elif place in ("card", "toolbar") and views[place]:
+            render(channel, place, message)
         elif place != "page":
             reply(channel, {"t": "result", "value": value if place == "app" else None}, message)
         if write:

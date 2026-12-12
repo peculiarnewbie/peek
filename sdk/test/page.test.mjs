@@ -17,7 +17,8 @@ function page(callbacks) {
     receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
     close(code = 1000) { this.readyState = 3; this.onclose({ code }); }
   };
-  const post = (data, source = parent) => window.dispatchEvent(Object.assign(new Event('message'), { source, data }));
+  const post = (data, source = parent, origin = 'https://client.test') =>
+    window.dispatchEvent(Object.assign(new Event('message'), { source, origin, data }));
   return { link: connect(callbacks), socket: sockets[0], sockets, messages, styles, post };
 }
 
@@ -84,4 +85,39 @@ test('timeouts, cancellation and disconnect reject without replaying writes', as
   await assert.rejects(read, /Disconnected/);
   assert.deepEqual(messages.at(-1), { t: 'renew-ticket' });
   link.close();
+});
+
+test('only the negotiated parent supplies context and receives app-scoped navigation', () => {
+  const contexts = [];
+  const { link, messages, post } = page({ onContext: value => contexts.push(value) });
+  const context = { t: 'peek-context', version: 1, route: 'queue', viewOnly: null, visible: true };
+  post(context);
+  assert.equal(link.context, null);
+  assert.equal(link.setRoute('queue'), false);
+  assert.equal(link.openSettings(), false);
+  post({ t: 'peek-capabilities', version: 1, client: 'hosted', features: ['context', 'route', 'screen', 'settings'] });
+  post(context, {});
+  post(context, parent, 'https://other.test');
+  post({ ...context, viewOnly: 'false' });
+  post({ ...context, route: '/other' });
+  assert.deepEqual(contexts, []);
+  post(context);
+  post({ ...context, route: null, viewOnly: true, visible: false });
+  assert.deepEqual(contexts, [
+    { route: 'queue', viewOnly: null, visible: true }, { route: null, viewOnly: true, visible: false },
+  ]);
+  assert.equal(link.context, contexts[1]);
+  for (const bad of ['', '..', 'a/b', 'a#b', 'x'.repeat(97), false, undefined]) assert.equal(link.setRoute(bad), false);
+  assert.equal(link.setRoute('job-12'), true);
+  assert.equal(link.setRoute(null, { replace: true }), true);
+  assert.equal(link.openSettings(), true);
+  assert.equal(link.returnToScreen(), true);
+  assert.deepEqual(messages.slice(1), [
+    { t: 'peek-navigate', to: 'route', route: 'job-12', replace: false },
+    { t: 'peek-navigate', to: 'route', route: null, replace: true },
+    { t: 'peek-navigate', to: 'settings' },
+    { t: 'peek-navigate', to: 'screen' },
+  ]);
+  link.close();
+  assert.equal(link.setRoute('later'), false);
 });

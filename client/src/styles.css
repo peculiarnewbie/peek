@@ -64,6 +64,11 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 .tb:hover { background: var(--hover); color: var(--ink); }
 .tb[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
 .tb.icon { width: 30px; padding: 0; justify-content: center; }
+.toolbar-action span { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.toolbar-error { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: min(360px, 90vw); padding: 10px; overflow-wrap: anywhere; color: var(--warning); }
+.toolbar-action:disabled { opacity: .5; cursor: default; }
+.toolbar-action:disabled:hover { background: none; color: var(--ink-2); }
 /* The Send keys menu (components/SendKeys.tsx), under the toolbar. */
 #keys-menu { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: 270px;
   max-width: calc(100vw - 16px); max-height: calc(100vh - 72px); overflow-y: auto; box-sizing: border-box; padding: 6px;
@@ -146,6 +151,14 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 .sm-machine .vtext.busy, .sm-machine .vtext.wrong { margin-top: 8px; }
 .sm-machine .srow { margin-top: 4px; padding-bottom: 0; }
 .sm-empty { padding: 14px 0; }
+/* Hosted provider shortcuts (components/SettingsToolbar.tsx). */
+.toolbar-settings-intro { margin: 0 0 12px; }
+.toolbar-settings-machine { padding: 12px 0; }
+.toolbar-settings-machine + .toolbar-settings-machine { border-top: 1px solid var(--line); }
+.toolbar-settings-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.toolbar-settings-head strong { color: var(--ink); font-size: 14px; }
+.toolbar-settings-head span { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.toolbar-settings-provider .srow { padding: 8px 0; }
 /* Where a value comes from (set here, from all machines), and the way back. */
 .origin { font-size: 11px; line-height: 18px; color: var(--muted); padding: 0 7px; border-radius: 999px;
   background: rgba(255, 255, 255, .06); white-space: nowrap; }
@@ -409,6 +422,7 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 .vtext.quiet { color: var(--muted); }
 .vtext.wrong { color: #f08a6b; }
 .vrow { display: flex; align-items: center; gap: 10px; }
+.vrow a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .section > .vtext, .section > .vrow { margin-top: 8px; }
 .vtext.busy::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%;
   background: var(--s1); vertical-align: 1px; animation: dpulse 1s ease-in-out infinite alternate; }

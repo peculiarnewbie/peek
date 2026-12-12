@@ -8,6 +8,8 @@ import { createStore } from 'solid-js';
 import { clearPendingPlugins, refreshPlugins, type PluginList } from './plugins';
 import { dropCards, refreshCards, type ProviderAbout } from './views';
 import { cleanHost } from './links';
+import { isRoute, screenParts } from './app-navigation';
+import { forgetToolbar } from './toolbar';
 import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
 import { store } from './util';
@@ -75,17 +77,17 @@ export const screenPath = (m: Machine) => SCREEN + slug(m);
 // the icon) opens, at `/?favorite`. Without one, the shortcut opens the list.
 const [favorite, setFavoriteRaw] = createSignal(store.get('favorite'));
 export { favorite };
-export function setFavorite(id: string | null, app?: string) {
-  const key = id && app ? `${id}/${app}` : id;
+export function setFavorite(id: string | null, app?: string, route?: string | null) {
+  const key = id && app ? `${id}/${app}${isRoute(route) ? '/' + route : ''}` : id;
   setFavoriteRaw(key);
   if (key) store.set('favorite', key); else localStorage.removeItem('peek-favorite');
 }
 /** Where the Favorite shortcut leads. */
 export function favoritePath() {
-  const [id, app] = (favorite() ?? '').split('/');
+  const [id, app, route] = (favorite() ?? '').split('/');
   const m = list.find(m => m.id === id);
   if (!m) return '/';
-  return app ? pagePath(m, app) : screenPath(m);
+  return app ? pagePath(m, app, route) : screenPath(m);
 }
 export const [path, setPath] = createSignal(location.pathname);
 siteRouter()?.subscribe('onBeforeLoad', e => setPath(e.toLocation.pathname));
@@ -96,22 +98,19 @@ export function navigate(to: string, replace = false) {
   history[replace ? 'replaceState' : 'pushState'](null, '', to);
   setPath(to);
 }
-/** `/screen/<machine>[/<provider>]`, in parts. */
-const screenParts = () => {
-  if (!path().startsWith(SCREEN)) return [];
-  try { return decodeURIComponent(path().slice(SCREEN.length)).split('/').filter(Boolean); } catch { return []; }
-};
 /** Whether the current route is a machine screen route. */
 export const onScreenPage = () => path().startsWith(SCREEN);
 /** The machine this page shows, or null on the list. */
 export const current = () => {
-  const name = screenParts()[0]?.toLowerCase();
+  const name = screenParts(path())[0]?.toLowerCase();
   return (name && machines().find(m => slug(m) === name || m.id === name)) || null;
 };
 /** The provider whose own page is shown in place of the screen, if one is
  *  (`/screen/<machine>/<provider>`: see components/Frame.tsx). */
-export const shownPage = () => current() ? screenParts()[1] ?? null : null;
-export const pagePath = (m: Machine, provider: string) => `${screenPath(m)}/${encodeURIComponent(provider)}`;
+export const shownPage = () => current() ? screenParts(path())[1] ?? null : null;
+export const shownRoute = () => screenParts(path())[2] ?? null;
+export const pagePath = (m: Machine, provider: string, route?: string | null) =>
+  `${screenPath(m)}/${encodeURIComponent(provider)}${isRoute(route) ? '/' + route : ''}`;
 export const openMachine = (m: Machine) => navigate(screenPath(m));
 export const home = () => navigate('/');
 /** Whether the list shows every machine's plugins instead of the machines. */
@@ -127,6 +126,7 @@ export function requestRepair(host: string) {
 export function forget(id: string) {
   setMachines(list.filter(m => m.id !== id));
   forgetMachine(id);
+  forgetToolbar(id);
   dropCards(id);
   clearPendingPlugins(id);
   if (favorite()?.split('/')[0] === id) setFavorite(null);

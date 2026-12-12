@@ -4,14 +4,22 @@ export const viewOnly: boolean;
 export function publish(event: { t: string; [key: string]: unknown }): Promise<void>;
 export function log(line: unknown): Promise<void>;
 export function text(value: unknown): { kind: 'text'; text: string };
-export function button(label: string, action: string, args?: unknown): {
+export type ButtonOptions = {
+  active?: boolean; disabled?: string; icon?: string; confirm?: string; note?: string;
+  style?: 'primary';
+};
+export function button(label: string, action: string, args?: unknown, options?: ButtonOptions): {
   kind: 'button'; label: string; do: { t: string; args?: unknown };
+} & ButtonOptions;
+export function openApp(label: string, route?: string): {
+  kind: 'open'; label: string; route?: string;
 };
 export function offer(path: string, name?: string): { path: string; name?: string };
 
 export type Item =
   | (ReturnType<typeof text> & { tone?: 'hint' | 'error'; busy?: boolean })
-  | (ReturnType<typeof button> & { confirm?: string; note?: string; style?: 'primary' })
+  | ReturnType<typeof button>
+  | { kind: 'open'; label: string; route?: string }
   | { kind: 'tiles'; tiles: { label: string; value: string }[] }
   | { kind: 'meters'; meters: { label: string; fraction: number; text: string }[] };
 export type View = Item[] | {
@@ -22,6 +30,7 @@ type Handler = (args: unknown) => unknown;
 export type Plugin = {
   card?: () => Async<View>;
   stats?: () => Async<View>;
+  toolbar?: () => Async<View>;
   app?: {
     directory?: string;
     snapshot?: () => Async<{ t: string; [key: string]: unknown }>;

@@ -321,12 +321,39 @@ try {
   await a.ready(name);
   console.log('PASS: view-only and remote-install policies, on the page and over /api/plugins');
 
+  const jobs = join(temp, 'jobs');
+  await run([process.execPath, join(root, 'examples/provider/jobs/create.mjs'), jobs]);
+  for (const host of [a, b]) {
+    await host.cli('add', '--link', jobs);
+    await host.ready('jobs');
+    const ticket = await (await host.ticket('jobs')).json() as { viewOnly: boolean };
+    assert.equal(ticket.viewOnly, host.viewOnly);
+    const view = async (place: string) => {
+      const response = await fetch(host.base + '/api/provider/jobs', {
+        method: 'POST', headers: { 'content-type': 'application/json', Origin: host.base },
+        body: JSON.stringify({ token: host.token, t: 'view', place }),
+      });
+      assert.ok(response.ok);
+      return (await response.json() as any).view.items;
+    };
+    const items = await view('card');
+    assert.ok(items.some((item: any) => item.kind === 'open' && item.route === 'queue'));
+    assert.equal(items.some((item: any) => item.kind === 'button'), !host.viewOnly);
+    assert.equal(!!(await view('toolbar'))[0].disabled, host.viewOnly);
+  }
+  console.log('PASS: Jobs keeps read-only links, hides card actions and disables toolbar writes on a view-only host');
+
   if (site || process.argv.includes('--browser')) {
+    for (const builtin of ['files', 'processes']) {
+      assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');
+      await a.ready(builtin);
+    }
+    const inspect = await a.page('processes');
+    const tick = await inspect.answer({ t: 'watch' }, 'tick');
+    const self = tick.add.find((row: any[]) => row[0] === process.pid);
+    inspect.close();
+    assert.ok(self);
     if (process.argv.includes('--browser')) {
-      for (const builtin of ['files', 'processes']) {
-        assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');
-        await a.ready(builtin);
-      }
       const starter = join(temp, 'sdk-demo');
       await a.cli('init', 'sdk-demo', '--lang', 'ts', '--dir', starter);
       await a.cli('add', '--link', starter); await a.ready('sdk-demo');
@@ -334,7 +361,7 @@ try {
     const screen = process.argv.includes('--screen');
     if (screen) { await a.cli('add', join(root, 'experiments/screen-plugin/package')); await a.ready('screen-experiment'); }
     const { verifyBrowser } = await import('./browser-client');
-    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); if (screen) await a.ready('screen-experiment'); }, screen, site);
+    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); await a.ready('jobs'); if (screen) await a.ready('screen-experiment'); }, self[1], screen, site);
   }
 
   // A ticket follows its installation through a host restart, but never a reinstall.

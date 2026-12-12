@@ -4,11 +4,12 @@
 // (Plugins.tsx). Loaded only in the browser: the server renders Intro.tsx.
 import { createEffect, createMemo, createSignal, For, Show, untrack } from 'solid-js';
 import {
-  BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pair,
+  BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pagePath, pair,
   parseLink, PLUGINS_PATH, probeAll, reach, repairHost, screenPath, setFavorite, setRepairHost, updateMachine, type Machine,
 } from '../hosted';
 import { ago, canOpen, columns, hasPage, picked, pluginError, refreshPlugins, setPicked, setPluginError } from '../plugins';
 import { showSettings } from '../actions';
+import { isProvider } from '../app-navigation';
 import { tabHidden } from '../state';
 import { checkQuietly, upgrade, updating } from '../update';
 import { store } from '../util';
@@ -245,7 +246,10 @@ function CardViews(props: { m: Machine }) {
     <Show when={shown().length || stamp() || cardError[props.m.id]}>
       <div class={['dviews', { stale: allStale() }]}>
         <For each={shown()} keyed={false}>{s => (
-          <ItemView item={s().item} disabled={pressing[props.m.id] || cardStale(s())} onPress={() => press(props.m, s())} />
+          <ItemView item={s().item} disabled={pressing[props.m.id] || cardStale(s())} onPress={() => press(props.m, s())}
+            href={route => pagePath(props.m, s().provider, route)}
+            onOpen={s().from.id === props.m.id && isProvider(s().provider) && s().provider !== 'plugins' && hasPage(props.m, s().provider)
+              ? route => navigate(pagePath(props.m, s().provider, route)) : undefined} />
         )}</For>
         <Show when={stamp()}>{s => <small class="pasof">{s()}</small>}</Show>
         <Show when={cardError[props.m.id]}>{why => <p class="vtext wrong">{why()}</p>}</Show>

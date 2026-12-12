@@ -8,7 +8,23 @@ export const viewOnly = process.env.PEEK_VIEW_ONLY === '1';
 export const dataDir = process.env.PEEK_DATA_DIR;
 
 export const text = value => ({ kind: 'text', text: String(value) });
-export const button = (label, action, args) => ({ kind: 'button', label, do: { t: action, args } });
+const BUTTON_OPTIONS = ['active', 'disabled', 'icon', 'confirm', 'note', 'style'];
+export function button(label, action, args, options = {}) {
+  const item = { kind: 'button', label, do: { t: action, args } };
+  for (const key of BUTTON_OPTIONS) {
+    if (Object.hasOwn(options, key)) item[key] = options[key];
+  }
+  return item;
+}
+const ROUTE = /^[A-Za-z0-9_-]{1,96}$/;
+/** A hosted app route is an opaque local token, never a URL or a path. */
+export function openApp(label, route) {
+  if (typeof label !== 'string' || !label.trim() || label.length > 80) throw new TypeError('openApp needs a label of 1–80 characters.');
+  if (route !== undefined && (typeof route !== 'string' || !ROUTE.test(route))) {
+    throw new TypeError('openApp route must be 1–96 letters, digits, underscores or dashes.');
+  }
+  return { kind: 'open', label, ...(route === undefined ? {} : { route }) };
+}
 class Download {
   constructor(path, name) { this.path = path; this.name = name; }
 }
@@ -60,8 +76,8 @@ export async function publish(event) {
   }
 }
 
-export async function definePlugin({ card, stats, app, actions, queries, onScreen, onShutdown }) {
-  const views = { card, page: stats };
+export async function definePlugin({ card, stats, toolbar, app, actions, queries, onScreen, onShutdown }) {
+  const views = { card, page: stats, toolbar };
   const about = { places: Object.keys(views).filter(place => views[place]) };
   if (app) about.page = app.directory ?? 'page';
   if (onScreen) about.events = ['screen'];
@@ -70,7 +86,12 @@ export async function definePlugin({ card, stats, app, actions, queries, onScree
   async function render(channel, place, ref) {
     const result = await views[place]();
     const { again, record, ...view } = Array.isArray(result) ? { items: result } : result;
-    if (viewOnly) view.items = view.items.filter(item => item.kind !== 'button');
+    if (viewOnly && place === 'toolbar') {
+      view.items = view.items.map(item => item.kind === 'button'
+        ? { ...item, disabled: 'View only' } : item);
+    } else if (viewOnly) {
+      view.items = view.items.filter(item => item.kind !== 'button');
+    }
     await send(TEXT, channel, { t: 'view', place, view, again, record, ref });
   }
 
@@ -111,7 +132,7 @@ export async function definePlugin({ card, stats, app, actions, queries, onScree
     }
     if (message.t === 'view') {
       const target = message.place ?? 'card';
-      if ((target !== 'card' && target !== 'page') || !views[target]) return refuse('Unknown view.');
+      if (!['card', 'page', 'toolbar'].includes(target) || !views[target]) return refuse('Unknown view.');
       if (place !== 'app') channels.set(channel, target);
       return render(channel, target, message.ref);
     }
@@ -128,8 +149,9 @@ export async function definePlugin({ card, stats, app, actions, queries, onScree
     if (place === 'app') {
       if (value instanceof Download) await send(OFFER, channel, { ...value, ref: message.ref });
       else await reply({ t: 'result', value: value ?? null });
-    } else if (place === 'card') {
-      if (card) await render(channel, 'card', message.ref);
+    } else if (place === 'card' || place === 'toolbar') {
+      const view = place === 'toolbar' ? toolbar : card;
+      if (view) await render(channel, place, message.ref);
       else await reply({ t: 'result', value: null });
     }
     if (write) await refresh();

@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 
-export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, screenPlugin = false, site?: string) {
+export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, processStart: string, screenPlugin = false, site?: string) {
   const profile = await mkdtemp(join(tmpdir(), 'peek-browser-'));
   assert.equal(dirname(profile), resolve(tmpdir()));
   const chrome = process.env.PEEK_TEST_CHROME || (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome');
@@ -27,9 +27,16 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
     const errors: string[] = [];
     let genericScreenSocket = false;
-    let notesConnections = 0;
+    let notesConnections = 0, jobConnections = 0;
+    let frameContext: number | undefined;
     ws.onmessage = e => {
       const m = JSON.parse(e.data as string);
+      if (m.method === 'Runtime.executionContextCreated') {
+        const context = m.params.context;
+        if (context.auxData?.isDefault && context.origin === host.base) frameContext = context.id;
+      }
+      if (m.method === 'Runtime.executionContextDestroyed' && m.params.executionContextId === frameContext) frameContext = undefined;
+      if (m.method === 'Network.webSocketCreated' && new URL(m.params.url).pathname === '/api/frame/jobs/ws') jobConnections++;
       if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
       if (m.method === 'Network.webSocketCreated' && new URL(m.params.url).pathname === '/api/frame/notes/ws') notesConnections++;
       if (m.method === 'Network.webSocketCreated' && m.params.url.includes('/api/frame/screen-experiment/ws?') && new URL(m.params.url).searchParams.has('ticket')) genericScreenSocket = true;
@@ -41,8 +48,8 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     const call = (method: string, params: object = {}) => new Promise<any>((resolve, reject) => {
       const id = ++next; pending.set(id, { resolve, reject }); ws!.send(JSON.stringify({ id, method, params }));
     });
-    async function evaluate(expression: string) {
-      const response = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    async function evaluate(expression: string, contextId?: number, userGesture = false) {
+      const response = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, contextId, userGesture });
       if (response.exceptionDetails) throw new Error(response.exceptionDetails.text);
       return response.result.value;
     }
@@ -54,7 +61,9 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     await call('Page.addScriptToEvaluateOnNewDocument', { source: "localStorage.setItem('peek-pause','0')" });
     await call('Page.addScriptToEvaluateOnNewDocument', { source: `
       addEventListener('message', e => {
-        if (e.source === parent && e.data?.t === 'peek-capabilities') window.peekClient = e.data.client;
+        if (e.source !== parent) return;
+        if (e.data?.t === 'peek-capabilities') window.peekClient = e.data.client;
+        if (e.data?.t === 'peek-context') window.peekContext = e.data;
       });
     ` });
     if (!site || process.argv.includes('--browser')) {
@@ -90,7 +99,14 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
         await evaluate("document.querySelector('#frame-head button').click()");
         await until(() => evaluate("!document.querySelector('#frame iframe')"), app + ' closes');
       }
-      console.log('PASS: Files, Processes and the TypeScript starter use the page SDK in Chromium');
+      await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='jobs').click()");
+      const panel = "document.querySelector('#frame iframe')?.contentWindow";
+      await until(() => evaluate(`${panel}?.peekContext?.viewOnly === false`), 'direct page context');
+      await evaluate(`${inside}.querySelector('#completed').click()`);
+      await until(() => evaluate(`${panel}?.peekContext?.route === 'completed'`), 'in-panel navigation');
+      await evaluate(`${inside}.querySelector('#screen').click()`, undefined, true);
+      await until(() => evaluate("!document.querySelector('#frame iframe')"), 'return to direct screen');
+      console.log('PASS: Files, Processes and TypeScript starter render, and Jobs can navigate in a direct panel');
       if (screenPlugin) {
         await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='screen-experiment').click()");
         await until(() => evaluate("document.querySelector('#frame iframe')?.contentDocument?.querySelector('#screen')?.width > 16"), 'screen plugin renders');
@@ -115,8 +131,17 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
           localStorage.setItem('peek-machines', JSON.stringify([${JSON.stringify(machine)}]));
           const base = ${JSON.stringify(host.base)};
           const local = url => typeof url === 'string' ? url.replace('https://desk.test/', base + '/') : url;
+          // Keep postMessage's origin check intact when the iframe goes to the
+          // isolated loopback machine in place of the production HTTPS origin.
+          window.URL = class extends URL {
+            constructor(input, ...rest) { super(input === 'https://desk.test' ? base : input, ...rest); }
+          };
           const request = window.fetch;
-          window.fetch = (url, options) => request(local(url), options);
+          window.toolbarReads = 0;
+          window.fetch = (url, options) => {
+            if (options?.body?.includes?.('"place":"toolbar"')) window.toolbarReads++;
+            return request(local(url), options);
+          };
           const proto = HTMLIFrameElement.prototype, src = Object.getOwnPropertyDescriptor(proto, 'src');
           Object.defineProperty(proto, 'src', { ...src, set(url) { src.set.call(this, local(url)); } });
           const attribute = proto.setAttribute;
@@ -204,6 +229,71 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       console.log(`Machine to Screen: socket open ${fromList.open} ms, frame received ${fromList.frame} ms, drawn ${direct.toFixed(1)} ms`);
       assert.ok(ms < 500 && direct < 500, `first frame took at least 500 ms (app ${ms.toFixed(1)}, machine ${direct.toFixed(1)})`);
       console.log('PASS: cold app opens without desktop, warm switching pauses and resumes one socket, both desktop paths draw in under 500 ms');
+
+      const inApp = async (expression: string, gesture = false) => {
+        if (frameContext == null) throw new Error('No machine frame');
+        return evaluate(expression, frameContext, gesture);
+      };
+      assert.equal(await evaluate('window.toolbarReads'), 0, 'no discovery before opting in');
+      await evaluate(`document.querySelector('#b-pin[aria-pressed="false"]')?.click()`);
+      await evaluate("document.querySelector('#b-settings').click()");
+      await evaluate("[...document.querySelectorAll('#s-nav button')].find(b => b.textContent.trim() === 'Shortcuts').click()");
+      const pin = `[...document.querySelectorAll('.toolbar-settings-provider[data-provider="jobs"] button')].find(b => b.textContent === 'On')`;
+      await until(() => evaluate(`!!${pin}`), 'Jobs pin control');
+      await evaluate(`${pin}.click()`);
+      await until(() => evaluate(`${pin}?.getAttribute('aria-checked') === 'true'`), 'Jobs is pinned');
+      await evaluate(`document.querySelector('[aria-label="Close settings"]').click()`);
+      const shortcut = `[...document.querySelectorAll('#bar .toolbar-action')].find(b => b.textContent.includes('Run next'))`;
+      await until(() => evaluate(`!!${shortcut}`), 'opted-in toolbar button');
+      await evaluate(`${shortcut}.click()`);
+      await until(() => evaluate(`${shortcut}?.title.includes('Index photos')`), 'toolbar state after one action')
+        .catch(async error => {
+          console.log('Shortcut state', await evaluate(`({ reads: window.toolbarReads,
+            title: ${shortcut}?.title, disabled: ${shortcut}?.disabled,
+            error: document.querySelector('.toolbar-error')?.textContent })`), errors);
+          throw error;
+        });
+      await evaluate("document.querySelector('#b-machines').click()");
+      const jobs = "[...document.querySelectorAll('.pfilter .pill')].find(b => b.textContent.startsWith('jobs'))";
+      await until(() => evaluate(`!!${jobs}`), 'Jobs card filter');
+      await evaluate(`${jobs}.click()`);
+      const queue = "a[href='/screen/desk/jobs/queue']";
+      await until(() => evaluate(`!!document.querySelector("${queue}")`), 'queue card link');
+      await evaluate(`document.querySelector("${queue}").click()`);
+      await until(() => inApp("window.peekContext?.route === 'queue' && document.querySelectorAll('li').length === 2"), 'queue context and single write');
+      const openedJobs = jobConnections;
+      await inApp("document.querySelector('#completed').click()", true);
+      await until(() => evaluate("location.pathname === '/screen/desk/jobs/completed'"), 'page-owned route');
+      await until(() => inApp("document.querySelectorAll('li').length === 1"), 'one completed job');
+      await evaluate("document.querySelector('#ppage .dfav').click()");
+      await until(() => evaluate("localStorage.getItem('peek-favorite')?.endsWith('/jobs/completed')"), 'favorite keeps app route');
+      await evaluate('history.back()');
+      await until(() => inApp("window.peekContext?.route === 'queue'"), 'Back into queue');
+      assert.equal(await evaluate("document.querySelector('#ppage .dfav').getAttribute('aria-pressed')"), 'false');
+      await evaluate('history.forward()');
+      await until(() => inApp("window.peekContext?.route === 'completed'"), 'Forward into completed jobs');
+      assert.equal(jobConnections, openedJobs, 'route changes must reuse the app socket');
+      frameContext = undefined;
+      await call('Page.reload');
+      await until(() => inApp("window.peekContext?.route === 'completed' && document.querySelectorAll('li').length === 1"), 'bookmarked app state');
+      assert.equal(await evaluate('window.desktops'), 0);
+      assert.equal(await evaluate('window.toolbarReads'), 0, 'even a pinned action must leave a cold app alone');
+      assert.equal(await evaluate("document.querySelector('#ppage .dfav').getAttribute('aria-pressed')"), 'true');
+      await inApp("document.querySelector('#settings').click()", true);
+      await until(() => evaluate("location.pathname === '/screen/desk/plugins/jobs'"), 'open own settings');
+      await until(() => inApp("location.pathname === '/p/plugins/' && document.querySelector('.row.open')?.textContent.includes('jobs')"), 'Jobs settings expanded');
+      assert.equal(await evaluate('window.desktops'), 0);
+      console.log('PASS: opt-in shortcut, scoped card link, Back, Forward, reload and own settings with no replay or desktop connection');
+
+      const inspect = site + '/screen/desk/processes/cpu-' + process.pid + '-';
+      await call('Page.navigate', { url: inspect + processStart });
+      await until(() => inApp(`document.querySelector('tr[aria-selected=true] .pid')?.textContent === '${process.pid}'`), 'specific process selected');
+      await call('Page.navigate', { url: inspect + '0' });
+      await until(() => inApp("document.querySelector('#route-status')?.textContent.includes('reused')"), 'stale PID rejected');
+      assert.equal(await inApp("!!document.querySelector('tr[aria-selected=true]')"), false);
+      assert.equal(await evaluate('window.desktops'), 0);
+      assert.deepEqual(errors, []);
+      console.log('PASS: Processes verifies the start time before selecting a PID');
     }
   } finally {
     ws?.close(); browser.kill(); await browser.exited;

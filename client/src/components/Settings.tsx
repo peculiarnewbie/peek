@@ -21,15 +21,17 @@ import { Icon, type IconName } from './Icons';
 import { KeyboardSection } from './SettingsKeyboard';
 import { MachinesSection } from './SettingsMachines';
 import { PluginsSection } from './SettingsPlugins';
+import { ToolbarSection } from './SettingsToolbar';
 import { Choice, Group, ON_OFF, Row, scope, Segmented, setScope } from './SettingsRow';
 import { hasPlugins } from './Frame';
 
-type Section = 'stream' | 'keyboard' | 'general' | 'plugins' | 'machines';
+type Section = 'stream' | 'keyboard' | 'general' | 'toolbar' | 'plugins' | 'machines';
 interface SectionInfo { id: Section; label: string; icon: IconName; scoped?: boolean }
 const SECTIONS = (): SectionInfo[] => [
   { id: 'stream', label: 'Stream', icon: 'picture', scoped: true },
   { id: 'keyboard', label: 'Keyboard', icon: 'keyboard', scoped: true },
   { id: 'general', label: 'General', icon: 'gear', scoped: true },
+  ...(HOSTED ? [{ id: 'toolbar' as const, label: 'Shortcuts', icon: 'star' as const, scoped: true }] : []),
   ...(SCREEN_PLUGIN || (!HOSTED && !hasPlugins()) ? [] : [{ id: 'plugins' as const, label: 'Plugins', icon: 'puzzle' as const }]),
   ...(SCREEN_PLUGIN ? [] : [{ id: 'machines' as const, label: HOSTED ? 'Machines' : 'This machine', icon: 'monitor' as const }]),
 ];
@@ -209,6 +211,7 @@ export function Settings() {
               <Show when={info().id === 'stream'}><StreamSection /></Show>
               <Show when={info().id === 'keyboard'}><KeyboardSection /></Show>
               <Show when={info().id === 'general'}><GeneralSection /></Show>
+              <Show when={info().id === 'toolbar'}><ToolbarSection /></Show>
               <Show when={info().id === 'plugins'}><PluginsSection /></Show>
               <Show when={info().id === 'machines'}><MachinesSection /></Show>
             </Show>

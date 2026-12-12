@@ -252,6 +252,7 @@ const rowErrors = new Map();
 /** Each row as last built, and what it showed then. */
 const rows = new Map();
 let groupsBuilt = false;
+let focusPlugin = null;
 
 function draw() {
   if (!data) return;
@@ -267,6 +268,7 @@ function draw() {
   // Not under the typing; and a row is built again only when what it shows
   // changed, so a button is not swapped out from under a click.
   if ([...drafts.values()].some(d => d.focused)) return;
+  if (focusPlugin && !preview) open.add(focusPlugin);
   const shared = JSON.stringify([busy, canAct, canChange, preview]);
   const rowOf = it => {
     const key = JSON.stringify([it, shared, open.has(it.name), openLogs.has(it.name), confirming.has(it.name), purging.has(it.name),
@@ -288,6 +290,12 @@ function draw() {
   sync($('own'), own.map(rowOf));
   keptNote(data.kept_data ?? [], canChange);
   for (const name of rows.keys()) if (!data.items.some(i => i.name === name)) rows.delete(name);
+  if (focusPlugin && !preview) {
+    const target = rows.get(focusPlugin)?.node;
+    if (target) target.scrollIntoView({ block: 'start' });
+    else toast('This plugin is no longer installed.');
+    focusPlugin = null;
+  }
 }
 
 /** Put these nodes in the box, moving only what is out of place. */
@@ -547,7 +555,10 @@ $('add').onclick = () => openAdd();
 // The client's colours, and any cached plugin summary while the live socket connects.
 addEventListener('message', e => {
   if (e.source !== parent) return;
-  if (e.data?.t === 'theme') {
+  if (e.data?.t === 'focus-plugin' && typeof e.data.name === 'string' && /^[a-z0-9-]{1,32}$/.test(e.data.name)) {
+    focusPlugin = e.data.name;
+    draw();
+  } else if (e.data?.t === 'theme') {
     const vars = e.data.vars || {}, mine = { '--bg': '--page', '--ink': '--ink', '--ink-2': '--ink-2', '--muted': '--muted', '--accent': '--s1', '--sans': '--sans' };
     for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
   } else if (e.data?.t === 'preview' && !data && Array.isArray(e.data.items)) {

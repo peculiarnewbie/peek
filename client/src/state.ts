@@ -36,6 +36,8 @@ export const [sentScale, setSentScale] = createSignal<1 | 2>(1);
 
 // Connection.
 export const [live, setLive] = createSignal(false);
+/** Optional hosted desktop controls may fetch data after the first draw. */
+export const [desktopReady, setDesktopReady] = createSignal(false);
 /** A button on the status card: a link, or something to do. */
 export interface MessageAction { label: string; href?: string; run?: () => void }
 const [messageText, setMessageText] = createSignal('');

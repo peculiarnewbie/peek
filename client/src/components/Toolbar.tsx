@@ -1,18 +1,37 @@
-import { For, onSettled, Show } from 'solid-js';
+import { createEffect, createSignal, For, onSettled, Show } from 'solid-js';
 import { setSleep, setStats, showSettings, toggleFullscreen, toggleKeyboard, togglePin, toggleTouchMode } from '../actions';
 import { focusScreen } from '../screen';
 import {
-  barOpen, cfg, framed, fullscreen, isTouch, kbdOpen, keysMenu, live, monitors, pinned, setBarOpen, setIsTouch, setKeysMenu,
+  barOpen, cfg, desktopReady, framed, fullscreen, isTouch, kbdOpen, keysMenu, live, monitors, onPage, pinned, setBarOpen, setIsTouch, setKeysMenu,
   settingsOpen, sleeping, statsMode, touchMode, viewOnly,
 } from '../state';
 import { current, home, HOSTED } from '../hosted';
 import { Icon } from './Icons';
 import { appPages, openPage } from './Frame';
 import { SendKeys } from './SendKeys';
+import {
+  invokeToolbar, loadToolbar, pinnedProviders, toolbarBusy, toolbarShortcuts, type ToolbarShortcut,
+} from '../toolbar';
 
 /** The pill at the top: a dot until hovered (or tapped), unless pinned or settings are open. */
 export function Toolbar() {
   const open = () => pinned() || settingsOpen() || barOpen() || keysMenu();
+  const [hovered, setHovered] = createSignal(false);
+  const [failure, setFailure] = createSignal('');
+  const shownShortcuts = () => {
+    const m = current();
+    return HOSTED && desktopReady() && m ? toolbarShortcuts(m) : [];
+  };
+  // An app route and the first desktop frame never wait on provider views.
+  createEffect(() => {
+    if (!HOSTED || !desktopReady() || onPage() || !(hovered() || pinned() || barOpen() || keysMenu())) return '';
+    const m = current();
+    return m ? JSON.stringify([m.id, m.host, m.token, pinnedProviders(m)]) : '';
+  }, signature => {
+    const m = current();
+    if (m && signature) void loadToolbar(m, pinnedProviders(m));
+    setFailure('');
+  });
   // No hover on a touch screen: the first tap opens the bar, a tap on the screen
   // closes it. Opened on the click itself (in the capture phase, stopped there):
   // opened any sooner, the bar grows under the finger and the click lands on
@@ -30,8 +49,25 @@ export function Toolbar() {
     const state = !live() ? 'Connecting' : sleeping() ? 'Paused' : 'Live';
     return state + (live() && m ? ` · ${m.w}×${m.h}` : '') + (viewOnly() ? ' · view only' : '');
   };
+  const activate = async (shortcut: ToolbarShortcut) => {
+    if (viewOnly() || shortcut.item.disabled || toolbarBusy(shortcut)) return;
+    if (shortcut.item.confirm && !confirm(shortcut.item.confirm)) return;
+    setFailure('');
+    try { await invokeToolbar(shortcut, current()); }
+    catch (error) {
+      if (current()?.id === shortcut.machineId) {
+        setFailure(`${shortcut.provider} · ${error instanceof Error ? error.message : 'Action failed.'}`);
+      }
+    }
+  };
   return (
-    <div id="bar" class={['panel', { open: open() }]} ref={bar}>
+    <div id="bar" class={['panel', { open: open() }]} ref={bar}
+      onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+      <Show when={failure()}>
+        <button class="panel toolbar-error" role="alert" title="Dismiss" onClick={() => setFailure('')}>
+          {failure()} <Icon name="x" />
+        </button>
+      </Show>
       <div id="status">
         <span id="dot" class={!live() ? '' : sleeping() ? 'asleep' : 'on'} />
         <span id="status-text">{status()}</span>
@@ -45,7 +81,7 @@ export function Toolbar() {
         </Show>
         {/* The machine's apps with a page of their own (Frame.tsx); plugins are under Settings. */}
         {/* They scroll sideways when there are more than the bar has room for. */}
-        <Show when={appPages().length}>
+        <Show when={appPages().length || shownShortcuts().length}>
           <div class="pages">
             <For each={appPages()}>{p =>
               <button class="tb text" tabindex={-1} title={`${p}: its page on this machine`} aria-pressed={framed() === p ? 'true' : 'false'}
@@ -53,6 +89,17 @@ export function Toolbar() {
                 <span>{p}</span>
               </button>
             }</For>
+            <For each={shownShortcuts()}>{shortcut => {
+              const item = shortcut.item;
+              return (
+                <button class="tb text toolbar-action" tabindex={-1} aria-pressed={item.active === undefined ? undefined : item.active ? 'true' : 'false'}
+                  aria-label={`${shortcut.provider} on ${shortcut.machineName}: ${item.label}`}
+                  title={[`${shortcut.provider} · ${shortcut.machineName}`, item.note, item.disabled].filter(Boolean).join(' · ')}
+                  disabled={!!item.disabled || toolbarBusy(shortcut) || viewOnly()} onClick={() => void activate(shortcut)}>
+                  <Show when={item.icon}><Icon name={item.icon!} /></Show><span>{item.label}</span>
+                </button>
+              );
+            }}</For>
           </div>
         </Show>
         {/* Labels as well as text: a narrow screen shows the icons only. */}
