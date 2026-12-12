@@ -3,8 +3,10 @@
 // cargo build --release
 // cargo build --release --manifest-path apps/files/Cargo.toml
 // bun bench/plugins.ts
-// Optional hosted check with the site's local Vite preview on 127.0.0.1:5199:
-// bun bench/plugins.ts --browser --hosted
+// Optional Chromium checks: --browser for the machine client, --hosted for
+// the hosted client. For the latter, in client/ first run:
+// bun run vite build --mode hosted
+// bun run vite preview --mode hosted --host 127.0.0.1 --port 5199 --strictPort
 import { strict as assert } from 'node:assert';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, cp, copyFile, rm } from 'node:fs/promises';
@@ -319,7 +321,7 @@ try {
   await a.ready(name);
   console.log('PASS: view-only and remote-install policies, on the page and over /api/plugins');
 
-  if (process.argv.includes('--browser')) {
+  if (site || process.argv.includes('--browser')) {
     const screen = process.argv.includes('--screen');
     if (screen) { await a.cli('add', join(root, 'experiments/screen-plugin/package')); await a.ready('screen-experiment'); }
     const { verifyBrowser } = await import('./browser-client');
@@ -383,7 +385,7 @@ try {
   await snapshot();
   stats.send({ t: 'close', p: counter });
   console.log('PASS: Stats recovers after manual and automatic restarts, with no page advertised in backoff');
-  console.log('Two isolated processes on one physical machine; physical cross-machine coverage remains separate. Browser coverage runs only with --browser.');
+  console.log('Two isolated processes on one physical machine. Browser checks are opt-in with --browser and --hosted.');
 } finally {
   for (const socket of sockets) socket.close();
   for (const host of hosts) { try { await host.stop(); } catch {} }
