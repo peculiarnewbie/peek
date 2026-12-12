@@ -63,9 +63,11 @@ stop reconnecting, or `notifyChanged()` to ask the parent to refresh providers.
 - **In place of the screen,** at `/screen/<machine>/<provider>` on the hosted client.
   - A tab bar has Screen and each app with a page; the toolbar gets a button for each app too.
   - Back, bookmarks and reloads work.
-  - The machine stops sending the screen while a page is shown.
+  - Opening an app directly takes a frame ticket and no desktop socket.
+    Screen opens that socket on demand. Switching back to an app pauses
+    the connected desktop until the user returns.
 - **In a panel over the screen,** on the client a machine serves itself, opened from a toolbar button for each app.
-- **The Plugins page is reached from Settings** (Manage plugins) on both clients, not from the toolbar.
+- **Manage** opens the Plugins page from the hosted machine list or plugin overview. Both clients also offer it under Settings.
 
 ## Downloads
 
@@ -145,7 +147,7 @@ Removing a link keeps the source folder.
 
 ### The client
 
-A paired browser can send the Plugins page's requests without the page: `POST /api/plugins` with `{ "token": …, "t": "list" }`, or `on`, `inspect`, `install`, `update`, and so on, answered as on the page's socket and under the same rules above. The hosted client uses it to show every machine's plugins side by side and to turn them on and off there.
+A paired browser can send the Plugins page's requests without the page: `POST /api/plugins` with `{ "token": …, "t": "list" }`, or `on`, `inspect`, `install`, `update`, and so on, answered as on the page's socket and under the same rules above. The hosted client asks for `{"t":"list","summary":true}` with the same authentication. The summary omits the fixed screen, command lines, settings, data inventory and logs. It includes installation state and runtime status (`running`, `ready`, `starts`, `ended`) when supervised. Older machines may return the full list and omit `ready`. The client uses the current discovery descriptor to decide which pages to offer. A view-only machine refuses mutations. Disabling remote installs still permits `on` and `restart`.
 
 A page can tell the client the machine's providers changed (`postMessage({t:"changed"})`). The client listens only to the machine's own origin, and re-reads the providers. That's how a plugin's tab appears as soon as it's installed.
 

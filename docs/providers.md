@@ -187,8 +187,11 @@ A client asks `{ "t": "view", "place": "card" }` and you answer:
   "again": 2 }
 ```
 
-- `again`: ask me again in this many seconds, for while something is under
-  way. Without it the client asks every ten seconds or so.
+- `again` requests another read of this card in 1 to 60 seconds. The earliest
+  pending deadline wins. Normal reachability probes still run about every
+  ten seconds. The hosted client polls only cards in the visible Machines
+  view. A changed record also refreshes the same provider on other reachable
+  machines that ask for peers.
 
 The places:
 

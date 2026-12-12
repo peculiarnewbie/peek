@@ -8,13 +8,10 @@
 // names, so nothing in it can pass for this client.
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack, type Accessor } from 'solid-js';
 import { machine, send } from '../connection';
-import { about, current, home, learn, navigate, pagePath, screenPath, shownPage, HOSTED } from '../hosted';
-import { live, setOnPage, sleeping } from '../state';
+import { about, current, favorite, home, learn, navigate, pagePath, screenPath, setFavorite, shownPage, HOSTED } from '../hosted';
+import { active, framed, live, onPage, setFramed } from '../state';
 import { frameProviders, own, refreshOwn } from '../views';
 import { Icon } from './Icons';
-
-/** The provider whose page is open in the panel, if any. */
-export const [framed, setFramed] = createSignal<string | null>(null);
 
 /** Peek's own page for managing plugins: opened from Settings, not the toolbar. */
 export const PLUGINS = 'plugins';
@@ -109,7 +106,10 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void }) {
       // The machine as it is kept now, not as it was a moment ago.
       if (!HOSTED) { void refreshOwn(); return; }
       const m = current();
-      if (m && m.id === id) about(m.host).then(a => { const now = current(); if (now && a.id === now.id) learn(now, a); }, () => {});
+      if (m && m.id === id) about(m.host).then(a => {
+        const now = current();
+        if (now && a.id === now.id && now.token === m.token) learn(now, a, props.name === PLUGINS ? 'always' : 'changed');
+      }, () => {});
     }, wait);
   };
   onSettled(() => {
@@ -160,13 +160,10 @@ export function Frame() {
 /** A provider's page in place of the screen, with a tab for each and one back to the screen. */
 export function ProviderPage() {
   const name = () => HOSTED ? shownPage() : null;
+  const pinned = () => favorite() === `${current()?.id}/${name()}`;
   const { src, error, renew } = useTicket(name);
   // The machine stops sending the screen while it is not shown.
-  createEffect(() => !!name() || !!framed(), page => {
-    setOnPage(page);
-    // (active(), with the value just set: a read would still see the old one.)
-    send({ t: 'vis', v: !document.hidden && !untrack(sleeping) && !page });
-  });
+  createEffect(onPage, () => { send({ t: 'vis', v: untrack(active) }); });
   return (
     <Show when={name() && current()}>
       <div id="ppage">
@@ -174,14 +171,31 @@ export function ProviderPage() {
           <button class="tb" title="All machines" onClick={home}><Icon name="back" /><span>{current()!.name}</span></button>
           <div id="ppage-tabs" role="tablist">
             <button class="ptab" role="tab" onClick={() => navigate(screenPath(current()!))}><Icon name="monitor" />Screen</button>
-            {/* The plugins page has a tab only while it is open: it is reached from Settings. */}
-            <For each={name() === PLUGINS ? [...appPages(), PLUGINS] : appPages()}>{p =>
+            {/* Keep the selected tab while the machine is still announcing its pages. */}
+            <For each={appPages().includes(name()!) ? appPages() : [...appPages(), name()!]}>{p =>
               <button class="ptab" role="tab" aria-selected={p === name() ? 'true' : 'false'} onClick={() => navigate(pagePath(current()!, p))}>{p}</button>
             }</For>
           </div>
+          <Show when={name() !== PLUGINS && src()}>
+            <button class={['tb icon dfav', { on: pinned() }]} aria-pressed={pinned() ? 'true' : 'false'}
+              title={pinned() ? 'Remove favorite' : 'Open this app with the Favorite shortcut'}
+              onClick={() => setFavorite(pinned() ? null : current()!.id, name()!)}>
+              <Icon name="star" />
+            </button>
+          </Show>
           <span id="ppage-from">{src() ? `drawn by ${name()} on ${src()!.machine}` : ''}</span>
         </div>
-        <Show when={src()} keyed fallback={<div id="frame-wait">{error() || 'Opening…'}</div>}>
+        <Show when={src()} keyed fallback={<div id="frame-wait">
+          <div>{error() || 'Opening…'}
+            <Show when={error()}>
+              <p><button class="btn small" onClick={renew}>Retry</button>{' '}
+                <Show when={name() !== PLUGINS && hasPlugins()}>
+                  <button class="btn small alt" onClick={() => openPage(PLUGINS)}>Manage</button>
+                </Show>
+              </p>
+            </Show>
+          </div>
+        </div>}>
           {opened => <PageFrame name={name()!} src={opened} renew={renew} />}
         </Show>
       </div>
@@ -190,7 +204,7 @@ export function ProviderPage() {
 }
 
 /** A provider's page filling the box it is put in, without taking over the
- *  screen behind it (no `setOnPage`): the plugins page inside Settings. */
+ *  screen behind it: the plugins page inside Settings. */
 export function EmbeddedPage(props: { name: string }) {
   const { src, error, renew } = useTicket(() => props.name);
   return (
