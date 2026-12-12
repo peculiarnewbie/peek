@@ -93,13 +93,13 @@ function clean(view: unknown): View {
 
 const withPlace = (m: Machine, place: string) => (m.providers ?? []).filter(p => p.places?.includes(place));
 
-async function ask(m: Machine, provider: string, body: object, ms = 12000): Promise<Answer> {
+async function ask(m: Machine, provider: string, body: object, ms = 12000, signal?: AbortSignal): Promise<Answer> {
   const r = await fetch(`https://${m.host}/api/provider/${encodeURIComponent(provider)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...body, token: m.token }),
     cache: 'no-store',
-    signal: AbortSignal.timeout(ms),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms),
   });
   const answer: Answer = await r.json().catch(() => ({ t: 'error', why: `HTTP ${r.status}` }));
   if (answer.t === 'error') throw new Error(answer.why ?? 'it refused');
@@ -144,33 +144,67 @@ function saveCards() {
 /** Each machine's card views, by provider. Hydrated from the last session so
  *  cards show immediately, and dropped when a machine is confirmed away. */
 const [cards, setCards] = createStore<Record<string, Record<string, View>>>(loadCards());
-/** Card views refreshed from the machine in this session (`<machine id>/<provider>`). */
-const [liveCards, setLiveCards] = createStore<Record<string, boolean | undefined>>({});
+/** Only a successful read in this view makes a cached card actionable. */
+const [reports, setReports] = createStore<Record<string, { at: number; failed: boolean }>>({});
+export const cardReport = (id: string, provider: string) => reports[`${id}/${provider}`];
 /** What went wrong with the last button pressed on a machine's card. */
 export const [cardError, setCardError] = createStore<Record<string, string | undefined>>({});
 /** A button pressed on a machine's card is still being answered. */
 export const [pressing, setPressing] = createStore<Record<string, boolean | undefined>>({});
 
-let againTimer: ReturnType<typeof setTimeout> | undefined;
-let refresh: () => void = () => {};
-/** What the list calls to look at every machine again (its probe). */
-export function onAgain(run: () => void) { refresh = run; }
+// Only Machines owns card polling. null means all providers, undefined means
+// the view is gone. Reads, writes and deadlines all belong to one card.
+let selection: string | null | undefined;
+const requests = new Map<string, { read?: AbortController; queued?: boolean }>();
+const timers = new Map<string, { timer: ReturnType<typeof setTimeout>; due: number }>();
 
-/** A provider with something under way asks to be asked again soon. */
-function again(seconds: number | null | undefined) {
-  if (!seconds || seconds <= 0 || document.hidden) return;
-  clearTimeout(againTimer);
-  againTimer = setTimeout(() => { if (!document.hidden) refresh(); }, Math.max(1, Math.min(seconds, 60)) * 1000);
+function cancel(key: string) {
+  clearTimeout(timers.get(key)?.timer);
+  timers.delete(key);
+  requests.get(key)?.read?.abort();
+  requests.delete(key);
 }
 
-// A reply or error only belongs to the card that requested it. Replacing
-// the entry also invalidates a read that started before a button press.
-const requests = new Map<string, { writing: boolean }>();
+export function watchCards(filter: string | null) {
+  selection = filter;
+  return () => {
+    selection = undefined;
+    for (const key of timers.keys()) cancel(key);
+    for (const key of requests.keys()) cancel(key);
+    setReports(reconcile({}));
+    setCardError(reconcile({}));
+  };
+}
+
+function wanted(name: string) {
+  return selection === null || selection === name;
+}
+
+/** Keep the earliest deadline. Resolve the provider and its peers again at
+ *  that point, so a timer never carries old credentials or reachability. */
+function again(id: string, name: string, seconds?: number | null) {
+  if (!seconds || seconds <= 0 || !wanted(name) || document.hidden) return;
+  const key = `${id}/${name}`;
+  const ms = Math.max(1, Math.min(seconds, 60)) * 1000;
+  const due = Date.now() + ms;
+  const pending = timers.get(key);
+  if (pending && pending.due <= due) return;
+  clearTimeout(pending?.timer);
+  const timer = setTimeout(() => {
+    timers.delete(key);
+    const m = machines().find(m => m.id === id);
+    if (!m || document.hidden || !wanted(name) || reach[id] !== 'up') return;
+    const p = withPlace(m, 'card').find(p => p.name === name);
+    if (p) readCard(m, p, true);
+  }, ms);
+  timers.set(key, { timer, due });
+}
 
 export function dropProviderCard(machineId: string, provider: string) {
-  requests.delete(`${machineId}/${provider}`);
+  const key = `${machineId}/${provider}`;
+  cancel(key);
+  setReports(s => { delete s[key]; });
   setCards(s => { if (s[machineId]) delete s[machineId][provider]; });
-  setLiveCards(s => { delete s[`${machineId}/${provider}`]; });
   if (cachedCards[machineId]) {
     delete cachedCards[machineId][provider];
     if (!Object.keys(cachedCards[machineId]).length) delete cachedCards[machineId];
@@ -185,7 +219,7 @@ function keep(m: Machine, provider: string, answer: Answer) {
     if (views[provider]) reconcile(view)(views[provider]);
     else views[provider] = view;
   });
-  setLiveCards(s => { s[`${m.id}/${provider}`] = true; });
+  setReports(s => { s[`${m.id}/${provider}`] = { at: Date.now(), failed: false }; });
   if (view.items.length) {
     (cachedCards[m.id] ??= {})[provider] = view;
   } else if (cachedCards[m.id]) {
@@ -197,48 +231,76 @@ function keep(m: Machine, provider: string, answer: Answer) {
     const now = machines().find(x => x.id === m.id);
     if (now && JSON.stringify(now.records?.[provider]) !== JSON.stringify(answer.record)) {
       updateMachine(m.id, { records: { ...now.records, [provider]: answer.record } });
-      // The others were asked without knowing this: ask them again.
-      again(1);
+      for (const other of machines()) {
+        if (other.id !== m.id && reach[other.id] === 'up' && withPlace(other, 'card').some(p => p.name === provider && p.peers)) {
+          again(other.id, provider, 1);
+        }
+      }
     }
   }
-  again(answer.again);
+  again(m.id, provider, answer.again);
 }
 
 /** Ask a machine that is up for its card views: `local` providers right away,
  *  `peers` providers once every machine's reachability is known. */
 export function refreshCards(m: Machine, scope: 'all' | 'local' | 'peers' = 'all') {
+  if (selection === undefined) return;
   const providers = withPlace(m, 'card');
   if (m.providers !== undefined) {
     const active = new Set(providers.map(p => p.name));
     const known = new Set(Object.keys(cachedCards[m.id] ?? {}));
-    for (const key of requests.keys()) if (key.startsWith(`${m.id}/`)) known.add(key.slice(m.id.length + 1));
+    for (const key of [...requests.keys(), ...timers.keys(), ...Object.keys(reports)]) {
+      if (key.startsWith(`${m.id}/`)) known.add(key.slice(m.id.length + 1));
+    }
     for (const name of known) if (!active.has(name)) dropProviderCard(m.id, name);
   }
   for (const p of providers) {
+    if (!wanted(p.name)) continue;
     if (scope === 'local' && p.peers) continue;
     if (scope === 'peers' && !p.peers) continue;
     readCard(m, p);
   }
 }
 
-function readCard(m: Machine, p: ProviderAbout) {
+/** A change made here invalidates just that provider's card. */
+export function refreshCard(m: Machine, name: string) {
+  const p = withPlace(m, 'card').find(p => p.name === name);
+  if (p && wanted(name) && reach[m.id] === 'up') readCard(m, p, true);
+}
+
+async function readCard(m: Machine, p: ProviderAbout, invalidated = false) {
   const key = `${m.id}/${p.name}`;
-  if (requests.get(key)?.writing) return;
-  const request = { writing: false };
+  const pending = requests.get(key);
+  if (pending) {
+    // A new record may have arrived after this read's peers were assembled.
+    if (invalidated && pending.read) pending.queued = true;
+    return;
+  }
+  const request = { read: new AbortController(), queued: false };
   requests.set(key, request);
-  ask(m, p.name, { t: 'view', place: 'card', peers: peersOf(m, p) }, 6000)
-    .then(answer => { if (requests.get(key) === request) keep(m, p.name, answer); })
-    .catch(() => { if (requests.get(key) === request) dropProviderCard(m.id, p.name); });
+  try {
+    const answer = await ask(m, p.name, { t: 'view', place: 'card', peers: peersOf(m, p) }, 6000, request.read.signal);
+    if (answer.t !== 'view' || !answer.view) throw new Error('Invalid card response');
+    if (requests.get(key) === request) keep(m, p.name, answer);
+  } catch {
+    if (requests.get(key) === request) {
+      dropProviderCard(m.id, p.name);
+      setReports(s => { s[key] = { at: Date.now(), failed: true }; });
+    }
+  } finally {
+    if (requests.get(key) === request) requests.delete(key);
+    if (request.queued && !request.read.signal.aborted) again(m.id, p.name, 1);
+  }
 }
 
 /** A machine went away: what it had on the cards goes with it. */
 export function dropCards(id: string) {
-  for (const key of requests.keys()) if (key.startsWith(`${id}/`)) requests.delete(key);
+  for (const key of [...requests.keys(), ...timers.keys()]) if (key.startsWith(`${id}/`)) cancel(key);
   setCards(s => { delete s[id]; });
-  setLiveCards(s => {
-    const prefix = `${id}/`;
-    for (const k of Object.keys(s)) if (k.startsWith(prefix)) delete s[k];
+  setReports(s => {
+    for (const key of Object.keys(s)) if (key.startsWith(`${id}/`)) delete s[key];
   });
+  setCardError(s => { delete s[id]; });
   if (id in cachedCards) {
     delete cachedCards[id];
     saveCards();
@@ -249,16 +311,18 @@ export interface Shown { item: Item; from: Machine; provider: string }
 
 /** Whether a card item is cached from a previous session or from a machine not yet up. */
 export function cardStale(shown: Shown): boolean {
-  return reach[shown.from.id] !== 'up' || !liveCards[`${shown.from.id}/${shown.provider}`];
+  const report = cardReport(shown.from.id, shown.provider);
+  return reach[shown.from.id] !== 'up' || !report || report.failed;
 }
 
 /** What a machine's card shows: its own providers' items while it is up,
  *  and what the others' say about it (from the first that says anything). */
-export function cardItems(m: Machine): Shown[] {
+export function cardItems(m: Machine, filter?: string | null): Shown[] {
   const shown: Shown[] = [];
   const names = new Set<string>();
   for (const o of machines()) for (const name of Object.keys(cards[o.id] ?? {})) names.add(name);
   for (const provider of [...names].sort()) {
+    if (filter && provider !== filter) continue;
     for (const item of cards[m.id]?.[provider]?.items ?? []) {
       if (!item.about) shown.push({ item, from: m, provider });
     }
@@ -279,8 +343,10 @@ export async function press(on: Machine, shown: Shown) {
   const { from, provider } = shown;
   const item = shown.item as ButtonItem;
   const key = `${from.id}/${provider}`;
-  if (pressing[on.id] || requests.get(key)?.writing || (item.confirm && !confirm(item.confirm))) return;
-  const request = { writing: true };
+  const pending = requests.get(key);
+  if (pressing[on.id] || (pending && !pending.read) || (item.confirm && !confirm(item.confirm))) return;
+  cancel(key);
+  const request = {};
   requests.set(key, request);
   setCardError(s => { delete s[on.id]; });
   setPressing(s => { s[on.id] = true; });
@@ -301,10 +367,12 @@ export async function press(on: Machine, shown: Shown) {
   } catch (e) {
     if (requests.get(key) === request) setCardError(s => { s[on.id] = `${item.label}: ${(e as Error).message}`; });
   } finally {
-    request.writing = false;
+    if (requests.get(key) === request) {
+      requests.delete(key);
+      again(from.id, provider, 1);
+    }
     setPressing(s => { delete s[on.id]; });
   }
-  if (requests.get(key) === request) again(1);
 }
 
 // ---- the page ----

@@ -2,21 +2,21 @@
 // at `/screen/<name>` (HostedScreen.tsx); the toolbar's back button (or the
 // browser's) returns here. Beside it, `/plugins` has every machine's plugins
 // (Plugins.tsx). Loaded only in the browser: the server renders Intro.tsx.
-import { createEffect, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show, untrack } from 'solid-js';
 import {
-  BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pagePath, pair,
+  BLOCKED_HELP, cleanHost, favorite, forget, learn, localAccess, machines, navigate, openMachine, pair,
   parseLink, PLUGINS_PATH, probeAll, reach, repairHost, screenPath, setFavorite, setRepairHost, updateMachine, type Machine,
 } from '../hosted';
-import { ago, changing, columns, fetchTo, offers, picked, setPicked, turn } from '../plugins';
+import { ago, canOpen, columns, hasPage, picked, pluginError, refreshPlugins, setPicked, setPluginError } from '../plugins';
 import { showSettings } from '../actions';
 import { tabHidden } from '../state';
 import { checkQuietly, upgrade, updating } from '../update';
 import { store } from '../util';
-import { cardError, cardItems, cardStale, press, pressing } from '../views';
+import { cardError, cardItems, cardReport, cardStale, press, pressing, refreshCards, watchCards } from '../views';
 import { Icon } from './Icons';
 import { AddForm, Foot, Header, Intro } from './Intro';
 import { canScan, QrScan } from './QrScan';
-import { PluginsOverview } from './Plugins';
+import { AppLink, PluginDetails, PluginsOverview } from './Plugins';
 import { Settings } from './Settings';
 import { ItemView } from './View';
 
@@ -224,66 +224,55 @@ export function FleetUpdates() {
   );
 }
 
+// A saved selection may no longer be installed anywhere.
+const selected = () => picked() ? columns().find(c => c.name === picked()) : undefined;
+
 /** What the machines' providers ask to be shown on this card (views.ts). */
 function CardViews(props: { m: Machine }) {
-  const shown = () => cardItems(props.m);
+  const shown = () => cardItems(props.m, selected()?.name);
+  const stamp = () => {
+    const name = selected()?.name;
+    const m = props.m;
+    if (!name || reach[m.id] !== 'up' || !m.providers?.some(p => p.name === name && p.places?.includes('card'))) return '';
+    const result = cardReport(m.id, name);
+    if (!result) return 'Checking card…';
+    const time = new Date(result.at).toLocaleTimeString();
+    if (result.failed) return `Card did not respond · ${time}`;
+    return shown().length ? `Updated ${time}` : `Quiet · ${time}`;
+  };
   const allStale = () => shown().length > 0 && shown().every(cardStale);
   return (
-    <Show when={shown().length || cardError[props.m.id]}>
+    <Show when={shown().length || stamp() || cardError[props.m.id]}>
       <div class={['dviews', { stale: allStale() }]}>
         <For each={shown()} keyed={false}>{s => (
           <ItemView item={s().item} disabled={pressing[props.m.id] || cardStale(s())} onPress={() => press(props.m, s())} />
         )}</For>
+        <Show when={stamp()}>{s => <small class="pasof">{s()}</small>}</Show>
         <Show when={cardError[props.m.id]}>{why => <p class="vtext wrong">{why()}</p>}</Show>
       </div>
     </Show>
   );
 }
 
-/** The machine's plugins as tags, solid when on and dashed when off. With a
- *  plugin picked above the list, its tag stands out, and a card where it is
- *  off or missing offers to turn it on or install it. */
+/** Only apps with a live page are links. Other tags select the fleet comparison. */
 function CardPlugins(props: { m: Machine }) {
   const items = () => props.m.plugins?.items ?? [];
-  const pick = () => { const name = picked(); return name ? columns().find(c => c.name === name) : undefined; };
-  const pickedItem = () => items().find(i => i.name === picked());
-  const fix = () => {
-    const c = pick();
-    if (!c || pickedItem()?.on || !props.m.plugins) return null;
-    const can = offers(props.m, c);
-    const fetch = can.find(o => o.t !== 'toggle');
-    return { c, toggle: !!pickedItem() && can.some(o => o.t === 'toggle'), fetch: !pickedItem() && fetch?.t === 'install' ? fetch : undefined };
-  };
-  const working = () => !!changing[`${props.m.id}/${picked()}`];
-  // Away: what it had when last seen, faded, and saying when that was.
-  const asOf = () => {
-    const r = reach[props.m.id];
-    return r && r !== 'up' && r !== 'checking' && props.m.plugins ? ago(props.m.plugins.at) : null;
-  };
+  const asOf = () => reach[props.m.id] !== 'up' && props.m.plugins ? ago(props.m.plugins.at) : null;
   return (
-    <Show when={items().length}>
-      <div class={['dplugins', { stale: !!asOf() }]}>
-        <For each={items()}>{i => (
-          <button class={['ptag', { off: !i.on, hl: i.name === picked() }]} tabindex={-1}
-            title={`${i.name}: ${i.on ? 'on' : 'off'}${asOf() ? `, as of ${asOf()}` : ''}. Opens ${props.m.name}'s Plugins page`}
-            onClick={() => navigate(pagePath(props.m, 'plugins'))}>{i.name}</button>
-        )}</For>
-        <Show when={asOf()}>{a => <span class="pasof">as of {a()}</span>}</Show>
-      </div>
-      <Show when={fix()}>{f => (
-        <div class="dfix">
-          <span>{f().c.name} is {pickedItem() ? 'off' : 'not installed'}</span>
-          <Show when={f().toggle}>
-            <button class="btn small alt" tabindex={-1} disabled={working()}
-              onClick={() => void turn(props.m, f().c.name, true)}>{working() ? 'Working…' : 'Turn on'}</button>
-          </Show>
-          <Show when={f().fetch}>{o => (
-            <button class="btn small alt" tabindex={-1} disabled={working()} title={`From ${o().source}`}
-              onClick={() => void fetchTo(props.m, f().c.name, o().source, false)}>{working() ? 'Working…' : 'Install'}</button>
-          )}</Show>
+    <Show when={selected()} fallback={
+      <Show when={items().length || hasPage(props.m, 'plugins')}>
+        <div class={['dplugins', { stale: !!asOf() }]}>
+          <For each={items()}>{i => (
+            <Show when={canOpen(props.m, i)} fallback={
+              <button class={['ptag', { off: !i.on }]} title={`Compare ${i.name} across machines`}
+                onClick={() => setPicked(i.name)}>{i.name}</button>
+            }><AppLink m={props.m} name={i.name} tag /></Show>
+          )}</For>
+          <Show when={hasPage(props.m, 'plugins')}><AppLink m={props.m} name="plugins" /></Show>
+          <Show when={asOf()}>{a => <span class="pasof">as of {a()}</span>}</Show>
         </div>
-      )}</Show>
-    </Show>
+      </Show>
+    }>{c => <PluginDetails m={props.m} c={c()} where="card" />}</Show>
   );
 }
 
@@ -294,9 +283,9 @@ function PluginFilter() {
     <Show when={columns().length}>
       <div class="pfilter">
         <span>Plugins</span>
-        <button class={['pill', { sel: !picked() }]} tabindex={-1} onClick={() => setPicked(null)}>All</button>
+        <button class={['pill', { sel: !selected() }]} aria-pressed={!selected() ? 'true' : 'false'} onClick={() => setPicked(null)}>All</button>
         <For each={columns()}>{c => (
-          <button class={['pill', { sel: picked() === c.name }]} tabindex={-1}
+          <button class={['pill', { sel: picked() === c.name }]} aria-pressed={picked() === c.name ? 'true' : 'false'}
             onClick={() => setPicked(picked() === c.name ? null : c.name)}>
             {c.name} <em>{machines().filter(m => m.plugins?.items.some(i => i.name === c.name && i.on)).length}/{known()}</em>
           </button>
@@ -314,13 +303,30 @@ function onHostInput(value: string) {
 
 /** The list of machines, or every machine's plugins (`/plugins`). */
 export function MachinesPage(props: { plugins?: boolean }) {
-  // Keep the status current while the page is visible.
+  // A list reply replaces the machine object. Track only the selected name
+  // so that learning a new status cannot tear down the card that asked for it.
+  const filter = createMemo(() => tabHidden() || props.plugins ? false : selected()?.name ?? null);
+  createEffect(filter, (name, previous) => untrack(() => {
+    if (name === false) return;
+    const stop = watchCards(name);
+    // Initial display and tab resume have a probe below. Switching the filter
+    // can use the known reachability without restarting discovery.
+    if (previous !== undefined && previous !== false) {
+      for (const m of machines()) if (reach[m.id] === 'up') {
+        refreshCards(m);
+        if (name) void refreshPlugins(m, false, 10_000);
+      }
+    }
+    return stop;
+  }));
   createEffect(() => !tabHidden(), visible => {
     if (!visible) return;
-    probeAll();
-    const timer = setInterval(() => { probeAll(); autoCheckUpdates(); }, 10000);
+    const probe = () => probeAll(!!props.plugins || !!filter());
+    untrack(probe);
+    const timer = setInterval(() => { probe(); autoCheckUpdates(); }, 10000);
     return () => clearInterval(timer);
   });
+  createEffect(picked, () => { setPluginError(''); });
   // As soon as a machine is seen online, rather than on the next tick.
   createEffect(() => !tabHidden() && machines().filter(m => reach[m.id] === 'up').map(m => m.id).join(' '), online => {
     if (online) autoCheckUpdates();
@@ -376,6 +382,7 @@ export function MachinesPage(props: { plugins?: boolean }) {
         <Show when={machines().length} fallback={<Intro />}>
           <FleetUpdates />
           <PluginFilter />
+          <Show when={pluginError()}><p class="err banner" role="alert">{pluginError()}</p></Show>
           <div class={['dgrid', { list: listed() }]}>
             <For each={machines()}>{m => <Card m={m} />}</For>
           </div>

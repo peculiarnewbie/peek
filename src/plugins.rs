@@ -838,7 +838,7 @@ impl Plugins {
         };
         let what = ask["t"].as_str().unwrap_or("");
         if what == "list" {
-            return self.list();
+            return self.list(ask["summary"] == true);
         }
         if self.view_only {
             return done(Err("this machine is view-only".into()));
@@ -921,46 +921,56 @@ impl Plugins {
         result
     }
 
-    fn list(&self) -> Value {
+    // The hosted overview polls summaries. Keep settings, commands, stored data
+    // and logs in the full response for the machine's own manager.
+    fn list(&self, summary: bool) -> Value {
         let state = self.catalog.state();
-        let items: Vec<Value> = std::iter::once(json!({
+        let items: Vec<Value> = (!summary).then(|| json!({
             "name": "screen", "kind": Kind::Own.word(), "on": true, "fixed": true, "linked": false,
             "description": "The screen, keyboard and mouse.", "runs": "peek",
         }))
+        .into_iter()
         .chain(self.catalog.specs().into_iter().map(|s| {
             let link = self.get(&s.name);
-            let snapshot = link.as_ref().map(|l| l.snapshot()).unwrap_or_default();
+            let snapshot = link.as_ref().map(|l| l.snapshot(!summary)).unwrap_or_default();
             let mut item = json!({
                 "name": s.name,
                 "kind": s.kind.word(),
                 "description": s.description,
-                "runs": s.runs,
                 "on": is_on(&state, &s),
                 "removable": s.kind != Kind::Own,
                 "linked": s.linked,
                 "status": snapshot.status,
                 "page": provider_page(&s.name, snapshot.about.as_ref()).is_some(),
             });
+            if !summary {
+                item["runs"] = json!(s.runs);
+            }
             if let Some(m) = &s.manifest {
                 item["version"] = json!(m.version);
                 item["from"] = json!(state.sources.get(&s.name));
-                item["data"] = json!(self.catalog.has_data(&s.name));
-                item["settings"] = Value::Object(m.settings.clone());
-                item["values"] = Value::Object(settings_of(m, state.settings.get(&s.name)));
-                item["needs"] = json!(m.needs);
+                if !summary {
+                    item["data"] = json!(self.catalog.has_data(&s.name));
+                    item["settings"] = Value::Object(m.settings.clone());
+                    item["values"] = Value::Object(settings_of(m, state.settings.get(&s.name)));
+                    item["needs"] = json!(m.needs);
+                }
                 item["missing"] = json!(m.needs.iter().filter(|n| find_program(n, None).is_none()).collect::<Vec<_>>());
             }
             item
         }))
         .collect();
-        json!({
+        let mut answer = json!({
             "t": "list",
-            "machine": crate::pairing::machine_name(),
             "items": items,
-            "kept_data": self.catalog.kept_data(),
             "remote_install": state.remote_install.unwrap_or(self.catalog.default_remote_install),
             "view_only": self.view_only,
-        })
+        });
+        if !summary {
+            answer["machine"] = json!(crate::pairing::machine_name());
+            answer["kept_data"] = json!(self.catalog.kept_data());
+        }
+        answer
     }
 }
 
@@ -1204,13 +1214,19 @@ mod tests {
         let plugins = Plugins::start(Catalog::new(root.clone(), vec![]), false);
         let link = plugins.get("sample").unwrap();
         let until = Instant::now() + Duration::from_secs(3);
-        while link.snapshot().status["running"] == false && Instant::now() < until {
+        while link.snapshot(true).status["running"] == false && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(link.snapshot().status["running"], true);
+        assert_eq!(link.snapshot(true).status["running"], true);
+        let summary = plugins.answer(&json!({"t":"list", "summary":true}));
+        let status = &summary["items"][0]["status"];
+        assert_eq!(status["running"], true);
+        assert_eq!(status["ready"], false);
+        assert!(status.get("log").is_none());
+        assert!(plugins.answer(&json!({"t":"list"}))["items"][1]["status"]["log"].is_array());
         plugins.stop_all();
-        assert_eq!(link.snapshot().status["running"], false);
-        assert_eq!(link.snapshot().status["ended"], "stopped");
+        assert_eq!(link.snapshot(true).status["running"], false);
+        assert_eq!(link.snapshot(true).status["ended"], "stopped");
         plugins.reconcile();
         assert!(plugins.running().is_empty());
         fs::remove_dir_all(root).unwrap();
@@ -1280,6 +1296,13 @@ mod tests {
         let list = plugins.answer(&json!({"t":"list"}));
         assert_eq!(list["items"][0]["linked"], false);
         assert_eq!(list["items"][1]["linked"], true);
+        let summary = plugins.answer(&json!({"t":"list", "summary":true}));
+        assert_eq!(summary["items"][0]["linked"], true);
+        assert!(summary.get("kept_data").is_none());
+        for key in ["settings", "values", "data", "runs", "needs"] {
+            assert!(list["items"][1].get(key).is_some());
+            assert!(summary["items"][0].get(key).is_none());
+        }
         let catalog = &plugins.catalog;
         let staged = catalog.fetch(path).unwrap();
         let staged_dir = staged.dir.clone();

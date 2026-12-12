@@ -172,15 +172,22 @@ trust. To keep paired browsers from installing, removing or changing plugins, ru
 one, see <a href="https://github.com/peculiarnewbie/peek/blob/main/docs/plugin-release.md">the plugin contract</a>
 and <a href="https://github.com/peculiarnewbie/peek/blob/main/docs/frames.md">the page protocol</a>.</p>
 <h3>Every machine at once</h3>
-<p><strong>Plugins</strong>, beside <strong>Machines</strong> at the top of <a href="/">your list</a>, shows which
-plugins each machine has: <strong>By plugin</strong>, one row per plugin with the machines it is on, or
-<strong>Grid</strong>, machines by plugins. From there you can turn a plugin on or off on any machine, install one on
-a machine that lacks it from where another machine got it (an HTTPS git address or npm), and update an older copy.
-It asks before installing or updating, and says what the plugin will run. A machine's name opens its own Plugins
-page, for settings and for installing something new.</p>
-<p>On the list of machines, each card shows its plugins: solid when on, dashed when off. Pick a plugin above the list
-to compare: a card where it is off or missing offers to turn it on or install it. A machine needs peek 0.3.1 or
-newer to show up here.</p>
+<p>On <a href="/">Machines</a>, choose an app marked ↗ to open its page. The star on that page sets the
+app as the Favorite shortcut on this browser. A bookmark to an app works in a browser paired with that
+machine. The desktop connects when you choose <strong>Screen</strong>. If you already opened the screen,
+peek pauses it until you return.</p>
+<p>Pick a plugin above the machines to compare just its cards. Each card shows when it last answered.
+<strong>Quiet</strong> means the plugin answered with nothing to show. A failed request and an offline
+machine have separate messages. Pick <strong>All</strong> to see every card again.</p>
+<p><a href="/plugins">Plugins</a> shows the machines grouped <strong>By plugin</strong> or in a
+<strong>Grid</strong>. Check whether a plugin is ready, see missing programs or the last exit and
+restart it. <strong>Manage</strong> opens that machine's settings and logs. A view-only machine
+allows inspection of its status. Turning remote installs off still lets you toggle or restart a plugin.</p>
+<p>Choose <strong>Install from source</strong>, select a machine and enter a source that machine can
+read. <strong>Inspect</strong> shows what will run before you confirm. You can also install from another
+machine's npm or HTTPS git source. Fleet updates compare dotted numeric versions from the same source.
+Use <strong>Manage</strong> for other version labels or a new source. Linked plugins run
+from their own folder. Restart one to pick up local changes.</p>
 
 <h2 id="phone">On a phone or tablet</h2>
 <p>Tap the dot for the toolbar. Its <strong>Trackpad / Touch</strong> button switches how a finger works:</p>

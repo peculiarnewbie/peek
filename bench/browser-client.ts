@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 
-export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, screenPlugin = false) {
+export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, screenPlugin = false, site?: string) {
   const profile = await mkdtemp(join(tmpdir(), 'peek-browser-'));
   assert.equal(dirname(profile), resolve(tmpdir()));
   const chrome = process.env.PEEK_TEST_CHROME || (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome');
@@ -27,9 +27,11 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
     const errors: string[] = [];
     let genericScreenSocket = false;
+    let notesConnections = 0;
     ws.onmessage = e => {
       const m = JSON.parse(e.data as string);
-      if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.text);
+      if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+      if (m.method === 'Network.webSocketCreated' && new URL(m.params.url).pathname === '/api/frame/notes/ws') notesConnections++;
       if (m.method === 'Network.webSocketCreated' && m.params.url.includes('/api/frame/screen-experiment/ws?') && new URL(m.params.url).searchParams.has('ticket')) genericScreenSocket = true;
       if (m.id) {
         const p = pending.get(m.id); pending.delete(m.id);
@@ -51,9 +53,8 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     await call('Page.addScriptToEvaluateOnNewDocument', { source: "localStorage.setItem('peek-pause','0')" });
     await call('Page.navigate', { url: `${host.base}/#${host.token}` });
     await until(() => evaluate("document.querySelector('#screen')?.width > 16"), 'built-in screen renders').catch(async error => { console.log('Browser diagnostics:', await evaluate("({message:document.querySelector('#msg')?.textContent,sleep:document.querySelector('#sleep')?.className,canvas:document.querySelector('#screen')?.width,ready:document.readyState})"), errors); throw error; });
-    await evaluate("document.querySelector('#b-stats').click()");
-    await until(() => evaluate("[...document.querySelectorAll('#stats button')].some(b=>b.textContent==='notes')"), 'plugin page navigation');
-    await evaluate("[...document.querySelectorAll('#stats button')].find(b=>b.textContent==='notes').click()");
+    await until(() => evaluate("[...document.querySelectorAll('.pages button')].some(b=>b.textContent==='notes')"), 'plugin page navigation');
+    await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='notes').click()");
     await until(() => evaluate("!!document.querySelector('#frame iframe')?.contentDocument?.querySelector('#note')"), 'notes frame');
     // Restart the host while the same browser tab and frame are open. Its old
     // ticket is now invalid; the parent must acquire and load a new one.
@@ -65,7 +66,7 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     await evaluate("document.querySelector('#frame-head button').click()");
     await until(() => evaluate("!document.querySelector('#frame iframe')"), 'frame closes');
     if (screenPlugin) {
-      await evaluate("[...document.querySelectorAll('#stats button')].find(b=>b.textContent==='screen-experiment').click()");
+      await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='screen-experiment').click()");
       await until(() => evaluate("document.querySelector('#frame iframe')?.contentDocument?.querySelector('#screen')?.width > 16"), 'screen plugin renders');
       assert.ok(genericScreenSocket, 'screen plugin bypassed its generic socket');
       await evaluate("document.querySelector('#frame iframe').contentDocument.querySelector('#b-sleep').click()");
@@ -76,6 +77,83 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
     }
     assert.deepEqual(errors, []);
     console.log('PASS: headless Chrome renders built-in screen, opens a plugin frame, renews authorization after host restart, and closes the frame');
+    if (site) {
+      const { id } = await (await fetch(`${host.base}/.well-known/peek`)).json() as { id: string };
+      const machine = { id, host: 'desk.test', name: 'Desk', token: host.token, added: 1 };
+      // Resolve the hosted client's HTTPS machine to the isolated HTTP host.
+      // Real requests, tickets, frames and sockets, without Tailscale or TLS.
+      await call('Page.setBypassCSP', { enabled: true });
+      await call('Page.addScriptToEvaluateOnNewDocument', { source: `
+        if (location.origin === ${JSON.stringify(site)} && window === top) {
+          localStorage.setItem('peek-machines', JSON.stringify([${JSON.stringify(machine)}]));
+          const base = ${JSON.stringify(host.base)};
+          const local = url => typeof url === 'string' ? url.replace('https://desk.test/', base + '/') : url;
+          const request = window.fetch;
+          window.fetch = (url, options) => request(local(url), options);
+          const proto = HTMLIFrameElement.prototype, src = Object.getOwnPropertyDescriptor(proto, 'src');
+          Object.defineProperty(proto, 'src', { ...src, set(url) { src.set.call(this, local(url)); } });
+          const attribute = proto.setAttribute;
+          proto.setAttribute = function(k, v) { attribute.call(this, k, k === 'src' ? local(v) : v); };
+          window.desktops = 0;
+          window.WebSocket = class extends WebSocket {
+            constructor(url, ...args) {
+              if (String(url).startsWith('wss://desk.test/ws?')) window.desktops++;
+              super(String(url).replace('wss://desk.test/', base.replace('http:', 'ws:') + '/'), ...args);
+            }
+            send(data) {
+              if (typeof data === 'string' && data.includes('"t":"ack"')) window.drawn ??= performance.now();
+              super.send(data);
+            }
+          };
+        }
+      ` });
+      const opened = notesConnections;
+      await call('Page.navigate', { url: site + '/screen/desk/notes' });
+      const frame = "!!document.querySelector('#ppage iframe')?.src.includes('#ticket=')";
+      await until(() => evaluate(frame), 'hosted app ticket');
+      await until(async () => notesConnections > opened, 'hosted app socket').catch(async error => {
+        console.log('Hosted frame', await evaluate("new URL(document.querySelector('#ppage iframe').src).origin"), errors);
+        throw error;
+      });
+      assert.equal(await evaluate('window.desktops'), 0);
+      await evaluate("document.querySelector('#ppage .dfav').click()");
+      await until(() => evaluate("localStorage.getItem('peek-favorite')?.endsWith('/notes')"), 'favorite app');
+      await evaluate("window.clicked = performance.now(); document.querySelector('#ppage .ptab').click()");
+      const ms = await until(() => evaluate("window.drawn && window.drawn - window.clicked"), 'hosted desktop first frame');
+      assert.equal(await evaluate('window.desktops'), 1);
+      await evaluate('history.back()');
+      await until(() => evaluate(frame), 'return to warm app');
+      await evaluate("document.querySelector('#ppage .ptab').click()");
+      await until(() => evaluate("location.pathname === '/screen/desk' && !document.querySelector('#ppage')"), 'return to screen');
+      assert.equal(await evaluate('window.desktops'), 1);
+      console.log(`PASS: hosted app opens without desktop, Screen draws in ${ms.toFixed(1)} ms on loopback, warm switching reuses one socket`);
+      await evaluate('history.back()');
+      await until(() => evaluate(frame), 'app tabs');
+      await evaluate("document.querySelector('#ppage-head button').click()");
+      const open = "a[href='/screen/desk/notes']";
+      const manage = "a[href='/screen/desk/plugins']";
+      await until(() => evaluate(`!!document.querySelector("${open}") && !!document.querySelector("${manage}")`), 'machine Open and Manage');
+      await evaluate("[...document.querySelectorAll('.pfilter .pill')].find(b=>b.textContent.startsWith('vitals')).click()");
+      await until(() => evaluate("document.querySelector('.dviews .pasof')?.textContent.startsWith('Updated')"), 'filtered card and timestamp');
+      await evaluate("[...document.querySelectorAll('.dtabs button')].find(b=>b.textContent==='Plugins').click()");
+      for (const layout of ['.prows', '.pgrid']) {
+        await until(() => evaluate(`!!document.querySelector("${layout} ${open}") && !!document.querySelector("${layout} ${manage}") &&
+          !!document.querySelector("${layout} [title='Restart notes on Desk']")`), layout + ' actions');
+        if (layout === '.prows') await evaluate("document.querySelector('.pseg button:last-child').click()");
+      }
+      await evaluate(`document.querySelector("${open}").click()`);
+      await until(() => evaluate(frame), 'opening from Plugins');
+      assert.equal(await evaluate('window.desktops'), 1);
+      console.log('PASS: app favorite, filtered card timestamp, direct app links, management and recovery in both fleet layouts');
+      await evaluate("document.querySelector('#ppage-head button').click()");
+      await until(() => evaluate("!!document.querySelector('.dopen')"), 'machine list');
+      await Bun.sleep(2000);
+      await evaluate("window.drawn = null; window.clicked = performance.now(); document.querySelector('.dopen').click()");
+      const direct = await until(() => evaluate("window.drawn && window.drawn - window.clicked"), 'machine first frame');
+      assert.deepEqual(errors, []);
+      console.log(`PASS: machine click to first frame in ${direct.toFixed(1)} ms on loopback`);
+      assert.ok(ms < 500 && direct < 500, 'first frame took at least 500 ms');
+    }
   } finally {
     ws?.close(); browser.kill(); await browser.exited;
     for (let i = 0; ; i++) {

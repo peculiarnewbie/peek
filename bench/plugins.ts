@@ -3,6 +3,8 @@
 // cargo build --release
 // cargo build --release --manifest-path apps/files/Cargo.toml
 // bun bench/plugins.ts
+// Optional hosted check with the site's local Vite preview on 127.0.0.1:5199:
+// bun bench/plugins.ts --browser --hosted
 import { strict as assert } from 'node:assert';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, cp, copyFile, rm } from 'node:fs/promises';
@@ -16,6 +18,7 @@ assert.equal(dirname(temp), resolve(tmpdir()));
 const hosts: Host[] = [];
 const sockets: PageSocket[] = [];
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const site = process.argv.includes('--hosted') ? 'http://127.0.0.1:5199' : undefined;
 
 async function until<T>(fn: () => Promise<T>, what: string): Promise<T> {
   let last: unknown;
@@ -44,7 +47,7 @@ class Host {
   }
   get base() { return `http://127.0.0.1:${this.port}`; }
   async start() {
-    this.process = Bun.spawn([exe, '--bind', '127.0.0.1', '--port', String(this.port), '--web', 'none', ...(this.viewOnly ? ['--view-only'] : [])], {
+    this.process = Bun.spawn([exe, '--bind', '127.0.0.1', '--port', String(this.port), '--web', site ?? 'none', ...(this.viewOnly ? ['--view-only'] : [])], {
       env: { ...process.env, PEEK_CONFIG_DIR: this.config }, stdout: 'ignore', stderr: 'ignore',
     });
     await until(async () => (await fetch(`${this.base}/.well-known/peek`)).ok, `${this.name} startup`);
@@ -311,13 +314,16 @@ try {
   await a.ready(name);
   assert.equal((await b.api({ t: 'list' })).body.view_only, true);
   assert.equal((await b.api({ t: 'on', name, on: false })).body.why, 'this machine is view-only');
+  assert.equal((await b.api({ t: 'restart', name })).body.why, 'this machine is view-only');
+  assert.equal((await a.api({ t: 'restart', name })).body.t, 'ok');
+  await a.ready(name);
   console.log('PASS: view-only and remote-install policies, on the page and over /api/plugins');
 
   if (process.argv.includes('--browser')) {
     const screen = process.argv.includes('--screen');
     if (screen) { await a.cli('add', join(root, 'experiments/screen-plugin/package')); await a.ready('screen-experiment'); }
     const { verifyBrowser } = await import('./browser-client');
-    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); if (screen) await a.ready('screen-experiment'); }, screen);
+    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); if (screen) await a.ready('screen-experiment'); }, screen, site);
   }
 
   // A ticket follows its installation through a host restart, but never a reinstall.

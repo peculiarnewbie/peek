@@ -320,13 +320,16 @@ impl Link {
     }
 
     /// Whether it runs, how often it started, how it last ended, and its
-    /// last log lines.
-    pub fn snapshot(&self) -> Snapshot {
+    /// last log lines when requested by the full manager.
+    pub fn snapshot(&self, with_log: bool) -> Snapshot {
         let s = self.status.lock().unwrap();
         let about = self.about();
-        let status = serde_json::json!({
-            "running": s.running, "ready": about.is_some(), "starts": s.starts, "ended": s.ended, "log": s.log,
+        let mut status = serde_json::json!({
+            "running": s.running, "ready": about.is_some(), "starts": s.starts, "ended": s.ended,
         });
+        if with_log {
+            status["log"] = serde_json::json!(s.log);
+        }
         Snapshot { status, about }
     }
 
@@ -842,7 +845,7 @@ mod tests {
         link.open_to(1, &HashMap::new(), tx);
         link.stop();
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
-        assert_eq!(link.snapshot().status["running"], false);
+        assert_eq!(link.snapshot(true).status["running"], false);
     }
 
     #[test]
