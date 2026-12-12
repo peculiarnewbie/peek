@@ -1383,8 +1383,7 @@ mod tests {
     #[test]
     fn hosted_clients_default_to_both_sites_and_can_be_listed_or_refused() {
         let web = |argv: &[&str]| web_origins(&Args::try_parse_from(argv).unwrap().web);
-        // A build with no channel set is a stable one.
-        assert_eq!(web(&["peek"]).unwrap(), [STABLE_WEB, NEXT_WEB]);
+        assert_eq!(web(&["peek"]).unwrap(), web_for(env!("PEEK_CHANNEL")));
         assert_eq!(web_for("stable"), [STABLE_WEB, NEXT_WEB]);
         assert_eq!(web_for("next"), [NEXT_WEB, STABLE_WEB, DEV_WEB]);
         assert_eq!(web(&["peek", "--web", "https://a.example/", "--web", "http://localhost:5173"]).unwrap(),
