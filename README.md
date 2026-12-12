@@ -460,7 +460,9 @@ Then pair each browser with each machine:
   device** shows the same QR code, for a phone to scan.
 
 The browser trades the code for a token of its own. `peek clients` lists
-the paired browsers and `peek unpair <id>` removes one.
+the paired browsers and `peek unpair <id>` disconnects one immediately.
+This closes all desktop and plugin connections using that pairing, including
+the Plugins manager. Other paired browsers and direct host access stay connected.
 
 On the machine's side:
 
@@ -584,7 +586,9 @@ viability experiment.
   machine, its program running there already could. Plugin installation from
   a paired browser defaults to off for a Windows service and on elsewhere.
   `peek plugin remote-install on|off` overrides the default. `--view-only` refuses
-  input, the clipboard and every provider's actions.
+  desktop input, the clipboard, plugin management changes, standard provider
+  actions (`do` and `peer`) and binary messages from plugin pages. Providers
+  must also respect `PEEK_VIEW_ONLY=1` for any custom commands they define.
 
 With `--no-token`:
 

@@ -63,7 +63,11 @@ let ws, nextRef = 1;
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/${name}/ws?ticket=${ticket}`);
   ws.onopen = () => { status(''); ask({ t: 'roots' }); };
-  ws.onclose = e => { status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true); if (e.code !== 4403) setTimeout(connect, 2000); };
+  ws.onclose = e => {
+    status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true);
+    if (e.code !== 4403) setTimeout(connect, 2000);
+    else if (parent !== window) parent.postMessage({ t: 'renew-ticket' }, '*');
+  };
   ws.onmessage = e => receive(JSON.parse(e.data));
 }
 const ask = m => ws.readyState === 1 && ws.send(JSON.stringify(m));

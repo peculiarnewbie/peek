@@ -10,6 +10,12 @@
 <h2 id="0.5.1"><a href="#0.5.1">0.5.1</a><span class="date">12 December 2026</span><span class="latest">Latest</span></h2>
 <h3>Fixed</h3>
 <ul>
+  <li>Unpairing a browser now disconnects its desktop, plugin pages and Plugins manager immediately
+    and blocks its old tickets. Reinstalling a plugin under the same name also requires a new ticket.
+    View-only machines refuse direct Power actions, and new counter plugins hide unavailable actions.</li>
+  <li>Plugin updates keep your on/off choice when defaults change. Stats and Processes resume watching
+    after a provider restarts, unavailable pages disappear during restart, and late replies can no
+    longer overwrite newer machine cards.</li>
   <li><strong>Accurate icons and buttons in lossless text:</strong> palette-compressed tiles are now strictly bit-exact
     instead of projecting colors onto a two-color ramp (which could wash out colored icons to grey or hide small symbols
     like a white stop square inside a red button). Flat UI and text tiles with more than 16 colors now fall back to

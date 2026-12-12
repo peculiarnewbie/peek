@@ -8,6 +8,7 @@ import { createSignal } from 'solid-js';
 import { createStore } from 'solid-js';
 import { about, learn, machines, reach, updateMachine, type Machine } from './hosted';
 import { store } from './util';
+import { dropProviderCard } from './views';
 
 export interface PluginItem {
   name: string;
@@ -72,14 +73,16 @@ async function post(m: Machine, body: object, ms = 15000): Promise<Record<string
 export async function refreshPlugins(m: Machine, force = false) {
   const current = machines().find(o => o.id === m.id) ?? m;
   const queued = pendingForce.delete(current.id);
-  // (A plain set: the store's 'loading' is read only after the update lands,
-  // and probeAll can ask twice in a row.)
-  if (asking.has(current.id)) return;
+  // Coalesce ordinary probes. A forced read after a mutation supersedes a
+  // list already in flight, even when the older response arrives last.
+  if (asking.has(current.id) && !force && !queued) return;
   if (!force && !queued && current.plugins && Date.now() - current.plugins.at < 60_000) return;
-  asking.add(current.id);
+  const request = Symbol();
+  asking.set(current.id, request);
   setPluginState(s => { s[current.id] = 'loading'; });
   try {
     const a = await post(current, { t: 'list' }, 8000);
+    if (asking.get(current.id) !== request) return;
     const items = (Array.isArray(a.items) ? a.items : [])
       .filter((i): i is PluginItem => !!i && typeof i.name === 'string' && i.name !== 'screen')
       .map(i => ({
@@ -89,24 +92,27 @@ export async function refreshPlugins(m: Machine, force = false) {
         missing: Array.isArray(i.missing) ? i.missing.map(String) : [],
       }));
     const fresh = machines().find(o => o.id === current.id);
-    if (fresh) updateMachine(current.id, { plugins: { items, remoteInstall: !!a.remote_install, viewOnly: !!a.view_only, at: Date.now() } });
+    if (fresh?.token === current.token) updateMachine(current.id, { plugins: { items, remoteInstall: !!a.remote_install, viewOnly: !!a.view_only, at: Date.now() } });
     setPluginState(s => { delete s[current.id]; });
   } catch (e) {
+    if (asking.get(current.id) !== request) return;
     // A machine that answers its address but not this is a peek from
     // before 0.3.1. (Without CORS headers, a 404 reads as a network error.)
     const old = reach[current.id] === 'up' && e instanceof TypeError;
     setPluginState(s => { if (old) s[current.id] = 'old'; else delete s[current.id]; });
   } finally {
-    asking.delete(current.id);
+    if (asking.get(current.id) === request) asking.delete(current.id);
   }
 }
-const asking = new Set<string>();
+const asking = new Map<string, symbol>();
 /** Machines queued for a forced plugin refresh once `probeAll` confirms they are up. */
 const pendingForce = new Set<string>();
 
 export function clearPendingPlugins(id?: string) {
-  if (id) pendingForce.delete(id);
-  else pendingForce.clear();
+  if (!id) { pendingForce.clear(); return; }
+  pendingForce.delete(id);
+  asking.delete(id);
+  setPluginState(s => { delete s[id]; });
 }
 
 export function refreshAllPlugins(force = false) {
@@ -120,26 +126,30 @@ export function refreshAllPlugins(force = false) {
 /** After a change: the plugins again, and the providers (for cards and pages). */
 async function after(m: Machine) {
   await refreshPlugins(m, true);
-  about(m.host).then(a => { if (a.id === m.id) learn(m, a); }, () => {});
+  about(m.host).then(a => {
+    const current = machines().find(o => o.id === m.id && o.token === m.token);
+    if (current && a.id === m.id) learn(current, a);
+  }, () => {});
 }
 
-async function change(m: Machine, name: string, run: () => Promise<void>) {
+async function change(m: Machine, name: string, run: () => Promise<boolean>) {
   const key = `${m.id}/${name}`;
   if (changing[key]) return;
   setChanging(s => { s[key] = true; });
   setPluginError('');
   try {
-    await run();
+    const changed = await run();
+    if (changed && machines().some(o => o.id === m.id && o.token === m.token)) dropProviderCard(m.id, name);
   } catch (e) {
     setPluginError(`${m.name}: ${(e as Error).message}`);
   } finally {
     setChanging(s => { delete s[key]; });
-    await after(m);
+    if (machines().some(o => o.id === m.id && o.token === m.token)) await after(m);
   }
 }
 
 export const turn = (m: Machine, name: string, on: boolean) =>
-  change(m, name, async () => { await post(m, { t: 'on', name, on }); });
+  change(m, name, async () => { await post(m, { t: 'on', name, on }); return true; });
 
 /** Install a plugin on a machine from where another machine got it, or
  *  update it from there: after saying what it would run, since a plugin runs
@@ -154,8 +164,9 @@ export const fetchTo = (m: Machine, name: string, source: string, update: boolea
     const ok = confirm(`${update ? 'Update' : 'Install'} ${name}${version} on ${m.name}?\n\n` +
       `It runs "${String(d.runs)}" there, with peek's rights on that machine (SYSTEM under the Windows ` +
       `service), so install only what you trust.\n\nFrom: ${source}`);
-    if (!ok) return;
+    if (!ok) return false;
     await post(m, { t: update ? 'update' : 'install', id: d.id }, 120_000);
+    return true;
   });
 
 // ---- what the overview shows ----

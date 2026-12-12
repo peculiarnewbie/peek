@@ -49,8 +49,10 @@ mod sys;
 
 // What a message on the pipe is: u32 length, u8 kind, u64 channel
 // (little-endian), then the payload.
+const OPEN: u8 = 1;
 const CLOSE: u8 = 2;
 const TEXT: u8 = 3;
+const STATE: u8 = 5;
 const LOG: u8 = 6;
 const ABOUT: u8 = 7;
 const HEADER: usize = 13;
@@ -278,6 +280,8 @@ pub fn run(page: Option<std::path::PathBuf>) {
                 Some("watch") => {
                     let w = watchers.entry(ch).or_default();
                     if !w.on {
+                        // A replacement child gets this as OPEN, even on an existing page socket.
+                        pipe.json(STATE, ch, json!({"watch": true}));
                         w.on = true;
                         w.sent.clear();
                         let fresh = sampler.last.as_ref().is_some_and(|s| s.at.elapsed() <= FRESH);
@@ -290,6 +294,7 @@ pub fn run(page: Option<std::path::PathBuf>) {
                     }
                 }
                 Some("pause") => {
+                    pipe.json(STATE, ch, json!({"watch": false}));
                     if let Some(w) = watchers.get_mut(&ch) { w.on = false; w.sent.clear(); }
                 }
                 // The page's heartbeat: peek closes a page socket that says nothing for 15 s.
@@ -346,6 +351,10 @@ fn read(tx: mpsc::Sender<Event>) {
         let mut payload = vec![0; length];
         if input.read_exact(&mut payload).is_err() { break; }
         let event = match kind {
+            OPEN => match serde_json::from_slice::<Value>(&payload) {
+                Ok(state) if state["watch"] == true => Event::Text(channel, json!({"t": "watch"})),
+                _ => continue,
+            },
             TEXT => match serde_json::from_slice::<Value>(&payload) {
                 Ok(ask) => Event::Text(channel, ask),
                 Err(_) => continue,
