@@ -163,7 +163,12 @@ function again(seconds: number | null | undefined) {
   againTimer = setTimeout(() => { if (!document.hidden) refresh(); }, Math.max(1, Math.min(seconds, 60)) * 1000);
 }
 
-function dropProviderCard(machineId: string, provider: string) {
+// A reply or error only belongs to the card that requested it. Replacing
+// the entry also invalidates a read that started before a button press.
+const requests = new Map<string, { writing: boolean }>();
+
+export function dropProviderCard(machineId: string, provider: string) {
+  requests.delete(`${machineId}/${provider}`);
   setCards(s => { if (s[machineId]) delete s[machineId][provider]; });
   setLiveCards(s => { delete s[`${machineId}/${provider}`]; });
   if (cachedCards[machineId]) {
@@ -205,21 +210,30 @@ export function refreshCards(m: Machine, scope: 'all' | 'local' | 'peers' = 'all
   const providers = withPlace(m, 'card');
   if (m.providers !== undefined) {
     const active = new Set(providers.map(p => p.name));
-    for (const name of Object.keys(cachedCards[m.id] ?? {})) {
-      if (!active.has(name)) dropProviderCard(m.id, name);
-    }
+    const known = new Set(Object.keys(cachedCards[m.id] ?? {}));
+    for (const key of requests.keys()) if (key.startsWith(`${m.id}/`)) known.add(key.slice(m.id.length + 1));
+    for (const name of known) if (!active.has(name)) dropProviderCard(m.id, name);
   }
   for (const p of providers) {
     if (scope === 'local' && p.peers) continue;
     if (scope === 'peers' && !p.peers) continue;
-    ask(m, p.name, { t: 'view', place: 'card', peers: peersOf(m, p) }, 6000)
-      .then(answer => keep(m, p.name, answer))
-      .catch(() => dropProviderCard(m.id, p.name));
+    readCard(m, p);
   }
+}
+
+function readCard(m: Machine, p: ProviderAbout) {
+  const key = `${m.id}/${p.name}`;
+  if (requests.get(key)?.writing) return;
+  const request = { writing: false };
+  requests.set(key, request);
+  ask(m, p.name, { t: 'view', place: 'card', peers: peersOf(m, p) }, 6000)
+    .then(answer => { if (requests.get(key) === request) keep(m, p.name, answer); })
+    .catch(() => { if (requests.get(key) === request) dropProviderCard(m.id, p.name); });
 }
 
 /** A machine went away: what it had on the cards goes with it. */
 export function dropCards(id: string) {
+  for (const key of requests.keys()) if (key.startsWith(`${id}/`)) requests.delete(key);
   setCards(s => { delete s[id]; });
   setLiveCards(s => {
     const prefix = `${id}/`;
@@ -264,7 +278,10 @@ export function cardItems(m: Machine): Shown[] {
 export async function press(on: Machine, shown: Shown) {
   const { from, provider } = shown;
   const item = shown.item as ButtonItem;
-  if (pressing[on.id] || (item.confirm && !confirm(item.confirm))) return;
+  const key = `${from.id}/${provider}`;
+  if (pressing[on.id] || requests.get(key)?.writing || (item.confirm && !confirm(item.confirm))) return;
+  const request = { writing: true };
+  requests.set(key, request);
   setCardError(s => { delete s[on.id]; });
   setPressing(s => { s[on.id] = true; });
   try {
@@ -278,14 +295,16 @@ export async function press(on: Machine, shown: Shown) {
       }
     }
     const about = from.providers?.find(p => p.name === provider);
-    keep(from, provider, await ask(from, provider, { t: 'do', do: item.do, peers: about && peersOf(from, about) }));
+    if (requests.get(key) !== request) return;
+    const answer = await ask(from, provider, { t: 'do', do: item.do, peers: about && peersOf(from, about) });
+    if (requests.get(key) === request) keep(from, provider, answer);
   } catch (e) {
-    setCardError(s => { s[on.id] = `${item.label}: ${(e as Error).message}`; });
+    if (requests.get(key) === request) setCardError(s => { s[on.id] = `${item.label}: ${(e as Error).message}`; });
   } finally {
+    request.writing = false;
     setPressing(s => { delete s[on.id]; });
   }
-  // The others see what changed.
-  again(1);
+  if (requests.get(key) === request) again(1);
 }
 
 // ---- the page ----
@@ -295,6 +314,11 @@ export const [pages, setPages] = createStore<Record<string, View>>({});
 
 /** A provider's message on the socket. */
 export function fromProvider(provider: string, m: Answer) {
+  if (m?.t === 'error') {
+    const text = typeof m.why === 'string' ? m.why : 'Request refused';
+    setPages(s => { s[provider] = { title: provider, items: [{ kind: 'text', tone: 'error', text }] }; });
+    return;
+  }
   if (m?.t !== 'view' || m.place !== 'page') return;
   const view = clean(m.view);
   setPages(s => { if (s[provider]) reconcile(view)(s[provider]); else s[provider] = view; });

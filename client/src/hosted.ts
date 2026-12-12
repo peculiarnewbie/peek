@@ -232,7 +232,7 @@ export function probeAll() {
     if (!reach[m.id]) setReach(s => { s[m.id] = 'checking'; });
     return about(m.host, 4000)
       .then(a => {
-        if (gen !== probeGen) return;
+        if (gen !== probeGen || !list.some(o => o.id === m.id && o.token === m.token)) return;
         if (a.id !== m.id) {
           setReach(s => { s[m.id] = 'changed'; });
           dropCards(m.id);
@@ -247,7 +247,7 @@ export function probeAll() {
         refreshCards(fresh, 'local');
       })
       .catch(e => {
-        if (gen !== probeGen) return;
+        if (gen !== probeGen || !list.some(o => o.id === m.id && o.token === m.token)) return;
         const kind = e instanceof ProbeError ? e.kind : 'network';
         setReach(s => { s[m.id] = kind === 'peek_stopped' ? 'stopped' : 'down'; });
         dropCards(m.id);
@@ -342,7 +342,7 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   // Also whatever was paired at this address before: a machine whose id has
   // changed since (reinstalled, or now run as the service) would otherwise
   // stay listed, and its page would keep using the old token.
-  for (const old of list) if (old.host === host && old.id !== machine.id) {
+  for (const old of list) if (old.host === host || old.id === machine.id) {
     dropCards(old.id);
     clearPendingPlugins(old.id);
   }
