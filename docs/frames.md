@@ -133,6 +133,14 @@ replies to 16 KiB. The app receives only the returned value or an error.
 Keep credentials and other secrets out of operation arguments and results.
 Providers are responsible for keeping read handlers read-only.
 
+When the parent also advertises `machine-files`, a hosted page may pass a
+single `File` to a write operation declaring `file: true` on both hosts.
+Call `link.invokeMachine(handle, args, { file })`. The picker displays the
+filename and byte count before it asks for approval. Only the metadata goes
+in the grant. The browser uploads the bytes directly to the destination
+over HTTPS after approval. The 64 MiB file limit is independent of the
+JSON limits. See [Drop](../examples/provider/drop/) for a complete example.
+
 See [private provider operations](providers.md#private-cross-machine-operations)
 for the ABOUT declaration, authentication boundary and kind 9 provider frame.
 

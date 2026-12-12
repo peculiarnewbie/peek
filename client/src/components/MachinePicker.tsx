@@ -72,7 +72,7 @@ export const machinePicker: Picker = {
     </>);
   },
 
-  approve({ source, provider, operation, signal }, { machine }, args) {
+  approve({ source, provider, operation, signal }, { machine }, args, file) {
     const writing = operation.effect === 'write';
     return modal(signal, (accept, cancel) => <>
       <div class="op-brand"><Icon name="shield" /> peek · {provider}</div>
@@ -80,6 +80,9 @@ export const machinePicker: Picker = {
       <p><strong>{operation.label}</strong> on <strong><bdi>{machine.name}</bdi></strong> ({machine.host})</p>
       <p>Requested by {provider} on <bdi>{source.name}</bdi> ({source.host})</p>
       <code>{operation.contract} · {operation.name}</code>
+      <Show when={file}>{f => (
+        <p>Send <strong><bdi>{f().name}</bdi></strong> ({f().size.toLocaleString()} bytes) to this machine.</p>
+      )}</Show>
       <Show when={args !== null}><pre>{JSON.stringify(args, null, 2)}</pre></Show>
       <p>{writing ? 'This can change the destination. ' : ''}The requesting app will receive the result.</p>
       <div class="op-footer">

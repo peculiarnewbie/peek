@@ -80,13 +80,15 @@ def _validate_remote(remote):
     for name, operation in operations.items():
         label = operation.get("label") if isinstance(operation, dict) else None
         effect = operation.get("effect") if isinstance(operation, dict) else None
+        file = operation.get("file", False) if isinstance(operation, dict) else False
         run = operation.get("run") if isinstance(operation, dict) else None
         if (not isinstance(name, str) or not _REMOTE_NAME.fullmatch(name) or
                 not isinstance(label, str) or not label.strip() or len(label) > 80 or
                 any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in label) or
-                effect not in ("read", "write") or not callable(run)):
+                effect not in ("read", "write") or not callable(run) or
+                not isinstance(file, bool) or (file and effect != "write")):
             raise TypeError(f"Invalid remote operation: {name}")
-        checked[name] = {"label": label, "effect": effect, "run": run}
+        checked[name] = {"label": label, "effect": effect, "run": run, "file": file}
     return {"contract": remote["contract"], "operations": checked}
 
 
@@ -180,7 +182,8 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
     if remote:
         about["remote"] = {
             "contract": remote["contract"],
-            "operations": {name: {"label": operation["label"], "effect": operation["effect"]}
+            "operations": {name: {"label": operation["label"], "effect": operation["effect"],
+                                  **({"file": True} if operation["file"] else {})}
                             for name, operation in remote["operations"].items()},
         }
     _send(_ABOUT, 0, about)
@@ -232,7 +235,7 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
                 _send(_TEXT, channel, {"t": "error", "why": "Unknown operation."})
                 return
             operation = remote["operations"].get(message["name"])
-            if not operation or message.get("effect") != operation["effect"]:
+            if not operation or message.get("effect") != operation["effect"] or operation["file"] != ("file" in message):
                 _send(_TEXT, channel, {"t": "error", "why": "Unknown operation."})
                 return
             if operation["effect"] == "write" and view_only:
@@ -240,7 +243,15 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
                 return
             try:
                 _bounded_json(message.get("args"), _MAX_OPERATION_ARGS, "Operation arguments too large.")
-                value = operation["run"](message.get("args"))
+                if operation["file"]:
+                    file = message["file"]
+                    if (not isinstance(file, dict) or not isinstance(file.get("path"), str) or not file["path"] or
+                            not isinstance(file.get("name"), str) or not file["name"] or
+                            type(file.get("size")) is not int or file["size"] < 0):
+                        raise ValueError("Invalid attachment.")
+                    value = operation["run"](message.get("args"), file)
+                else:
+                    value = operation["run"](message.get("args"))
                 result = _bounded_json({"t": "result", "value": value}, _MAX_OPERATION_RESULT, "Operation result too large.")
                 _send(_TEXT, channel, result)
                 if operation["effect"] == "write":

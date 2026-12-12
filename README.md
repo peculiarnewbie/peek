@@ -534,6 +534,10 @@ See the [SDK guide](sdk/),
 [screen as a plugin](experiments/screen-plugin/README.md) is an opt-in
 viability experiment.
 
+Try [Drop](examples/provider/drop/) to send text, links and files between
+paired machines. The hosted site asks before each transfer. The receiver
+keeps its own inbox, also available through the machine’s direct page.
+
 ## How it works
 
 - **Capture**: DXGI Desktop Duplication on Windows, wlr-screencopy on

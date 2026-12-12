@@ -208,7 +208,13 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
     },
     invokeMachine(handle, args, options) {
       if (!handleOK(handle)) return Promise.reject(new TypeError('Invalid machine handle.'));
-      return machineRequest({ t: 'peek-invoke-machine', handle, args: args === undefined ? null : args }, 'invoke', options);
+      const message = { t: 'peek-invoke-machine', handle, args: args === undefined ? null : args };
+      if (options?.file !== undefined) {
+        if (!capabilities?.features.includes('machine-files')) return Promise.reject(new Error('File transfers are unavailable.'));
+        if (!(options.file instanceof File)) return Promise.reject(new TypeError('Expected a File.'));
+        message.file = options.file;
+      }
+      return machineRequest(message, 'invoke', options);
     },
     setRoute(route, { replace = false } = {}) {
       if (!routeOK(route) || typeof replace !== 'boolean') return false;

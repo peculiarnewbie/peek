@@ -380,6 +380,47 @@ Both calls take a final `{ timeoutMs, signal }` option. Use
 `undefined` in place of `args`. The default timeout is 90 seconds. Cancelling
 stops waiting. Check the destination before retrying a write.
 
+### Send a file with a machine operation
+
+Declare a file operation on both machines. The receiver gets a temporary
+path from the host. Save the file before returning and choose a new local
+name. Keep `file.name` for display. The path and bytes never go in `args`.
+
+```js
+import { copyFile, mkdir } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { definePlugin, dataDir } from './peek.mjs';
+
+await definePlugin({
+  app: {},
+  remote: { contract: 'example.files.v1', operations: {
+    save: {
+      label: 'Save one file', effect: 'write', file: true,
+      async run(args, file) {
+        await mkdir(dataDir, { recursive: true });
+        await copyFile(file.path, join(dataDir, randomUUID()));
+        return { saved: true };
+      },
+    },
+  } },
+});
+```
+
+In your page, check for `machine-files` in `link.capabilities.features` and
+call `pickMachine` directly from a click or tap.
+
+```js
+const handle = await link.pickMachine('save');
+await link.invokeMachine(handle, null, { file: input.files[0] });
+```
+
+Python uses `"file": True` and `run(args, file)`. The file dictionary has
+`name`, `size` and `path`. The host accepts one file up to 64 MiB per
+approved write. Normal JSON limits still apply. Both the host and SDK
+refuse uploads on view-only machines. [Drop](../examples/provider/drop/)
+also shows how to offer an existing file for download and forwarding.
+
 The page receives no machine list, host, token or grant. A handle is bound to
 the selected provider, contract, operation and effect for 60 seconds. The
 hosted client asks for approval before writes and before reads with arguments.

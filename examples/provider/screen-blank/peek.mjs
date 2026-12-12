@@ -35,10 +35,11 @@ function validateRemote(remote) {
     if (!REMOTE_NAME.test(name)) throw new TypeError(`Invalid remote operation name: ${name}.`);
     if (!operation || typeof operation !== 'object' || Array.isArray(operation) ||
         typeof operation.label !== 'string' || !operation.label.trim() || [...operation.label].length > 80 || hasControl(operation.label) ||
-        !['read', 'write'].includes(operation.effect) || typeof operation.run !== 'function') {
+        !['read', 'write'].includes(operation.effect) || typeof operation.run !== 'function' ||
+        (operation.file !== undefined && (typeof operation.file !== 'boolean' || (operation.file && operation.effect !== 'write')))) {
       throw new TypeError(`Invalid remote operation: ${name}.`);
     }
-    operations[name] = { label: operation.label, effect: operation.effect, run: operation.run };
+    operations[name] = { label: operation.label, effect: operation.effect, run: operation.run, file: operation.file === true };
   }
   if (!Object.keys(operations).length) throw new TypeError('remote.operations must contain at least one operation.');
   return { contract: remote.contract, operations };
@@ -175,7 +176,8 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
   if (onScreen) about.events = ['screen'];
   if (remote) about.remote = {
     contract: remote.contract,
-    operations: Object.fromEntries(Object.entries(remote.operations).map(([name, operation]) => [name, { label: operation.label, effect: operation.effect }])),
+    operations: Object.fromEntries(Object.entries(remote.operations).map(([name, op]) =>
+      [name, { label: op.label, effect: op.effect, ...(op.file && { file: true }) }])),
   };
   await send(ABOUT, 0n, about);
 
@@ -212,7 +214,7 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
         return;
       }
       const operation = remote.operations[message.name];
-      if (!operation || message.effect !== operation.effect) {
+      if (!operation || message.effect !== operation.effect || operation.file !== Object.hasOwn(message, 'file')) {
         await send(TEXT, channel, { t: 'error', why: 'Unknown operation.' });
         return;
       }
@@ -223,7 +225,13 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
       try {
         const args = Object.hasOwn(message, 'args') ? message.args : null;
         boundedJson(args, MAX_OPERATION_ARGS, 'Operation arguments too large.');
-        const value = await operation.run(args);
+        // Only the host's dedicated operation frame can supply a temporary path.
+        const file = message.file;
+        if (operation.file && (!file || typeof file.path !== 'string' || !file.path ||
+            typeof file.name !== 'string' || !file.name || !Number.isSafeInteger(file.size) || file.size < 0)) {
+          throw new Error('Invalid attachment.');
+        }
+        const value = operation.file ? await operation.run(args, file) : await operation.run(args);
         const result = boundedJson({ t: 'result', value: value ?? null }, MAX_OPERATION_RESULT, 'Operation result too large.');
         await send(TEXT, channel, Buffer.from(result));
         if (operation.effect === 'write') await refresh();
