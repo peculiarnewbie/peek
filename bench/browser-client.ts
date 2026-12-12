@@ -85,6 +85,34 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await until(() => evaluate("document.querySelector('#frame iframe')?.contentDocument?.querySelector('#status')?.textContent?.toLowerCase().includes('live')"), 'renewed page socket');
       await evaluate("document.querySelector('#frame-head button').click()");
       await until(() => evaluate("!document.querySelector('#frame iframe')"), 'frame closes');
+      // Exercise the real manager inside Settings. Drop the first switch
+      // request on its way to the host and verify the SDK never replays it.
+      await evaluate("document.querySelector('#b-settings').click()");
+      const pluginsTab = "[...document.querySelectorAll('#s-nav button')].find(b=>b.textContent==='Plugins')";
+      await until(() => evaluate(`!!${pluginsTab}`), 'Plugins settings');
+      await evaluate(`${pluginsTab}.click()`);
+      const manager = "document.querySelector('.sp-frame iframe')?.contentWindow";
+      const toggle = `${manager}?.document.querySelector('[aria-label="notes on"]')`;
+      const enabled = (value: boolean) => evaluate(`${toggle}?.getAttribute('aria-checked') === '${value}' && !${toggle}.disabled`);
+      await until(() => enabled(true), 'initial live plugin list');
+      await evaluate(`{
+        const frame = ${manager}, original = frame.WebSocket.prototype.send;
+        frame.writes = 0;
+        frame.WebSocket.prototype.send = function(body) {
+          if (JSON.parse(body).t === 'on' && ++frame.writes === 1) return this.close();
+          original.call(this, body);
+        };
+        ${toggle}.click();
+      }`);
+      await until(() => evaluate(`${manager}.document.querySelector('#toast').textContent.includes('Check the current state')`), 'lost write warning');
+      await until(() => enabled(true), 'fresh list on reconnect');
+      assert.equal(await evaluate(`${manager}.writes`), 1);
+      await evaluate(`${toggle}.click()`);
+      await until(() => enabled(false), 'disable notes in the manager');
+      await evaluate(`${toggle}.click()`);
+      await until(() => enabled(true), 'enable notes in the manager');
+      await evaluate("document.querySelector('[aria-label=\"Close settings\"]').click()");
+      console.log('PASS: plugin manager reconnects without replay and updates switches from the host');
       const inside = "document.querySelector('#frame iframe')?.contentDocument";
       for (const app of ['files', 'processes', 'sdk-demo']) {
         const button = `[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='${app}')`;
