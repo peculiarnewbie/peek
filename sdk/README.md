@@ -6,7 +6,7 @@ Run these commands on the machine that will host it.
 ```sh
 peek plugin init counter --lang ts
 peek plugin check ./counter
-peek plugin add --link ./counter
+peek plugin dev ./counter
 ```
 
 | Language | Flag | Required on the host | Edit |
@@ -21,10 +21,9 @@ for `tsc`. Bun runs it directly. A generated plugin keeps its own copy of the
 helper when Peek upgrades. To adopt a newer helper, compare your copy with
 a fresh starter and update the matching declarations.
 
-Open the counter from the app list. Change its label in **Manage plugins**.
-For provider edits, restart the plugin there. For `page/index.html` edits,
-reload the page. A linked plugin runs from its folder and keeps that folder
-when removed. Only link code you trust. It runs with the host's rights.
+Open the URL printed by `dev`. Click **Increment** and watch the card, Stats
+and app update together. Save a change to `page/index.html` and the count
+stays put. Change the provider and the count starts over.
 
 ## Check a plugin before linking it
 
@@ -59,6 +58,41 @@ peer flag and any remote operation declaration.
 
 This checks your sample. Only starting a trusted provider can tell you what it
 actually sends, whether its imports resolve and whether it answers requests.
+
+## Preview a plugin as you edit
+
+Run `peek plugin dev` in the plugin folder or pass its path. **Only preview
+code you trust.** Peek starts the real program in that folder with your OS
+permissions, PATH and environment. Even view-only mode lets the program
+itself read files, write files and use the network. Supply its dependencies
+before starting.
+
+The private URL opens a local page with the machine card, Stats, toolbar,
+app, recent stderr and diagnostics for the live ABOUT announcement. Keep
+the URL private because it includes a session token. Peek listens on
+`127.0.0.1` on a free port. To choose a different port, use a non-default
+port such as `peek plugin dev ./counter --port 9321`. The preview runs one
+plugin without pairing, desktop capture, installed plugins or other machines.
+
+- Saving files in the announced page subfolder reloads the app and keeps
+  the provider running. Other source or manifest changes restart it. The
+  preview stays open on errors so you can fix them and save again.
+- Peek checks file metadata every 300 ms and waits for a quiet interval.
+  It skips directory symlinks, `.git`, `node_modules`, `target`, Python caches
+  and common editor temporary files. Use **Restart** for changes outside
+  the watched tree or after installing dependencies.
+- **View only** restarts the provider with `PEEK_VIEW_ONLY=1` and blocks
+  actions. Start with `--view-only` to lock the session in that mode.
+- The provider starts even if `on_by_default` is false. It gets manifest
+  defaults in `PEEK_SETTINGS` and temporary `PEEK_CONFIG_DIR` and
+  `PEEK_DATA_DIR` folders. Files in its data folder survive restarts under
+  the same name. Ctrl+C stops the preview and removes those folders.
+
+When you're ready to use the plugin on a machine, run
+`peek plugin add --link ./counter`. Open the counter from the app list and
+change its label in **Manage plugins**. A linked plugin runs with the host's
+rights and needs a manual reload for page edits or a restart for provider
+edits. Removing the link keeps the source folder.
 
 ## Start with one card
 

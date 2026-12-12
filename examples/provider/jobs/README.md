@@ -10,8 +10,15 @@ It refuses to overwrite an existing folder. No package install is needed.
 ```sh
 node examples/provider/jobs/create.mjs ./jobs
 peek plugin check ./jobs
-peek plugin add --link ./jobs
+peek plugin dev ./jobs
 ```
+
+Open the printed URL and try **Review queue** and **Run next**. The card,
+Stats and app share the same queue. Edit `page/index.html` to reload the
+app without resetting the queue. Press Ctrl+C to stop the preview.
+
+To try hosted navigation, settings and a second machine, run
+`peek plugin add --link ./jobs` on the host.
 
 1. Choose **Review queue** on the hosted machine card. The card uses
    `openApp('Review queue', 'queue')` to open the Queue tab.

@@ -525,6 +525,9 @@ rights (SYSTEM under the Windows service), so install only ones you trust.
 Run `peek plugin init my-plugin` to start with JavaScript, or add `--lang ts`
 for TypeScript or `--lang py` for Python. Run `peek plugin check ./my-plugin`
 to catch manifest errors and missing programs before running any plugin code.
+For a plugin you trust, `peek plugin dev ./my-plugin` runs it locally and
+prints a private preview URL. Save edits to refresh the preview. Press Ctrl+C
+to stop the provider and remove its temporary data.
 See the [SDK guide](sdk/),
 [the plugin contract](docs/plugin-release.md) and
 [the page protocol](docs/frames.md). The default screen stays built in;
