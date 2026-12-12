@@ -176,8 +176,9 @@
 <div class="toast" id="toast"></div>
 <div id="modal"></div>
 
-<script>
-const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') || '';
+<script type="module">
+import { connect } from '/p/_sdk.js';
+
 const $ = id => document.getElementById(id);
 const el = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -201,36 +202,45 @@ const hue = name => HUES[[...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >
 const avatar = name => el('div', { class: 'avatar', style: `background: hsl(${hue(name)} 45% 38%)` }, name[0] || '?');
 
 // ---- the machine ----
-let ws, nextRef = 1, data = null, preview = false, busy = null;
-const waiting = new Map();
-function connect() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/plugins/ws?ticket=${ticket}`);
-  ws.onclose = e => {
-    // Never replay a management action after losing its answer.
-    for (const done of waiting.values()) done({ t: 'error', why: 'Connection lost. Check the current state before retrying.' });
-    waiting.clear();
-    if (e.code === 4403 && parent !== window) parent.postMessage({ t: 'renew-ticket' }, '*');
-    else setTimeout(connect, 2000);
-  };
-  ws.onmessage = e => {
-    const m = JSON.parse(e.data);
-    if (m.t === 'list') { preview = false; data = m; draw(); return; }
-    const done = waiting.get(m.ref); waiting.delete(m.ref); done?.(m);
-  };
-}
-const refresh = () => ws?.readyState === 1 && ws.send(JSON.stringify({ t: 'list' }));
-function ask(m) {
-  if (ws?.readyState !== 1) return Promise.resolve({ t: 'error', why: 'Not connected to the machine.' });
-  const ref = nextRef++;
-  ws.send(JSON.stringify({ ...m, ref }));
-  return new Promise(r => waiting.set(ref, r));
+// The host pushes a full list on each connection. Until then any cached
+// summary is read-only, including after losing a response to a change.
+let data = null, preview = true, busy = null;
+const link = connect({
+  onClose() { preview = true; draw(); },
+  onTheme(vars) {
+    // The SDK applies the shared variables. Map this page's local aliases.
+    const style = document.documentElement.style;
+    if (vars['--page']) style.setProperty('--bg', vars['--page']);
+    if (vars['--s1']) style.setProperty('--accent', vars['--s1']);
+  },
+});
+link.subscribe('list', list => {
+  data = list;
+  preview = false;
+  draw();
+});
+const refresh = () => link.send({ t: 'list' });
+
+async function ask(message) {
+  if (preview) return { t: 'error', why: 'Waiting for the machine to reconnect.' };
+  try {
+    // Inspect and install can include fetching packages over the network.
+    return await link.request(message, { timeoutMs: 120_000 });
+  } catch (error) {
+    const uncertain = preview || error.message === 'Request timed out.';
+    return { t: 'error', why: uncertain
+      ? 'No reply from the machine. Check the current state before retrying.'
+      : error.message };
+  }
 }
 /** Do something; list again; tell the client the providers may have changed. */
 async function act(m, done) {
+  if (busy) return { t: 'error', why: 'Wait for the current change to finish.' };
   busy = m.name ?? m.t; draw();
   const r = await ask(m);
   busy = null;
-  if (r.t !== 'error') { if (done) toast(done); parent.postMessage({ t: 'changed' }, '*'); }
+  if (r.t === 'error') { toast(r.why); draw(); }
+  else { if (done) toast(done); link.notifyChanged(); }
   refresh();
   return r;
 }
@@ -352,7 +362,7 @@ function row(it, canAct, canChange) {
       el('div', { class: 'desc' }, it.description || it.runs)),
     el('span', { class: 'state ' + cls, title: it.status?.ended && cls === 'bad' ? `It ${it.status.ended}` : '' }, el('i'), el('span', {}, label)),
     it.fixed ? null : el('button', { class: 'switch', role: 'switch', 'aria-checked': String(!!it.on), 'aria-label': `${it.name} on`,
-      disabled: !canAct || busy === it.name, onclick: toggle }),
+      disabled: !canAct || !!busy, onclick: toggle }),
     it.fixed ? null : el('span', { class: 'chev' }, icon(ICON.chev)));
   const r = el('div', { class: 'row' + (isOpen ? ' open' : '') + (it.fixed ? ' fixed' : '') }, main);
   if (isOpen) r.append(details(it, canAct, canChange));
@@ -552,15 +562,12 @@ function openAdd(updating = null) {
 }
 $('add').onclick = () => openAdd();
 
-// The client's colours, and any cached plugin summary while the live socket connects.
+// These two messages are specific to the manager.
 addEventListener('message', e => {
   if (e.source !== parent) return;
   if (e.data?.t === 'focus-plugin' && typeof e.data.name === 'string' && /^[a-z0-9-]{1,32}$/.test(e.data.name)) {
     focusPlugin = e.data.name;
     draw();
-  } else if (e.data?.t === 'theme') {
-    const vars = e.data.vars || {}, mine = { '--bg': '--page', '--ink': '--ink', '--ink-2': '--ink-2', '--muted': '--muted', '--accent': '--s1', '--sans': '--sans' };
-    for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
   } else if (e.data?.t === 'preview' && !data && Array.isArray(e.data.items)) {
     preview = true;
     data = {
@@ -574,7 +581,6 @@ addEventListener('message', e => {
     draw();
   }
 });
-connect();
 </script>
 </body>
 </html>
