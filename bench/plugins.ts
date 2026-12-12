@@ -4,6 +4,7 @@
 // cargo build --release --manifest-path apps/files/Cargo.toml
 // bun bench/plugins.ts
 import { strict as assert } from 'node:assert';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, cp, copyFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
@@ -88,12 +89,12 @@ class PageSocket {
   messages: any[] = [];
   binary: ArrayBuffer[] = [];
   opened: Promise<void>;
-  closed: Promise<number>;
+  closeCode?: number;
   constructor(url: string, origin: string) {
     this.ws = new WebSocket(url, { headers: { Origin: origin } } as any);
     this.ws.binaryType = 'arraybuffer';
     this.opened = new Promise((resolve, reject) => { this.ws.onopen = () => resolve(); this.ws.onerror = () => reject(new Error('socket error')); });
-    this.closed = new Promise(resolve => { this.ws.onclose = e => resolve(e.code); });
+    this.ws.onclose = e => { this.closeCode = e.code; };
     this.ws.onmessage = e => typeof e.data === 'string' ? this.messages.push(JSON.parse(e.data)) : this.binary.push(e.data);
   }
   send(msg: object) { this.ws.send(JSON.stringify(msg)); }
@@ -102,12 +103,21 @@ class PageSocket {
     this.send(msg);
     return until(async () => this.messages.find(m => m.t === type), type);
   }
+  async expectClose(code: number) {
+    assert.equal(await until(async () => this.closeCode, `close code ${code}`), code);
+  }
   close() { this.ws.close(); }
 }
 
 try {
   const a = new Host('a'), b = new Host('b', true);
   hosts.push(a, b);
+  // Seed a pairing in the temporary host. No Tailscale configuration is needed.
+  const phone = randomBytes(24).toString('hex');
+  await mkdir(a.config);
+  await writeFile(join(a.config, 'clients.json'), JSON.stringify([{
+    id: 'deadbeef', label: 'test phone', hash: createHash('sha256').update(phone).digest('hex'), created: 1, last_seen: 1,
+  }]));
   await a.start(); await b.start();
   const da = await (await fetch(`${a.base}/.well-known/peek`)).json() as any;
   const db = await (await fetch(`${b.base}/.well-known/peek`)).json() as any;
@@ -115,6 +125,21 @@ try {
   assert.equal((await a.ticket('plugins', 'wrong')).status, 403);
   assert.equal((await a.ticket('plugins', b.token)).status, 403);
   console.log('PASS: independent host identities and authentication');
+
+  const grant = (await (await a.ticket('plugins', phone)).json() as any).ticket;
+  const connected = await a.page('plugins', grant);
+  await until(async () => connected.messages.find(m => m.t === 'list'), 'paired manager');
+  const local = (await readFile(join(a.config, 'local-secret'), 'utf8')).trim();
+  const revoke = await fetch(`${a.base}/api/clients/revoke`, {
+    method: 'POST', headers: { authorization: `Bearer ${local}` }, body: 'deadbeef',
+  });
+  assert.equal(revoke.status, 204);
+  assert.equal((await a.ticket('plugins', phone)).status, 403);
+  const denied = await a.page('plugins', grant);
+  await denied.expectClose(4403);
+  assert.equal((await connected.answer({ t: 'list' }, 'list')).t, 'list');
+  connected.close();
+  console.log('PASS: unpairing blocks a new manager socket but preserves an existing session');
 
   const manager = await a.page('plugins');
   const source = join(temp, 'notes-source');
@@ -136,10 +161,9 @@ try {
   assert.equal(result.notes.at(-1).text, 'hello from integration test');
   await until(async () => notes.binary.length > 0, 'binary samples');
   const wrongProvider = await a.page('plugins', oldTicket);
-  assert.equal(await wrongProvider.closed, 4403);
-  const restarted = notes.closed;
+  await wrongProvider.expectClose(4403);
   assert.equal((await manager.answer({ t: 'restart', name }, 'ok')).t, 'ok');
-  assert.equal(await restarted, 1012);
+  await notes.expectClose(1012);
   await a.ready(name);
   const reopened = await a.page(name, oldTicket);
   await until(async () => reopened.messages.find(m => m.t === 'notes'), 'replacement provider');
@@ -156,6 +180,8 @@ try {
   assert.equal((await manager.answer({ t: 'settings', name: 'files', values: { folders: [shared] } }, 'ok')).t, 'ok');
   assert.equal((await manager.answer({ t: 'on', name: 'files', on: true }, 'ok')).t, 'ok');
   await a.ready('files');
+  const enabled = (await a.api({ t: 'list' })).body.items.find((i: any) => i.name === 'files');
+  assert.ok(enabled.on && enabled.status.running && enabled.status.ready && enabled.page);
   assert.equal((await fetch(`${a.base}/p/files/`)).status, 200);
   const builtinPage = await a.page('files');
   const builtinRoots = await builtinPage.answer({ t: 'roots' }, 'roots');
@@ -270,18 +296,64 @@ try {
     await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); if (screen) await a.ready('screen-experiment'); }, screen);
   }
 
-  // A full restart loses tickets; a newly authorized ticket works again.
+  // A ticket follows its installation through a host restart, but never a reinstall.
   manager.close(); reopened.close();
   await a.stop(); await a.start(); await a.ready(name);
-  const expired = await a.page(name, oldTicket);
-  assert.equal(await expired.closed, 4403);
-  const fresh = await a.page(name);
-  await until(async () => fresh.messages.find(m => m.t === 'notes'), 'fresh authorization');
+  const resumed = await a.page(name, oldTicket);
+  await until(async () => resumed.messages.find(m => m.t === 'notes'), 'same-config restart');
   const newManager = await a.page('plugins');
   await a.cli('remote-install', 'on');
   assert.equal((await newManager.answer({ t: 'remove', name }, 'ok')).t, 'ok');
   assert.equal((await a.ticket(name)).status, 404);
-  console.log('PASS: host restart, renewed authorization, and live removal');
+  await a.cli('add', archive); await a.ready(name);
+  const expired = await a.page(name, oldTicket);
+  await expired.expectClose(4403);
+  const fresh = await a.page(name);
+  await until(async () => fresh.messages.find(m => m.t === 'notes'), 'fresh authorization');
+  console.log('PASS: host restart preserves tickets, same-name reinstall invalidates them');
+
+  for (const lang of ['js', 'py']) {
+    if (lang === 'py' && !Bun.which(process.platform === 'win32' ? 'python' : 'python3')) continue;
+    const counter = `counter-${lang}`, dir = join(temp, counter);
+    await b.cli('init', counter, '--lang', lang, '--dir', dir);
+    await b.cli('add', '--link', dir); await b.ready(counter);
+    const page = await b.page(counter);
+    await until(async () => page.messages.find(m => m.t === 'counter' && m.viewOnly), 'read-only starter');
+    const view = await page.answer({ t: 'view', place: 'card' }, 'view');
+    assert.ok(view.view.items.every((i: any) => i.kind !== 'button'));
+    assert.equal((await page.answer({ t: 'do', do: { t: 'increment' } }, 'error')).why, 'this machine is view-only');
+    console.log(`PASS: ${lang} starter hides view-only actions and refuses writes`);
+  }
+
+  // Exercise a real Stats channel, with no desktop stream or input. Only our
+  // temporary fixture exits on request, so the supervisor takes its normal path.
+  const counter = 'stats-test', dir = join(temp, counter);
+  await a.cli('init', counter, '--dir', dir);
+  const script = join(dir, 'provider.mjs');
+  await writeFile(script, (await readFile(script, 'utf8')).replace(
+    'if (kind === OPEN) {', "if (message.t === 'exit-test') process.exit(0); if (kind === OPEN) {"));
+  await a.cli('add', '--link', dir); await a.ready(counter);
+  const stats = new PageSocket(`${a.base.replace('http', 'ws')}/ws?v=${da.protocol}&vis=0&token=${a.token}`, a.base);
+  sockets.push(stats); await stats.opened;
+  stats.send({ t: 'open', p: counter });
+  stats.send({ t: 'to', p: counter, m: { t: 'view', place: 'page' } });
+  const snapshot = () => until(async () => stats.messages.find(m => m.p === counter && m.m?.place === 'page'), 'Stats snapshot');
+  await snapshot();
+  stats.messages.length = 0;
+  assert.equal((await a.api({ t: 'restart', name: counter })).body.t, 'ok');
+  await snapshot();
+  stats.messages.length = 0;
+  stats.send({ t: 'to', p: counter, m: { t: 'exit-test' } });
+  await until(async () => {
+    const item = (await a.api({ t: 'list' })).body.items.find((i: any) => i.name === counter);
+    return item.on && !item.status.running && !item.status.ready && !item.page;
+  }, 'provider in backoff');
+  assert.equal((await a.ticket(counter)).status, 404);
+  const discovery = await (await fetch(`${a.base}/.well-known/peek`)).json() as any;
+  assert.ok(!discovery.providers.find((p: any) => p.name === counter)?.frame);
+  await snapshot();
+  stats.send({ t: 'close', p: counter });
+  console.log('PASS: Stats recovers after manual and automatic restarts, with no page advertised in backoff');
   console.log('Two isolated processes on one physical machine; physical cross-machine coverage remains separate. Browser coverage runs only with --browser.');
 } finally {
   for (const socket of sockets) socket.close();

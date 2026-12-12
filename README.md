@@ -584,7 +584,9 @@ viability experiment.
   machine, its program running there already could. Plugin installation from
   a paired browser defaults to off for a Windows service and on elsewhere.
   `peek plugin remote-install on|off` overrides the default. `--view-only` refuses
-  input, the clipboard and every provider's actions.
+  desktop input, the clipboard, plugin management changes, standard provider
+  actions (`do` and `peer`) and binary messages from plugin pages. Providers
+  must also respect `PEEK_VIEW_ONLY=1` for any custom commands they define.
 
 With `--no-token`:
 

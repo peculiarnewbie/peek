@@ -11,7 +11,7 @@ and automatic frame-ticket recovery after a host restart.
 
 1. **The provider names a folder** in what it says of itself: `{"page": "C:\\…\\page"}`, or a path relative to the folder it runs in (a plugin's own: `{"page": "page"}`). A folder that is not there gives no page, and peek's log says so. The descriptor (`/.well-known/peek`) doesn't show the path, only `"frame": true`.
 2. **Peek serves that folder** at `/p/<name>/` on the machine. Only plain file names are allowed, and nothing outside the folder is served. The page may be framed only by the hosted client and by the machine's own pages (`frame-ancestors`).
-3. **The client asks for a ticket**: `POST /api/frame/<name>`, with its token in the JSON body or `Authorization: Bearer <token>`. A ticket works for that one provider only and lasts 12 hours across host restarts. The token never enters the frame.
+3. **The client asks for a ticket**: `POST /api/frame/<name>`, with its token in the JSON body or `Authorization: Bearer <token>`. A ticket lasts up to 12 hours for that installation and access mode, including across restarts with the same configuration. The token never enters the frame.
 4. **The client opens a frame** at `https://<machine>/p/<name>/#ticket=…`:
    - sandbox: `allow-scripts allow-same-origin allow-forms`;
    - no top navigation, no pop-ups, no dialogs;
@@ -20,8 +20,22 @@ and automatic frame-ticket recovery after a host restart.
 5. **The page opens its own socket** to its provider: `/api/frame/<name>/ws?ticket=…`, from its own origin only.
    - Text and binary pass both ways, as they are.
    - The provider sees the channel open with `{"from":"page"}`.
-   - On a view-only host, `do` and `peer` are refused, and binary is refused too.
+   - On a view-only host, `do` and `peer` are refused, and binary is refused too. Providers must enforce view-only for their own text commands.
 6. **The client sends its colours** once the frame loads (`{"t":"theme","vars":{…}}`), only to the machine's origin.
+
+Peek checks the issuing pairing on every new socket, including the Plugins
+page. Unpairing blocks reconnections. Already open sessions continue until
+they disconnect. Tickets issued with direct host access follow the host token
+or tokenless mode. A change to view-only mode, a different install source or
+a reinstall under the same name requires a fresh ticket. The page SDK requests
+one from its parent on close code `4403`. Pages using the old ticket format
+may need to be reopened once after upgrading.
+
+The plugin list reports the enabled choice as `on`, a live process as
+`status.running`, and a current startup announcement as `status.ready`.
+`status` is null when no process is supervised. A page is available only
+after that announcement, including for the built-in Files and Processes apps.
+During restart backoff discovery drops `frame` and ticket requests return 404.
 
 ### Page SDK
 
@@ -211,5 +225,4 @@ Results:
 - **No real install from npm or git.** No plugin is published yet.
 - **Under the service, `node` must be on the machine's PATH,** not just the user's: a Node from a per-user installer like scoop won't be found by SYSTEM. A plugin that brings its own program doesn't have this problem.
 - **A plugin that brings a program needs one for each OS and processor.** A folder holds the one for its machine; how a git repository or an npm package would carry several (npm's per-platform packages, as esbuild does, say) isn't decided.
-- **Tickets don't survive a restart of peek.** An open page reconnects and gets refused until the client opens it again.
 - **A page's socket can't tell a refused ticket from a dropped connection** in every client: Bun saw 1006, not 4403.

@@ -110,7 +110,7 @@ Send kind 7 once, as you start:
 
 - `places`: where you have something to show.
 - `peers` (**provisional**): you want to hear of the other machines.
-- `events`: optional host lifecycle events to receive as JSON `TEXT` messages on channel `0`. `"screen"` delivers `{"t": "event", "screen": "active"}` when the first client starts viewing the screen and `{"t": "event", "screen": "idle"}` when none are viewing it.
+- `events`: optional host lifecycle events to receive as JSON `TEXT` messages on channel `0`. With `"screen"` the provider gets the current state on subscription, then `{"t": "event", "screen": "active"}` when the first client starts viewing the screen and `{"t": "event", "screen": "idle"}` when none are viewing it.
 
 It appears, with your name, in the machine's `/.well-known/peek`:
 
@@ -157,7 +157,22 @@ client understand:
 | `error` | Your answer when you refuse: `{ "t": "error", "why": "…" }` |
 
 A view-only host refuses `do` and `peer` itself, for every provider. It
-still passes on `view`.
+still passes on `view` and custom text messages. Check `PEEK_VIEW_ONLY=1`
+inside the provider before any custom operation that changes state. Omit
+unavailable buttons from views and disable them in your own page.
+
+### Restarting with viewers connected
+
+When a child exits, peek clears its announcement until the new process sends
+kind 7. Each open channel gets its last kind 5 state back as kind 1. For a
+standard Stats subscription (`{"t":"view","place":"page"}`) with no saved
+state, peek asks for the view again. Save only what you need to resume a read.
+
+A manual restart or settings change closes page sockets with code `1012`.
+The page can reconnect with its existing ticket. Peek reopens active Stats
+subscriptions for that installation and requests a fresh view. It never
+replays actions or custom requests. A disconnected write may already have
+taken effect, so check the current state before trying again.
 
 ## Views
 
