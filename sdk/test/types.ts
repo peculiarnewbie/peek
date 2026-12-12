@@ -1,6 +1,6 @@
 /// <reference path="../page.d.ts" />
 import { connect, type FileOffer } from '/p/_sdk.js';
-import { definePlugin, text, button, openApp, offer } from '../peek.mjs';
+import { definePlugin, text, button, openApp, offer, refresh } from '../peek.mjs';
 
 const link = connect<
   { progress: { percent: number } },
@@ -43,5 +43,5 @@ await definePlugin({
   app: { snapshot: () => ({ t: 'progress', percent: 25 }) },
   queries: { report: () => offer('/data/report', file.name) },
   actions: { add: n => typeof n === 'number' && count + n },
-  onScreen(state) { state satisfies 'active' | 'idle'; },
+  onScreen(state) { state satisfies 'active' | 'idle'; return refresh(); },
 });

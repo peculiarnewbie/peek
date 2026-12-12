@@ -2,6 +2,8 @@ export const settings: Readonly<Record<string, string | boolean | string[]>>;
 export const dataDir: string | undefined;
 export const viewOnly: boolean;
 export function publish(event: { t: string; [key: string]: unknown }): Promise<void>;
+/** Redraw open Stats views and app snapshots after a timer or external event. */
+export function refresh(): Promise<void>;
 export function log(line: unknown): Promise<void>;
 export function text(value: unknown): { kind: 'text'; text: string };
 export type ButtonOptions = {

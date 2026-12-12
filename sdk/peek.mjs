@@ -104,8 +104,42 @@ async function* frames() {
 // A provider process runs one plugin. Events go only to its open app pages.
 const channels = new Map();
 export async function publish(event) {
-  for (const [channel, place] of channels) {
+  for (const [channel, { place }] of channels) {
     if (place === 'app') await send(TEXT, channel, event);
+  }
+}
+
+async function subscribe(channel, place, snapshot, ref) {
+  const watch = { place, snapshot };
+  channels.set(channel, watch);
+  if (!snapshot) return;
+  // A timer firing during the first render must not overtake the initial view.
+  watch.opening = Promise.resolve(snapshot(ref)).then(message => send(TEXT, channel, message));
+  try { await watch.opening; } finally { delete watch.opening; }
+}
+
+// Coalesce bursts into one queued pass while the current refresh runs.
+let lastRefresh = Promise.resolve(), queued;
+export function refresh() {
+  if (!queued) queued = lastRefresh = lastRefresh.then(refreshOpen, refreshOpen);
+  return queued;
+}
+
+async function refreshOpen() {
+  queued = undefined;
+  for (const [channel, watch] of [...channels]) {
+    if (!watch.snapshot || channels.get(channel) !== watch) continue;
+    try {
+      if (watch.opening) await watch.opening;
+      const message = await watch.snapshot();
+      // A close or a new subscription may have arrived during the render.
+      if (channels.get(channel) === watch) await send(TEXT, channel, message);
+    } catch (error) {
+      await log(error);
+      if (channels.get(channel) === watch) {
+        await send(TEXT, channel, { t: 'error', why: 'Could not refresh view.' });
+      }
+    }
   }
 }
 
@@ -121,7 +155,7 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
   };
   await send(ABOUT, 0n, about);
 
-  async function render(channel, place, ref) {
+  async function render(place, ref) {
     const result = await views[place]();
     const { again, record, ...view } = Array.isArray(result) ? { items: result } : result;
     if (viewOnly && place === 'toolbar') {
@@ -130,19 +164,7 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
     } else if (viewOnly) {
       view.items = view.items.filter(item => item.kind !== 'button');
     }
-    await send(TEXT, channel, { t: 'view', place, view, again, record, ref });
-  }
-
-  async function refresh() {
-    for (const [channel, place] of channels) {
-      try {
-        if (place === 'app' && app.snapshot) await send(TEXT, channel, await app.snapshot());
-        if (place === 'page') await render(channel, place);
-      } catch (error) {
-        await log(error);
-        await send(TEXT, channel, { t: 'error', why: 'Could not refresh view.' });
-      }
-    }
+    return { t: 'view', place, view, again, record, ref };
   }
 
   async function receive(kind, channel, message) {
@@ -155,12 +177,10 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
       return;
     }
     if (kind === OPEN) {
-      const page = app && message.from === 'page';
-      channels.set(channel, page ? 'app' : 'card');
-      if (page && app.snapshot) await send(TEXT, channel, await app.snapshot());
-      return;
+      if (app && message.from === 'page') return subscribe(channel, 'app', app.snapshot && (() => app.snapshot()));
+      return subscribe(channel, 'card');
     }
-    const place = channels.get(channel);
+    const place = channels.get(channel)?.place;
     if (!place) return;
     if (kind === OPERATION) {
       if (!remote || message.t !== 'operation' || message.contract !== remote.contract || typeof message.name !== 'string') {
@@ -199,8 +219,9 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
     if (message.t === 'view') {
       const target = message.place ?? 'card';
       if (!['card', 'page', 'toolbar'].includes(target) || !views[target]) return refuse('Unknown view.');
-      if (place !== 'app') channels.set(channel, target);
-      return render(channel, target, message.ref);
+      if (place !== 'app' && target === 'page') return subscribe(channel, 'page', ref => render('page', ref), message.ref);
+      if (place !== 'app') channels.set(channel, { place: target });
+      return send(TEXT, channel, await render(target, message.ref));
     }
 
     const write = message.t === 'do';
@@ -217,7 +238,7 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
       else await reply({ t: 'result', value: value ?? null });
     } else if (place === 'card' || place === 'toolbar') {
       const view = place === 'toolbar' ? toolbar : card;
-      if (view) await render(channel, place, message.ref);
+      if (view) await send(TEXT, channel, await render(place, message.ref));
       else await reply({ t: 'result', value: null });
     }
     if (write) await refresh();
