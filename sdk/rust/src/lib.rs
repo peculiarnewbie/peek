@@ -128,6 +128,19 @@ impl<W: Write> Pipe<W> {
         self.send(TEXT, channel, &serde_json::to_vec(&value)?)
     }
 
+    /// Serialize a shared update once. Each channel receives an ordinary text frame.
+    pub fn broadcast_text(
+        &mut self,
+        channels: impl IntoIterator<Item = u64>,
+        value: Value,
+    ) -> io::Result<()> {
+        let payload = serde_json::to_vec(&value)?;
+        for channel in channels {
+            self.send(TEXT, channel, &payload)?;
+        }
+        Ok(())
+    }
+
     pub fn binary(&mut self, channel: u64, bytes: &[u8]) -> io::Result<()> {
         self.send(BINARY, channel, bytes)
     }
@@ -176,6 +189,18 @@ mod tests {
                 Event::Binary(4, vec![0, 255]),
                 Event::Close(u64::MAX)
             ]
+        );
+    }
+
+    #[test]
+    fn broadcast_keeps_full_channel_ids_and_skips_empty_audiences() {
+        let mut pipe = Pipe(Vec::new());
+        let view = json!({"t":"view","place":"page"});
+        pipe.broadcast_text([], view.clone()).unwrap();
+        pipe.broadcast_text([7, u64::MAX], view.clone()).unwrap();
+        assert_eq!(
+            read_events(&pipe.0[..], 256).collect::<Vec<_>>(),
+            [Event::Text(7, view.clone()), Event::Text(u64::MAX, view)]
         );
     }
 

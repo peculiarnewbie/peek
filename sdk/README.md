@@ -389,6 +389,11 @@ watch that survives provider restarts. The Rust helper exposes `events(limit)`,
 `view_only()`. Choose a request size limit, check your own write permissions
 and save only read subscriptions in `state`.
 
+[Vitals](../src/vitals.rs) shares one sample across all viewers.
+`Pipe::broadcast_text(channels, value)` serializes the JSON once and sends
+it to each channel in the iterator. Track subscriptions with `Event::Open`
+and `Event::Close` so work stops when the last viewer leaves.
+
 `events_with_operations` yields `EventOrOperation::Operation` for dedicated
 kind 9 frames. The normal `events` iterator ignores that kind, so ordinary
 provider text stays text. Reply with `Pipe::text(channel,
