@@ -10,6 +10,9 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>New</h3>
 <ul>
+  <li>Plugins can stream binary data to open app pages with <code>publishBinary()</code>
+    in JavaScript and TypeScript or <code>publish_binary()</code> in Python. The Notes
+    example streams a live chart and disables editing in view-only sessions.</li>
   <li>The plugin manager disables changes while reconnecting. If a reply goes missing, it tells
     you to check the current state before retrying.</li>
   <li>Plugin authors can call <code>refresh()</code> in JavaScript, TypeScript or Python to update

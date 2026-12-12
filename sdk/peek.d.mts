@@ -2,6 +2,9 @@ export const settings: Readonly<Record<string, string | boolean | string[]>>;
 export const dataDir: string | undefined;
 export const viewOnly: boolean;
 export function publish(event: { t: string; [key: string]: unknown }): Promise<void>;
+export type BinarySource = Uint8Array | (() => Uint8Array | Promise<Uint8Array>);
+/** Send bytes to open app pages. A source is lazy when no app is open. */
+export function publishBinary(source: BinarySource): Promise<number>;
 /** Redraw open Stats views and app snapshots after a timer or external event. */
 export function refresh(): Promise<void>;
 export function log(line: unknown): Promise<void>;
@@ -46,7 +49,7 @@ export type Plugin = {
   app?: {
     directory?: string;
     snapshot?: () => Async<{ t: string; [key: string]: unknown }>;
-    onBinary?: (data: Uint8Array) => Async<Uint8Array | void>;
+    onBinary?: (data: Uint8Array) => Async<Uint8Array | { t: string; [key: string]: unknown } | void>;
   };
   actions?: Record<string, Handler>;
   queries?: Record<string, Handler>;

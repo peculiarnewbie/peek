@@ -274,8 +274,16 @@ handle that expires after 60 seconds. See the [provider operation contract](../d
   to send an update to every open app page. Python uses
   `publish({"t": "progress", "percent": 25})`. Keep private replies in the
   handler's return value.
+- Use `await publishBinary(bytes)` or Python's `publish_binary(data)` to send
+  samples to open app pages, including view-only pages. Both return the
+  number of recipients. Pass a function instead of bytes to generate a
+  single shared sample only when an app is listening. JavaScript accepts
+  `Uint8Array` or `Buffer` and supports async functions. Await each send
+  before generating more data. See [Notes](../examples/provider/frame/provider.mjs).
 - `onScreen` (`on_screen`) receives `active` or `idle` from the host on channel
-  zero. `app.onBinary` (`app["on_binary"]`) receives bytes and can return bytes.
+  zero. `app.onBinary` (`app["on_binary"]`) receives bytes and can return
+  bytes or a JSON message such as `{ t: 'got', bytes: data.byteLength }`
+  to just the sending page. View-only sessions cannot send binary input.
   Return `offer(absolutePath, name)` from a page handler for a one-use download.
   Choose and validate the file in the provider. Never offer a path supplied
   directly by the page.
