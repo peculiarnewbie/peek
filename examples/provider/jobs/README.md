@@ -9,6 +9,7 @@ It refuses to overwrite an existing folder. No package install is needed.
 
 ```sh
 node examples/provider/jobs/create.mjs ./jobs
+peek plugin check ./jobs
 peek plugin add --link ./jobs
 ```
 

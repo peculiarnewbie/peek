@@ -40,16 +40,25 @@ impl RemoteSpec {
     /// The host supplies the opaque identity, never the provider. An invalid
     /// declaration disables this capability while leaving ordinary views alone.
     pub fn parse(value: Value) -> Option<Arc<Self>> {
-        let mut spec: Self = serde_json::from_value(value).ok()?;
+        let mut spec = Self::validate(value).ok()?;
+        spec.installation = pairing::random_hex(16).ok()?;
+        Some(Arc::new(spec))
+    }
+
+    /// Validate a declaration without granting it a live identity.
+    pub(crate) fn validate(value: Value) -> Result<Self, String> {
+        let spec: Self = serde_path_to_error::deserialize(value).map_err(|e| e.to_string())?;
         if !(1..=96).contains(&spec.contract.len())
             || !spec.contract.as_bytes()[0].is_ascii_alphanumeric()
             || !spec
                 .contract
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || !(1..=32).contains(&spec.operations.len())
         {
-            return None;
+            return Err("invalid contract (use 1–96 letters, digits, dots, dashes or underscores, starting with a letter or digit)".into());
+        }
+        if !(1..=32).contains(&spec.operations.len()) {
+            return Err("declare 1–32 operations".into());
         }
         for (name, op) in &spec.operations {
             if !(1..=48).contains(&name.len())
@@ -57,15 +66,21 @@ impl RemoteSpec {
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                || op.label.trim().is_empty()
+            {
+                return Err(format!(
+                    "invalid operation name {name:?} (use 1–48 letters, digits, dashes or underscores, starting with a letter)"
+                ));
+            }
+            if op.label.trim().is_empty()
                 || op.label.chars().count() > 80
                 || op.label.chars().any(char::is_control)
             {
-                return None;
+                return Err(format!(
+                    "operations.{name}.label must be nonblank and contain at most 80 characters with no controls"
+                ));
             }
         }
-        spec.installation = pairing::random_hex(16).ok()?;
-        Some(Arc::new(spec))
+        Ok(spec)
     }
 }
 

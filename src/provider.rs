@@ -86,7 +86,7 @@ const OPERATION: u8 = 9;
 /// How long an offered file waits to be downloaded.
 const OFFER_FOR: Duration = Duration::from_secs(60);
 /// More than a provider has to say of itself.
-const MAX_ABOUT: usize = 4096;
+pub(crate) const MAX_ABOUT: usize = 4096;
 const HEADER: usize = 13;
 /// Larger than any frame; a length above it means the stream is out of step.
 const MAX_PAYLOAD: usize = 256 << 20;

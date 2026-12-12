@@ -5,6 +5,7 @@ Run these commands on the machine that will host it.
 
 ```sh
 peek plugin init counter --lang ts
+peek plugin check ./counter
 peek plugin add --link ./counter
 ```
 
@@ -24,6 +25,40 @@ Open the counter from the app list. Change its label in **Manage plugins**.
 For provider edits, restart the plugin there. For `page/index.html` edits,
 reload the page. A linked plugin runs from its folder and keeps that folder
 when removed. Only link code you trust. It runs with the host's rights.
+
+## Check a plugin before linking it
+
+Run `peek plugin check` inside the plugin folder, or give it the folder path.
+It reads the local files without starting the provider, installing packages,
+contacting a host or changing Peek's configuration.
+
+- The checker uses the installer's rules for names, contract versions and
+  setting defaults. It looks up `run[0]` and `needs` on this machine and checks
+  direct script paths such as `node provider.mjs`, `bun provider.ts` and
+  `python3 provider.py`. A service account may have a different PATH.
+- Unknown manifest fields, missing `node_modules` for declared dependencies
+  and a `page/` folder without an accessible `index.html` produce warnings.
+  A plugin with no page is valid.
+- Use `peek plugin check ./counter --json` in CI. Standard output contains
+  one object with `name`, `program`, `errors` and `warnings`. The first two
+  can be null. Exit status is 1 for check errors and 0 for a clean result
+  or warnings alone.
+
+To check a saved [ABOUT announcement](../docs/providers.md#talking-to-peek),
+save the JSON payload alone in a file such as `about.json`.
+
+```json
+{"places":["card","page"],"page":"page"}
+```
+
+Run `peek plugin check ./counter --about ./about.json`. The file path is
+relative to your working directory. The announced page folder is relative to
+the plugin. The checker counts the exact bytes in the file, including whitespace,
+against the 4096-byte limit. It checks the page entry point, places, events,
+peer flag and any remote operation declaration.
+
+This checks your sample. Only starting a trusted provider can tell you what it
+actually sends, whether its imports resolve and whether it answers requests.
 
 ## Start with one card
 

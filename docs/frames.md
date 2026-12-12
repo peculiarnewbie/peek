@@ -202,7 +202,9 @@ Peek can't hold a plugin to what it says it does; the page says so.
 For local development, `peek plugin init my-plugin` generates a Node provider,
 a local SDK, a manifest and a page. Use `--lang ts` for TypeScript on Bun,
 `--lang py` for Python or `--dir <path>` to choose
-the target. Run `peek plugin add --link ./my-plugin` to use the folder in
+the target. Run [`peek plugin check ./my-plugin`](../sdk/README.md#check-a-plugin-before-linking-it)
+to check the manifest and local programs without executing the plugin.
+Run `peek plugin add --link ./my-plugin` to use the folder in
 place, with its runtime and dependencies already available. Reload the page
 after editing its assets, and restart the provider after editing its code.
 Removing a link keeps the source folder.

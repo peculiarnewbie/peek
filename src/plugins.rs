@@ -28,6 +28,9 @@ use serde_json::{Map, Value, json};
 use crate::provider::{Link, Program, Start};
 use crate::screen::Sink;
 
+mod check;
+pub use check::check;
+
 pub const PROVIDERS_FILE: &str = "providers.json";
 const STATE_FILE: &str = "plugins.json";
 const PLUGINS_DIR: &str = "plugins";
@@ -1056,26 +1059,41 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 
 fn parse_manifest(text: &str, own: bool) -> Result<Manifest, String> {
     let manifest: Manifest = serde_json::from_str(text).map_err(|e| format!("{MANIFEST} cannot be read: {e}"))?;
-    if manifest.version.chars().count() > 64 {
-        return Err(format!("{MANIFEST} version is longer than 64 characters"));
-    }
-    if manifest.manifest_version != contract_version() || manifest.provider_protocol != contract_version() {
-        return Err(format!("unsupported plugin contract: manifest {}, provider {}; this host supports version 1", manifest.manifest_version, manifest.provider_protocol));
-    }
-    if !own && OWN.contains(&manifest.name.as_str()) {
-        return Err(format!(
-            "{} is the name of a plugin built into peek, so no other may take it: change \"name\" in {MANIFEST}. \
-             (The built-in one turns on in the Plugins page.)",
-            manifest.name
-        ));
-    }
-    if !(name_ok(&manifest.name) || own && OWN.contains(&manifest.name.as_str())) || manifest.run.first().is_none_or(|p| p.trim().is_empty()) {
-        return Err(format!("{MANIFEST} needs a valid name and a nonempty run command"));
-    }
-    for (key, about) in &manifest.settings {
-        check_setting(key, about, &about["default"])?;
+    if let Some(error) = manifest_errors(&manifest, own).next() {
+        return Err(error);
     }
     Ok(manifest)
+}
+
+/// Installation reports the first error. A local check can show them all.
+fn manifest_errors(manifest: &Manifest, own: bool) -> impl Iterator<Item = String> + '_ {
+    let mut errors = Vec::new();
+    if manifest.version.chars().count() > 64 {
+        errors.push(format!("{MANIFEST} version is longer than 64 characters"));
+    }
+    if manifest.manifest_version != contract_version() || manifest.provider_protocol != contract_version() {
+        errors.push(format!(
+            "unsupported plugin contract: manifest_version {}, provider_protocol {}. This host supports version 1",
+            manifest.manifest_version, manifest.provider_protocol
+        ));
+    }
+    if OWN.contains(&manifest.name.as_str()) {
+        if !own {
+            errors.push(format!(
+                "{} is the name of a plugin built into peek. Change \"name\" in {MANIFEST}. \
+                 (The built-in one turns on in the Plugins page.)",
+                manifest.name
+            ));
+        }
+    } else if !name_ok(&manifest.name) {
+        errors.push(format!("{MANIFEST} name must be 1–32 lowercase letters, digits or dashes"));
+    }
+    if manifest.run.first().is_none_or(|p| p.trim().is_empty()) {
+        errors.push(format!("{MANIFEST} needs a nonempty run command"));
+    }
+    errors.into_iter().chain(manifest.settings.iter().filter_map(|(key, about)| {
+        check_setting(key, about, &about["default"]).err().map(|why| format!("settings.{key}.default: {why}"))
+    }))
 }
 
 fn is_on(state: &State, spec: &Spec) -> bool {
