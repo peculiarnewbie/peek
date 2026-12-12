@@ -33,6 +33,12 @@ link.subscribe('missing', () => {});
 await definePlugin({
   card: () => [text(count), openApp('Counter', 'detail'), button('Add one', 'add', 1)],
   toolbar: () => [button('Add one', 'add', 1, { icon: 'plus', active: false })],
+  remote: {
+    contract: 'peek.jobs.v1',
+    operations: {
+      summary: { label: 'Queue totals', effect: 'read', run: () => ({ waiting: count }) },
+    },
+  },
   stats: () => ({ items: [text(result.ok)], again: 1 }),
   app: { snapshot: () => ({ t: 'progress', percent: 25 }) },
   queries: { report: () => offer('/data/report', file.name) },

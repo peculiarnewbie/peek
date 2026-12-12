@@ -25,6 +25,8 @@ declare module '*/p/_sdk.js' {
   }): {
     readonly capabilities: Capabilities | null;
     readonly context: PageContext | null;
+    pickMachine(operation: string, options?: Options): Promise<string>;
+    invokeMachine<Reply = unknown>(handle: string, args?: unknown, options?: Options): Promise<Reply>;
     setRoute(route: string | null, options?: { replace?: boolean }): boolean;
     openSettings(): boolean;
     returnToScreen(): boolean;

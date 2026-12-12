@@ -27,6 +27,16 @@ export type View = Item[] | {
 };
 type Async<T> = T | Promise<T>;
 type Handler = (args: unknown) => unknown;
+export type RemoteEffect = 'read' | 'write';
+export type RemoteOperation = {
+  label: string;
+  effect: RemoteEffect;
+  run: (args: unknown) => Async<unknown>;
+};
+export type Remote = {
+  contract: string;
+  operations: Record<string, RemoteOperation>;
+};
 export type Plugin = {
   card?: () => Async<View>;
   stats?: () => Async<View>;
@@ -38,6 +48,7 @@ export type Plugin = {
   };
   actions?: Record<string, Handler>;
   queries?: Record<string, Handler>;
+  remote?: Remote;
   onScreen?: (state: 'active' | 'idle') => Async<void>;
   onShutdown?: () => Async<void>;
 };

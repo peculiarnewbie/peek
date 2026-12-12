@@ -13,20 +13,30 @@
   ul { padding: 0; list-style: none; }
   li { padding: 12px 0; border-bottom: 1px solid var(--line, #444); }
   p { color: var(--ink-2, #bbb); }
+  section { margin-top: 24px; border-top: 1px solid var(--line, #444); }
+  h2 { font-size: 16px; }
+  output { display: block; margin-top: 10px; color: var(--ink-2, #bbb); }
 </style>
 <header><h1>Jobs</h1><button id="settings" hidden>Plugin settings</button><button id="screen" hidden>Screen</button></header>
 <nav><button id="queue">Queue</button><button id="completed">Completed</button></nav>
 <ul></ul>
 <footer><button id="run" disabled>Run next</button><p role="status">Connecting…</p></footer>
+<section hidden>
+  <h2>Another machine</h2>
+  <nav><button id="summary">Read queue totals…</button><button id="run-other" hidden>Run next there…</button></nav>
+  <output></output>
+</section>
 <script type="module">
   import { connect } from '/p/_sdk.js';
 
   const $ = selector => document.querySelector(selector);
-  let jobs, selected = 'queue', busy = false;
+  let jobs, selected = 'queue', busy = false, choosing = false;
   function draw() {
     for (const tab of ['queue', 'completed']) {
       $('#' + tab).setAttribute('aria-pressed', String(tab === selected));
     }
+    $('#summary').disabled = $('#run-other').disabled = choosing || !jobs;
+    $('#run-other').hidden = !jobs || jobs.viewOnly;
     if (!jobs) return;
     $('h1').textContent = jobs.label;
     $('ul').replaceChildren(...jobs[selected].map(name => {
@@ -40,6 +50,8 @@
   }
   const link = connect({
     onCapabilities({ features }) {
+      $('section').hidden = !features.includes('machine-operations');
+      draw();
       $('#settings').hidden = !features.includes('settings');
       $('#screen').hidden = !features.includes('screen');
     },
@@ -51,8 +63,23 @@
       if (message.t === 'jobs') { jobs = message; draw(); }
       if (message.t === 'error') $('p').textContent = message.why;
     },
-    onClose() { jobs = null; $('#run').disabled = true; $('p').textContent = 'Reconnecting…'; },
+    onClose() { jobs = null; draw(); $('#run').disabled = true; $('p').textContent = 'Reconnecting…'; },
   });
+  async function onAnotherMachine(operation) {
+    if (choosing || !jobs || (jobs.viewOnly && operation === 'runNext')) return;
+    choosing = true;
+    draw();
+    $('output').textContent = 'Choose a machine in Peek…';
+    try {
+      const handle = await link.pickMachine(operation);
+      const result = await link.invokeMachine(handle);
+      $('output').textContent = `${result.waiting} waiting · ${result.completed} completed`;
+    } catch (error) {
+      $('output').textContent = error.message;
+    } finally { choosing = false; draw(); }
+  }
+  $('#summary').onclick = () => onAnotherMachine('summary');
+  $('#run-other').onclick = () => onAnotherMachine('runNext');
   for (const tab of ['queue', 'completed']) {
     $('#' + tab).onclick = () => {
       if (!link.setRoute?.(tab)) { selected = tab; draw(); }

@@ -93,6 +93,7 @@ From peek:
 | 2 | It closes | none |
 | 3 | A client's message | JSON |
 | 4 | A client's binary message, from a page's own socket ([frames.md](frames.md)) | bytes. Never on a view-only host |
+| 9 | A host-only machine-operation request | JSON. Ordinary client text cannot produce this kind |
 
 To peek:
 
@@ -122,6 +123,34 @@ It appears, with your name, in the machine's `/.well-known/peek`:
   "providers": [{ "name": "screen" }, { "name": "jobs", "places": ["card", "page", "toolbar"] }] }
 ```
 
+### Private cross-machine operations
+
+Include `remote` in the kind 7 ABOUT message to offer operations to another
+copy of this provider. Keep the entire ABOUT within 4096 bytes. Hosts that
+support operations remove `remote` from public discovery. Older versions may
+publish unknown fields, so never put credentials or secrets here.
+
+```json
+{
+  "remote": {
+    "contract": "peek.jobs.v1",
+    "operations": {
+      "summary": { "label": "Read queue totals", "effect": "read" },
+      "runNext": { "label": "Run the next job", "effect": "write" }
+    }
+  }
+}
+```
+
+Operation names start with an ASCII letter and are at most 48 ASCII letters,
+digits, underscores or dashes. A contract starts with an ASCII letter or digit
+and accepts up to 96 ASCII letters, digits, dots, underscores or dashes.
+Version the contract when arguments or results change. Declare 1–32 operations.
+Labels must contain visible text, have no control characters and be at most
+80 characters long. The JavaScript and Python
+SDKs validate these fields before sending ABOUT. A Rust provider can validate
+the same declaration before calling `Pipe::about`.
+
 ## How a client reaches you
 
 Either way, peek has already checked the client: it is paired (or has the
@@ -138,6 +167,30 @@ Use `place: "toolbar"` for a one-shot toolbar read. The same endpoint is
 used for a pinned button's ordinary `do` request.
 You get the body without the token, on a channel of its own, and your first
 message on that channel is the answer. You have ten seconds.
+
+Cross-machine operations use `POST /api/operations/<provider>`. The request
+must come from Peek's hosted Origin with a paired-browser bearer token. A
+direct host token, the machine's own client and an arbitrary web page are
+rejected. The hosted client first describes the source operation and checks
+each candidate machine for the same provider, contract, operation and effect.
+The browser keeps machine credentials and grants outside the frame.
+
+The hosted client makes three kinds of request. The app uses the
+[page SDK](frames.md#operations-across-machines).
+
+1. `describe` returns the machine ID, view-only flag, current declaration ID
+   (`installation`), contract, operation labels and effects. On the source,
+   the client includes the frame ticket to prove that the page still belongs
+   to this pairing and provider installation.
+2. After approval, `grant` on the destination binds the paired browser,
+   source ID, live receiver, contract, operation, effect and JSON arguments.
+   The source ID describes the user's selection. The destination authenticates
+   the paired browser, which mediates consent. There is no direct trust
+   relationship between the two hosts.
+3. `invoke` sends the destination its grant and the same source ID. The grant
+   expires after 60 seconds and can only be spent once. Unpairing, restarting
+   the receiver or replacing its declaration invalidates the grant. An
+   operation already accepted may finish even if the page goes away.
 
 **On the client's socket**, for as long as the client wants:
 
@@ -165,6 +218,27 @@ A view-only host refuses `do` and `peer` itself, for every provider. It
 still passes on `view` and custom text messages. Check `PEEK_VIEW_ONLY=1`
 inside the provider before any custom operation that changes state. Omit
 unavailable buttons from views and disable them in your own page.
+
+For a cross-machine operation, Peek refuses a `write` when either the source
+or destination is view-only. A read with no arguments can run after the
+machine choice. Writes and reads with arguments require a confirmation in the
+hosted client. Providers remain responsible for making read handlers read-only
+and for checking `PEEK_VIEW_ONLY=1` before custom state changes.
+
+Arguments accept up to 4 KiB of JSON. The entire reply must fit in 16 KiB.
+The provider receives a dedicated kind 9 frame on a fresh one-shot channel:
+
+```json
+{ "t": "operation", "contract": "peek.jobs.v1", "name": "summary",
+  "effect": "read", "args": null }
+```
+
+Reply with ordinary TEXT on that channel as `{ "t": "result", "value": … }`
+or `{ "t": "error", "why": "…" }`. The channel is closed after the answer
+and is never reopened after a provider restart. JavaScript and Python SDKs
+dispatch declared handlers automatically. Rust providers opt into kind 9 with
+`events_with_operations`; their existing `events` iterator keeps treating
+ordinary text as text and ignores operation frames.
 
 ### Restarting with viewers connected
 

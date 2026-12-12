@@ -5,7 +5,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 
-export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, processStart: string, screenPlugin = false, site?: string) {
+type PairedHost = { base: string; id: string; name: string; host: string; token: string };
+
+export async function verifyBrowser(host: { base: string; token: string }, restart: () => Promise<void>, processStart: string, screenPlugin = false, site?: string, fleet: PairedHost[] = []) {
   const profile = await mkdtemp(join(tmpdir(), 'peek-browser-'));
   assert.equal(dirname(profile), resolve(tmpdir()));
   const chrome = process.env.PEEK_TEST_CHROME || (process.platform === 'win32' ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : 'google-chrome');
@@ -64,6 +66,7 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
         if (e.source !== parent) return;
         if (e.data?.t === 'peek-capabilities') window.peekClient = e.data.client;
         if (e.data?.t === 'peek-context') window.peekContext = e.data;
+        if (e.data?.t === 'peek-machine-result') (window.machineReplies ??= []).push(e.data);
       });
     ` });
     if (!site || process.argv.includes('--browser')) {
@@ -102,6 +105,7 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await evaluate("[...document.querySelectorAll('.pages button')].find(b=>b.textContent==='jobs').click()");
       const panel = "document.querySelector('#frame iframe')?.contentWindow";
       await until(() => evaluate(`${panel}?.peekContext?.viewOnly === false`), 'direct page context');
+      assert.equal(await evaluate(`${inside}.querySelector('section').hidden`), true, 'direct client stays local');
       await evaluate(`${inside}.querySelector('#completed').click()`);
       await until(() => evaluate(`${panel}?.peekContext?.route === 'completed'`), 'in-panel navigation');
       await evaluate(`${inside}.querySelector('#screen').click()`, undefined, true);
@@ -128,9 +132,13 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await call('Page.setBypassCSP', { enabled: true });
       await call('Page.addScriptToEvaluateOnNewDocument', { source: `
         if (location.origin === ${JSON.stringify(site)} && window === top) {
-          localStorage.setItem('peek-machines', JSON.stringify([${JSON.stringify(machine)}]));
+          const paired = ${JSON.stringify(fleet)};
+          const saved = location.pathname === '/screen/desk/jobs/completed'
+            ? paired.map(({ base, ...m }) => ({ ...m, added: 1 })) : [${JSON.stringify(machine)}];
+          localStorage.setItem('peek-machines', JSON.stringify(saved));
           const base = ${JSON.stringify(host.base)};
-          const local = url => typeof url === 'string' ? url.replace('https://desk.test/', base + '/') : url;
+          const local = url => typeof url !== 'string' ? url : paired.reduce((u, m) =>
+            u.replace('https://' + m.host + '/', m.base + '/'), url);
           // Keep postMessage's origin check intact when the iframe goes to the
           // isolated loopback machine in place of the production HTTPS origin.
           window.URL = class extends URL {
@@ -138,7 +146,9 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
           };
           const request = window.fetch;
           window.toolbarReads = 0;
+          window.operations = [];
           window.fetch = (url, options) => {
+            if (typeof url === 'string' && url.includes('/api/operations/')) window.operations.push(JSON.parse(options.body).t);
             if (options?.body?.includes?.('"place":"toolbar"')) window.toolbarReads++;
             return request(local(url), options);
           };
@@ -279,6 +289,42 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       assert.equal(await evaluate('window.desktops'), 0);
       assert.equal(await evaluate('window.toolbarReads'), 0, 'even a pinned action must leave a cold app alone');
       assert.equal(await evaluate("document.querySelector('#ppage .dfav').getAttribute('aria-pressed')"), 'true');
+      await until(() => inApp("!document.querySelector('section').hidden"), 'paired Jobs capabilities');
+      assert.deepEqual(await evaluate('window.operations'), [], 'no background operation probes');
+      const pick = async (button: 'summary' | 'run-other', name: string) => {
+        await inApp(`document.querySelector('#${button}').click()`, true);
+        const choice = `[...document.querySelectorAll('dialog .op-choice')].find(b => b.textContent.includes('${name}'))`;
+        await until(() => evaluate(`${choice}?.disabled === false`), 'compatible ' + name).catch(async error => {
+          console.log('Picker state', await evaluate("document.querySelector('dialog')?.textContent"),
+            await inApp("document.querySelector('output').textContent"), errors);
+          throw error;
+        });
+        if (button === 'run-other') {
+          await until(() => evaluate("!![...document.querySelectorAll('.op-choice:disabled')].find(b => b.textContent.includes('Laptop') && b.textContent.includes('View only'))"), 'read-only write target disabled');
+        }
+        await evaluate(`${choice}.click()`);
+      };
+      const result = (text: string) => until(() => inApp(`document.querySelector('output').textContent.includes('${text}')`), text);
+      await pick('summary', 'Laptop');
+      await result('3 waiting · 0 completed');
+      await pick('run-other', 'Studio');
+      await until(() => evaluate("!!document.querySelector('dialog .operation-approve')"), 'explicit write approval');
+      await evaluate("document.querySelector('dialog .operation-cancel').click()");
+      await result('cancelled');
+      assert.equal(await evaluate("window.operations.filter(t => t === 'grant').length"), 1, 'no grant for cancelled write');
+      await pick('run-other', 'Studio');
+      await until(() => evaluate("!!document.querySelector('dialog .operation-approve')"), 'second write approval');
+      await evaluate("document.querySelector('dialog .operation-approve').click()");
+      await result('2 waiting · 1 completed');
+      await pick('summary', 'Studio');
+      await result('2 waiting · 1 completed');
+      const replies = await inApp('window.machineReplies');
+      assert.equal(replies.length, 8);
+      for (const m of fleet) for (const privateValue of [m.host, m.token, m.id]) {
+        assert.ok(!JSON.stringify(replies).includes(privateValue), 'frame reply leaked machine details');
+      }
+      assert.equal(await evaluate('window.desktops'), 0);
+      console.log('PASS: picker with three paired hosts, read-only totals, cancellation, explicit one-job approval and private handles');
       await inApp("document.querySelector('#settings').click()", true);
       await until(() => evaluate("location.pathname === '/screen/desk/plugins/jobs'"), 'open own settings');
       await until(() => inApp("location.pathname === '/p/plugins/' && document.querySelector('.row.open')?.textContent.includes('jobs')"), 'Jobs settings expanded');

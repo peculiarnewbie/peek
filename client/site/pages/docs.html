@@ -187,6 +187,16 @@ view on the hosted site. In the machine’s own client, the view stays in the op
 <p>On the hosted site, open <strong>Settings → Shortcuts</strong> and switch on a plugin action to
 pin it to that machine’s desktop toolbar. Pins start off and stay in this browser. Only pin actions
 from plugins you trust. A view-only machine can show a shortcut but won’t run it.</p>
+<h3>Using an app on another machine</h3>
+<p>In an app that supports this, choose an action such as <strong>Read queue totals</strong>
+in the <a href="https://github.com/peculiarnewbie/peek/tree/main/examples/provider/jobs">Jobs example</a>.
+Peek lists the other machines paired with this browser. You can choose a machine when both
+copies of the app offer a compatible action. The requesting app gets the result. The list and
+pairing tokens stay with Peek.</p>
+<p>Each selection works once and expires after a minute. Peek shows the destination and
+asks you to <strong>Allow once</strong> before a change or before sending arguments.
+Either machine being view-only blocks changes. Closing the page stops new requests.
+Work the destination already accepted may finish.</p>
 <p>Pick a plugin above the machines to compare just its cards. Each card shows when it last answered.
 <strong>Quiet</strong> means the plugin answered with nothing to show. A failed request and an offline
 machine have separate messages. Pick <strong>All</strong> to see every card again.</p>

@@ -46,8 +46,10 @@ sends `{t:"peek-hello"}` on startup. A supporting parent checks the frame
 window and origin and replies to that origin with
 `{t:"peek-capabilities",version:1,client:"hosted"|"direct",features:[…]}`.
 Current features include `theme`, `renew-ticket`, `changed`, `context`,
-`route`, `screen` and `settings`. An older parent can ignore the greeting. No
-socket waits for it, and no credentials are shared.
+`route`, `screen` and `settings`. A hosted page opened with a paired browser
+and a provider remote declaration may also receive `machine-operations`.
+Direct pages never receive that feature. An older parent can ignore the
+greeting. No socket waits for it, and no credentials are shared.
 
 Import `connect` from `/p/_sdk.js` inside a plugin page. It uses the page's
 path and frame ticket, applies the client's theme variables, and reconnects
@@ -99,6 +101,33 @@ The hosted address is `/screen/<machine>/<provider>/<route>`. The app owns
 the final segment, which accepts 1–96 ASCII letters, digits, `_` or `-`.
 Treat it as public UI state. Keep secrets, paths and commands out of it.
 Changing the route reuses the open page and socket.
+
+### Operations across machines
+
+When `machine-operations` is present, the page can ask its hosted parent to
+choose another paired machine for one declared operation.
+
+```js
+const handle = await link.pickMachine('summary'); // call from a click or tap
+const totals = await link.invokeMachine(handle);
+```
+
+The parent checks the source page ticket and asks the other paired hosts
+whether the same provider offers this operation with the same contract and
+effect. The picker marks incompatible and unreachable machines unavailable.
+Names, hosts, tokens and grants stay in the hosted document. Each frame has
+one selection at a time. A new selection, a reload or hiding the tab clears
+the previous one. Its opaque handle expires after 60 seconds and is consumed
+by the first invocation, including a cancelled write.
+
+The hosted picker lets the user choose a destination. A write, or a read with
+arguments, asks for a second confirmation. Arguments are limited to 4 KiB and
+replies to 16 KiB. The app receives only the returned value or an error.
+Keep credentials and other secrets out of operation arguments and results.
+Providers are responsible for keeping read handlers read-only.
+
+See [private provider operations](providers.md#private-cross-machine-operations)
+for the ABOUT declaration, authentication boundary and kind 9 provider frame.
 
 ## Where a page shows
 

@@ -9,16 +9,61 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
     if (parent !== window) parent.postMessage({ t }, '*');
   };
   const pending = new Map();
+  const machinePending = new Map();
   const listeners = new Map();
   let sequence = 0;
+  let machineSequence = 0;
   let capabilities = null;
   let context = null;
   let parentOrigin;
   const routeOK = route => route === null || (typeof route === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(route));
+  const operationOK = operation => typeof operation === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,47}$/.test(operation);
+  const handleOK = handle => typeof handle === 'string' && /^[a-f0-9]{32}$/.test(handle);
+  const MACHINE_MAX = 32;
   function navigate(to, options = {}) {
     if (stopped || !capabilities?.features.includes(to)) return false;
     parent.postMessage({ t: 'peek-navigate', to, ...options }, parentOrigin);
     return true;
+  }
+
+  function machineAvailable() {
+    return !stopped && parent !== window && parentOrigin && capabilities?.client === 'hosted' &&
+      capabilities.features.includes('machine-operations');
+  }
+
+  function cancelMachine(ref) {
+    if (!parentOrigin || parent === window) return;
+    try { parent.postMessage({ t: 'peek-cancel-machine', ref }, parentOrigin); } catch { /* parent went away */ }
+  }
+
+  function finishMachine(ref, error, value, cancelled = false) {
+    const request = machinePending.get(ref);
+    if (!request) return;
+    machinePending.delete(ref);
+    clearTimeout(request.timer);
+    request.signal?.removeEventListener('abort', request.abort);
+    if (cancelled) cancelMachine(ref);
+    if (error) request.reject(error);
+    else request.resolve(value);
+  }
+
+  function machineRequest(message, kind, { timeoutMs = 90000, signal } = {}) {
+    return new Promise((resolve, reject) => {
+      if (!machineAvailable()) return reject(new Error('Machine operations are unavailable.'));
+      if (signal?.aborted) return reject(signal.reason ?? new Error('Request cancelled.'));
+      if (machinePending.size >= MACHINE_MAX) return reject(new Error('Too many pending machine operations.'));
+      const ref = `remote:${++machineSequence}`;
+      const request = { resolve, reject, signal, timer: undefined, abort: undefined, kind };
+      request.abort = () => finishMachine(ref, signal.reason ?? new Error('Request cancelled.'), undefined, true);
+      request.timer = setTimeout(() => finishMachine(ref, new Error('Machine operation timed out.'), undefined, true), timeoutMs);
+      machinePending.set(ref, request);
+      signal?.addEventListener('abort', request.abort, { once: true });
+      try {
+        parent.postMessage({ ...message, ref }, parentOrigin);
+      } catch (error) {
+        finishMachine(ref, error instanceof Error ? error : new Error('Could not contact the parent.'), undefined, true);
+      }
+    });
   }
 
   const fromParent = ({ source, origin, data }) => {
@@ -36,6 +81,16 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
         (data.viewOnly === null || typeof data.viewOnly === 'boolean')) {
       context = { route: data.route, visible: data.visible, viewOnly: data.viewOnly };
       onContext?.(context);
+      return;
+    }
+    if (data?.t === 'peek-machine-result' && typeof data.ref === 'string' && /^remote:\d+$/.test(data.ref)) {
+      const request = machinePending.get(data.ref);
+      if (!request) return;
+      if (typeof data.error === 'string') finishMachine(data.ref, new Error(data.error));
+      else if (request.kind === 'pick') {
+        if (handleOK(data.value)) finishMachine(data.ref, null, data.value);
+        else finishMachine(data.ref, new Error('The parent returned an invalid machine handle.'));
+      } else finishMachine(data.ref, null, data.value);
       return;
     }
     if (data?.t !== 'theme' || !data.vars || typeof data.vars !== 'object') return;
@@ -83,6 +138,7 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
 
   function disconnect() {
     for (const finish of pending.values()) finish(new Error('Disconnected.'));
+    for (const ref of machinePending.keys()) finishMachine(ref, new Error('Disconnected.'), undefined, true);
   }
 
   async function invoke(message, options) {
@@ -146,6 +202,14 @@ export function connect({ onJson, onBinary, onOpen, onClose, onFile, onTheme, on
     query: (t, args, options) => invoke({ t: 'query', query: { t, args } }, options),
     get capabilities() { return capabilities; },
     get context() { return context; },
+    pickMachine(operation, options) {
+      if (!operationOK(operation)) return Promise.reject(new TypeError('Invalid machine operation.'));
+      return machineRequest({ t: 'peek-pick-machine', operation }, 'pick', options);
+    },
+    invokeMachine(handle, args, options) {
+      if (!handleOK(handle)) return Promise.reject(new TypeError('Invalid machine handle.'));
+      return machineRequest({ t: 'peek-invoke-machine', handle, args: args === undefined ? null : args }, 'invoke', options);
+    },
     setRoute(route, { replace = false } = {}) {
       if (!routeOK(route) || typeof replace !== 'boolean') return false;
       return navigate('route', { route, replace });

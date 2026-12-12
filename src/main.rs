@@ -8,6 +8,7 @@ mod cache;
 mod engine;
 mod install;
 mod update;
+mod operations;
 mod pairing;
 mod palette;
 mod platform;
@@ -1081,6 +1082,7 @@ fn core_in_service() -> Arc<provider::Link> {
         listen: SocketAddr::new(args.bind, args.port),
         next_id: AtomicU64::new(1),
         clip_offers: Default::default(),
+        operations: Default::default(),
     });
     log!("service: listening on {addr}");
     update::started(true, false);
@@ -1306,6 +1308,7 @@ fn main() {
         sas_sent: Mutex::new(None),
         next_id: AtomicU64::new(1),
         clip_offers: Default::default(),
+        operations: Default::default(),
     });
 
     let hosts: Vec<IpAddr> = if args.bind.is_unspecified() {

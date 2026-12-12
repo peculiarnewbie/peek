@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::engine::Out;
+use crate::operations::RemoteSpec;
 use crate::screen::{self, Sink};
 
 /// How a provider's process is started.
@@ -79,6 +80,9 @@ const STATE: u8 = 5;
 const LOG: u8 = 6;
 const ABOUT: u8 = 7;
 const OFFER: u8 = 8;
+/// A host-originated, typed operation request. It is deliberately separate
+/// from TEXT so a browser page cannot forge one through the generic socket.
+const OPERATION: u8 = 9;
 /// How long an offered file waits to be downloaded.
 const OFFER_FOR: Duration = Duration::from_secs(60);
 /// More than a provider has to say of itself.
@@ -176,6 +180,9 @@ struct Channel {
     sink: Sink,
     /// Only the standard Stats subscription can be replayed as a read.
     watch_page: bool,
+    /// One-shot host operations must never be reopened after a provider
+    /// restart. Ordinary page/card channels may be replayed.
+    replay: bool,
 }
 
 const WATCH_PAGE: &[u8] = br#"{"t":"view","place":"page"}"#;
@@ -195,6 +202,8 @@ pub struct Snapshot {
 pub struct Link {
     name: String,
     pub installation: String,
+    /// Private declaration of the live receiver. Writers hold the pipe lock.
+    remote: Mutex<Option<Arc<RemoteSpec>>>,
     /// Locked before `channels`, always.
     to: Mutex<Pipe>,
     channels: Mutex<HashMap<u64, Channel>>,
@@ -221,7 +230,7 @@ impl Link {
 
     fn with_installation(name: &str, installation: &str, screen_active: bool) -> Arc<Link> {
         Arc::new(Link {
-            name: name.into(), installation: installation.into(), screen_active: screen_active.into(),
+            name: name.into(), installation: installation.into(), remote: Mutex::default(), screen_active: screen_active.into(),
             to: Mutex::new((0, None)), channels: Mutex::default(), about: Mutex::default(), offers: Mutex::default(),
             status: Mutex::default(), child: Mutex::default(), stopped: Default::default(), dir: Default::default(),
         })
@@ -230,6 +239,11 @@ impl Link {
     /// None until the current process sends ABOUT. Even an empty object counts.
     pub fn about(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
         self.about.lock().unwrap().clone()
+    }
+
+    /// A validated private operation declaration from the provider's ABOUT.
+    pub fn remote(&self) -> Option<Arc<RemoteSpec>> {
+        self.remote.lock().unwrap().clone()
     }
 
     /// A link to a provider started here as a child of this process, and
@@ -434,9 +448,11 @@ impl Link {
                 return;
             }
             pipe.0 += 1;
+            self.remote.lock().unwrap().take();
             self.about.lock().unwrap().take();
             let mut to: Box<dyn Write + Send> = Box::new(to);
-            let channels = self.channels.lock().unwrap();
+            let mut channels = self.channels.lock().unwrap();
+            channels.retain(|_, channel| channel.replay);
             for (id, channel) in channels.iter() {
                 let _ = write_frame(&mut to, OPEN, *id, &channel.open);
                 if channel.watch_page {
@@ -486,6 +502,7 @@ impl Link {
         let mut pipe = self.to.lock().unwrap();
         if generation.is_none_or(|g| g == pipe.0) {
             pipe.1 = None;
+            self.remote.lock().unwrap().take();
             self.about.lock().unwrap().take();
         }
     }
@@ -530,6 +547,7 @@ impl Link {
                     self.place_page(&mut about);
                     let mut pipe = self.to.lock().unwrap();
                     if pipe.0 != generation || pipe.1.is_none() { return; }
+                    *self.remote.lock().unwrap() = about.remove("remote").and_then(RemoteSpec::parse);
                     let subscribed = self.wants_event("screen");
                     *self.about.lock().unwrap() = Some(about);
                     if !subscribed && self.wants_event("screen") {
@@ -608,7 +626,7 @@ impl Link {
         {
             let mut channels = self.channels.lock().unwrap();
             if channels.contains_key(&channel) { return; }
-            channels.insert(channel, Channel { open: open.clone(), sink, watch_page: false });
+            channels.insert(channel, Channel { open: open.clone(), sink, watch_page: false, replay: true });
         }
         Self::send(&mut pipe, OPEN, channel, &open);
     }
@@ -630,6 +648,25 @@ impl Link {
     /// Pass a client's message on as it arrived.
     pub fn text(&self, channel: u64, text: &str) {
         Self::send(&mut self.to.lock().unwrap(), TEXT, channel, text.as_bytes());
+    }
+
+    /// Recheck the chosen receiver under the lock that guards ABOUT, attach
+    /// and detach. OPEN and OPERATION must reach the same process.
+    fn send_operation(&self, spec: &Arc<RemoteSpec>, channel: u64, text: &str, sink: Sink) -> bool {
+        let mut pipe = self.to.lock().unwrap();
+        if pipe.1.is_none() || self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+            || !self.remote().is_some_and(|current| Arc::ptr_eq(&current, spec))
+        {
+            return false;
+        }
+        {
+            let mut channels = self.channels.lock().unwrap();
+            if channels.contains_key(&channel) { return false; }
+            channels.insert(channel, Channel { open: Vec::new(), sink, watch_page: false, replay: false });
+        }
+        Self::send(&mut pipe, OPEN, channel, b"{}");
+        Self::send(&mut pipe, OPERATION, channel, text.as_bytes());
+        true
     }
 
     /// Whether this provider opted into host `event` in its `ABOUT` message.
@@ -671,18 +708,31 @@ impl Link {
     /// One message on a channel of its own, for a request: the provider's
     /// first answer, or None if it gives none in time.
     pub async fn ask(&self, channel: u64, text: &str) -> Option<String> {
-        self.to.lock().unwrap().1.as_ref()?;
+        self.request(channel, text, None).await
+    }
+
+    pub async fn operation(&self, spec: &Arc<RemoteSpec>, channel: u64, text: &str) -> Option<String> {
+        self.request(channel, text, Some(spec)).await
+    }
+
+    async fn request(&self, channel: u64, text: &str, operation: Option<&Arc<RemoteSpec>>) -> Option<String> {
         // Closing also on cancellation matters when an HTTP client goes away.
         struct Request<'a>(&'a Link, u64);
         impl Drop for Request<'_> {
             fn drop(&mut self) { self.0.close(self.1); }
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        self.open(channel, &HashMap::new(), Arc::new(move |out| {
+        let sink: Sink = Arc::new(move |out| {
             if let Out::Text(text) = out { let _ = tx.try_send(text); }
-        }));
+        });
+        if let Some(spec) = operation {
+            if !self.send_operation(spec, channel, text, sink) { return None; }
+        } else {
+            self.to.lock().unwrap().1.as_ref()?;
+            self.open(channel, &HashMap::new(), sink);
+            self.text(channel, text);
+        }
         let _request = Request(self, channel);
-        self.text(channel, text);
         tokio::time::timeout(ANSWER_WITHIN, rx.recv()).await.ok().flatten()
     }
 }
@@ -859,6 +909,31 @@ mod tests {
             link.receive(1, ABOUT, 0, br#"{"events":["screen"]}"#.to_vec());
         }
         assert_eq!(sent.frames(), vec![(TEXT, 0, r#"{"screen":"active","t":"event"}"#.into())]);
+    }
+
+    #[test]
+    fn operation_is_private_to_the_chosen_receiver_and_never_replayed() {
+        let link = Link::new("jobs");
+        let sent = Sent::default();
+        let (_hold, wait) = std::sync::mpsc::channel();
+        link.attach(sent.clone(), Blocked(wait));
+        let about = br#"{"remote":{"contract":"jobs.v1","operations":{"run":{"label":"Run","effect":"write"}}}}"#;
+        link.receive(1, ABOUT, 0, about.to_vec());
+        assert!(!link.about().unwrap().contains_key("remote"));
+        let selected = link.remote().unwrap();
+        let sink: Sink = Arc::new(|_| {});
+        assert!(link.send_operation(&selected, 1, "approved", sink.clone()));
+        assert_eq!(sent.frames(), vec![(OPEN, 1, "{}".into()), (OPERATION, 1, "approved".into())]);
+
+        // Even an identical announcement invalidates outstanding selections.
+        link.receive(1, ABOUT, 0, about.to_vec());
+        assert!(!link.send_operation(&selected, 2, "stale", sink.clone()));
+        let next = Sent::default();
+        let (_hold_next, wait_next) = std::sync::mpsc::channel();
+        link.attach(next.clone(), Blocked(wait_next));
+        link.receive(2, ABOUT, 0, about.to_vec());
+        assert!(!link.send_operation(&selected, 3, "stale", sink));
+        assert!(next.frames().is_empty());
     }
 
     #[test]

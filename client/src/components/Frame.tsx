@@ -9,7 +9,8 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack, type Accessor } from 'solid-js';
 import { isProvider, pageNavigation } from '../app-navigation';
 import { machine, send } from '../connection';
-import { about, current, favorite, home, learn, navigate, pagePath, screenPath, setFavorite, shownPage, shownRoute, HOSTED } from '../hosted';
+import { about, current, favorite, home, learn, machines, navigate, pagePath, screenPath, setFavorite, shownPage, shownRoute, HOSTED } from '../hosted';
+import type { machineSession } from '../machine-operations';
 import { active, framed, live, onPage, setFramed, tabHidden } from '../state';
 import { frameProviders, own, refreshOwn } from '../views';
 import { Icon } from './Icons';
@@ -46,6 +47,7 @@ interface Opened {
   url: string;
   origin: string;
   machine: string;
+  remoteTicket?: string;
   viewOnly: boolean | null;
   isCurrent: () => boolean;
 }
@@ -87,11 +89,12 @@ function useTicket(name: Accessor<string | null>) {
       body: JSON.stringify({ token: m.token }), cache: 'no-store',
     })
       .then(r => r.ok ? r.json() : r.json().then(b => Promise.reject(Object.assign(new Error(b.error || `HTTP ${r.status}`), { retryable: r.status === 404 || r.status >= 500 }))))
-      .then(({ ticket, path, viewOnly }) => {
+      .then(({ ticket, path, viewOnly, remote }) => {
         if (ctl.signal.aborted) return;
         failures = 0;
         setSrc({
           url: `${m.base}${path}#ticket=${ticket}`, origin: new URL(m.base).origin, machine: m.name,
+          remoteTicket: HOSTED && remote === true && isProvider(p) && p !== PLUGINS ? ticket : undefined,
           viewOnly: typeof viewOnly === 'boolean' ? viewOnly : null,
           isCurrent: () => !ctl.signal.aborted && target() === t,
         });
@@ -114,6 +117,36 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void; route?
   const post = (message: object) => {
     if (frame.isConnected && props.src.isCurrent()) frame.contentWindow?.postMessage(message, props.src.origin);
   };
+  // Keep operation discovery and the picker off the screen and app startup
+  // paths. A selection belongs to this frame document, even across a reload.
+  let session: Promise<ReturnType<typeof machineSession>> | undefined;
+  function discardSelection(notify = false) {
+    void session?.then(s => s.close(notify), () => {});
+    session = undefined;
+  }
+  const activePage = () => !document.hidden && frame.isConnected && props.src.isCurrent() && shownPage() === props.name;
+  async function machineRequest(data: Record<string, unknown>) {
+    const source = current(), ticket = props.src.remoteTicket;
+    if (!HOSTED || !source || !ticket || !ready()) return;
+    if (!activePage()) {
+      post({ t: 'peek-machine-result', ref: data.ref, error: 'Return to the app before choosing a machine.' });
+      return;
+    }
+    const activated = navigator.userActivation?.isActive === true;
+    if (!session && data.t === 'peek-cancel-machine') return;
+    const currentSession = session ??= Promise.all([import('../machine-operations'), import('./MachinePicker')])
+      .then(([{ machineSession }, { machinePicker }]) => machineSession({
+        provider: props.name, ticket, source, machines, active: activePage, post,
+      }, machinePicker));
+    try {
+      const operations = await currentSession;
+      if (currentSession === session && activePage()) await operations.receive(data, activated);
+    } catch {
+      if (currentSession !== session) return;
+      discardSelection();
+      post({ t: 'peek-machine-result', ref: data.ref, error: 'Could not open the machine picker.' });
+    }
+  }
   const context = () => ({
     t: 'peek-context', version: 1, route: props.route ?? null, visible: !tabHidden(), viewOnly: props.src.viewOnly,
   });
@@ -146,12 +179,18 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void; route?
   const onMessage = (e: MessageEvent) => {
     if (!frame.isConnected || !props.src.isCurrent() || e.source !== frame.contentWindow || e.origin !== props.src.origin) return;
     if (e.data?.t === 'peek-hello') {
+      discardSelection();
       post({
         t: 'peek-capabilities', version: 1, client: HOSTED ? 'hosted' : 'direct',
-        features: ['theme', 'renew-ticket', 'changed', 'context', 'route', 'screen', 'settings'],
+        features: ['theme', 'renew-ticket', 'changed', 'context', 'route', 'screen', 'settings',
+          ...(props.src.remoteTicket ? ['machine-operations'] : [])],
       });
       if (ready()) post(context());
       else setReady(true);
+      return;
+    }
+    if (e.data?.t === 'peek-pick-machine' || e.data?.t === 'peek-invoke-machine' || e.data?.t === 'peek-cancel-machine') {
+      void machineRequest(e.data);
       return;
     }
     if (e.data?.t === 'peek-navigate') {
@@ -173,10 +212,17 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void; route?
     }, wait);
   };
   onSettled(() => {
+    const hide = () => { if (document.hidden) discardSelection(true); };
     addEventListener('message', onMessage);
-    return () => removeEventListener('message', onMessage);
+    document.addEventListener('visibilitychange', hide);
+    return () => {
+      removeEventListener('message', onMessage);
+      document.removeEventListener('visibilitychange', hide);
+      discardSelection();
+    };
   });
   function onFrameLoad() {
+    discardSelection();
     const css = getComputedStyle(document.documentElement);
     const vars = Object.fromEntries(THEME.map(k => [k, css.getPropertyValue(k).trim()]));
     // Only to the machine's origin: if the frame went elsewhere, it gets nothing.

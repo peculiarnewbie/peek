@@ -1,4 +1,4 @@
-// End-to-end plugin checks against two isolated host processes. No installed
+// End-to-end plugin checks against isolated host processes. No installed
 // service, user configuration, desktop input, or public registry is changed.
 // cargo build --release
 // cargo build --release --manifest-path apps/files/Cargo.toml
@@ -21,6 +21,7 @@ const hosts: Host[] = [];
 const sockets: PageSocket[] = [];
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const site = process.argv.includes('--hosted') ? 'http://127.0.0.1:5199' : undefined;
+const origin = site ?? 'https://peek.test';
 
 async function until<T>(fn: () => Promise<T>, what: string): Promise<T> {
   let last: unknown;
@@ -49,7 +50,7 @@ class Host {
   }
   get base() { return `http://127.0.0.1:${this.port}`; }
   async start() {
-    this.process = Bun.spawn([exe, '--bind', '127.0.0.1', '--port', String(this.port), '--web', site ?? 'none', ...(this.viewOnly ? ['--view-only'] : [])], {
+    this.process = Bun.spawn([exe, '--bind', '127.0.0.1', '--port', String(this.port), '--web', origin, ...(this.viewOnly ? ['--view-only'] : [])], {
       env: { ...process.env, PEEK_CONFIG_DIR: this.config }, stdout: 'ignore', stderr: 'ignore',
     });
     await until(async () => (await fetch(`${this.base}/.well-known/peek`)).ok, `${this.name} startup`);
@@ -81,6 +82,15 @@ class Host {
   }
   async ticket(name: string, token = this.token) {
     return fetch(`${this.base}/api/frame/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', Origin: this.base }, body: JSON.stringify({ token }) });
+  }
+  async operation(token: string, body: object, from = origin) {
+    const r = await fetch(this.base + '/api/operations/jobs', {
+      method: 'POST', headers: { 'content-type': 'application/json', Origin: from, authorization: 'Bearer ' + token },
+      body: JSON.stringify(body),
+    });
+    const result = await r.json() as any;
+    if (!r.ok) assert.equal(result.t, 'error');
+    return result;
   }
   async page(name: string, ticket?: string) {
     ticket ??= (await (await this.ticket(name)).json() as any).ticket;
@@ -131,7 +141,10 @@ try {
     id, label: 'test phone', hash: createHash('sha256').update(token).digest('hex'), created: 1, last_seen: 1,
   });
   await mkdir(a.config);
-  await writeFile(join(a.config, 'clients.json'), JSON.stringify([pairing('deadbeef', phone), pairing('cafecafe', other)]));
+  const spare = randomBytes(24).toString('hex'), viewer = randomBytes(24).toString('hex');
+  await writeFile(join(a.config, 'clients.json'), JSON.stringify([pairing('deadbeef', phone), pairing('cafecafe', other), pairing('1234abcd', spare)]));
+  await mkdir(b.config);
+  await writeFile(join(b.config, 'clients.json'), JSON.stringify([pairing('10203040', viewer)]));
   await a.start(); await b.start();
   const da = await (await fetch(`${a.base}/.well-known/peek`)).json() as any;
   const db = await (await fetch(`${b.base}/.well-known/peek`)).json() as any;
@@ -343,6 +356,53 @@ try {
   }
   console.log('PASS: Jobs keeps read-only links, hides card actions and disables toolbar writes on a view-only host');
 
+  const publicInfo = await (await fetch(a.base + '/.well-known/peek')).json() as any;
+  assert.equal(publicInfo.providers.find((p: any) => p.name === 'jobs').remote, undefined);
+  const ticket = await (await a.ticket('jobs', other)).json() as any;
+  assert.equal(ticket.remote, true);
+  const describe = { t: 'describe', ticket: ticket.ticket };
+  const app = await a.operation(other, describe);
+  assert.equal(app.contract, 'peek.jobs.v1');
+  assert.equal(app.machine, da.id);
+  assert.equal(app.operations.runNext.effect, 'write');
+  for (const denied of [
+    await a.operation(a.token, { t: 'describe' }), await a.operation(other, describe, a.base),
+    await a.operation(spare, describe), await a.operation(other, { ...describe, ticket: oldTicket }),
+  ]) assert.equal(denied.t, 'error');
+
+  const read = { t: 'grant', source: db.id, contract: app.contract, installation: app.installation, operation: 'summary', effect: 'read', args: null };
+  const write = { ...read, operation: 'runNext', effect: 'write' };
+  const invoke = (grant: string, source = db.id) => ({ t: 'invoke', grant, source });
+  const readOnlyApp = await b.operation(viewer, { t: 'describe' });
+  const onB = { ...read, source: da.id, installation: readOnlyApp.installation };
+  assert.equal((await b.operation(viewer, { ...onB, operation: 'runNext', effect: 'write' })).t, 'error');
+  const permit = await b.operation(viewer, onB);
+  assert.equal(permit.t, 'grant');
+  assert.deepEqual((await b.operation(viewer, invoke(permit.grant, da.id))).value, { waiting: 3, completed: 0 });
+  for (const denied of [
+    { ...write, effect: 'read' }, { ...read, operation: 'missing' }, { ...read, contract: 'other' },
+    { ...read, installation: 'stale' }, { ...write, args: 'X'.repeat(4097) }, { ...write, source: da.id },
+  ]) assert.equal((await a.operation(other, denied)).t, 'error');
+  const bound = await a.operation(spare, read);
+  assert.equal(bound.t, 'grant');
+  assert.equal((await a.operation(spare, invoke(bound.grant, 'another'))).t, 'error');
+  assert.equal((await a.operation(other, invoke(bound.grant))).t, 'error');
+  assert.equal((await a.operation(spare, invoke(bound.grant))).t, 'result');
+  const revoked = await a.operation(spare, read);
+  await a.command('unpair', '1234abcd');
+  assert.equal((await a.operation(spare, invoke(revoked.grant))).t, 'error');
+  const approved = await a.operation(other, write);
+  assert.equal((await a.operation(other, { ...invoke(approved.grant), args: 'changed' })).t, 'error');
+  const results = await Promise.all([a.operation(other, invoke(approved.grant)), a.operation(other, invoke(approved.grant))]);
+  assert.deepEqual(results.map(r => r.t).sort(), ['error', 'result']);
+  assert.deepEqual(results.find(r => r.t === 'result').value, { waiting: 2, completed: 1 });
+  const stale = await a.operation(other, write);
+  assert.equal((await a.api({ t: 'restart', name: 'jobs' })).body.t, 'ok');
+  await a.ready('jobs');
+  assert.equal((await a.operation(other, invoke(stale.grant))).t, 'error');
+  assert.equal((await a.operation(other, write)).t, 'error');
+  console.log('PASS: paired operation discovery, view-only reads, one-use writes, revocation, replay and restart');
+
   if (site || process.argv.includes('--browser')) {
     for (const builtin of ['files', 'processes']) {
       assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');
@@ -361,7 +421,23 @@ try {
     const screen = process.argv.includes('--screen');
     if (screen) { await a.cli('add', join(root, 'experiments/screen-plugin/package')); await a.ready('screen-experiment'); }
     const { verifyBrowser } = await import('./browser-client');
-    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); await a.ready('jobs'); if (screen) await a.ready('screen-experiment'); }, self[1], screen, site);
+    let fleet;
+    if (site) {
+      const c = new Host('c'), worker = randomBytes(24).toString('hex');
+      hosts.push(c);
+      await mkdir(c.config);
+      await writeFile(join(c.config, 'clients.json'), JSON.stringify([pairing('10203041', worker)]));
+      await c.start();
+      await c.cli('add', '--link', jobs);
+      await c.ready('jobs');
+      const dc = await (await fetch(c.base + '/.well-known/peek')).json() as any;
+      fleet = [
+        { base: a.base, id: da.id, name: 'Desk', host: 'desk.test', token: other },
+        { base: b.base, id: db.id, name: 'Laptop', host: 'laptop.test', token: viewer },
+        { base: c.base, id: dc.id, name: 'Studio', host: 'studio.test', token: worker },
+      ];
+    }
+    await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); await a.ready('jobs'); if (screen) await a.ready('screen-experiment'); }, self[1], screen, site, fleet);
   }
 
   // A ticket follows its installation through a host restart, but never a reinstall.
@@ -432,7 +508,7 @@ try {
   await snapshot();
   stats.send({ t: 'close', p: counter });
   console.log('PASS: Stats recovers after manual and automatic restarts, with no page advertised in backoff');
-  console.log('Two isolated processes on one physical machine. Browser checks are opt-in with --browser and --hosted.');
+  console.log(`${hosts.length} isolated hosts on one physical machine. Browser checks are opt-in with --browser and --hosted.`);
 } finally {
   for (const socket of sockets) socket.close();
   for (const host of hosts) { try { await host.stop(); } catch {} }

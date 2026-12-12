@@ -105,6 +105,62 @@ In Python, use `toolbar=lambda: [button("Run next", "run", icon="play")]`.
 See [button options and icons](../docs/providers.md#buttons) and the
 [complete Jobs example](../examples/provider/jobs/README.md) with its page.
 
+### Operations across machines
+
+Opt in on both machines. Declare only the operations another copy of the
+app may call. For example, add these handlers to a queue provider with an
+app page.
+
+```js
+import { definePlugin } from './peek.mjs';
+
+const queue = ['Build', 'Test', 'Package'];
+const summary = () => ({ waiting: queue.length });
+const runNext = () => { queue.shift(); return summary(); };
+const snapshot = () => ({ t: 'jobs', queue });
+await definePlugin({
+  remote: {
+    contract: 'peek.jobs.v1',
+    operations: {
+      summary: { label: 'Read queue totals', effect: 'read', run: summary },
+      runNext: { label: 'Run the next job', effect: 'write', run: runNext },
+    },
+  },
+  app: { snapshot },
+});
+```
+
+Python uses the same shape. The callback receives one argument, even when
+it is `None`.
+
+```python
+from peek import define_plugin
+
+queue = ["Build", "Test", "Package"]
+
+def summary(_):
+    return {"waiting": len(queue)}
+
+define_plugin(remote={
+    "contract": "peek.jobs.v1",
+    "operations": {
+        "summary": {"label": "Read queue totals", "effect": "read", "run": summary},
+    },
+})
+```
+
+JavaScript and Python validate the contract, operation names, labels and
+effects before sending ABOUT. Keep the declaration and the complete ABOUT
+under its 4096-byte limit. Do not return secrets or machine details. Read
+handlers must remain read-only. Peek relies on your implementation of
+`effect: "read"`.
+
+The hosted page compares provider, contract, operation and effect on the source
+and destination before allowing a selection. A read with no arguments runs after
+the choice. Writes and reads with arguments require approval. Arguments are
+limited to 4 KiB, results to 16 KiB, and a selected operation gets a one-use
+handle that expires after 60 seconds. See the [provider operation contract](../docs/providers.md#private-cross-machine-operations).
+
 ## Reads, writes and events
 
 - Register writes under `actions`. A button's third argument or a page's
@@ -196,14 +252,49 @@ A return value of `true` means the SDK sent the request. Wait for context
 to confirm a route change. Older parents may omit these features, so keep a
 local fallback and hide controls that need unavailable capabilities.
 
+When capabilities include `machine-operations`, a hosted page may ask the
+parent to choose a destination for one operation. Call `pickMachine` directly
+from a click or tap, then pass its opaque handle once to `invokeMachine`.
+
+```js
+summaryButton.onclick = async () => {
+  try {
+    const handle = await link.pickMachine('summary');
+    const totals = await link.invokeMachine(handle);
+    renderTotals(totals);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+};
+```
+
+Both calls take a final `{ timeoutMs, signal }` option. Use
+`invokeMachine(handle, args, options)` for JSON arguments, or pass
+`undefined` in place of `args`. The default timeout is 90 seconds. Cancelling
+stops waiting. Check the destination before retrying a write.
+
+The page receives no machine list, host, token or grant. A handle is bound to
+the selected provider, contract, operation and effect for 60 seconds. The
+hosted client asks for approval before writes and before reads with arguments.
+The methods reject when the page is hidden, the provider changes, the grant is
+expired or the request is cancelled. Direct clients and older parents should
+hide these controls and provide a local fallback.
+
 ## Rust and other languages
 
 Add `peek-provider = { path = "path/to/peek/sdk/rust" }` and `serde_json`
 to your Cargo dependencies. [Files](../apps/files/src/lib.rs) shows a
 blocking request loop. [Processes](../apps/processes/src/lib.rs) shows a
 watch that survives provider restarts. The Rust helper exposes `events(limit)`,
-`Pipe::stdout()`, `settings()` and `view_only()`. Choose a request size limit,
-check your own write permissions and save only read subscriptions in `state`.
+`events_with_operations(limit)`, `Pipe::stdout()`, `settings()` and
+`view_only()`. Choose a request size limit, check your own write permissions
+and save only read subscriptions in `state`.
+
+`events_with_operations` yields `EventOrOperation::Operation` for dedicated
+kind 9 frames. The normal `events` iterator ignores that kind, so ordinary
+provider text stays text. Reply with `Pipe::text(channel,
+json!({"t":"result","value":…}))` or an error object on the fresh
+one-shot channel. See the [operation framing contract](../docs/providers.md#private-cross-machine-operations).
 
 The [shared wire fixture](test/v1.json) starts with a hex-encoded app open.
 Append its input frames in order and compare decoded messages with `output`.
