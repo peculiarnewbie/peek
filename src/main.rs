@@ -227,7 +227,7 @@ enum Command {
         #[command(subcommand)]
         action: ProviderCommand,
     },
-    /// Install, update, remove and list plugins
+    /// Create, check and manage plugins
     ///
     /// Plugins: folders with a peek-plugin.json, installed here from a
     /// folder, a git repository or npm. Also on the Plugins page in a browser.
@@ -248,6 +248,21 @@ enum PluginCommand {
         /// Provider language
         #[arg(long, value_enum, default_value = "js")]
         lang: plugins::Language,
+    },
+    /// Check a local plugin without installing it or running any code
+    ///
+    /// Uses this account's PATH. To check a provider announcement as well,
+    /// pass its JSON payload with --about. Warnings do not fail the check.
+    Check {
+        /// Plugin folder containing peek-plugin.json
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Saved ABOUT JSON file, relative to the current working directory
+        #[arg(long, value_name = "FILE")]
+        about: Option<PathBuf>,
+        /// Print one JSON report to stdout, including on failure
+        #[arg(long)]
+        json: bool,
     },
     /// Install a plugin from a folder, a git repository or npm
     ///
@@ -364,7 +379,22 @@ fn plugin_command(args: &Args, action: &PluginCommand) -> Result<(), String> {
         PluginCommand::Init { name, dir, lang } => {
             let dir = plugins::init(name, dir.as_deref(), *lang)?;
             println!("Created {name} in {}.", dir.display());
+            println!("Check it with `peek plugin check \"{}\"`.", dir.display());
             println!("Run `peek plugin add --link \"{}\"`, then open its page in peek.", dir.display());
+            Ok(())
+        }
+        PluginCommand::Check { dir, about, json } => {
+            let report = plugins::check(dir, about.as_deref());
+            if *json {
+                println!("{}", serde_json::to_string(&report).unwrap());
+                if !report.errors.is_empty() {
+                    std::process::exit(1);
+                }
+            } else if report.errors.is_empty() {
+                println!("{report}");
+            } else {
+                return Err(report.to_string());
+            }
             Ok(())
         }
         PluginCommand::List => {
