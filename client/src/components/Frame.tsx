@@ -9,12 +9,9 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show, untrack, type Accessor } from 'solid-js';
 import { machine, send } from '../connection';
 import { about, current, favorite, home, learn, navigate, pagePath, screenPath, setFavorite, shownPage, HOSTED } from '../hosted';
-import { live, setOnPage, sleeping } from '../state';
+import { active, framed, live, onPage, setFramed } from '../state';
 import { frameProviders, own, refreshOwn } from '../views';
 import { Icon } from './Icons';
-
-/** The provider whose page is open in the panel, if any. */
-export const [framed, setFramed] = createSignal<string | null>(null);
 
 /** Peek's own page for managing plugins: opened from Settings, not the toolbar. */
 export const PLUGINS = 'plugins';
@@ -166,11 +163,7 @@ export function ProviderPage() {
   const pinned = () => favorite() === `${current()?.id}/${name()}`;
   const { src, error, renew } = useTicket(name);
   // The machine stops sending the screen while it is not shown.
-  createEffect(() => !!name() || !!framed(), page => {
-    setOnPage(page);
-    // (active(), with the value just set: a read would still see the old one.)
-    send({ t: 'vis', v: !document.hidden && !untrack(sleeping) && !page });
-  });
+  createEffect(onPage, () => { send({ t: 'vis', v: untrack(active) }); });
   return (
     <Show when={name() && current()}>
       <div id="ppage">
@@ -211,7 +204,7 @@ export function ProviderPage() {
 }
 
 /** A provider's page filling the box it is put in, without taking over the
- *  screen behind it (no `setOnPage`): the plugins page inside Settings. */
+ *  screen behind it: the plugins page inside Settings. */
 export function EmbeddedPage(props: { name: string }) {
   const { src, error, renew } = useTicket(() => props.name);
   return (

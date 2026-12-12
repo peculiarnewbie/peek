@@ -99,9 +99,18 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
             constructor(url, ...args) {
               if (String(url).startsWith('wss://desk.test/ws?')) window.desktops++;
               super(String(url).replace('wss://desk.test/', base.replace('http:', 'ws:') + '/'), ...args);
+              const elapsed = () => Math.round(performance.now() - window.clicked);
+              const timing = window.timing = { socket: elapsed(), active: new URL(url).searchParams.get('vis') };
+              this.addEventListener('open', () => timing.open = elapsed(), { once: true });
+              const received = e => { if (typeof e.data !== 'string') {
+                timing.frame = elapsed();
+                this.removeEventListener('message', received);
+              } };
+              this.addEventListener('message', received);
             }
             send(data) {
               if (typeof data === 'string' && data.includes('"t":"ack"')) window.drawn ??= performance.now();
+              if (typeof data === 'string' && data.includes('"t":"vis"')) window.visible = JSON.parse(data).v;
               super.send(data);
             }
           };
@@ -118,13 +127,23 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       assert.equal(await evaluate('window.desktops'), 0);
       await evaluate("document.querySelector('#ppage .dfav').click()");
       await until(() => evaluate("localStorage.getItem('peek-favorite')?.endsWith('/notes')"), 'favorite app');
+      const firstFrame = () => until(() => evaluate("window.drawn && window.drawn - window.clicked"), 'hosted desktop first frame')
+        .catch(async error => {
+          console.log('Hosted screen', await evaluate(`({ path: location.pathname, sockets: window.desktops, visible: window.visible,
+            paused: document.body.classList.contains('sleeping'), message: document.querySelector('#msg')?.textContent,
+            width: document.querySelector('#screen')?.width, timing: window.timing })`), errors);
+          throw error;
+        });
       await evaluate("window.clicked = performance.now(); document.querySelector('#ppage .ptab').click()");
-      const ms = await until(() => evaluate("window.drawn && window.drawn - window.clicked"), 'hosted desktop first frame');
+      const ms = await firstFrame();
+      assert.equal(await evaluate("window.timing.active"), '1', 'desktop must request the first frame in the handshake');
       assert.equal(await evaluate('window.desktops'), 1);
       await evaluate('history.back()');
       await until(() => evaluate(frame), 'return to warm app');
+      await until(() => evaluate("window.visible === false"), 'paused desktop');
       await evaluate("document.querySelector('#ppage .ptab').click()");
       await until(() => evaluate("location.pathname === '/screen/desk' && !document.querySelector('#ppage')"), 'return to screen');
+      await until(() => evaluate("window.visible === true"), 'resumed desktop');
       assert.equal(await evaluate('window.desktops'), 1);
       console.log(`PASS: hosted app opens without desktop, Screen draws in ${ms.toFixed(1)} ms on loopback, warm switching reuses one socket`);
       await evaluate('history.back()');
@@ -147,12 +166,14 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       console.log('PASS: app favorite, filtered card timestamp, direct app links, management and recovery in both fleet layouts');
       await evaluate("document.querySelector('#ppage-head button').click()");
       await until(() => evaluate("!!document.querySelector('.dopen')"), 'machine list');
-      await Bun.sleep(2000);
+      // Let the host release capture before the regular machine click.
+      await Bun.sleep(6000);
       await evaluate("window.drawn = null; window.clicked = performance.now(); document.querySelector('.dopen').click()");
-      const direct = await until(() => evaluate("window.drawn && window.drawn - window.clicked"), 'machine first frame');
+      const direct = await firstFrame();
+      assert.equal(await evaluate("window.timing.active"), '1');
       assert.deepEqual(errors, []);
-      console.log(`PASS: machine click to first frame in ${direct.toFixed(1)} ms on loopback`);
       assert.ok(ms < 500 && direct < 500, 'first frame took at least 500 ms');
+      console.log(`PASS: machine click to first frame in ${direct.toFixed(1)} ms on loopback`);
     }
   } finally {
     ws?.close(); browser.kill(); await browser.exited;

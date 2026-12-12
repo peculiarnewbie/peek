@@ -1,7 +1,7 @@
 // State shared by the UI and the connection. Plain signals, so imperative
 // code (input, the socket) and components read and write the same values.
-import { createSignal, createStore, flush } from 'solid-js';
-import { current, HOSTED } from './hosted';
+import { createMemo, createRoot, createSignal, createStore, flush } from 'solid-js';
+import { current, HOSTED, shownPage } from './hosted';
 import { resolve, type Settings } from './settings';
 import { store } from './util';
 
@@ -54,8 +54,11 @@ export function setMessage(text: string, action: MessageAction | null = null) {
 export const [sleeping, setSleeping] = createSignal(false);
 /** Paused by "Pause when unfocused" rather than by the user. */
 export const [autoSlept, setAutoSlept] = createSignal(false);
-/** A provider's own page is shown in place of the screen (Frame.tsx). */
-export const [onPage, setOnPage] = createSignal(false);
+/** The provider in the machine client's panel, if any. */
+export const [framed, setFramed] = createSignal<string | null>(null);
+/** The socket handshake needs the new route's visibility immediately, even
+ *  before effects run to unmount the previous page. */
+export const onPage = createRoot(() => createMemo(() => !!framed() || (HOSTED && !!shownPage())));
 /** Whether this browser tab is hidden (backgrounded or minimized). */
 export const [tabHidden, setTabHidden] = createSignal(document.hidden);
 document.addEventListener('visibilitychange', () => { setTabHidden(document.hidden); flush(); });

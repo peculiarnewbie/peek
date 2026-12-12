@@ -2,12 +2,12 @@ import { For, onSettled, Show } from 'solid-js';
 import { setSleep, setStats, showSettings, toggleFullscreen, toggleKeyboard, togglePin, toggleTouchMode } from '../actions';
 import { focusScreen } from '../screen';
 import {
-  barOpen, cfg, fullscreen, isTouch, kbdOpen, keysMenu, live, monitors, pinned, setBarOpen, setIsTouch, setKeysMenu,
+  barOpen, cfg, framed, fullscreen, isTouch, kbdOpen, keysMenu, live, monitors, pinned, setBarOpen, setIsTouch, setKeysMenu,
   settingsOpen, sleeping, statsMode, touchMode, viewOnly,
 } from '../state';
 import { current, home, HOSTED } from '../hosted';
 import { Icon } from './Icons';
-import { appPages, framed, openPage } from './Frame';
+import { appPages, openPage } from './Frame';
 import { SendKeys } from './SendKeys';
 
 /** The pill at the top: a dot until hovered (or tapped), unless pinned or settings are open. */
