@@ -45,15 +45,13 @@
 //! Anything refused answers `{"t":"error","why":".."}`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use peek_provider::{Event, Pipe, events};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-use crate::provider::{self, Event};
 
 /// Wake-on-LAN's customary port.
 const WOL_PORT: u16 = 9;
@@ -132,14 +130,17 @@ struct LastTest {
 }
 
 /// Run the provider until the core goes away.
-pub fn run(input: File, core: Arc<provider::ToCore>, view_only: bool) {
+pub fn run(view_only: bool, pipe: &Mutex<Pipe>) {
     // It shows on the cards, and wants to hear of the other machines.
-    core.about(r#"{"places":["card"],"peers":true}"#);
+    if pipe.lock().unwrap().about(json!({"places": ["card"], "peers": true})).is_err() {
+        return;
+    }
     let state: Arc<Mutex<State>> = Arc::default();
-    provider::serve(input, |event| {
-        if let Event::Text(channel, text) = event {
-            let (answer, then) = answer(&text, view_only, &state);
-            core.text(channel, &answer.to_string());
+    for event in events(1 << 20) {
+        if let Event::Text(channel, request) = event {
+            let (answer, then) = answer(&request, view_only, &state);
+            // Flush the reply before starting a sleep or arming a delayed wake.
+            if pipe.lock().unwrap().text(channel, answer).is_err() { return; }
             match then {
                 Then::Nothing => {}
                 Then::Sleep { test } => {
@@ -160,7 +161,7 @@ pub fn run(input: File, core: Arc<provider::ToCore>, view_only: bool) {
                 })),
             }
         }
-    });
+    }
 }
 
 /// Go to sleep. As a test: with a wake timer set first, and keeping how it
@@ -261,12 +262,9 @@ fn is_error(answer: &Value) -> bool {
 }
 
 /// The answer to one request, and what to do once it is sent.
-fn answer(text: &str, view_only: bool, state: &Mutex<State>) -> (Value, Then) {
-    let Ok(req) = serde_json::from_str::<Value>(text) else {
-        return (error("not JSON"), Then::Nothing);
-    };
+fn answer(req: &Value, view_only: bool, state: &Mutex<State>) -> (Value, Then) {
     match req["t"].as_str().unwrap_or("") {
-        "view" if req["place"] == "card" => (card_now(&req, view_only, state), Then::Nothing),
+        "view" if req["place"] == "card" => (card_now(req, view_only, state), Then::Nothing),
         "view" => (error("power shows nothing there"), Then::Nothing),
         // A button on one of this machine's views.
         "do" => {
@@ -287,7 +285,7 @@ fn answer(text: &str, view_only: bool, state: &Mutex<State>) -> (Value, Then) {
                     state.wakes.insert(format_mac(&mac), Wake { at: SystemTime::now(), timer: false });
                 }
             }
-            (card_now(&req, view_only, state), then)
+            (card_now(req, view_only, state), then)
         }
         // The same provider on another machine, through the browser: it
         // may ask for a wake, and nothing else.
@@ -308,7 +306,7 @@ fn answer(text: &str, view_only: bool, state: &Mutex<State>) -> (Value, Then) {
             }
             (json!({ "t": "ok" }), then)
         }
-        _ => act(&req, view_only),
+        _ => act(req, view_only),
     }
 }
 
@@ -366,16 +364,7 @@ struct Record {
     tested_at: Option<u64>,
 }
 
-/// Another paired machine, as the browser tells of it.
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Peer {
-    id: String,
-    name: String,
-    /// It answers the browser now.
-    up: bool,
-    record: Option<Record>,
-}
+type Peer = peek_provider::Peer<Record>;
 
 /// What a card is made from, on this machine's side.
 struct Me {
@@ -393,7 +382,7 @@ struct Me {
 
 /// The card view for a request, from how this machine is now.
 fn card_now(req: &Value, view_only: bool, state: &Mutex<State>) -> Value {
-    let peers: Vec<Peer> = serde_json::from_value(req["peers"].clone()).unwrap_or_default();
+    let peers: Vec<Peer> = peek_provider::peers(req);
     let mut target = target();
     // A card that was there a moment ago: the machine is just awake, or its
     // cable just moved, and the link is not up yet. Give it a moment before
@@ -1106,20 +1095,20 @@ mod tests {
     fn a_view_only_machine_neither_sleeps_nor_wakes_another() {
         let state = Mutex::default();
         for request in [
-            r#"{"t":"sleep"}"#, r#"{"t":"sleep","test":true}"#, r#"{"t":"do","do":{"t":"sleep"}}"#,
-            r#"{"t":"wake"}"#, r#"{"t":"wake","after":10}"#, r#"{"t":"do","do":{"t":"wake"}}"#,
-            r#"{"t":"peer","do":{"t":"wake"}}"#,
+            json!({"t":"sleep"}), json!({"t":"sleep","test":true}), json!({"t":"do","do":{"t":"sleep"}}),
+            json!({"t":"wake"}), json!({"t":"wake","after":10}), json!({"t":"do","do":{"t":"wake"}}),
+            json!({"t":"peer","do":{"t":"wake"}}),
         ] {
-            let (answer, then) = super::answer(request, true, &state);
+            let (answer, then) = super::answer(&request, true, &state);
             assert_eq!(answer["why"], "this machine is view-only");
             assert_eq!(then, Then::Nothing);
         }
-        let (answer, _) = super::answer(r#"{"t":"wake","mac":"0a:1b:2c:3d:4e:5f"}"#, false, &state);
+        let (answer, _) = super::answer(&json!({"t":"wake","mac":"0a:1b:2c:3d:4e:5f"}), false, &state);
         assert_eq!(answer["t"], "error");
-        let (answer, _) = super::answer("{", false, &state);
+        let (answer, _) = super::answer(&Value::Null, false, &state);
         assert_eq!(answer["t"], "error");
         // Another machine may ask for a wake, and for nothing else.
-        let (answer, then) = super::answer(r#"{"t":"peer","do":{"t":"sleep"}}"#, false, &state);
+        let (answer, then) = super::answer(&json!({"t":"peer","do":{"t":"sleep"}}), false, &state);
         assert_eq!((answer["t"].as_str(), then), (Some("error"), Then::Nothing));
     }
 

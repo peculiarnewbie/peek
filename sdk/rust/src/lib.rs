@@ -1,4 +1,5 @@
 //! Blocking provider protocol v1. Keep stdout for frames and stop on EOF.
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -24,6 +25,30 @@ pub fn settings() -> Value {
 
 pub fn view_only() -> bool {
     std::env::var("PEEK_VIEW_ONLY").is_ok_and(|v| v == "1")
+}
+
+/// Browser-reported status and the last record from the same provider on a peer.
+/// A record may be stale and never authorizes an action.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Peer<R = Value> {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub up: bool,
+    pub record: Option<R>,
+}
+
+/// Decode the provisional `peers` list on a card view or action request.
+/// A malformed entry does not hide other machines.
+pub fn peers<R: DeserializeOwned>(request: &Value) -> Vec<Peer<R>> {
+    let Some(entries) = request["peers"].as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| Peer::<R>::deserialize(entry).ok())
+        .filter(|peer| !peer.id.is_empty())
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -202,6 +227,29 @@ mod tests {
             read_events(&pipe.0[..], 256).collect::<Vec<_>>(),
             [Event::Text(7, view.clone()), Event::Text(u64::MAX, view)]
         );
+    }
+
+    #[test]
+    fn peers_decode_independently_and_allow_missing_records() {
+        #[derive(Deserialize)]
+        struct Record {
+            count: u32,
+        }
+        let request = json!({"peers": [
+            {"id":"a","name":"Desk","up":false,"record":{"count":7}},
+            {"id":"b","up":true,"record":{"count":"bad"}},
+            {"id":"","up":true},
+            {"id":"c","up":true},
+            {"id":"d","up":false,"record":null}
+        ]});
+        let entries = peers::<Record>(&request);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "Desk");
+        assert!(!entries[0].up);
+        assert_eq!(entries[0].record.as_ref().unwrap().count, 7);
+        assert_eq!(entries[1].id, "c");
+        assert!(entries[1].record.is_none() && entries[2].record.is_none());
+        assert!(peers::<Value>(&json!({})).is_empty());
     }
 
     #[test]

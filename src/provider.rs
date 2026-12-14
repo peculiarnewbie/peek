@@ -778,11 +778,6 @@ impl ToCore {
         self.send(LOG, 0, line.as_bytes());
     }
 
-    /// A message for the client on `channel`.
-    pub fn text(&self, channel: u64, text: &str) {
-        self.send(TEXT, channel, text.as_bytes());
-    }
-
     /// What this provider says of itself: a JSON object.
     pub fn about(&self, json: &str) {
         self.send(ABOUT, 0, json.as_bytes());
@@ -793,34 +788,6 @@ impl ToCore {
 pub fn connect() -> (File, Arc<ToCore>) {
     let (input, output) = stdio();
     (input, Arc::new(ToCore(Mutex::new(output))))
-}
-
-/// What the core asks of a provider.
-pub enum Event {
-    /// A channel opened, with how: `{}` for a new one, or what this
-    /// provider's predecessor last gave as its state.
-    Open(u64, String),
-    /// A client's message.
-    Text(u64, String),
-    Close(u64),
-}
-
-/// Hand each thing the core says to `on`, until the core goes away. For
-/// providers simpler than the screen, which need no state kept for the next.
-pub fn serve(input: File, mut on: impl FnMut(Event)) {
-    let mut input = BufReader::new(input);
-    while let Ok((kind, channel, payload)) = read_frame(&mut input) {
-        match kind {
-            OPEN => on(Event::Open(channel, String::from_utf8(payload).unwrap_or_default())),
-            TEXT => {
-                if let Ok(text) = String::from_utf8(payload) {
-                    on(Event::Text(channel, text));
-                }
-            }
-            CLOSE => on(Event::Close(channel)),
-            _ => {}
-        }
-    }
 }
 
 /// `peek --provider screen`: sessions of the screen, one for each channel

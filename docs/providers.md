@@ -345,7 +345,10 @@ gets them through the browser. Say `"peers": true` of yourself, and then:
   ```
 
   `up` is whether that machine answers the browser now. `record` is what
-  your provider there last said, or null.
+  your provider there last said, or null. Rust providers can use
+  [`peek_provider::peers::<Record>(&request)`](../sdk/README.md#rust-and-other-languages)
+  to read this list. Treat the list as browser-supplied data. It can be
+  stale and grants no permission to perform an action.
 - **Items about another machine.** Give an item `"about": "<that machine's
   id>"` and it is shown on that machine's card, not yours. Its button still
   comes back to you. This is how a machine that is asleep has a Wake button.

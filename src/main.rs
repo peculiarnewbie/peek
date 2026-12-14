@@ -41,11 +41,12 @@ static RECENT: Mutex<(u64, VecDeque<String>)> = Mutex::new((0, VecDeque::new()))
 const RECENT_LINES: usize = 1000;
 
 /// In a provider process: the core, which does the logging for both.
-static LOG_TO_CORE: OnceLock<Arc<provider::ToCore>> = OnceLock::new();
+type ProviderLog = Box<dyn Fn(&str) + Send + Sync>;
+static LOG_TO_CORE: OnceLock<ProviderLog> = OnceLock::new();
 
 pub fn log_line(line: std::fmt::Arguments<'_>) {
-    if let Some(core) = LOG_TO_CORE.get() {
-        core.log(&line.to_string());
+    if let Some(log) = LOG_TO_CORE.get() {
+        log(&line.to_string());
         return;
     }
     let line = format!("{} {line}", chrono::Local::now().format("%H:%M:%S"));
@@ -1244,8 +1245,19 @@ fn main() {
         if kind == "files" { peek_files::run(None); return; }
         if kind == "processes" { peek_processes::run(None); return; }
         if kind == "vitals" { vitals::run(); return; }
+        let view_only = args.view_only || peek_provider::view_only();
+        if kind == "power" {
+            // Background wake tasks and replies share one framed stdout writer.
+            let pipe = Arc::new(Mutex::new(peek_provider::Pipe::stdout()));
+            let log = pipe.clone();
+            let _ = LOG_TO_CORE.set(Box::new(move |line| { let _ = log.lock().unwrap().log(line); }));
+            power::run(view_only, &pipe);
+            return;
+        }
+
         let (from_core, core) = provider::connect();
-        let _ = LOG_TO_CORE.set(core.clone());
+        let log = core.clone();
+        let _ = LOG_TO_CORE.set(Box::new(move |line| log.log(line)));
         if let Some(page) = &args.provider_page {
             let page = match fs::canonicalize(page).ok().filter(|p| p.is_dir()) {
                 Some(page) => page,
@@ -1253,17 +1265,11 @@ fn main() {
             };
             core.about(&serde_json::json!({"page":page}).to_string());
         }
-        let view_only = args.view_only || std::env::var("PEEK_VIEW_ONLY").is_ok_and(|v| v == "1");
-        match kind.as_str() {
-            "power" => power::run(from_core, core, view_only),
-            _ => {
-                platform::init();
-                #[cfg(windows)]
-                platform::keep_device(args.keep_gpu);
-                let screen = screen::start(view_only, !args.no_clipboard, args.verbose, args.fps);
-                provider::run_screen(screen, from_core, core);
-            }
-        }
+        platform::init();
+        #[cfg(windows)]
+        platform::keep_device(args.keep_gpu);
+        let screen = screen::start(view_only, !args.no_clipboard, args.verbose, args.fps);
+        provider::run_screen(screen, from_core, core);
         return;
     }
 
