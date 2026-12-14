@@ -461,7 +461,7 @@ test('async refresh coalesces bursts and drops results for a closed channel', as
   ]);
 });
 
-for (const example of ['screen-blank', 'frame', 'drop']) {
+for (const example of ['screen-blank', 'frame', 'drop', 'snapshots']) {
   test(`the standalone ${example} folder ships the current provider SDK`, () => {
     const local = new URL(`../../examples/provider/${example}/peek.mjs`, import.meta.url);
     assert.deepEqual(readFileSync(local), readFileSync(new URL('../peek.mjs', import.meta.url)));

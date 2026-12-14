@@ -25,7 +25,7 @@ import { machines, reach, updateMachine, type Machine } from './hosted';
 import { store } from './util';
 import { ask, type Answer } from './provider-request';
 import { clean, type Item, type View } from './view-model';
-export type { ButtonItem, Item, MetersItem, OpenItem, TextItem, TilesItem, View } from './view-model';
+export type { ButtonItem, Item, MetersItem, OpenItem, TextItem, ThumbnailItem, TilesItem, View } from './view-model';
 
 /** What a machine says of one of its providers (`/.well-known/peek`). */
 export interface ProviderAbout {
@@ -74,13 +74,32 @@ function loadCards(): Record<string, Record<string, View>> {
       if (!views || typeof views !== 'object' || Array.isArray(views)) continue;
       const byProvider: Record<string, View> = {};
       for (const [provider, view] of Object.entries(views as Record<string, unknown>)) {
-        const cleaned = clean(view);
+        const cleaned = persistentView(clean(view));
         if (cleaned.items.length) byProvider[provider] = cleaned;
       }
       if (Object.keys(byProvider).length) out[id] = byProvider;
     }
     return out;
   } catch { return {}; }
+}
+
+/** Card media belongs to the live host response and must never enter storage. */
+function persistentView(view: View): View {
+  const items = view.items.filter(item => item.kind !== 'thumbnail');
+  return items.length === view.items.length ? view : { ...view, items };
+}
+
+/** Remove transient media if a provider accidentally puts it in its record. */
+function persistentRecord(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(persistentRecord).filter(v => v !== undefined);
+  if (!value || typeof value !== 'object') return value;
+  if ((value as { kind?: unknown }).kind === 'thumbnail') return undefined;
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [key, child] of Object.entries(value)) {
+    const kept = persistentRecord(child);
+    if (kept !== undefined) out[key] = kept;
+  }
+  return out;
 }
 
 let cachedCards = loadCards();
@@ -118,6 +137,11 @@ export function watchCards(filter: string | null) {
     selection = undefined;
     for (const key of timers.keys()) cancel(key);
     for (const key of requests.keys()) cancel(key);
+    setCards(s => {
+      for (const providers of Object.values(s)) for (const view of Object.values(providers)) {
+        if (view.items.some(item => item.kind === 'thumbnail')) view.items = persistentView(view).items;
+      }
+    });
     setReports(reconcile({}));
     setCardError(reconcile({}));
   };
@@ -168,16 +192,17 @@ function keep(m: Machine, provider: string, answer: Answer) {
   });
   setReports(s => { s[`${m.id}/${provider}`] = { at: Date.now(), failed: false }; });
   if (view.items.length) {
-    (cachedCards[m.id] ??= {})[provider] = view;
+    (cachedCards[m.id] ??= {})[provider] = persistentView(view);
   } else if (cachedCards[m.id]) {
     delete cachedCards[m.id][provider];
     if (!Object.keys(cachedCards[m.id]).length) delete cachedCards[m.id];
   }
   saveCards();
   if (answer.record !== undefined) {
+    const record = persistentRecord(answer.record);
     const now = machines().find(x => x.id === m.id);
-    if (now && JSON.stringify(now.records?.[provider]) !== JSON.stringify(answer.record)) {
-      updateMachine(m.id, { records: { ...now.records, [provider]: answer.record } });
+    if (now && JSON.stringify(now.records?.[provider]) !== JSON.stringify(record)) {
+      updateMachine(m.id, { records: { ...now.records, [provider]: record } });
       for (const other of machines()) {
         if (other.id !== m.id && reach[other.id] === 'up' && withPlace(other, 'card').some(p => p.name === provider && p.peers)) {
           again(other.id, provider, 1);
@@ -282,7 +307,7 @@ export function cardItems(m: Machine, filter?: string | null): Shown[] {
       }
     }
   }
-  return shown;
+  return shown.filter(s => s.item.kind !== 'thumbnail' || !cardStale(s));
 }
 
 /** A button on `on`'s card was pressed. */

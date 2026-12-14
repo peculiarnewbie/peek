@@ -25,6 +25,7 @@ export type Item =
   | (ReturnType<typeof text> & { tone?: 'hint' | 'error'; busy?: boolean })
   | ReturnType<typeof button>
   | { kind: 'open'; label: string; route?: string }
+  | { kind: 'thumbnail'; jpeg: string; alt: string }
   | { kind: 'tiles'; tiles: { label: string; value: string }[] }
   | { kind: 'meters'; meters: { label: string; fraction: number; text: string }[] };
 export type View = Item[] | {
