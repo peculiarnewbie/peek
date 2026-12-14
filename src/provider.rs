@@ -783,12 +783,6 @@ impl ToCore {
         self.send(TEXT, channel, text.as_bytes());
     }
 
-    /// How to open `channel` again as it is now, for the provider after
-    /// this one: it gets this back as the channel's opening.
-    pub fn state(&self, channel: u64, json: &str) {
-        self.send(STATE, channel, json.as_bytes());
-    }
-
     /// What this provider says of itself: a JSON object.
     pub fn about(&self, json: &str) {
         self.send(ABOUT, 0, json.as_bytes());

@@ -820,6 +820,7 @@ dependencies = [
  "libwebp-sys2 0.2.0",
  "peek-files",
  "peek-processes",
+ "peek-provider",
  "png",
  "qrcode",
  "rayon",

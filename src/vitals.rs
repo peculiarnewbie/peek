@@ -6,11 +6,12 @@
 //! card, figures and meters for its page (see `view`). Nothing is read
 //! while nobody asks.
 
-use std::fs::File;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::provider;
+use peek_provider::{Event, Pipe, events};
+use serde_json::{Value, json};
 
 /// Processor time so far, summed over every core: (busy, total), in any unit.
 #[cfg(windows)]
@@ -191,13 +192,13 @@ fn duration(seconds: u64) -> String {
 
 /// A reading as something to show: the client draws it as described, and
 /// knows nothing of processors or storage (docs/providers.md).
-fn view(reading: &Reading, place: Place) -> String {
+fn view(reading: &Reading, place: Place) -> Value {
     let cpu = reading.cpu.map_or("– %".to_string(), |c| format!("{} %", c.round()));
     let mem = reading.mem.map_or("– %".to_string(), |(used, total)| percent(used, total));
     let (used, total) = reading.disks.iter().fold((0, 0), |(u, t), d| (u + d.1, t + d.2));
     let storage = percent(used, total);
     let view = match place {
-        Place::Card => serde_json::json!({
+        Place::Card => json!({
             "items": [{
                 "kind": "text",
                 "tone": "hint",
@@ -206,7 +207,7 @@ fn view(reading: &Reading, place: Place) -> String {
         }),
         Place::Page => {
             let meter = |label: &str, used: u64, total: u64| {
-                serde_json::json!({
+                json!({
                     "label": label,
                     "fraction": if total == 0 { 0.0 } else { used as f64 / total as f64 },
                     "text": of_gb(used, total),
@@ -218,7 +219,7 @@ fn view(reading: &Reading, place: Place) -> String {
                 .map(|(used, total)| meter("Memory", *used, *total))
                 .chain(reading.disks.iter().map(|(name, used, total)| meter(name, *used, *total)))
                 .collect();
-            serde_json::json!({
+            json!({
                 "title": "This machine",
                 "aside": format!("up {}", duration(reading.up)),
                 "items": [
@@ -232,111 +233,128 @@ fn view(reading: &Reading, place: Place) -> String {
             })
         }
     };
-    serde_json::json!({ "t": "view", "place": place.name(), "view": view }).to_string()
+    json!({ "t": "view", "place": place.name(), "view": view })
 }
 
-/// How a channel that watches the page is opened again by the provider
-/// after this one.
-const WATCHING: &str = r#"{"watch":"page"}"#;
+/// One-shot card requests and page subscriptions share a single sampler.
+#[derive(Default)]
+struct Channels {
+    watching: BTreeSet<u64>,
+    cards: Vec<u64>,
+    pages: BTreeSet<u64>,
+    gone: bool,
+}
 
-/// Run the provider until the core goes away.
-///
-/// A client asks for a view (`{"t":"view","place":"card"}`) and gets one.
-/// Asked for the page's, it gets one a second from then on, for as long as
-/// its channel is open. Nothing is read while nobody asks.
-pub fn run(input: File, core: Arc<provider::ToCore>) {
-    #[derive(Default)]
-    struct Channels {
-        /// Watching the page.
-        watching: Vec<u64>,
-        /// Asked since the last reading: they get a view straight away.
-        asked: Vec<(u64, Place)>,
-        gone: bool,
+impl Channels {
+    fn watch(&mut self, channel: u64) {
+        self.watching.insert(channel);
+        self.pages.insert(channel);
     }
-    core.about(r#"{"places":["card","page"]}"#);
-    let state: Arc<(Mutex<Channels>, Condvar)> = Arc::default();
-    let sampler = {
-        let state = state.clone();
-        let core = core.clone();
-        std::thread::spawn(move || {
-            let (lock, wake) = &*state;
-            let mut sampler = Sampler::default();
-            let mut ticked = Instant::now() - Duration::from_secs(1);
-            loop {
-                let mut channels = lock.lock().unwrap();
-                while channels.watching.is_empty() && channels.asked.is_empty() && !channels.gone {
-                    channels = wake.wait(channels).unwrap();
-                }
-                let due = ticked + Duration::from_secs(1);
-                while channels.asked.is_empty() && !channels.gone && Instant::now() < due {
-                    channels = wake.wait_timeout(channels, due - Instant::now()).unwrap().0;
-                }
-                if channels.gone {
-                    return;
-                }
-                let mut to = std::mem::take(&mut channels.asked);
-                if Instant::now() >= due && !channels.watching.is_empty() {
-                    ticked = Instant::now();
-                    // Everyone watching, once each.
-                    to.retain(|(_, place)| *place != Place::Page);
-                    to.extend(channels.watching.iter().map(|c| (*c, Place::Page)));
-                }
-                drop(channels);
-                if to.is_empty() {
-                    continue;
-                }
-                let reading = sampler.reading();
-                let (card, page) = (view(&reading, Place::Card), view(&reading, Place::Page));
-                for (channel, place) in to {
-                    core.text(channel, if place == Place::Card { &card } else { &page });
-                }
-            }
-        })
-    };
-    provider::serve(input, |event| {
-        let (lock, wake) = &*state;
+
+    fn close(&mut self, channel: u64) {
+        self.watching.remove(&channel);
+        self.pages.remove(&channel);
+        self.cards.retain(|c| *c != channel);
+    }
+
+    fn take(&mut self, tick: bool) -> (Vec<u64>, BTreeSet<u64>) {
+        if tick {
+            self.pages.extend(&self.watching);
+        }
+        (std::mem::take(&mut self.cards), std::mem::take(&mut self.pages))
+    }
+}
+
+type State = (Mutex<Channels>, Condvar);
+
+fn sample(state: &State, output: &Mutex<Pipe>) -> std::io::Result<()> {
+    let (lock, wake) = state;
+    let mut sampler = Sampler::default();
+    let mut due = Instant::now();
+    loop {
         let mut channels = lock.lock().unwrap();
-        let watch = |channels: &mut Channels, channel: u64| {
-            if !channels.watching.contains(&channel) {
-                channels.watching.push(channel);
-            }
-            channels.asked.push((channel, Place::Page));
-        };
-        match event {
-            provider::Event::Open(channel, how) => {
-                if how.contains(r#""watch""#) {
-                    watch(&mut channels, channel);
-                }
-            }
-            provider::Event::Close(channel) => {
-                channels.watching.retain(|c| *c != channel);
-                channels.asked.retain(|(c, _)| *c != channel);
-            }
-            provider::Event::Text(channel, text) => {
-                let ask = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-                match (ask["t"].as_str(), ask["place"].as_str()) {
-                    (Some("view"), Some("card")) => channels.asked.push((channel, Place::Card)),
-                    (Some("view"), Some("page")) => {
-                        watch(&mut channels, channel);
-                        core.state(channel, WATCHING);
-                    }
-                    _ => {
-                        core.text(channel, r#"{"t":"error","why":"vitals only shows: ask for a view of card or page"}"#);
-                        return;
-                    }
-                }
+        while channels.cards.is_empty() && channels.pages.is_empty() && !channels.gone {
+            if channels.watching.is_empty() {
+                channels = wake.wait(channels).unwrap();
+            } else {
+                let wait = due.saturating_duration_since(Instant::now());
+                if wait.is_zero() { break; }
+                channels = wake.wait_timeout(channels, wait).unwrap().0;
             }
         }
-        wake.notify_all();
-    });
-    state.0.lock().unwrap().gone = true;
-    state.1.notify_all();
+        if channels.gone { return Ok(()); }
+        let tick = !channels.watching.is_empty() && Instant::now() >= due;
+        if tick { due = Instant::now() + Duration::from_secs(1); }
+        let (cards, pages) = channels.take(tick);
+        drop(channels);
+
+        let reading = sampler.reading();
+        let mut output = output.lock().unwrap();
+        if !cards.is_empty() {
+            output.broadcast_text(cards, view(&reading, Place::Card))?;
+        }
+        if !pages.is_empty() {
+            output.broadcast_text(pages, view(&reading, Place::Page))?;
+        }
+    }
+}
+
+/// Cards get one reading. Pages get one a second until their channel closes.
+/// Read stdin separately so the first CPU sample never delays a close.
+pub fn run() {
+    let mut pipe = Pipe::stdout();
+    if pipe.about(json!({"places": ["card", "page"]})).is_err() { return; }
+    let output = Arc::new(Mutex::new(pipe));
+    let state = Arc::<State>::default();
+    let sampler = {
+        let state = state.clone();
+        let output = output.clone();
+        std::thread::spawn(move || sample(&state, &output))
+    };
+    let (lock, wake) = &*state;
+    for event in events(64 << 10) {
+        match event {
+            Event::Open(channel, how) if how["watch"] == "page" => lock.lock().unwrap().watch(channel),
+            Event::Close(channel) => lock.lock().unwrap().close(channel),
+            Event::Text(channel, ask) => match (ask["t"].as_str(), ask["place"].as_str()) {
+                (Some("view"), Some("card")) => lock.lock().unwrap().cards.push(channel),
+                (Some("view"), Some("page")) => {
+                    if output.lock().unwrap().state(channel, json!({"watch": "page"})).is_err() { break; }
+                    lock.lock().unwrap().watch(channel);
+                }
+                _ => {
+                    let error = json!({"t": "error", "why": "vitals only shows: ask for a view of card or page"});
+                    if output.lock().unwrap().text(channel, error).is_err() { break; }
+                    continue;
+                }
+            },
+            _ => continue,
+        }
+        wake.notify_one();
+    }
+    lock.lock().unwrap().gone = true;
+    wake.notify_one();
     let _ = sampler.join();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tick_includes_each_watcher_once_and_skips_closed_channels() {
+        let mut channels = Channels::default();
+        channels.watch(7);
+        channels.watch(7);
+        channels.watch(8);
+        channels.cards.extend([7, 8, 9]);
+        channels.close(8);
+        assert_eq!(channels.take(true), (vec![7, 9], BTreeSet::from([7])));
+        assert_eq!(channels.take(false), (vec![], BTreeSet::new()));
+        assert_eq!(channels.take(true).1, BTreeSet::from([7]));
+        channels.close(7);
+        assert_eq!(channels.take(true), (vec![], BTreeSet::new()));
+    }
 
     #[test]
     fn a_reading_is_described_for_the_card_and_for_the_page() {
@@ -347,11 +365,11 @@ mod tests {
             disks: vec![("C:".into(), 300 * GB, 500 * GB), ("D:".into(), 0, 0)],
             up: 3 * 3600 + 12 * 60,
         };
-        let card: serde_json::Value = serde_json::from_str(&view(&reading, Place::Card)).unwrap();
+        let card = view(&reading, Place::Card);
         assert_eq!(card["place"], "card");
         assert_eq!(card["view"]["items"][0]["text"], "Processor 12 % · Memory 25 % · Storage 60 %");
 
-        let page: serde_json::Value = serde_json::from_str(&view(&reading, Place::Page)).unwrap();
+        let page = view(&reading, Place::Page);
         assert_eq!(page["view"]["aside"], "up 3h 12m");
         assert_eq!(page["view"]["items"][0]["tiles"][1]["value"], "25 %");
         let meters = &page["view"]["items"][1]["meters"];
@@ -362,7 +380,7 @@ mod tests {
         // An empty drive, and a machine that cannot say: no division by nothing.
         assert_eq!(meters[2]["fraction"], 0.0);
         let unknown = Reading { cpu: None, mem: None, disks: Vec::new(), up: 59 };
-        let card: serde_json::Value = serde_json::from_str(&view(&unknown, Place::Card)).unwrap();
+        let card = view(&unknown, Place::Card);
         assert_eq!(card["view"]["items"][0]["text"], "Processor – % · Memory – % · Storage – %");
         assert_eq!(duration(59), "59s");
         assert_eq!(duration(2 * 86400 + 5 * 3600), "2d 5h");

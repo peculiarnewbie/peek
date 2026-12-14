@@ -1243,6 +1243,7 @@ fn main() {
         }
         if kind == "files" { peek_files::run(None); return; }
         if kind == "processes" { peek_processes::run(None); return; }
+        if kind == "vitals" { vitals::run(); return; }
         let (from_core, core) = provider::connect();
         let _ = LOG_TO_CORE.set(core.clone());
         if let Some(page) = &args.provider_page {
@@ -1254,7 +1255,6 @@ fn main() {
         }
         let view_only = args.view_only || std::env::var("PEEK_VIEW_ONLY").is_ok_and(|v| v == "1");
         match kind.as_str() {
-            "vitals" => vitals::run(from_core, core),
             "power" => power::run(from_core, core, view_only),
             _ => {
                 platform::init();
