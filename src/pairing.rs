@@ -37,6 +37,38 @@ pub struct Client {
     /// Unix seconds.
     pub created: u64,
     pub last_seen: u64,
+    /// Shared by all authenticated copies, including sockets still upgrading.
+    #[serde(skip)]
+    revoked: tokio::sync::watch::Sender<bool>,
+}
+
+/// The authority behind a host token or a verified page ticket.
+pub enum Access {
+    Direct,
+    Paired(Client),
+}
+
+impl Access {
+    pub async fn revoked(&self) {
+        match self {
+            Self::Direct => std::future::pending().await,
+            Self::Paired(client) => {
+                let mut signal = client.revoked.subscribe();
+                // wait_for checks the current value before waiting for a change.
+                let _ = signal.wait_for(|revoked| *revoked).await;
+            }
+        }
+    }
+}
+
+/// Authenticated context for a page socket. Only the issuer ID and expiry
+/// travel with the signature. Credentials and installation IDs stay here.
+#[derive(Clone, Copy)]
+pub struct FrameScope<'a> {
+    pub provider: &'a str,
+    pub installation: &'a str,
+    pub view_only: bool,
+    pub host_token: Option<&'a str>,
 }
 
 struct Code {
@@ -171,23 +203,38 @@ impl Pairing {
         })
     }
 
-    /// A provider's ticket stays valid across restarts using this config.
-    pub fn frame_ticket(&self, name: &str, lifetime: Duration) -> String {
+    /// A paired ticket needs the same pairing on every new connection.
+    /// Direct access follows the host token (or its tokenless mode).
+    pub fn frame_ticket(&self, scope: FrameScope<'_>, client: Option<&Client>, lifetime: Duration) -> String {
         let expiry = now_secs() + lifetime.as_secs();
-        format!("{expiry:x}.{}", self.frame_signature(name, expiry))
+        let issuer = client.map_or("host", |c| &c.id);
+        format!("{expiry:x}.{issuer}.{}", self.frame_signature(scope, client, expiry))
     }
 
-    pub fn frame_ticket_ok(&self, ticket: &str, name: &str) -> bool {
-        let Some((expiry, signature)) = ticket.split_once('.') else { return false };
+    pub fn frame_access(&self, ticket: &str, scope: FrameScope<'_>) -> Option<Access> {
+        let (expiry, signed) = ticket.split_once('.')?;
+        let (issuer, signature) = signed.split_once('.')?;
         if expiry.len() > 16 || !expiry.bytes().all(|b| b.is_ascii_hexdigit()) || signature.len() != 64 {
-            return false;
+            return None;
         }
-        let Ok(expiry) = u64::from_str_radix(expiry, 16) else { return false };
-        now_secs() < expiry && same(signature, &self.frame_signature(name, expiry))
+        let expiry = u64::from_str_radix(expiry, 16).ok()?;
+        if now_secs() >= expiry { return None; }
+        if issuer == "host" {
+            return same(signature, &self.frame_signature(scope, None, expiry)).then_some(Access::Direct);
+        }
+        let clients = self.clients.lock().unwrap();
+        let client = clients.iter().find(|c| c.id == issuer)?;
+        same(signature, &self.frame_signature(scope, Some(client), expiry))
+            .then(|| Access::Paired(client.clone()))
     }
 
-    fn frame_signature(&self, name: &str, expiry: u64) -> String {
-        let message = format!("peek-frame-ticket-v1\0{name}\0{expiry}");
+    fn frame_signature(&self, scope: FrameScope<'_>, client: Option<&Client>, expiry: u64) -> String {
+        let FrameScope { provider, installation, view_only, host_token } = scope;
+        let authority = match client {
+            Some(c) => format!("client:{}:{}", c.id, c.hash),
+            None => host_token.map_or_else(|| "tailnet".into(), |token| format!("host:{}", hash(token))),
+        };
+        let message = format!("peek-frame-ticket-v2\0{provider}\0{installation}\0{view_only}\0{authority}\0{expiry}");
         hex(&hmac_sha256(self.local_secret.as_bytes(), message.as_bytes()))
     }
 
@@ -245,6 +292,7 @@ impl Pairing {
             hash: hash(&token),
             created: now_secs(),
             last_seen: now_secs(),
+            revoked: Default::default(),
         };
         let mut clients = self.clients.lock().unwrap();
         clients.push(client.clone());
@@ -260,7 +308,9 @@ impl Pairing {
         let hashed = hash(token);
         let mut clients = self.clients.lock().unwrap();
         let client = clients.iter_mut().find(|c| same(&c.hash, &hashed))?;
-        client.last_seen = now_secs();
+        let now = now_secs();
+        if client.last_seen == now { return Some(client.clone()); }
+        client.last_seen = now;
         let found = client.clone();
         self.save(&clients);
         Some(found)
@@ -270,11 +320,15 @@ impl Pairing {
         self.clients.lock().unwrap().clone()
     }
 
-    /// Unpair a browser. Its open sessions carry on until they disconnect.
+    /// Revoke under the same lock used to authenticate tokens and page tickets.
     pub fn revoke(&self, id: &str) -> bool {
         let mut clients = self.clients.lock().unwrap();
         let before = clients.len();
-        clients.retain(|c| c.id != id);
+        clients.retain(|c| {
+            if c.id != id { return true; }
+            c.revoked.send_replace(true);
+            false
+        });
         let removed = clients.len() != before;
         if removed {
             self.save(&clients);
@@ -428,28 +482,41 @@ mod tests {
         );
     }
 
+    const FILES: FrameScope<'static> = FrameScope {
+        provider: "files", installation: "built-in", view_only: false, host_token: Some("test token"),
+    };
+
     #[test]
-    fn frame_tickets_verify_until_expiry_and_only_for_their_provider() {
+    fn frame_tickets_verify_until_expiry_and_only_for_their_scope() {
         let dir = temp_dir();
         let p = Pairing::load(&dir).unwrap();
-        let ticket = p.frame_ticket("files", Duration::from_secs(60));
-        assert!(p.frame_ticket_ok(&ticket, "files"));
-        assert!(!p.frame_ticket_ok(&ticket, "processes"));
+        let ticket = p.frame_ticket(FILES, None, Duration::from_secs(60));
+        assert!(p.frame_access(&ticket, FILES).is_some());
+        for other in [
+            FrameScope { provider: "processes", ..FILES },
+            FrameScope { installation: "reinstalled", ..FILES },
+            FrameScope { view_only: true, ..FILES },
+            FrameScope { host_token: Some("rotated"), ..FILES },
+            FrameScope { host_token: None, ..FILES },
+        ] {
+            assert!(p.frame_access(&ticket, other).is_none());
+        }
 
-        let (expiry, signature) = ticket.split_once('.').unwrap();
+        let (expiry, signature) = ticket.split_once(".host.").unwrap();
         let changed = if signature.starts_with('0') { '1' } else { '0' };
         let later = u64::from_str_radix(expiry, 16).unwrap() + 1;
         for invalid in [
-            format!("{expiry}.{changed}{}", &signature[1..]),
-            format!("{later:x}.{signature}"),
-            format!("+{expiry}.{signature}"),
-            format!("10000000000000000.{signature}"),
-            format!("no-expiry.{signature}"),
+            format!("{expiry}.host.{changed}{}", &signature[1..]),
+            format!("{later:x}.host.{signature}"),
+            format!("+{expiry}.host.{signature}"),
+            format!("10000000000000000.host.{signature}"),
+            format!("no-expiry.host.{signature}"),
+            format!("{expiry}.{signature}"),
             format!("{ticket}.extra"),
             expiry.to_owned(),
-            p.frame_ticket("files", Duration::ZERO),
+            p.frame_ticket(FILES, None, Duration::ZERO),
         ] {
-            assert!(!p.frame_ticket_ok(&invalid, "files"), "{invalid}");
+            assert!(p.frame_access(&invalid, FILES).is_none(), "{invalid}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -457,13 +524,61 @@ mod tests {
     #[test]
     fn frame_tickets_survive_reloading_the_same_config() {
         let dir = temp_dir();
-        let ticket = Pairing::load(&dir).unwrap().frame_ticket("files", Duration::from_secs(60));
+        let ticket = Pairing::load(&dir).unwrap().frame_ticket(FILES, None, Duration::from_secs(60));
         let reloaded = Pairing::load(&dir).unwrap();
-        assert!(reloaded.frame_ticket_ok(&ticket, "files"));
+        assert!(reloaded.frame_access(&ticket, FILES).is_some());
         let other_dir = temp_dir();
-        assert!(!Pairing::load(&other_dir).unwrap().frame_ticket_ok(&ticket, "files"));
+        assert!(Pairing::load(&other_dir).unwrap().frame_access(&ticket, FILES).is_none());
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn unpairing_invalidates_only_that_browsers_tickets_even_after_restart() {
+        let dir = temp_dir();
+        let p = Pairing::load(&dir).unwrap();
+        let issue = |name| {
+            let (client, _) = p.redeem(&p.new_code().unwrap(), name).ok().unwrap();
+            let ticket = p.frame_ticket(FILES, Some(&client), Duration::from_secs(60));
+            (client.id, ticket)
+        };
+        let (id, phone) = issue("phone");
+        let (other, laptop) = issue("laptop");
+        let direct = p.frame_ticket(FILES, None, Duration::from_secs(60));
+        let p = Pairing::load(&dir).unwrap();
+        assert!(p.frame_access(&phone, FILES).is_some());
+        assert!(p.frame_access(&phone.replace(&id, &other), FILES).is_none());
+        assert!(p.revoke(&id));
+        assert!(p.frame_access(&phone, FILES).is_none());
+        let _ = p.redeem(&p.new_code().unwrap(), "phone").ok().unwrap();
+        let p = Pairing::load(&dir).unwrap();
+        assert!(p.frame_access(&phone, FILES).is_none());
+        assert!(p.frame_access(&laptop, FILES).is_some());
+        assert!(p.frame_access(&direct, FILES).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpairing_reaches_waiting_sockets_and_upgrades_still_in_progress() {
+        use futures_util::FutureExt;
+        let dir = temp_dir();
+        let p = Pairing::load(&dir).unwrap();
+        let (client, token) = p.redeem(&p.new_code().unwrap(), "phone").ok().unwrap();
+        let ticket = p.frame_ticket(FILES, Some(&client), Duration::from_secs(60));
+        let desktop = Access::Paired(p.check(&token).unwrap());
+        let page = p.frame_access(&ticket, FILES).unwrap();
+        let waiting = desktop.revoked();
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(p.revoke(&client.id));
+        assert!(waiting.now_or_never().is_some());
+        // The ticket was accepted, but its socket had not started listening.
+        assert!(page.revoked().now_or_never().is_some());
+
+        let (fresh, _) = p.redeem(&p.new_code().unwrap(), "phone").ok().unwrap();
+        assert!(Access::Paired(fresh).revoked().now_or_never().is_none());
+        assert!(Access::Direct.revoked().now_or_never().is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -11,6 +11,7 @@ import { bytes, duration, ms, perSec, store } from '../util';
 import { dropPages, own, pageProviders, pages, refreshOwn } from '../views';
 import { Icon } from './Icons';
 import { Figure, Items } from './View';
+import { appPages, openPage } from './Frame';
 
 /** Served by a host: read its descriptor; Frame refreshes it after changes. */
 if (!HOSTED && !SCREEN_PLUGIN) void refreshOwn();
@@ -295,6 +296,7 @@ export function Stats() {
               <div class="section-title"><span>{pages[name].title}</span><span class="aside">{pages[name].aside}</span></div>
             </Show>
             <Items items={pages[name]?.items ?? []}
+              onOpen={!SCREEN_PLUGIN && appPages().includes(name) ? route => openPage(name, route) : undefined}
               onPress={item => { if (!item.confirm || confirm(item.confirm)) send({ t: 'to', p: name, m: { t: 'do', do: item.do } }); }} />
           </div>
         )}</For>

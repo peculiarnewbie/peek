@@ -460,7 +460,9 @@ Then pair each browser with each machine:
   device** shows the same QR code, for a phone to scan.
 
 The browser trades the code for a token of its own. `peek clients` lists
-the paired browsers and `peek unpair <id>` removes one.
+the paired browsers and `peek unpair <id>` disconnects one immediately.
+This closes all desktop and plugin connections using that pairing, including
+the Plugins manager. Other paired browsers and direct host access stay connected.
 
 On the machine's side:
 
@@ -520,10 +522,25 @@ optional page. Settings → Manage plugins installs one from a folder, a
 `.tgz`, an HTTPS git address or npm, and starts, stops, updates and removes
 it without restarting peek. A plugin is a program that runs with peek's
 rights (SYSTEM under the Windows service), so install only ones you trust.
-See [the plugin contract](docs/plugin-release.md) and
+Run `peek plugin init my-plugin` to start with JavaScript, or add `--lang ts`
+for TypeScript or `--lang py` for Python. Run `peek plugin check ./my-plugin`
+to catch manifest errors and missing programs before running any plugin code.
+For a plugin you trust, `peek plugin dev ./my-plugin` runs it locally and
+prints a private preview URL. Save edits to refresh the preview. Press Ctrl+C
+to stop the provider and remove its temporary data.
+See the [SDK guide](sdk/),
+[the plugin contract](docs/plugin-release.md) and
 [the page protocol](docs/frames.md). The default screen stays built in;
 [screen as a plugin](experiments/screen-plugin/README.md) is an opt-in
 viability experiment.
+
+Try [Drop](examples/provider/drop/) to send text, links and files between
+paired machines. The hosted site asks before each transfer. The receiver
+keeps its own inbox, also available through the machine’s direct page.
+
+[Snapshots](examples/provider/snapshots/) puts a small desktop preview on
+the machine’s hosted card. Capture starts off. Once enabled, paired viewers
+can see snapshots without opening the desktop.
 
 ## How it works
 
@@ -584,7 +601,9 @@ viability experiment.
   machine, its program running there already could. Plugin installation from
   a paired browser defaults to off for a Windows service and on elsewhere.
   `peek plugin remote-install on|off` overrides the default. `--view-only` refuses
-  input, the clipboard and every provider's actions.
+  desktop input, the clipboard, plugin management changes, standard provider
+  actions (`do` and `peer`) and binary messages from plugin pages. Providers
+  must also respect `PEEK_VIEW_ONLY=1` for any custom commands they define.
 
 With `--no-token`:
 

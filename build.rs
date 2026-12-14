@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const INPUTS: &[&str] = &["src", "public", "machine", "package.json", "bun.lock", "tsconfig.json", "vite.config.ts"];
+const INPUTS: &[&str] = &["src", "public", "machine", "plugin-dev", "package.json", "bun.lock", "tsconfig.json", "vite.config.ts"];
 
 fn main() {
     // Which release channel this build belongs to, and its full version: a
@@ -30,6 +30,8 @@ fn main() {
     let install = if tool == "bun" { vec!["install", "--frozen-lockfile"] } else { vec!["install"] };
     run(&tool, &install, client);
     run(&tool, &["run", "build"], client);
+    // A separate entry point keeps all preview code off the desktop path.
+    run(&tool, &["run", "build:plugin-dev"], client);
 }
 
 /// Bun if it is installed, otherwise npm.

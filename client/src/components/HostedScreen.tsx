@@ -6,9 +6,9 @@ import { App } from '../App';
 import { showSettings, syncCfg } from '../actions';
 import { boot } from '../boot';
 import { connect, disconnect, onFirstFrame } from '../connection';
-import { about, current, learn, navigate, onScreenPage } from '../hosted';
+import { about, current, learn, navigate, onScreenPage, shownPage } from '../hosted';
 import { focusScreen } from '../screen';
-import { setMessage } from '../state';
+import { setDesktopReady, setMessage } from '../state';
 
 export function HostedScreen() {
   // (The connection code reads the state it needs as it goes: untracked here,
@@ -17,12 +17,17 @@ export function HostedScreen() {
     untrack(boot);
     return () => untrack(() => { disconnect(); showSettings(false); setMessage(''); });
   });
-  // (A memo: the list of machines changes whenever one says something new
-  // of itself, and that must not reconnect the one being shown.)
-  const shownId = createMemo(() => current()?.id);
-  createEffect(shownId, id => untrack(() => {
+  // An app only needs its ticket. Once Screen has been opened, keep that
+  // socket for this machine: ProviderPage pauses it while an app is visible.
+  const session = createMemo<{ id: string; desktop: boolean } | null>(previous => {
+    const id = current()?.id;
+    if (!id) return null;
+    if (previous?.id === id && (previous.desktop || shownPage())) return previous;
+    return { id, desktop: !shownPage() };
+  });
+  createEffect(session, target => untrack(() => {
     disconnect();
-    if (!id) {
+    if (!target) {
       // Not (or no longer) a paired machine: back to the list, unless we are
       // already navigating away from `/screen/` (`onBeforeLoad` updates `path`
       // before this component unmounts).
@@ -33,19 +38,27 @@ export function HostedScreen() {
     const m = current()!;
     // Its own settings, if it has any, from the first frame.
     syncCfg();
-    setMessage(`Connecting to ${m.name}…`);
     let disposed = false;
-    const timer = setTimeout(fetchAbout, 400);
-    const stopWaiting = onFirstFrame(fetchAbout);
-    function fetchAbout() {
-      clearTimeout(timer);
-      stopWaiting();
+    function discover() {
       // Its providers as they are now: this page may be the first to ask.
-      about(m.host).then(a => { if (!disposed && a.id === m.id) learn(m, a); }, () => {});
+      about(m.host).then(a => { if (!disposed && a.id === m.id && current()?.token === m.token) learn(m, a); }, () => {});
     }
+    if (!target.desktop) {
+      setMessage('');
+      discover();
+      return () => { disposed = true; };
+    }
+    setMessage(`Connecting to ${m.name}…`);
+    let discovered = false;
+    const timer = setTimeout(() => { discovered = true; discover(); }, 400);
+    const stopWaiting = onFirstFrame(() => {
+      clearTimeout(timer);
+      setDesktopReady(true);
+      if (!discovered) discover();
+    });
     connect();
     focusScreen();
-    return () => { disposed = true; clearTimeout(timer); stopWaiting(); };
+    return () => { disposed = true; setDesktopReady(false); clearTimeout(timer); stopWaiting(); };
   }));
   return <App />;
 }

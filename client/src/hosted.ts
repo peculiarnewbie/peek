@@ -6,8 +6,10 @@
 import { createSignal } from 'solid-js';
 import { createStore } from 'solid-js';
 import { clearPendingPlugins, refreshPlugins, type PluginList } from './plugins';
-import { dropCards, onAgain, refreshCards, type ProviderAbout } from './views';
+import { dropCards, refreshCards, type ProviderAbout } from './views';
 import { cleanHost } from './links';
+import { isRoute, screenParts } from './app-navigation';
+import { forgetToolbar } from './toolbar';
 import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
 import { store } from './util';
@@ -71,18 +73,21 @@ const baseSlug = (m: Machine) => m.host.split(/[.:]/)[0].toLowerCase();
 const slug = (m: Machine) =>
   list.filter(o => baseSlug(o) === baseSlug(m)).length > 1 ? m.id : baseSlug(m);
 export const screenPath = (m: Machine) => SCREEN + slug(m);
-// The favorite machine: what the app icon's "Favorite" shortcut (long-press
+// The favorite machine or machine/app: what the app icon's "Favorite" shortcut (long-press
 // the icon) opens, at `/?favorite`. Without one, the shortcut opens the list.
 const [favorite, setFavoriteRaw] = createSignal(store.get('favorite'));
 export { favorite };
-export function setFavorite(id: string | null) {
-  setFavoriteRaw(id);
-  if (id) store.set('favorite', id); else localStorage.removeItem('peek-favorite');
+export function setFavorite(id: string | null, app?: string, route?: string | null) {
+  const key = id && app ? `${id}/${app}${isRoute(route) ? '/' + route : ''}` : id;
+  setFavoriteRaw(key);
+  if (key) store.set('favorite', key); else localStorage.removeItem('peek-favorite');
 }
 /** Where the Favorite shortcut leads. */
 export function favoritePath() {
-  const m = list.find(m => m.id === favorite());
-  return m ? screenPath(m) : '/';
+  const [id, app, route] = (favorite() ?? '').split('/');
+  const m = list.find(m => m.id === id);
+  if (!m) return '/';
+  return app ? pagePath(m, app, route) : screenPath(m);
 }
 export const [path, setPath] = createSignal(location.pathname);
 siteRouter()?.subscribe('onBeforeLoad', e => setPath(e.toLocation.pathname));
@@ -93,22 +98,19 @@ export function navigate(to: string, replace = false) {
   history[replace ? 'replaceState' : 'pushState'](null, '', to);
   setPath(to);
 }
-/** `/screen/<machine>[/<provider>]`, in parts. */
-const screenParts = () => {
-  if (!path().startsWith(SCREEN)) return [];
-  try { return decodeURIComponent(path().slice(SCREEN.length)).split('/').filter(Boolean); } catch { return []; }
-};
 /** Whether the current route is a machine screen route. */
 export const onScreenPage = () => path().startsWith(SCREEN);
 /** The machine this page shows, or null on the list. */
 export const current = () => {
-  const name = screenParts()[0]?.toLowerCase();
+  const name = screenParts(path())[0]?.toLowerCase();
   return (name && machines().find(m => slug(m) === name || m.id === name)) || null;
 };
 /** The provider whose own page is shown in place of the screen, if one is
  *  (`/screen/<machine>/<provider>`: see components/Frame.tsx). */
-export const shownPage = () => current() ? screenParts()[1] ?? null : null;
-export const pagePath = (m: Machine, provider: string) => `${screenPath(m)}/${encodeURIComponent(provider)}`;
+export const shownPage = () => current() ? screenParts(path())[1] ?? null : null;
+export const shownRoute = () => screenParts(path())[2] ?? null;
+export const pagePath = (m: Machine, provider: string, route?: string | null) =>
+  `${screenPath(m)}/${encodeURIComponent(provider)}${isRoute(route) ? '/' + route : ''}`;
 export const openMachine = (m: Machine) => navigate(screenPath(m));
 export const home = () => navigate('/');
 /** Whether the list shows every machine's plugins instead of the machines. */
@@ -124,9 +126,10 @@ export function requestRepair(host: string) {
 export function forget(id: string) {
   setMachines(list.filter(m => m.id !== id));
   forgetMachine(id);
+  forgetToolbar(id);
   dropCards(id);
   clearPendingPlugins(id);
-  if (favorite() === id) setFavorite(null);
+  if (favorite()?.split('/')[0] === id) setFavorite(null);
 }
 
 export function updateMachine(id: string, patch: Partial<Machine>) {
@@ -172,13 +175,13 @@ export interface About {
 }
 
 /** A machine's providers and version as it says them now, kept if they changed. */
-export function learn(m: Machine, a: About): Machine {
+export function learn(m: Machine, a: About, inventory: 'changed' | 'always' | 'skip' = 'changed'): Machine {
   const providers = (Array.isArray(a.providers) ? a.providers : []).filter(p => p && typeof p.name === 'string');
   if (JSON.stringify(providers) !== JSON.stringify(m.providers ?? [])) {
     updateMachine(m.id, { providers });
-    // Something was turned on or off there: its plugins page may have done it.
-    void refreshPlugins(m, true);
+    if (inventory === 'changed') inventory = 'always';
   }
+  if (inventory === 'always') void refreshPlugins(m, true);
   const version = typeof a.version === 'string' ? a.version : undefined;
   const update = typeof a.update === 'string' ? a.update : null;
   if (version !== m.version || update !== (m.update ?? null)) updateMachine(m.id, { version, update });
@@ -226,13 +229,13 @@ let probeGen = 0;
 
 /** Whether each machine answers, for the dots in the list, and then what
  *  the ones that do have to show on the cards. */
-export function probeAll() {
+export function probeAll(diagnostics = false) {
   const gen = ++probeGen;
   const probes = machines().map(m => {
     if (!reach[m.id]) setReach(s => { s[m.id] = 'checking'; });
     return about(m.host, 4000)
       .then(a => {
-        if (gen !== probeGen) return;
+        if (gen !== probeGen || !list.some(o => o.id === m.id && o.token === m.token)) return;
         if (a.id !== m.id) {
           setReach(s => { s[m.id] = 'changed'; });
           dropCards(m.id);
@@ -241,13 +244,13 @@ export function probeAll() {
         }
         setReach(s => { s[m.id] = 'up'; });
         const fresh = learn(m, a);
-        void refreshPlugins(fresh);
+        void refreshPlugins(fresh, false, diagnostics ? 0 : 60_000);
         // Providers that do not need peer reachability refresh right away
         // instead of waiting on any offline machine's probe timeout.
         refreshCards(fresh, 'local');
       })
       .catch(e => {
-        if (gen !== probeGen) return;
+        if (gen !== probeGen || !list.some(o => o.id === m.id && o.token === m.token)) return;
         const kind = e instanceof ProbeError ? e.kind : 'network';
         setReach(s => { s[m.id] = kind === 'peek_stopped' ? 'stopped' : 'down'; });
         dropCards(m.id);
@@ -261,8 +264,6 @@ export function probeAll() {
     for (const m of machines()) if (reach[m.id] === 'up') refreshCards(m, 'peers');
   });
 }
-// A provider with something under way has every machine looked at again.
-onAgain(probeAll);
 
 // ---- pairing ----
 /** How this browser is listed on the machine (`peek clients`). */
@@ -342,7 +343,7 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   // Also whatever was paired at this address before: a machine whose id has
   // changed since (reinstalled, or now run as the service) would otherwise
   // stay listed, and its page would keep using the old token.
-  for (const old of list) if (old.host === host && old.id !== machine.id) {
+  for (const old of list) if (old.host === host || old.id === machine.id) {
     dropCards(old.id);
     clearPendingPlugins(old.id);
   }

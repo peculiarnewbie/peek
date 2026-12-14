@@ -10,17 +10,68 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>New</h3>
 <ul>
-  <li><strong>Send keys menu, your way:</strong> Settings, Keyboard lists the menu's own combinations (Alt+Tab, Super,
-    Alt+F4, Print Screen, and Task Manager, Run and Ctrl+Alt+Del on Windows); click one to leave it out of the menu. Your own
-    combinations can say what they do, shown beside them in the menu. The menu's Change these… opens Settings there.</li>
+  <li>Snapshots adds a desktop preview to a machine’s card. Capture starts off.
+    Once enabled, paired viewers can see a thumbnail without opening the desktop.
+    Peek leaves these images out of saved cards.</li>
+  <li>Use the Drop plugin on two paired machines to send text, links and files up to 64 MiB.
+    The hosted site shows the destination and asks before each transfer. Open Drop on the
+    receiving machine to copy a message or download a file.</li>
+  <li>Plugins can stream binary data to open app pages with <code>publishBinary()</code>
+    in JavaScript and TypeScript or <code>publish_binary()</code> in Python. The Notes
+    example streams a live chart and disables editing in view-only sessions.</li>
+  <li>The plugin manager disables changes while reconnecting. If a reply goes missing, it tells
+    you to check the current state before retrying.</li>
+  <li>Plugin authors can call <code>refresh()</code> in JavaScript, TypeScript or Python to update
+    open Stats and app views after a timer or event. Screen Blank uses it to show when the
+    display goes to sleep.</li>
+  <li>Use <code>peek plugin dev</code> to preview a trusted plugin locally before installing it.
+    Try its card, Stats, toolbar and app together, see errors and logs, and save edits to refresh.</li>
+  <li>Run <code>peek plugin check</code> in a plugin folder to catch manifest errors and missing
+    programs without installing or running the plugin. Add <code>--about</code> to check a saved
+    provider announcement or <code>--json</code> for a report in CI.</li>
+  <li>On the hosted site, an app can ask you to choose another paired machine running a
+    compatible copy. Peek asks before each change. The Jobs example can read queue totals
+    or run the next job on the selected machine.</li>
+  <li>Open a specific view from an app card or Stats. Processes can take you straight to the busy
+    process. On the hosted site, Back, bookmarks and Favorite remember the app view.</li>
+  <li>Pin a plugin action to the hosted desktop toolbar under <strong>Settings → Shortcuts</strong>.
+    Choose shortcuts separately for each machine in this browser.</li>
+  <li><code>peek plugin init</code> creates a JavaScript, TypeScript (<code>--lang ts</code>) or
+    Python (<code>--lang py</code>) plugin with a local SDK. Pages can call actions, ask read-only
+    questions and subscribe to updates. Files and Processes use the same SDKs available to authors.</li>
+  <li>Open an app directly from Machines or Plugins and star it for the Favorite shortcut.
+    An app link opens the desktop connection only when you choose Screen.</li>
+  <li>Pick a plugin on Machines to compare its cards and see when each answered.
+    Plugins shows runtime health, missing programs and the last exit, with Restart and Manage actions.
+    You can inspect a new source on a chosen machine before installing it.</li>
+  <li>Choose which built-in combinations appear in the Send keys menu and add descriptions
+    to your own. Use <strong>Change these…</strong> in the menu to go straight to
+    <strong>Settings → Keyboard</strong>.</li>
 </ul>
 <h3>Fixed</h3>
 <ul>
-  <li>Lists in Settings (quality, keys, which machines) open on a phone or tablet; a tap on one did nothing.</li>
-  <li>The Send keys menu opens under the Keys button, not in the middle of the toolbar.</li>
+  <li>Drop-down lists in Settings now open when tapped on a phone or tablet.</li>
+  <li>The Send keys menu opens under the Keys button.</li>
+  <li>A card asking to refresh now updates just that card. A changed record also updates the
+    same plugin on machines that use it.</li>
+  <li>Unpairing a browser now disconnects its desktop, plugin pages and Plugins manager immediately
+    and blocks its old tickets. Reinstalling a plugin under the same name also requires a new ticket.
+    View-only machines refuse direct Power actions, and new counter plugins hide unavailable actions.</li>
+  <li>Plugin updates keep your on/off choice when defaults change. Stats and Processes resume watching
+    after a provider restarts, unavailable pages disappear during restart, and late replies can no
+    longer overwrite newer machine cards.</li>
 </ul>
 
-<h2 id="0.5.0"><a href="#0.5.0">0.5.0</a><span class="date">11 December 2026</span><span class="latest">Latest</span></h2>
+<h2 id="0.5.1"><a href="#0.5.1">0.5.1</a><span class="date">12 December 2026</span><span class="latest">Latest</span></h2>
+<h3>Fixed</h3>
+<ul>
+  <li><strong>Accurate icons and buttons in lossless text:</strong> palette-compressed tiles are now strictly bit-exact
+    instead of projecting colors onto a two-color ramp (which could wash out colored icons to grey or hide small symbols
+    like a white stop square inside a red button). Flat UI and text tiles with more than 16 colors now fall back to
+    lossless WebP rather than lossy JPEG.</li>
+</ul>
+
+<h2 id="0.5.0"><a href="#0.5.0">0.5.0</a><span class="date">11 December 2026</span></h2>
 <h3>New</h3>
 <ul>
   <li><strong>Machines as a list:</strong> on peek.peculiarnewbie.com, a Grid / List switch beside the Machines and Plugins

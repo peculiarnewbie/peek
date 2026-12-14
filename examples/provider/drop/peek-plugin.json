@@ -1,0 +1,16 @@
+{
+  "manifest_version": 1,
+  "provider_protocol": 1,
+  "name": "drop",
+  "version": "0.1.0",
+  "description": "Send text, links and files to the inbox on another paired machine.",
+  "run": ["node", "provider.mjs"],
+  "needs": ["node"],
+  "settings": {
+    "outbox": {
+      "kind": "text",
+      "label": "Optional folder to send files from (absolute path on this machine)",
+      "default": ""
+    }
+  }
+}

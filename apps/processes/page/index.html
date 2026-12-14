@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Processes</title>
 <style>
-  :root { --bg: #0d0d0d; --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
-    --line: rgba(255,255,255,.10); --accent: #3987e5; --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif;
+  :root { --bg: var(--page, #0d0d0d); --surface: #1a1a19; --raised: #2c2c2a; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --line: rgba(255,255,255,.10); --accent: var(--s1, #3987e5); --bad: #f08a6b; --sans: system-ui, "Segoe UI", sans-serif;
     --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, monospace; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
@@ -52,6 +52,8 @@
   .ask p { margin: 0; flex: 1; min-width: 200px; }
   .ask p small { display: block; color: var(--muted); }
   .ask .why { color: var(--bad); }
+  footer #route-status { color: var(--ink-2); }
+  footer #route-status.bad { color: var(--bad); }
   footer { padding: 6px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; display: flex; gap: 12px; }
   footer .bad { color: var(--bad); }
   footer .keys { margin-left: auto; }
@@ -82,10 +84,10 @@
   <th data-k="cpu" class="num">CPU</th><th data-k="mem" class="num">Memory</th><th class="act"></th>
 </tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty">Reading…</div></div>
 <div id="ask" class="ask" hidden></div>
-<footer><span id="count"></span><span id="status"></span><span class="keys">↑ ↓ select · Del end · / filter · G group</span></footer>
-<script>
-const name = location.pathname.split('/')[2];
-const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') || '';
+<footer><span id="count"></span><span id="status"></span><span id="route-status"></span><span class="keys">↑ ↓ select · Del end · / filter · G group</span></footer>
+<script type="module">
+import { connect } from '/p/_sdk.js';
+
 const $ = id => document.getElementById(id);
 // Every process, by pid, as the provider said: see the `tick` in src/lib.rs.
 const procs = new Map();
@@ -94,15 +96,19 @@ const machine = { cpu: null, mem: [0, 0] };
 const history = [];
 const ui = { sort: 'cpu', desc: true, filter: '', group: false, nosys: false, sel: null };
 const rows = new Map();
-let ws, order = [], nextRef = 1, pending = null;
+let order = [], nextRef = 1, pending = null;
+let route = null, rawRoute = null, routeSelectionApplied = false, hasTick = false;
 
-function connect() {
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/frame/${name}/ws?ticket=${ticket}`);
-  ws.onopen = () => { status(''); watch(); };
-  ws.onclose = e => { status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true); if (e.code !== 4403) setTimeout(connect, 2000); };
-  ws.onmessage = e => receive(JSON.parse(e.data));
-}
-const send = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
+const { send } = connect({
+  onOpen() { status(''); watch(); },
+  onClose(e) {
+    closeAsk();
+    status(e.code === 4403 ? 'Refused: open it again from peek.' : 'Reconnecting…', true);
+  },
+  onJson: receive,
+  onTheme: spark,
+  onContext({ route: nextRoute }) { applyContextRoute(nextRoute); },
+});
 // Read only while someone looks.
 const watch = () => send({ t: document.hidden ? 'pause' : 'watch' });
 document.addEventListener('visibilitychange', watch);
@@ -110,8 +116,75 @@ document.addEventListener('visibilitychange', watch);
 setInterval(() => send({ t: 'alive' }), 5000);
 function status(text, bad) { const s = $('status'); s.textContent = text; s.className = bad ? 'bad' : ''; }
 
+// A route either names a metric, or names one process using its PID and the
+// process-start value that came in the same snapshot. A PID alone is unsafe:
+// the operating system can reuse it for another process.
+function decodeRoute(value) {
+  if (value === 'cpu' || value === 'memory') return { kind: value, pid: null, start: null };
+  if (typeof value !== 'string') return null;
+  const match = /^(cpu|memory)-(\d+)-(\d+)$/.exec(value);
+  if (!match) return null;
+  const pid = Number(match[2]);
+  return Number.isSafeInteger(pid) ? { kind: match[1], pid, start: match[3] } : null;
+}
+
+function applyContextRoute(value) {
+  if (rawRoute === value) return;
+  rawRoute = value;
+  route = decodeRoute(value);
+  closeAsk();
+  ui.filter = $('filter').value = '';
+  ui.nosys = $('nosys').checked = false;
+  routeSelectionApplied = false;
+  ui.sel = null;
+  if (route?.kind === 'cpu') {
+    ui.sort = 'cpu'; ui.desc = true; ui.group = route.pid == null;
+  } else if (route?.kind === 'memory') {
+    ui.sort = 'mem'; ui.desc = true; ui.group = route.pid == null;
+  } else {
+    ui.sort = 'cpu'; ui.desc = true; ui.group = false;
+  }
+  $('group').checked = ui.group;
+  draw();
+}
+
+function routeProcess() {
+  if (!route?.pid) return null;
+  const process = procs.get(route.pid);
+  if (process && String(process.start) === route.start) return process;
+  return undefined;
+}
+
+function drawRouteStatus() {
+  const output = $('route-status');
+  if (!output) return;
+  output.className = '';
+  if (rawRoute && !route) {
+    output.textContent = 'Unknown process view.';
+    output.className = 'bad';
+    return;
+  }
+  if (!route) { output.textContent = ''; return; }
+  if (!route.pid) {
+    output.textContent = route.kind === 'cpu' ? 'CPU groups' : 'Memory groups';
+    return;
+  }
+  const process = routeProcess();
+  if (!hasTick) {
+    output.textContent = 'Waiting for process data…';
+  } else if (!process) {
+    const current = procs.get(route.pid);
+    output.textContent = current ? 'This process view is stale (the PID was reused).' : 'That process is no longer running.';
+    output.className = 'bad';
+  } else {
+    output.textContent = `Inspecting ${process.name} (PID ${route.pid})`;
+  }
+}
+
 function receive(m) {
   if (m.t === 'tick') {
+    hasTick = true;
+    const selected = procs.get(ui.sel);
     if (m.full) {
       procs.clear();
       for (const k of ['cores', 'force', 'ending', 'any']) if (k in m) info[k] = m[k];
@@ -120,6 +193,7 @@ function receive(m) {
     for (const [pid, start, ppid, name, user, cmd, sys, cpu, mem] of m.add) procs.set(pid, { pid, start, ppid, name, user, cmd, sys, cpu, mem });
     for (const [pid, cpu, mem] of m.set) { const p = procs.get(pid); if (p) { p.cpu = cpu; p.mem = mem; } }
     for (const pid of m.gone) procs.delete(pid);
+    if (selected && selected.start !== procs.get(ui.sel)?.start) ui.sel = null;
     machine.cpu = m.cpu; machine.mem = m.mem;
     if (m.cpu != null) { history.push(m.cpu); if (history.length > 90) history.shift(); }
     draw();
@@ -191,17 +265,24 @@ function row(item) {
 }
 
 function draw() {
+  const focus = !routeSelectionApplied && routeProcess();
+  if (focus) {
+    ui.sel = focus.pid;
+    routeSelectionApplied = true;
+  }
   const items = list();
   order = items.map(i => i.key);
   const seen = new Set(order);
   for (const key of rows.keys()) if (!seen.has(key)) rows.delete(key);
   $('rows').replaceChildren(...items.map(row));
+  if (focus) rows.get(focus.pid)?.tr.scrollIntoView({ block: 'nearest' });
   document.body.classList.toggle('nouser', ![...procs.values()].some(p => p.user));
   $('empty').hidden = items.length > 0;
   $('empty').textContent = procs.size ? 'Nothing matches.' : 'Reading…';
   $('count').textContent = `${procs.size} processes${ui.group ? `, ${items.length} names` : ''}`;
   document.querySelectorAll('th[data-k]').forEach(th => th.dataset.k === ui.sort ? th.setAttribute('aria-sort', ui.desc ? 'descending' : 'ascending') : th.removeAttribute('aria-sort'));
   drawMachine();
+  drawRouteStatus();
 }
 
 function drawMachine() {
@@ -229,6 +310,7 @@ function spark() {
 }
 
 function select(key) {
+  routeSelectionApplied = true;
   ui.sel = key;
   for (const [k, r] of rows) r.tr.setAttribute('aria-selected', String(k === key));
   rows.get(key)?.tr.scrollIntoView({ block: 'nearest' });
@@ -282,16 +364,7 @@ addEventListener('keydown', e => {
     if (order.length) select(order[i < 0 ? 0 : n]);
   } else if (e.key === 'Delete' || e.key === 'Backspace') askEnd();
 });
-// The client's colours, if it sends them.
-addEventListener('message', e => {
-  if (e.source !== parent || e.data?.t !== 'theme') return;
-  const vars = e.data.vars || {}, mine = { '--bg': '--page', '--surface': '--surface', '--raised': '--raised', '--ink': '--ink',
-    '--ink-2': '--ink-2', '--muted': '--muted', '--line': '--line', '--accent': '--s1', '--sans': '--sans' };
-  for (const [k, theirs] of Object.entries(mine)) if (vars[theirs]) document.documentElement.style.setProperty(k, String(vars[theirs]));
-  spark();
-});
 addEventListener('resize', spark);
-connect();
 </script>
 </body>
 </html>

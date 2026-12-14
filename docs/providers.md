@@ -1,5 +1,8 @@
 # Providers
 
+For a working starting point, see the [SDK guide](../sdk/). The SDKs are
+optional. This document describes the underlying version 1 protocol.
+
 For installable packages, compatibility, current verification, and remaining
 release gates, see [plugin-release.md](plugin-release.md). Custom page and
 binary socket support is described in [frames.md](frames.md).
@@ -90,6 +93,7 @@ From peek:
 | 2 | It closes | none |
 | 3 | A client's message | JSON |
 | 4 | A client's binary message, from a page's own socket ([frames.md](frames.md)) | bytes. Never on a view-only host |
+| 9 | A host-only machine-operation request | JSON. Ordinary client text cannot produce this kind |
 
 To peek:
 
@@ -105,19 +109,47 @@ To peek:
 Send kind 7 once, as you start:
 
 ```json
-{ "places": ["card", "page"], "peers": false, "events": ["screen"] }
+{ "places": ["card", "page", "toolbar"], "peers": false, "events": ["screen"] }
 ```
 
 - `places`: where you have something to show.
 - `peers` (**provisional**): you want to hear of the other machines.
-- `events`: optional host lifecycle events to receive as JSON `TEXT` messages on channel `0`. `"screen"` delivers `{"t": "event", "screen": "active"}` when the first client starts viewing the screen and `{"t": "event", "screen": "idle"}` when none are viewing it.
+- `events`: optional host lifecycle events to receive as JSON `TEXT` messages on channel `0`. With `"screen"` the provider gets the current state on subscription, then `{"t": "event", "screen": "active"}` when the first client starts viewing the screen and `{"t": "event", "screen": "idle"}` when none are viewing it.
 
 It appears, with your name, in the machine's `/.well-known/peek`:
 
 ```json
 { "id": "…", "name": "DESK", "protocol": 4,
-  "providers": [{ "name": "screen" }, { "name": "jobs", "places": ["card", "page"] }] }
+  "providers": [{ "name": "screen" }, { "name": "jobs", "places": ["card", "page", "toolbar"] }] }
 ```
+
+### Private cross-machine operations
+
+Include `remote` in the kind 7 ABOUT message to offer operations to another
+copy of this provider. Keep the entire ABOUT within 4096 bytes. Hosts that
+support operations remove `remote` from public discovery. Older versions may
+publish unknown fields, so never put credentials or secrets here.
+
+```json
+{
+  "remote": {
+    "contract": "peek.jobs.v1",
+    "operations": {
+      "summary": { "label": "Read queue totals", "effect": "read" },
+      "runNext": { "label": "Run the next job", "effect": "write" }
+    }
+  }
+}
+```
+
+Operation names start with an ASCII letter and are at most 48 ASCII letters,
+digits, underscores or dashes. A contract starts with an ASCII letter or digit
+and accepts up to 96 ASCII letters, digits, dots, underscores or dashes.
+Version the contract when arguments or results change. Declare 1–32 operations.
+Labels must contain visible text, have no control characters and be at most
+80 characters long. The JavaScript and Python
+SDKs validate these fields before sending ABOUT. A Rust provider can validate
+the same declaration before calling `Pipe::about`.
 
 ## How a client reaches you
 
@@ -131,8 +163,49 @@ POST /api/provider/jobs
 { "token": "…", "t": "view", "place": "card" }
 ```
 
+Use `place: "toolbar"` for a one-shot toolbar read. The same endpoint is
+used for a pinned button's ordinary `do` request.
 You get the body without the token, on a channel of its own, and your first
 message on that channel is the answer. You have ten seconds.
+
+Cross-machine operations use `POST /api/operations/<provider>`. The request
+must come from Peek's hosted Origin with a paired-browser bearer token. A
+direct host token, the machine's own client and an arbitrary web page are
+rejected. The hosted client first describes the source operation and checks
+each candidate machine for the same provider, contract, operation and effect.
+The browser keeps machine credentials and grants outside the frame.
+
+The hosted client makes three kinds of request. The app uses the
+[page SDK](frames.md#operations-across-machines).
+
+1. `describe` returns the machine ID, view-only flag, current declaration ID
+   (`installation`), contract, operation labels and effects. On the source,
+   the client includes the frame ticket to prove that the page still belongs
+   to this pairing and provider installation.
+2. After approval, `grant` on the destination binds the paired browser,
+   source ID, live receiver, contract, operation, effect and JSON arguments.
+   The source ID describes the user's selection. The destination authenticates
+   the paired browser, which mediates consent. There is no direct trust
+   relationship between the two hosts.
+3. `invoke` sends the destination its grant and the same source ID. The grant
+   expires after 60 seconds and can only be spent once. Unpairing, restarting
+   the receiver or replacing its declaration invalidates the grant. An
+   operation already accepted may finish even if the page goes away.
+
+A write operation can declare `"file": true`. Its grant must include
+`"file": {"name": "report.pdf", "size": 1234}` beside `args`. The filename
+is a plain display name of up to 255 UTF-8 bytes and the size is in bytes
+(up to 64 MiB). The hosted client spends that grant only by posting the raw
+bytes to `/api/operations/<provider>/file` with the same Origin and bearer
+token, `Content-Type: application/octet-stream`, `X-Peek-Grant` and
+`X-Peek-Source`. A normal JSON invocation cannot spend a file grant.
+
+The receiver checks the exact length and rechecks the pairing and running
+provider after upload. Its kind 9 frame includes a top-level `file` object
+with `name`, `size` and a host-created temporary `path`. Consume that file
+before replying. The temporary copy is deleted when the operation finishes.
+Only the recorded arguments and a host-issued attachment reach the handler.
+Never use a display name as a destination path. See [Drop](../examples/provider/drop/).
 
 **On the client's socket**, for as long as the client wants:
 
@@ -157,7 +230,43 @@ client understand:
 | `error` | Your answer when you refuse: `{ "t": "error", "why": "…" }` |
 
 A view-only host refuses `do` and `peer` itself, for every provider. It
-still passes on `view`.
+still passes on `view` and custom text messages. Check `PEEK_VIEW_ONLY=1`
+inside the provider before any custom operation that changes state. Omit
+unavailable buttons from views and disable them in your own page.
+
+For a cross-machine operation, Peek refuses a `write` when either the source
+or destination is view-only. A read with no arguments can run after the
+machine choice. Writes and reads with arguments require a confirmation in the
+hosted client. Providers remain responsible for making read handlers read-only
+and for checking `PEEK_VIEW_ONLY=1` before custom state changes.
+
+Arguments accept up to 4 KiB of JSON. The entire reply must fit in 16 KiB.
+The provider receives a dedicated kind 9 frame on a fresh one-shot channel:
+
+```json
+{ "t": "operation", "contract": "peek.jobs.v1", "name": "summary",
+  "effect": "read", "args": null }
+```
+
+Reply with ordinary TEXT on that channel as `{ "t": "result", "value": … }`
+or `{ "t": "error", "why": "…" }`. The channel is closed after the answer
+and is never reopened after a provider restart. JavaScript and Python SDKs
+dispatch declared handlers automatically. Rust providers opt into kind 9 with
+`events_with_operations`; their existing `events` iterator keeps treating
+ordinary text as text and ignores operation frames.
+
+### Restarting with viewers connected
+
+When a child exits, peek clears its announcement until the new process sends
+kind 7. Each open channel gets its last kind 5 state back as kind 1. For a
+standard Stats subscription (`{"t":"view","place":"page"}`) with no saved
+state, peek asks for the view again. Save only what you need to resume a read.
+
+A manual restart or settings change closes page sockets with code `1012`.
+The page can reconnect with its existing ticket. Peek reopens active Stats
+subscriptions for that installation and requests a fresh view. It never
+replays actions or custom requests. A disconnected write may already have
+taken effect, so check the current state before trying again.
 
 ## Views
 
@@ -172,8 +281,11 @@ A client asks `{ "t": "view", "place": "card" }` and you answer:
   "again": 2 }
 ```
 
-- `again`: ask me again in this many seconds, for while something is under
-  way. Without it the client asks every ten seconds or so.
+- `again` requests another read of this card in 1 to 60 seconds. The earliest
+  pending deadline wins. Normal reachability probes still run about every
+  ten seconds. The hosted client polls only cards in the visible Machines
+  view. A changed record also refreshes the same provider on other reachable
+  machines that ask for peers.
 
 The places:
 
@@ -181,6 +293,7 @@ The places:
 |---|---|---|
 | `card` | On the machine's card in the list of machines (the hosted client) | By request, every so often |
 | `page` | On the machine's own page, in the stats panel | On the socket, while the panel is open. Send a newer view on the same channel whenever it changes |
+| `toolbar` | An optional, user-pinned shortcut in the hosted toolbar | Settings → Shortcuts reads available actions. Opening the toolbar after the first frame reads pinned actions. No polling |
 
 A view may have a `title` and an `aside` (shown as a heading, on the page),
 and has `items`:
@@ -188,11 +301,25 @@ and has `items`:
 | `kind` | Fields | Drawn as |
 |---|---|---|
 | `text` | `text`; `tone`: `"hint"` or `"error"`; `busy`: true | A line. `busy` marks it as under way |
-| `button` | `label`; `do`; `confirm`; `note`; `style`: `"primary"` | A button, with `note` beside it. `confirm` is asked first |
+| `button` | `label`; `do`; `active`; `disabled`; `icon`; `confirm`; `note`; `style`: `"primary"` | A button, with `note` beside it. `confirm` is asked first |
+| `open` | `label`; optional `route` | A link to this provider's page. The route is opaque and may be absent for the root |
 | `tiles` | `tiles`: `[{ "label", "value" }]` | Large figures. In `"12 %"`, what follows the space is set smaller |
 | `meters` | `meters`: `[{ "label", "fraction", "text" }]` | Bars, `fraction` from 0 to 1 |
+| `thumbnail` | `jpeg`, `alt` | A live JPEG card image, at most 320 × 200 pixels and 48 KiB encoded |
 
 Anything else is left out, so an older client shows what it knows.
+
+Thumbnails are validated as JPEGs before drawing. They are held only in live
+card state, never cached in browser storage or copied into machine records, and
+are hidden when the source machine is unavailable. Providers should omit them
+when capture is disabled or unavailable.
+
+An `open` item accepts only a nonblank `label` (up to 80 characters) and
+an optional `route` besides `kind`. Peek resolves the link against this
+provider's own page on this machine. Omit the route for the root, or use
+one public segment of 1–96 ASCII letters, digits, underscores or dashes.
+Keep secrets out of it. Opening a route must never run an action.
+See [page context and navigation](frames.md#page-sdk).
 
 ### Buttons
 
@@ -204,6 +331,22 @@ When a button is pressed you get its `do` back:
 
 Answer with the view as it is now, or with an `error`, which the client
 shows under the button's name.
+
+On the hosted site a user can pin the first valid local button per provider
+and machine in this browser. Keep its action predictable. The toolbar ignores
+buttons with `first` or `about`. It displays `active` as a toggle state,
+`disabled` as a reason string, and `note` in the tooltip. `confirm` prompts
+before sending the action. Use a built-in `icon` name such as `play` or
+`monitor`. Other supported names are `check`, `download`, `gear`, `grid`,
+`list`, `pause`, `plus`, `puzzle` and `star`. Unknown icons are ignored.
+
+The toolbar sends a normal `do` on a new channel, then reads the toolbar
+view again after success. On view-only machines, the JS and Python SDKs
+set `disabled: "View only"` and the host refuses `do`. Check
+`PEEK_VIEW_ONLY=1` for your own custom commands.
+
+The [Jobs example](../examples/provider/jobs/README.md) is a small provider
+with a card link, two page routes and a toolbar shortcut.
 
 ## Other machines (provisional)
 
@@ -223,7 +366,10 @@ gets them through the browser. Say `"peers": true` of yourself, and then:
   ```
 
   `up` is whether that machine answers the browser now. `record` is what
-  your provider there last said, or null.
+  your provider there last said, or null. Rust providers can use
+  [`peek_provider::peers::<Record>(&request)`](../sdk/README.md#rust-and-other-languages)
+  to read this list. Treat the list as browser-supplied data. It can be
+  stale and grants no permission to perform an action.
 - **Items about another machine.** Give an item `"about": "<that machine's
   id>"` and it is shown on that machine's card, not yours. Its button still
   comes back to you. This is how a machine that is asleep has a Wake button.

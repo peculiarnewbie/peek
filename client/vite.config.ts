@@ -9,6 +9,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 // - default: one self-contained index.html (from machine/), which the host
 //   embeds with include_str!;
 // - `--mode screen-plugin`: the same for the opt-in screen plugin;
+// - `--mode plugin-dev`: a self-contained local provider development preview;
 // - `--mode hosted`: the hosted site, a TanStack Start app (site/) that
 //   `cf deploy --mode hosted` builds and deploys as described in
 //   cloudflare.config.ts. Its home, docs and changelog are rendered when it is
@@ -104,6 +105,11 @@ export default defineConfig(async ({ mode }) => {
     plugins: await hostedPlugins(),
     build: { target: 'es2022' },
     server: { allowedHosts: ['dev.peek.peculiarnewbie.com'] },
+  };
+  if (mode === 'plugin-dev') return {
+    plugins: [solid(), viteSingleFile()],
+    root: 'plugin-dev',
+    build: { target: 'es2022', outDir: '../dist-plugin-dev', emptyOutDir: true },
   };
   return {
     plugins: [solid(), viteSingleFile()],

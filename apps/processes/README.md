@@ -2,8 +2,8 @@
 
 What is running on a machine, live: processor and memory for each process,
 sorting, filtering, grouping by name, and ending one. Built into Peek, off by
-default; turn it on in the Plugins page. Like `apps/files`, it has nothing of
-Peek's in it and also builds alone as a plugin:
+default; turn it on in the Plugins page. Like Files, it uses the [provider SDK](../../sdk/)
+and also builds as a standalone plugin.
 
 ```
 cargo build --release

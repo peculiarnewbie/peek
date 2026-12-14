@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop</title>
+<style>
+  :root { color-scheme: dark; font: 14px/1.5 system-ui,sans-serif; background: var(--page,#121211);
+    color: var(--ink,#f5f4f0); --dim: var(--ink-2,#aaa9a3); --line: #8884; --tile: var(--raised,#252523); }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { max-width: 700px; margin: 0 auto; padding: clamp(16px,4vw,36px) }
+  h1,h2,p { margin: 0 }
+  h1 { font-size: 23px; font-weight: 620; letter-spacing: -.04em }
+  h2 { font-size: 16px; font-weight: 600 }
+  header,.row,.controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px }
+  header { margin-bottom: 18px }
+  .brand { display: flex; gap: 9px; align-items: center }
+  .brand svg { width: 23px; height: 23px; color: var(--s1,#91c3ff) }
+  small, #status, .stamp { color: var(--dim); font-size: 12px }
+  button,input,select,textarea { color: inherit; font: inherit; max-width: 100% }
+  button { border: 1px solid transparent; background: var(--tile); padding: 7px 12px; cursor: pointer;
+    border-radius: 8px; font-weight: 550; font-size: 13px }
+  button:hover:enabled { border-color: var(--line); filter: brightness(1.15) }
+  button:disabled { opacity: .5; cursor: default }
+  :focus-visible { outline: 2px solid var(--s1,#91c3ff); outline-offset: 2px }
+  form,aside { display: grid; gap: 14px; margin-bottom: 26px; padding: 16px; border: 1px solid var(--line); border-radius: 14px }
+  fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 12px }
+  .modes { display: flex; gap: 4px }
+  .modes button:not([aria-pressed=true]) { background: transparent; color: var(--dim) }
+  textarea,select { border: 1px solid var(--line); border-radius: 9px; background: var(--tile); width: 100%; padding: 10px }
+  textarea { min-height: 88px; resize: vertical; display: block }
+  textarea::placeholder { color: var(--dim) }
+  input[type=file] { padding: 20px 12px; width: 100%; border: 1px dashed var(--line); border-radius: 10px; cursor: pointer }
+  input::file-selector-button { margin-right: 10px; padding: 6px 10px; border: 0; border-radius: 6px; cursor: pointer }
+  #send { color: #121617; background: #b6d9ff }
+  output { display:block; color:var(--dim); overflow-wrap: anywhere; margin-bottom: 14px }
+  output:empty { display:none }
+  #empty { padding: 26px 12px; color:var(--dim); text-align:center; font-size:13px }
+  #items { padding:0; margin:12px 0 0; list-style:none }
+  li { border-top:1px solid var(--line); padding:16px 0; display:grid; gap:10px }
+  .stamp { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+  .stamp b { font-weight:600; color:var(--ink,#f5f4f0) }
+  .body { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; user-select:text }
+  .controls { justify-content:flex-start; gap:6px }
+  .remove { margin-left:auto; color:#ffa9a1; background:transparent }
+  .controls button { font-size:12px; padding:6px 9px }
+  @media(max-width:400px) { .modes { flex-wrap:wrap } .modes button { padding:6px 8px } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 21 3l-7 18-3-7-8-3Zm8 3L21 3"/></svg><h1>Drop</h1></div>
+  <span id="status">Connecting…</span>
+</header>
+<aside id="notice" hidden></aside>
+<form hidden>
+  <fieldset>
+    <div class="modes" aria-label="What to send">
+      <button type="button" data-mode="text" aria-pressed="true">Text or link</button>
+      <button type="button" data-mode="file" aria-pressed="false">This device</button>
+      <button type="button" data-mode="source" aria-pressed="false" hidden>Host folder</button>
+    </div>
+    <textarea aria-label="Text or link" placeholder="Paste a link or write a message…" id="message" rows="3" maxlength="4096"></textarea>
+    <input type="file" id="file" aria-label="File from this device" hidden>
+    <select id="source" aria-label="File from host folder" hidden></select>
+    <div class="row">
+      <small id="hint">Choose a paired machine to send to.</small>
+      <button id="send">Choose machine →</button>
+    </div>
+  </fieldset>
+</form>
+<output role="status" aria-live="polite"></output>
+<div class="row"><h2>Inbox</h2><small id="usage"></small></div>
+<ul id="items"></ul>
+<p id="empty" hidden>No drops yet. Items sent to this machine will appear here.</p>
+<script type="module" src="./drop.js"></script>
+</body></html>

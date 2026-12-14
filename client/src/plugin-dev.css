@@ -1,0 +1,40 @@
+/* Keep the stock buttons, tiles, meters and page theme. Only the preview
+   scrolls like a document. The direct client never loads this stylesheet. */
+html, body { height: auto; overflow: auto; user-select: text; -webkit-user-select: text; }
+body { padding: 28px clamp(14px, 4vw, 44px) 40px; }
+.dev-shell { max-width: 1160px; margin: auto; display: grid; gap: 16px; }
+.dev-shell * { box-sizing: border-box; min-width: 0; }
+.dev-shell h1, .dev-shell h2, .dev-shell p { margin: 0; }
+.dev-header, .dev-actions, .dev-actions label, .dev-status, .dev-box h2 {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.dev-header, .dev-box h2 { justify-content: space-between; }
+.dev-label { color: var(--ink-2); font: 12px ui-monospace, monospace; }
+.dev-label span { color: var(--muted); padding: 0 3px; }
+.dev-header h1 { font-size: 28px; font-weight: 620; letter-spacing: -.6px; overflow-wrap: anywhere; }
+.dev-actions { gap: 20px; }
+.dev-actions label { gap: 7px; cursor: pointer; }
+.dev-actions input { margin: 0; width: 15px; height: 15px; accent-color: var(--s1); }
+.dev-status { color: var(--ink-2); gap: 7px; }
+.dev-status::before { content: ''; height: 8px; width: 8px; border-radius: 100%; background: var(--warning); }
+.dev-status.ready::before { background: #41bf8e; }
+.dev-places { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; }
+.dev-box { display: flex; flex-direction: column; gap: 10px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
+.dev-box h2 { font-size: 14px; font-weight: 580; margin-bottom: 2px; }
+.dev-box h2 span, .dev-muted, .dev-box small { color: var(--muted); font-size: 12px; font-weight: normal; }
+.dev-box .tiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 88px), 1fr)); }
+.dev-box .vrow { flex-wrap: wrap; }
+.dev-box .tile .v, .dev-box .btn { white-space: normal; height: auto; min-height: 28px; }
+.dev-box .vtext { font-size: 13px; }
+.dev-error { color: #ff967e; }
+.dev-warn { color: var(--warning); }
+.dev-app iframe { width: 100%; height: clamp(330px, 48vh, 640px); resize: vertical; min-height: 200px;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--page); }
+.dev-log pre { margin: 0; overflow: auto; max-height: 260px; white-space: pre-wrap;
+  color: var(--ink-2); font: 12px/1.6 ui-monospace, monospace; }
+@media (max-width: 740px) {
+  .dev-places { grid-template-columns: 1fr; gap: 10px; }
+  .dev-actions { gap: 14px; }
+  .dev-app { padding: 10px; }
+}

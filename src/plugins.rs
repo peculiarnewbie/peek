@@ -26,6 +26,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::provider::{Link, Program, Start};
+use crate::screen::Sink;
+
+mod check;
+pub mod dev;
+pub use check::check;
 
 pub const PROVIDERS_FILE: &str = "providers.json";
 const STATE_FILE: &str = "plugins.json";
@@ -37,6 +42,23 @@ const MANIFEST: &str = "peek-plugin.json";
 pub const OWN: [&str; 6] = ["screen", "vitals", "power", "plugins", "files", "processes"];
 /// How long a plugin fetched to be looked at waits to be installed.
 const STAGED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// The plugins page: peek's own, served from peek itself.
+pub const PLUGINS: &str = "plugins";
+const PLUGINS_PAGE: &str = include_str!("plugins.html");
+
+pub(crate) enum Page { Builtin(&'static str), Folder(PathBuf) }
+
+/// Discovery, management, assets and ticket issuance use the same announcement.
+pub(crate) fn provider_page(name: &str, about: Option<&Map<String, Value>>) -> Option<Page> {
+    if name == PLUGINS { return Some(Page::Builtin(PLUGINS_PAGE)); }
+    let about = about?;
+    match name {
+        "files" => Some(Page::Builtin(peek_files::PAGE)),
+        "processes" => Some(Page::Builtin(peek_processes::PAGE)),
+        _ => about.get("page")?.as_str().map(|p| Page::Folder(p.into())),
+    }
+}
 
 /// A name that can stand in an address and a message: short, lowercase
 /// letters, digits and dashes, and not one of peek's own.
@@ -96,6 +118,31 @@ struct State {
     sources: BTreeMap<String, String>,
     #[serde(default)]
     links: BTreeMap<String, String>,
+    /// Stable across restarts, renewed on a fresh install even if data was kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installations: BTreeMap<String, String>,
+}
+
+impl State {
+    fn installation(&self, name: &str) -> &str {
+        // Installations predating IDs retain their old identity until removed.
+        self.installations.get(name).map_or("original", String::as_str)
+    }
+
+    fn new_installation(&mut self, name: &str) -> Result<(), String> {
+        self.installations.insert(name.into(), crate::pairing::random_hex(16).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    fn set_on(&mut self, name: &str, on: bool) {
+        if on {
+            self.off.remove(name);
+            self.on.insert(name.into());
+        } else {
+            self.on.remove(name);
+            self.off.insert(name.into());
+        }
+    }
 }
 
 fn contract_version() -> u32 { 1 }
@@ -211,6 +258,15 @@ impl Catalog {
 
     pub fn is_linked(&self, name: &str) -> bool {
         self.state().links.contains_key(name)
+    }
+
+    pub fn new_command(&self, name: &str) -> Result<(), String> {
+        let mut state = self.state();
+        if state.links.contains_key(name) || self.plugins_dir().join(name).exists() {
+            return Err(format!("{name} is already installed as a plugin"));
+        }
+        state.new_installation(name)?;
+        self.save(&state)
     }
 
     /// Everything there is, on or off.
@@ -346,6 +402,7 @@ impl Catalog {
         state.on.remove(name);
         state.settings.remove(name);
         state.sources.remove(name);
+        state.installations.remove(name);
         self.save(&state)
     }
 
@@ -362,7 +419,7 @@ impl Catalog {
             return Err(format!("{name} cannot be turned on or off here"));
         }
         let mut state = self.state();
-        if on { state.off.remove(name); state.on.insert(name.into()); } else { state.on.remove(name); state.off.insert(name.into()); }
+        state.set_on(name, on);
         self.save(&state)
     }
 
@@ -470,8 +527,9 @@ impl Catalog {
             }
             self.prepare(&staged)?;
             let dest = self.plugins_dir().join(&name);
-            fs::rename(&staged.root, &dest).map_err(|e| format!("cannot move it into {}: {e}", dest.display()))?;
             let mut state = self.state();
+            state.new_installation(&name)?;
+            fs::rename(&staged.root, &dest).map_err(|e| format!("cannot move it into {}: {e}", dest.display()))?;
             state.off.remove(&name);
             state.on.remove(&name);
             state.sources.insert(name.clone(), staged.from.clone());
@@ -504,11 +562,18 @@ impl Catalog {
                 return Err(linked_update_error(&name));
             }
             if staged.until <= Instant::now() { return Err("look at it again first: the staged plugin expired".into()); }
-            if !self.specs().iter().any(|s| s.name == name && s.kind == Kind::Plugin) {
+            let Some(previous) = self.specs().into_iter().find(|s| s.name == name && s.kind == Kind::Plugin) else {
                 return Err(format!("{name} is not installed: install it instead"));
-            }
+            };
             self.prepare(&staged)?;
             let dest = self.plugins_dir().join(&name);
+            let mut state = self.state();
+            // A new default applies only to fresh installs. A change of source
+            // preserves settings and enablement, but requires fresh page access.
+            state.set_on(&name, is_on(&state, &previous));
+            if state.sources.get(&name) != Some(&staged.from) {
+                state.new_installation(&name)?;
+            }
             let old = staged.dir.join("old");
             let until = Instant::now() + std::time::Duration::from_secs(2);
             loop {
@@ -522,7 +587,6 @@ impl Catalog {
                 fs::rename(&old, &dest).map_err(|restore| format!("cannot move it into {}: {e}; cannot restore old plugin: {restore}", dest.display()))?;
                 return Err(format!("cannot move it into {}: {e}", dest.display()));
             }
-            let mut state = self.state();
             if let Some(settings) = state.settings.get_mut(&name) {
                 settings.retain(|key, value| staged.manifest.settings.get(key).is_some_and(|def| check_setting(key, def, value).is_ok()));
             }
@@ -599,6 +663,7 @@ impl Catalog {
             return Err(format!("plugin program not found: {program}"));
         }
         let path = dir.into_os_string().into_string().map_err(|_| format!("cannot store the path to {source:?} as text"))?;
+        state.new_installation(&name)?;
         say(&format!("{name}: {}", manifest.description));
         say(&format!("  runs:  {} (as this machine's peek user, with its full rights)", manifest.run.join(" ")));
         state.off.remove(&name);
@@ -632,6 +697,9 @@ pub struct Plugins {
     view_only: bool,
     running: RwLock<BTreeMap<String, Arc<Link>>>,
     staged: Mutex<HashMap<String, Staged>>,
+    /// Stats subscriptions outlive a manual restart, but never an installation.
+    /// Lock after running, so a close cannot race a replacement opening the watch.
+    watches: Mutex<HashMap<(String, u64), (String, Sink)>>,
     /// One change at a time. Set to true during shutdown.
     changing: Mutex<bool>,
     /// Client ids currently watching the screen (`vis: true`).
@@ -646,6 +714,7 @@ impl Plugins {
             view_only,
             running: RwLock::default(),
             staged: Mutex::default(),
+            watches: Mutex::default(),
             changing: Mutex::default(),
             screen_viewers: Mutex::default(),
         });
@@ -668,14 +737,31 @@ impl Plugins {
             (was_active != is_active).then_some(is_active)
         };
         if let Some(active) = transition {
-            let state = if active { "active" } else { "idle" };
-            let msg = json!({ "t": "event", "screen": state }).to_string();
             for (_, link) in self.running() {
-                if link.wants_event("screen") {
-                    link.event(&msg);
-                }
+                link.screen_visible(active);
             }
         }
+    }
+
+    pub fn watch_page(&self, name: &str, id: u64, installation: &str, sink: Sink) {
+        let link = {
+            let running = self.running.read().unwrap();
+            self.watches.lock().unwrap().insert((name.into(), id), (installation.into(), sink.clone()));
+            running.get(name).cloned()
+        };
+        if let Some(link) = link.filter(|l| l.installation == installation) {
+            link.watch_page(id, sink);
+        }
+    }
+
+    pub fn close_channel(&self, name: String, id: u64) {
+        let link = {
+            let running = self.running.read().unwrap();
+            let link = running.get(&name).cloned();
+            self.watches.lock().unwrap().remove(&(name, id));
+            link
+        };
+        if let Some(link) = link { link.close(id); }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Link>> {
@@ -705,9 +791,12 @@ impl Plugins {
         let wanted: Vec<Spec> = self.catalog.specs().into_iter().filter(|s| is_on(&state, s)).collect();
         let mut running = self.running.write().unwrap();
         let gone: Vec<String> = running
-            .keys()
-            .filter(|n| !wanted.iter().any(|s| &s.name == *n) || again == Some(n.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(name, link)| {
+                again == Some(name.as_str()) || link.installation != state.installation(name)
+                    || !wanted.iter().any(|s| &s.name == *name)
+            })
+            .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
             if let Some(link) = running.remove(&name) {
@@ -716,7 +805,7 @@ impl Plugins {
             }
         }
         for spec in wanted {
-            if !running.contains_key(&spec.name) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = running.entry(spec.name.clone()) {
                 if spec.manifest.is_some() {
                     let dir = self.catalog.data_dir(&spec.name);
                     if let Err(e) = fs::create_dir_all(&dir) {
@@ -724,7 +813,15 @@ impl Plugins {
                     }
                 }
                 crate::log!("plugins: starting {} ({})", spec.name, spec.runs);
-                running.insert(spec.name.clone(), Link::spawn(&spec.name, spec.start, self.view_only));
+                let installation = state.installation(&spec.name);
+                let active = !self.screen_viewers.lock().unwrap().is_empty();
+                let link = Link::spawn(&spec.name, spec.start, self.view_only, installation, active, None);
+                for ((name, id), (owner, sink)) in self.watches.lock().unwrap().iter() {
+                    if name == &spec.name && owner == installation {
+                        link.watch_page(*id, sink.clone());
+                    }
+                }
+                slot.insert(link);
             }
         }
     }
@@ -745,7 +842,7 @@ impl Plugins {
         };
         let what = ask["t"].as_str().unwrap_or("");
         if what == "list" {
-            return self.list();
+            return self.list(ask["summary"] == true);
         }
         if self.view_only {
             return done(Err("this machine is view-only".into()));
@@ -828,45 +925,56 @@ impl Plugins {
         result
     }
 
-    fn list(&self) -> Value {
+    // The hosted overview polls summaries. Keep settings, commands, stored data
+    // and logs in the full response for the machine's own manager.
+    fn list(&self, summary: bool) -> Value {
         let state = self.catalog.state();
-        let items: Vec<Value> = std::iter::once(json!({
+        let items: Vec<Value> = (!summary).then(|| json!({
             "name": "screen", "kind": Kind::Own.word(), "on": true, "fixed": true, "linked": false,
             "description": "The screen, keyboard and mouse.", "runs": "peek",
         }))
+        .into_iter()
         .chain(self.catalog.specs().into_iter().map(|s| {
             let link = self.get(&s.name);
+            let snapshot = link.as_ref().map(|l| l.snapshot(!summary)).unwrap_or_default();
             let mut item = json!({
                 "name": s.name,
                 "kind": s.kind.word(),
                 "description": s.description,
-                "runs": s.runs,
                 "on": is_on(&state, &s),
                 "removable": s.kind != Kind::Own,
                 "linked": s.linked,
-                "status": link.as_ref().map(|l| l.status()),
-                "page": link.as_ref().is_some_and(|l| l.about().contains_key("page")),
+                "status": snapshot.status,
+                "page": provider_page(&s.name, snapshot.about.as_ref()).is_some(),
             });
+            if !summary {
+                item["runs"] = json!(s.runs);
+            }
             if let Some(m) = &s.manifest {
                 item["version"] = json!(m.version);
                 item["from"] = json!(state.sources.get(&s.name));
-                item["data"] = json!(self.catalog.has_data(&s.name));
-                item["settings"] = Value::Object(m.settings.clone());
-                item["values"] = Value::Object(settings_of(m, state.settings.get(&s.name)));
-                item["needs"] = json!(m.needs);
+                if !summary {
+                    item["data"] = json!(self.catalog.has_data(&s.name));
+                    item["settings"] = Value::Object(m.settings.clone());
+                    item["values"] = Value::Object(settings_of(m, state.settings.get(&s.name)));
+                    item["needs"] = json!(m.needs);
+                }
                 item["missing"] = json!(m.needs.iter().filter(|n| find_program(n, None).is_none()).collect::<Vec<_>>());
             }
             item
         }))
         .collect();
-        json!({
+        let mut answer = json!({
             "t": "list",
-            "machine": crate::pairing::machine_name(),
             "items": items,
-            "kept_data": self.catalog.kept_data(),
             "remote_install": state.remote_install.unwrap_or(self.catalog.default_remote_install),
             "view_only": self.view_only,
-        })
+        });
+        if !summary {
+            answer["machine"] = json!(crate::pairing::machine_name());
+            answer["kept_data"] = json!(self.catalog.kept_data());
+        }
+        answer
     }
 }
 
@@ -875,6 +983,7 @@ impl Plugins {
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Language {
     Js,
+    Ts,
     Py,
 }
 
@@ -885,6 +994,7 @@ pub fn init(name: &str, dir: Option<&Path>, lang: Language) -> Result<PathBuf, S
     let dir = std::path::absolute(dir.unwrap_or_else(|| Path::new(name))).map_err(|e| format!("cannot find target directory: {e}"))?;
     let (runtime, script, template) = match lang {
         Language::Js => ("node", "provider.mjs", include_str!("plugin_template/provider.mjs")),
+        Language::Ts => ("bun", "provider.ts", include_str!("plugin_template/provider.mjs")),
         Language::Py => (if cfg!(windows) { "python" } else { "python3" }, "provider.py", include_str!("plugin_template/provider.py")),
     };
     let manifest = json!({
@@ -905,11 +1015,23 @@ pub fn init(name: &str, dir: Option<&Path>, lang: Language) -> Result<PathBuf, S
         }
         fs::create_dir(dir.join("page"))?;
         let manifest = format!("{manifest:#}\n");
-        for (path, body) in [
+        let mut files = vec![
             (MANIFEST, manifest.as_str()),
             (script, template),
             ("page/index.html", include_str!("plugin_template/index.html")),
-        ] {
+            ("page.d.ts", include_str!("../sdk/page.d.ts")),
+        ];
+        match lang {
+            Language::Js | Language::Ts => files.extend([
+                ("peek.mjs", include_str!("../sdk/peek.mjs")),
+                ("peek.d.mts", include_str!("../sdk/peek.d.mts")),
+            ]),
+            Language::Py => files.push(("peek.py", include_str!("../sdk/peek.py"))),
+        }
+        if matches!(lang, Language::Ts) {
+            files.push(("tsconfig.json", include_str!("plugin_template/tsconfig.json")));
+        }
+        for (path, body) in files {
             fs::File::create_new(dir.join(path))?.write_all(body.as_bytes())?;
         }
         Ok(())
@@ -938,26 +1060,41 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 
 fn parse_manifest(text: &str, own: bool) -> Result<Manifest, String> {
     let manifest: Manifest = serde_json::from_str(text).map_err(|e| format!("{MANIFEST} cannot be read: {e}"))?;
-    if manifest.version.chars().count() > 64 {
-        return Err(format!("{MANIFEST} version is longer than 64 characters"));
-    }
-    if manifest.manifest_version != contract_version() || manifest.provider_protocol != contract_version() {
-        return Err(format!("unsupported plugin contract: manifest {}, provider {}; this host supports version 1", manifest.manifest_version, manifest.provider_protocol));
-    }
-    if !own && OWN.contains(&manifest.name.as_str()) {
-        return Err(format!(
-            "{} is the name of a plugin built into peek, so no other may take it: change \"name\" in {MANIFEST}. \
-             (The built-in one turns on in the Plugins page.)",
-            manifest.name
-        ));
-    }
-    if !(name_ok(&manifest.name) || own && OWN.contains(&manifest.name.as_str())) || manifest.run.first().is_none_or(|p| p.trim().is_empty()) {
-        return Err(format!("{MANIFEST} needs a valid name and a nonempty run command"));
-    }
-    for (key, about) in &manifest.settings {
-        check_setting(key, about, &about["default"])?;
+    if let Some(error) = manifest_errors(&manifest, own).next() {
+        return Err(error);
     }
     Ok(manifest)
+}
+
+/// Installation reports the first error. A local check can show them all.
+fn manifest_errors(manifest: &Manifest, own: bool) -> impl Iterator<Item = String> + '_ {
+    let mut errors = Vec::new();
+    if manifest.version.chars().count() > 64 {
+        errors.push(format!("{MANIFEST} version is longer than 64 characters"));
+    }
+    if manifest.manifest_version != contract_version() || manifest.provider_protocol != contract_version() {
+        errors.push(format!(
+            "unsupported plugin contract: manifest_version {}, provider_protocol {}. This host supports version 1",
+            manifest.manifest_version, manifest.provider_protocol
+        ));
+    }
+    if OWN.contains(&manifest.name.as_str()) {
+        if !own {
+            errors.push(format!(
+                "{} is the name of a plugin built into peek. Change \"name\" in {MANIFEST}. \
+                 (The built-in one turns on in the Plugins page.)",
+                manifest.name
+            ));
+        }
+    } else if !name_ok(&manifest.name) {
+        errors.push(format!("{MANIFEST} name must be 1–32 lowercase letters, digits or dashes"));
+    }
+    if manifest.run.first().is_none_or(|p| p.trim().is_empty()) {
+        errors.push(format!("{MANIFEST} needs a nonempty run command"));
+    }
+    errors.into_iter().chain(manifest.settings.iter().filter_map(|(key, about)| {
+        check_setting(key, about, &about["default"]).err().map(|why| format!("settings.{key}.default: {why}"))
+    }))
 }
 
 fn is_on(state: &State, spec: &Spec) -> bool {
@@ -1110,23 +1247,30 @@ mod tests {
         let plugins = Plugins::start(Catalog::new(root.clone(), vec![]), false);
         let link = plugins.get("sample").unwrap();
         let until = Instant::now() + Duration::from_secs(3);
-        while link.status()["running"] == false && Instant::now() < until {
+        while link.snapshot(true).status["running"] == false && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(link.status()["running"], true);
+        assert_eq!(link.snapshot(true).status["running"], true);
+        let summary = plugins.answer(&json!({"t":"list", "summary":true}));
+        let status = &summary["items"][0]["status"];
+        assert_eq!(status["running"], true);
+        assert_eq!(status["ready"], false);
+        assert!(status.get("log").is_none());
+        assert!(plugins.answer(&json!({"t":"list"}))["items"][1]["status"]["log"].is_array());
         plugins.stop_all();
-        assert_eq!(link.status()["running"], false);
-        assert_eq!(link.status()["ended"], "stopped");
+        assert_eq!(link.snapshot(true).status["running"], false);
+        assert_eq!(link.snapshot(true).status["ended"], "stopped");
         plugins.reconcile();
         assert!(plugins.running().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn init_scaffolds_js_and_python_plugins_without_overwriting() {
+    fn init_scaffolds_local_sdks_without_overwriting() {
         let root = std::env::temp_dir().join(format!("peek-init-{}", crate::pairing::random_hex(6).unwrap()));
         for (name, lang, runtime, script) in [
             ("hello-js", Language::Js, "node", "provider.mjs"),
+            ("hello-ts", Language::Ts, "bun", "provider.ts"),
             ("hello-py", Language::Py, if cfg!(windows) { "python" } else { "python3" }, "provider.py"),
         ] {
             let dir = root.join(name);
@@ -1142,6 +1286,13 @@ mod tests {
             assert_eq!(manifest.needs, [runtime]);
             assert_eq!(manifest.settings["label"]["default"], "Count");
             assert!(dir.join(script).is_file());
+            assert!(dir.join("page.d.ts").is_file());
+            if matches!(lang, Language::Py) {
+                assert!(dir.join("peek.py").is_file());
+            } else {
+                assert!(dir.join("peek.mjs").is_file());
+                assert!(dir.join("peek.d.mts").is_file());
+            }
             assert!(fs::read_to_string(dir.join("page/index.html")).unwrap().contains("from '/p/_sdk.js'"));
             let original = fs::read(dir.join(MANIFEST)).unwrap();
             assert!(init("another", Some(&dir), lang).unwrap_err().contains("not empty"));
@@ -1186,6 +1337,13 @@ mod tests {
         let list = plugins.answer(&json!({"t":"list"}));
         assert_eq!(list["items"][0]["linked"], false);
         assert_eq!(list["items"][1]["linked"], true);
+        let summary = plugins.answer(&json!({"t":"list", "summary":true}));
+        assert_eq!(summary["items"][0]["linked"], true);
+        assert!(summary.get("kept_data").is_none());
+        for key in ["settings", "values", "data", "runs", "needs"] {
+            assert!(list["items"][1].get(key).is_some());
+            assert!(summary["items"][0].get(key).is_none());
+        }
         let catalog = &plugins.catalog;
         let staged = catalog.fetch(path).unwrap();
         let staged_dir = staged.dir.clone();
@@ -1394,6 +1552,33 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_manifest_default_does_not_toggle_an_existing_installation() {
+        let root = std::env::temp_dir().join(format!("peek-default-{}", crate::pairing::random_hex(6).unwrap()));
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join(if cfg!(windows) { "app.exe" } else { "app" }), "app").unwrap();
+        let write = |on| fs::write(source.join(MANIFEST), json!({
+            "name": "sample", "run": ["./app"], "on_by_default": on
+        }).to_string()).unwrap();
+        let catalog = Catalog::new(root.join("config"), Vec::new());
+        let mut last = String::new();
+        for initial in [false, true] {
+            write(initial);
+            catalog.add(source.to_str().unwrap(), |_| {}).unwrap();
+            let id = catalog.state().installation("sample").to_owned();
+            assert_ne!(id, last);
+            assert_eq!(catalog.list()[0].3, initial);
+            write(!initial);
+            catalog.update_from("sample", None, |_| {}).unwrap();
+            assert_eq!(catalog.list()[0].3, initial);
+            assert_eq!(catalog.state().installation("sample"), id);
+            catalog.remove("sample", false).unwrap();
+            last = id;
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn update_preserves_state_and_rejects_invalid_replacements() {
         let root = std::env::temp_dir().join(format!("peek-update-{}", crate::pairing::random_hex(6).unwrap()));
         let source = root.join("source");
@@ -1417,7 +1602,9 @@ mod tests {
         fs::write(source.join("bin").join(if cfg!(windows) { "app.exe" } else { "app" }), "two").unwrap();
         let replacement = root.join("replacement");
         copy_dir(&source, &replacement).unwrap();
+        let id = catalog.state().installation("sample").to_owned();
         catalog.update_from("sample", Some(replacement.to_str().unwrap()), |_| {}).unwrap();
+        assert_ne!(catalog.state().installation("sample"), id);
         assert_eq!(read_manifest(&catalog.plugins_dir().join("sample")).unwrap().version, "2");
         assert_eq!(catalog.state().settings["sample"].get("keep"), Some(&json!(true)));
         assert!(!catalog.state().settings["sample"].contains_key("drop"));
@@ -1558,6 +1745,7 @@ mod tests {
 
         let received = sub_out.lock().unwrap().clone();
         let expected = [
+            frame(3, 0, br#"{"screen":"idle","t":"event"}"#),
             frame(3, 0, br#"{"screen":"active","t":"event"}"#),
             frame(3, 0, br#"{"screen":"idle","t":"event"}"#),
         ].concat();

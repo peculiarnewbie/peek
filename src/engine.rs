@@ -2864,10 +2864,10 @@ fn frame_message_with_factor(
     cover(&rects, screen.cols, &mut covered);
     let jpeg_chunk_rows = CHUNK_ROWS * factor;
 
-    // 1. Optional palette+deflate batch on tiles that fit in <= 64 colors (after
-    //    per-tile ClearType de-subpixeling). Palette tiles are marked exact so
-    //    they need no refine pass, and are drawn last so they cleanly overwrite
-    //    any `FLAT` hole left inside a VP8L chunk's bounding box.
+    // 1. Optional bit-exact palette+deflate batch on tiles with <= 16 distinct
+    //    colors. Palette tiles are marked exact so they need no refine pass,
+    //    and are drawn last so they cleanly overwrite any `FLAT` hole left
+    //    inside a VP8L chunk's bounding box.
     let (pal_bytes, pal_mask) = if use_pal {
         palette::encode_batch(&screen.buf, screen.width, screen.height, screen.cols, scale, &covered)
     } else {
@@ -2875,21 +2875,17 @@ fn frame_message_with_factor(
     };
 
     // 2. Partition remaining tiles (`covered && !pal_mask`):
-    //    When `use_pal` is active, palette+deflate already covers all <=128-color
-    //    flat/text tiles sharply in 1 pass, so >128-color tiles go directly to
-    //    fast lossy WebP (moving) or sharp stripped 4:4:4 JPEG (fresh/refine)
-    //    instead of expanding through RLE-only VP8L. Legacy clients (`!use_pal`)
-    //    keep the original `encode_lossless` (VP8L) path unchanged.
-    let (lossless, jpeg, vp8l_exact, exact) = if use_pal {
-        let remaining: Vec<bool> = covered.iter().zip(&pal_mask).map(|(&c, &p)| c && !p).collect();
-        let jpeg = stack(&remaining, screen.cols, screen.rows, screen.width, screen.height, false);
-        (Vec::new(), chunks(jpeg, jpeg_chunk_rows), Vec::new(), pal_mask)
-    } else if use_vp8l {
+    //    When `use_vp8l` is active, flat tiles with >16 distinct colors (e.g.
+    //    ClearType text, colored icons, syntax highlighting) still go through
+    //    lossless VP8L while photo tiles go through JPEG/lossy-WebP.
+    let (lossless, jpeg, vp8l_exact, exact) = if use_vp8l {
         let mut vp8l_exact: Vec<bool> = (0..tiles.len())
             .into_par_iter()
-            .map(|t| covered[t] && looks_flat(screen, t))
+            .map(|t| covered[t] && !pal_mask[t] && looks_flat(screen, t))
             .collect();
-        let photo: Vec<bool> = covered.iter().zip(&vp8l_exact).map(|(&r, &e)| r && !e).collect();
+        let photo: Vec<bool> = (0..tiles.len())
+            .map(|t| covered[t] && !pal_mask[t] && !vp8l_exact[t])
+            .collect();
         let spans = photo_spans(&covered, &photo, screen.cols);
         let jpeg = stack(&spans, screen.cols, screen.rows, screen.width, screen.height, false);
         for (e, &d) in vp8l_exact.iter_mut().zip(&spans) {
@@ -2899,8 +2895,12 @@ fn frame_message_with_factor(
             .into_iter()
             .filter_map(|r| exact_bounds(r, &vp8l_exact, screen.cols))
             .collect();
-        let exact = vp8l_exact.clone();
+        let exact: Vec<bool> = pal_mask.iter().zip(&vp8l_exact).map(|(&p, &v)| p || v).collect();
         (lossless, chunks(jpeg, jpeg_chunk_rows), vp8l_exact, exact)
+    } else if use_pal {
+        let remaining: Vec<bool> = covered.iter().zip(&pal_mask).map(|(&c, &p)| c && !p).collect();
+        let jpeg = stack(&remaining, screen.cols, screen.rows, screen.width, screen.height, false);
+        (Vec::new(), chunks(jpeg, jpeg_chunk_rows), Vec::new(), pal_mask)
     } else {
         (Vec::new(), chunks(rects, jpeg_chunk_rows), Vec::new(), Vec::new())
     };
@@ -5814,6 +5814,45 @@ mod tests {
         assert!(sess.tiles.lossy.iter().all(|&l| !l), "palette tiles are sharp in 1 pass, no refine needed");
         sess.acked = sess.seq;
         assert!(sess.next_frame(&s, at(300)).is_none(), "no redundant refine pass after sharp palette motion");
+    }
+
+    #[test]
+    fn palette_falls_back_to_vp8l_for_flat_tiles_over_16_colors() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (128, 64);
+        let mut s = Screen::default();
+        // Tile 0: solid dark background (1 color -> FMT_PALETTE).
+        // Tile 1: flat dark background with a 24-color icon strip (>16 colors, looks_flat -> lossless VP8L).
+        capture(&mut s, w, h, false, |x, y| {
+            if x < 64 {
+                [15, 15, 15]
+            } else {
+                let lx = x - 64;
+                if y < 24 && lx < 12 {
+                    [(180 + y * 3) as u8, (60 + y * 5) as u8, (220 - y * 4) as u8]
+                } else {
+                    [15, 15, 15]
+                }
+            }
+        });
+        let view = View {
+            mon: 0, quality: Quality::Med, scale: 1, auto_scale: false, fps: 0, soft: false, lossless: true,
+            copy: true, stat: false, strip: true, pal: true, cache: false, webp: false,
+        };
+        let mut sess = Session::new(1, Arc::new(|_| {}), view, true, t0);
+        let fresh = sess.next_frame(&s, at(0)).unwrap();
+        assert_eq!(fresh.frame.exact, vec![true, true], "both palette and >16-color flat tiles must be exact");
+        let n = u16::from_le_bytes([fresh.frame.msg[9], fresh.frame.msg[10]]) as usize;
+        let mut off = HEADER;
+        let mut fmts = Vec::new();
+        for _ in 0..n {
+            let fmt = fresh.frame.msg[off + 8];
+            let len = u32::from_le_bytes(fresh.frame.msg[off + 9..off + 13].try_into().unwrap()) as usize;
+            fmts.push(fmt);
+            off += 13 + len;
+        }
+        assert_eq!(fmts, vec![FMT_WEBP, FMT_PALETTE], "VP8L draws first, palette batch draws last");
     }
 
     #[test]

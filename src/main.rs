@@ -8,6 +8,7 @@ mod cache;
 mod engine;
 mod install;
 mod update;
+mod operations;
 mod pairing;
 mod palette;
 mod platform;
@@ -40,11 +41,12 @@ static RECENT: Mutex<(u64, VecDeque<String>)> = Mutex::new((0, VecDeque::new()))
 const RECENT_LINES: usize = 1000;
 
 /// In a provider process: the core, which does the logging for both.
-static LOG_TO_CORE: OnceLock<Arc<provider::ToCore>> = OnceLock::new();
+type ProviderLog = Box<dyn Fn(&str) + Send + Sync>;
+static LOG_TO_CORE: OnceLock<ProviderLog> = OnceLock::new();
 
 pub fn log_line(line: std::fmt::Arguments<'_>) {
-    if let Some(core) = LOG_TO_CORE.get() {
-        core.log(&line.to_string());
+    if let Some(log) = LOG_TO_CORE.get() {
+        log(&line.to_string());
         return;
     }
     let line = format!("{} {line}", chrono::Local::now().format("%H:%M:%S"));
@@ -164,7 +166,7 @@ enum Command {
     },
     /// List the browsers paired with this machine
     Clients,
-    /// Unpair a browser, by the id `peek clients` shows
+    /// Disconnect and unpair a browser by the id `peek clients` shows
     Unpair { id: String },
     /// Show what the running peek has logged recently
     Logs {
@@ -226,7 +228,7 @@ enum Command {
         #[command(subcommand)]
         action: ProviderCommand,
     },
-    /// Install, update, remove and list plugins
+    /// Create, check and manage plugins
     ///
     /// Plugins: folders with a peek-plugin.json, installed here from a
     /// folder, a git repository or npm. Also on the Plugins page in a browser.
@@ -247,6 +249,34 @@ enum PluginCommand {
         /// Provider language
         #[arg(long, value_enum, default_value = "js")]
         lang: plugins::Language,
+    },
+    /// Check a local plugin without installing it or running any code
+    ///
+    /// Uses this account's PATH. To check a provider announcement as well,
+    /// pass its JSON payload with --about. Warnings do not fail the check.
+    Check {
+        /// Plugin folder containing peek-plugin.json
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Saved ABOUT JSON file, relative to the current working directory
+        #[arg(long, value_name = "FILE")]
+        about: Option<PathBuf>,
+        /// Print one JSON report to stdout, including on failure
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one trusted plugin with live previews and reload on edits
+    ///
+    /// Binds to 127.0.0.1 on a free port. Use --port to choose a port
+    /// other than the installed host's default. Ctrl+C stops the provider
+    /// and removes its temporary data. The program runs with your OS rights.
+    Dev {
+        /// Plugin folder containing peek-plugin.json
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Keep this session view-only, even after a restart
+        #[arg(long)]
+        view_only: bool,
     },
     /// Install a plugin from a folder, a git repository or npm
     ///
@@ -360,10 +390,30 @@ fn plugin_command(args: &Args, action: &PluginCommand) -> Result<(), String> {
         result
     };
     match action {
+        PluginCommand::Dev { dir, view_only } => {
+            let port = if args.port == 9182 { 0 } else { args.port };
+            plugins::dev::run(dir, port, args.view_only || *view_only)
+        }
         PluginCommand::Init { name, dir, lang } => {
             let dir = plugins::init(name, dir.as_deref(), *lang)?;
             println!("Created {name} in {}.", dir.display());
+            println!("Check it with `peek plugin check \"{}\"`.", dir.display());
+            println!("Preview it with `peek plugin dev \"{}\"`.", dir.display());
             println!("Run `peek plugin add --link \"{}\"`, then open its page in peek.", dir.display());
+            Ok(())
+        }
+        PluginCommand::Check { dir, about, json } => {
+            let report = plugins::check(dir, about.as_deref());
+            if *json {
+                println!("{}", serde_json::to_string(&report).unwrap());
+                if !report.errors.is_empty() {
+                    std::process::exit(1);
+                }
+            } else if report.errors.is_empty() {
+                println!("{report}");
+            } else {
+                return Err(report.to_string());
+            }
             Ok(())
         }
         PluginCommand::List => {
@@ -456,6 +506,7 @@ fn provider_command(args: &Args, action: &ProviderCommand) -> Result<(), String>
                 ));
             }
             // A new command for a provider that runs: stop the old one first.
+            plugins::Catalog::new(dir.clone(), vec![]).new_command(name)?;
             if all.remove(name).is_some() {
                 save(&all)?;
                 tell(true);
@@ -467,10 +518,10 @@ fn provider_command(args: &Args, action: &ProviderCommand) -> Result<(), String>
             Ok(())
         }
         ProviderCommand::Remove { name } => {
-            if all.remove(name).is_none() {
+            if !all.contains_key(name) {
                 return Err(format!("no provider is called {name} (see `peek provider list`)"));
             }
-            save(&all)?;
+            plugins::Catalog::new(dir.clone(), vec![]).remove(name, false)?;
             println!("Removed {name}.");
             tell(false);
             Ok(())
@@ -973,7 +1024,7 @@ fn run_command(args: &Args, command: &Command) -> Result<(), String> {
         }
         Command::Unpair { id } => match local_request(args, "POST", "/api/clients/revoke", id)?.0 {
             204 => {
-                println!("Unpaired {id}. It can no longer connect; a session it has open stays until it disconnects.");
+                println!("Unpaired {id}. Its open connections are closing and it cannot reconnect.");
                 Ok(())
             }
             _ => Err(format!("no paired browser has the id {id} (see `peek clients`)")),
@@ -1080,6 +1131,7 @@ fn core_in_service() -> Arc<provider::Link> {
         listen: SocketAddr::new(args.bind, args.port),
         next_id: AtomicU64::new(1),
         clip_offers: Default::default(),
+        operations: Default::default(),
     });
     log!("service: listening on {addr}");
     update::started(true, false);
@@ -1192,8 +1244,20 @@ fn main() {
         }
         if kind == "files" { peek_files::run(None); return; }
         if kind == "processes" { peek_processes::run(None); return; }
+        if kind == "vitals" { vitals::run(); return; }
+        let view_only = args.view_only || peek_provider::view_only();
+        if kind == "power" {
+            // Background wake tasks and replies share one framed stdout writer.
+            let pipe = Arc::new(Mutex::new(peek_provider::Pipe::stdout()));
+            let log = pipe.clone();
+            let _ = LOG_TO_CORE.set(Box::new(move |line| { let _ = log.lock().unwrap().log(line); }));
+            power::run(view_only, &pipe);
+            return;
+        }
+
         let (from_core, core) = provider::connect();
-        let _ = LOG_TO_CORE.set(core.clone());
+        let log = core.clone();
+        let _ = LOG_TO_CORE.set(Box::new(move |line| log.log(line)));
         if let Some(page) = &args.provider_page {
             let page = match fs::canonicalize(page).ok().filter(|p| p.is_dir()) {
                 Some(page) => page,
@@ -1201,18 +1265,11 @@ fn main() {
             };
             core.about(&serde_json::json!({"page":page}).to_string());
         }
-        let view_only = args.view_only || std::env::var("PEEK_VIEW_ONLY").is_ok_and(|v| v == "1");
-        match kind.as_str() {
-            "vitals" => vitals::run(from_core, core),
-            "power" => power::run(from_core, core, view_only),
-            _ => {
-                platform::init();
-                #[cfg(windows)]
-                platform::keep_device(args.keep_gpu);
-                let screen = screen::start(view_only, !args.no_clipboard, args.verbose, args.fps);
-                provider::run_screen(screen, from_core, core);
-            }
-        }
+        platform::init();
+        #[cfg(windows)]
+        platform::keep_device(args.keep_gpu);
+        let screen = screen::start(view_only, !args.no_clipboard, args.verbose, args.fps);
+        provider::run_screen(screen, from_core, core);
         return;
     }
 
@@ -1305,6 +1362,7 @@ fn main() {
         sas_sent: Mutex::new(None),
         next_id: AtomicU64::new(1),
         clip_offers: Default::default(),
+        operations: Default::default(),
     });
 
     let hosts: Vec<IpAddr> = if args.bind.is_unspecified() {

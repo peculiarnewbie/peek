@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "provider_protocol": 1,
   "name": "screen-blank",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keep the laptop screen dark while viewing in peek, and sleep the display when idle.",
   "run": ["node", "index.mjs"],
   "needs": ["node", "brightnessctl"],

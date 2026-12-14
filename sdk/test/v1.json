@@ -1,0 +1,38 @@
+{
+  "header": "u32 payload size, u8 kind, u64 channel, little endian",
+  "openApp": {
+    "hex": "0f00000001ffffffffffffffff7b2266726f6d223a2270616765227d",
+    "kind": 1, "channel": "18446744073709551615", "payload": { "from": "page" }
+  },
+  "input": [
+    [1, "2", {}],
+    [3, "2", {"t":"view","place":"page"}],
+    [3, "2", {"t":"query","from":"page","query":{"t":"download"}}],
+    [3, "2", {"t":"event","screen":"idle"}],
+    [3, "0", {"t":"event","screen":"active"}],
+    [3, "18446744073709551615", {"t":"query","query":{"t":"download"},"ref":"f"}],
+    [3, "18446744073709551615", {"t":"do","do":{"t":"constructor"},"ref":"bad"}],
+    [3, "18446744073709551615", {"t":"do","do":{"t":"add","args":2},"ref":"a"}],
+    [2, "18446744073709551615", null],
+    [3, "0", {"t":"event","screen":"idle"}],
+    [3, "18446744073709551615", {"t":"do","do":{"t":"add","args":4}}],
+    [3, "2", {"t":"do","do":{"t":"add","args":1}}]
+  ],
+  "output": [
+    [7, "0", {"places":["card","page"],"page":"page","events":["screen"]}],
+    [3, "18446744073709551615", {"t":"total","count":0}],
+    [3, "2", {"t":"view","place":"page","view":{"items":[{"kind":"text","text":"Hi 0"}]}}],
+    [3, "2", {"t":"error","why":"Unknown request."}],
+    [3, "2", {"t":"error","why":"Unknown request."}],
+    [6, "0", "active"],
+    [3, "18446744073709551615", {"t":"screen","state":"active"}],
+    [8, "18446744073709551615", {"path":"/data/result","name":"report","ref":"f"}],
+    [3, "18446744073709551615", {"t":"error","why":"Unknown request.","ref":"bad"}],
+    [3, "18446744073709551615", {"t":"result","value":2,"ref":"a"}],
+    [3, "18446744073709551615", {"t":"total","count":2}],
+    [3, "2", {"t":"view","place":"page","view":{"items":[{"kind":"text","text":"Hi 2"}]}}],
+    [6, "0", "idle"],
+    [3, "2", {"t":"view","place":"page","view":{"items":[{"kind":"text","text":"Hi 3"}]}}],
+    [6, "0", "done"]
+  ]
+}

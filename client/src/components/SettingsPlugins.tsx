@@ -18,11 +18,8 @@ export function PluginsSection() {
         </div>
       </Show>
     }>
-      {/* PluginsOverview refreshes every machine's list on mount (forced,
-          and queued for any still being probed), as the /plugins page does;
-          a machine's name there opens that machine's own plugins page. */}
       <div class="sp-hosted">
-        <PluginsOverview />
+        <PluginsOverview embedded />
       </div>
     </Show>
   );

@@ -34,7 +34,8 @@ and peer-access experiments that followed it are parked and are not in it.
 - A page can request renewal with `parent.postMessage({t:'renew-ticket'}, '*')`.
   The parent validates the sending frame and origin and never sends its machine
   token into the page. Renewal reloads the page; apps own durable UI/app state.
-- Expired tickets are pruned when new tickets are issued. Management actions
+- Each new page socket checks ticket expiration, pairing or direct host
+  access, installation identity and view-only mode. Management actions
   lose their pending answer on disconnect and are not automatically replayed.
 - Page assets are checked after resolving directory links and junctions.
   Provider changes refresh the machine-served client's descriptor too.
@@ -116,7 +117,7 @@ Verified here:
   Unicode-named download whose link works only once.
 - Independent node identity/authentication, wrong-provider ticket refusal,
   page text/binary, restart/reconnect, stop/start, view-only and remote-install
-  policy, removal, and renewed authorization after host restart.
+  policy, revocation, same-configuration restart and same-name reinstall.
 - A directory junction cannot serve a page asset outside the page root.
 - Headless Chrome renders the built-in desktop, opens a notes page, recovers
   its live socket after a full host restart, and closes the frame.
