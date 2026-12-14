@@ -12,6 +12,7 @@ use crate::pairing;
 
 pub const MAX_ARGS: usize = 4096;
 pub const MAX_RESPONSE: usize = 16384;
+pub const MAX_FILE_SIZE: u64 = 64 << 20;
 const GRANT_FOR: Duration = Duration::from_secs(60);
 const MAX_GRANTS: usize = 256;
 
@@ -26,6 +27,36 @@ pub enum Effect {
 pub struct Operation {
     label: String,
     pub effect: Effect,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file: bool,
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+/// Metadata for a single upload. The name is carried to the provider while
+/// the path is private to this host and its provider process.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMeta {
+    pub name: String,
+    pub size: u64,
+}
+
+impl FileMeta {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.is_empty() || self.name.len() > 255 {
+            return Err("invalid file name");
+        }
+        if self.size > MAX_FILE_SIZE {
+            return Err("file is too large");
+        }
+        if self.name == "." || self.name == ".."
+            || self.name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+        {
+            return Err("invalid file name");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +110,9 @@ impl RemoteSpec {
                     "operations.{name}.label must be nonblank and contain at most 80 characters with no controls"
                 ));
             }
+            if op.file && op.effect != Effect::Write {
+                return Err(format!("operations.{name}.file requires effect write"));
+            }
         }
         Ok(spec)
     }
@@ -97,6 +131,8 @@ pub enum Request {
         operation: String,
         effect: Effect,
         args: Value,
+        #[serde(default)]
+        file: Option<FileMeta>,
     },
     Invoke {
         grant: String,
@@ -110,6 +146,7 @@ pub struct Grant {
     pub source: String,
     pub operation: String,
     pub args: Value,
+    pub file: Option<FileMeta>,
 }
 
 /// Bounded across all browsers. Get and remove under one lock, even when
@@ -135,12 +172,14 @@ impl Grants {
         client: &str,
         source: &str,
         spec: &Arc<RemoteSpec>,
+        file: bool,
     ) -> Option<Grant> {
         let (until, grant) = self.0.get(token)?;
         if *until <= Instant::now()
             || grant.client != client
             || grant.source != source
             || !Arc::ptr_eq(&grant.spec, spec)
+            || grant.file.is_some() != file
         {
             return None;
         }
@@ -179,6 +218,16 @@ mod tests {
             )
             .is_err()
         );
+        let mut file = declaration();
+        file["operations"]["runNext"]["file"] = true.into();
+        assert!(RemoteSpec::parse(file).is_some());
+        let mut read_file = declaration();
+        read_file["operations"]["runNext"]["effect"] = "read".into();
+        read_file["operations"]["runNext"]["file"] = true.into();
+        assert!(RemoteSpec::parse(read_file).is_none());
+        assert!(FileMeta { name: "folder/file".into(), size: 0 }.validate().is_err());
+        assert!(FileMeta { name: "upload.bin".into(), size: MAX_FILE_SIZE }.validate().is_ok());
+        assert!(FileMeta { name: "upload.bin".into(), size: MAX_FILE_SIZE + 1 }.validate().is_err());
     }
 
     #[test]
@@ -192,15 +241,16 @@ mod tests {
             source: "desk".into(),
             operation: "runNext".into(),
             args: Value::Null,
+            file: None,
         };
         let token = grants.issue(grant()).unwrap();
-        assert!(grants.take(&token, "browser", "desk", &other).is_none());
-        assert!(grants.take(&token, "browser", "other", &spec).is_none());
-        assert!(grants.take(&token, "other", "desk", &spec).is_none());
-        assert!(grants.take(&token, "browser", "desk", &spec).is_some());
-        assert!(grants.take(&token, "browser", "desk", &spec).is_none());
+        assert!(grants.take(&token, "browser", "desk", &other, false).is_none());
+        assert!(grants.take(&token, "browser", "other", &spec, false).is_none());
+        assert!(grants.take(&token, "other", "desk", &spec, false).is_none());
+        assert!(grants.take(&token, "browser", "desk", &spec, false).is_some());
+        assert!(grants.take(&token, "browser", "desk", &spec, false).is_none());
         grants.0.insert(token.clone(), (Instant::now(), grant()));
-        assert!(grants.take(&token, "browser", "desk", &spec).is_none());
+        assert!(grants.take(&token, "browser", "desk", &spec, false).is_none());
         for _ in 0..MAX_GRANTS {
             assert!(grants.issue(grant()).is_some());
         }

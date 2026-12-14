@@ -169,7 +169,7 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       await call('Page.addScriptToEvaluateOnNewDocument', { source: `
         if (location.origin === ${JSON.stringify(site)} && window === top) {
           const paired = ${JSON.stringify(fleet)};
-          const saved = location.pathname === '/screen/desk/jobs/completed'
+          const saved = ['/screen/desk/jobs/completed', '/screen/desk/drop'].includes(location.pathname)
             ? paired.map(({ base, ...m }) => ({ ...m, added: 1 })) : [${JSON.stringify(machine)}];
           localStorage.setItem('peek-machines', JSON.stringify(saved));
           const base = ${JSON.stringify(host.base)};
@@ -184,7 +184,9 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
           window.toolbarReads = 0;
           window.operations = [];
           window.fetch = (url, options) => {
-            if (typeof url === 'string' && url.includes('/api/operations/')) window.operations.push(JSON.parse(options.body).t);
+            if (typeof url === 'string' && url.includes('/api/operations/')) {
+              window.operations.push(options.body instanceof File ? 'file' : JSON.parse(options.body).t);
+            }
             if (options?.body?.includes?.('"place":"toolbar"')) window.toolbarReads++;
             return request(local(url), options);
           };
@@ -327,7 +329,7 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       assert.equal(await evaluate("document.querySelector('#ppage .dfav').getAttribute('aria-pressed')"), 'true');
       await until(() => inApp("!document.querySelector('section').hidden"), 'paired Jobs capabilities');
       assert.deepEqual(await evaluate('window.operations'), [], 'no background operation probes');
-      const pick = async (button: 'summary' | 'run-other', name: string) => {
+      const pick = async (button: 'summary' | 'run-other' | 'send', name: string) => {
         await inApp(`document.querySelector('#${button}').click()`, true);
         const choice = `[...document.querySelectorAll('dialog .op-choice')].find(b => b.textContent.includes('${name}'))`;
         await until(() => evaluate(`${choice}?.disabled === false`), 'compatible ' + name).catch(async error => {
@@ -376,6 +378,26 @@ export async function verifyBrowser(host: { base: string; token: string }, resta
       assert.equal(await evaluate('window.desktops'), 0);
       assert.deepEqual(errors, []);
       console.log('PASS: Processes verifies the start time before selecting a PID');
+
+      frameContext = undefined;
+      await call('Page.navigate', { url: site + '/screen/desk/drop' });
+      await until(() => inApp("location.pathname === '/p/drop/' && document.querySelector('form')?.hidden === false"), 'Drop ready');
+      await inApp(`document.querySelector('[data-mode=source]').click()`);
+      await until(() => inApp("document.querySelector('#source').options.length === 2"), 'shared folder listing');
+      await inApp(`(() => {
+        const list = document.querySelector('#source');
+        list.selectedIndex = 1;
+        list.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await pick('send', 'Studio');
+      await until(() => evaluate("document.querySelector('dialog .operation-approve') && document.querySelector('dialog').textContent.includes('outgoing.txt')"), 'file name in approval');
+      assert.equal(await evaluate("window.operations.includes('file')"), false);
+      await evaluate("document.querySelector('dialog .operation-approve').click()");
+      await result('Saved to');
+      assert.equal(await evaluate("window.operations.filter(t => t === 'file').length"), 1);
+      assert.equal(await evaluate('window.desktops'), 0);
+      assert.deepEqual(errors, []);
+      console.log('PASS: hosted Drop chooses a second machine, shows the file for approval and uploads it once');
     }
   } finally {
     ws?.close(); browser.kill(); await browser.exited;

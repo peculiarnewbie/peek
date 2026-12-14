@@ -83,8 +83,8 @@ class Host {
   async ticket(name: string, token = this.token) {
     return fetch(`${this.base}/api/frame/${name}`, { method: 'POST', headers: { 'content-type': 'application/json', Origin: this.base }, body: JSON.stringify({ token }) });
   }
-  async operation(token: string, body: object, from = origin) {
-    const r = await fetch(this.base + '/api/operations/jobs', {
+  async operation(token: string, body: object, from = origin, provider = 'jobs') {
+    const r = await fetch(this.base + '/api/operations/' + provider, {
       method: 'POST', headers: { 'content-type': 'application/json', Origin: from, authorization: 'Bearer ' + token },
       body: JSON.stringify(body),
     });
@@ -408,6 +408,77 @@ try {
   assert.equal((await a.operation(other, write)).t, 'error');
   console.log('PASS: paired operation discovery, view-only reads, one-use writes, revocation, replay and restart');
 
+  await a.cli('remote-install', 'on');
+  const drop = join(root, 'examples/provider/drop');
+  for (const host of [a, b]) {
+    await host.cli('add', drop);
+    await host.ready('drop');
+  }
+  const outbox = join(temp, 'outbox');
+  await mkdir(outbox);
+  await writeFile(join(outbox, 'outgoing.txt'), 'from Desk');
+  await writeFile(join(outbox, '.hidden'), 'hidden');
+  if (process.platform !== 'win32') {
+    const { symlink } = await import('node:fs/promises');
+    await symlink(join(outside, 'secret.txt'), join(outbox, 'not-shared'));
+  }
+  assert.equal((await a.api({ t: 'settings', name: 'drop', values: { outbox } })).body.t, 'ok');
+  await a.ready('drop');
+  const toDrop = (body: object) => a.operation(other, body, origin, 'drop');
+  const receiver = await toDrop({ t: 'describe' });
+  assert.equal(receiver.operations.file.file, true);
+  const payload = randomBytes((2 << 20) + 3);
+  const fileGrant = {
+    t: 'grant', source: db.id, contract: receiver.contract, installation: receiver.installation,
+    operation: 'file', effect: 'write', args: null, file: { name: 'report.bin', size: payload.length },
+  };
+  const upload = (grant: string, bytes = payload, token = other) =>
+    fetch(a.base + '/api/operations/drop/file', {
+      method: 'POST', body: bytes, headers: {
+        origin, authorization: 'Bearer ' + token, 'content-type': 'application/octet-stream',
+        'x-peek-grant': grant, 'x-peek-source': db.id,
+      },
+    });
+  const readOnlyDrop = await b.operation(viewer, { t: 'describe' }, origin, 'drop');
+  assert.equal((await b.operation(viewer, { ...fileGrant, installation: readOnlyDrop.installation, source: da.id }, origin, 'drop')).t, 'error');
+  for (const invalid of [undefined, { name: '../bad', size: 2 }, { name: 'file', size: (64 << 20) + 1 }]) {
+    assert.equal((await toDrop({ ...fileGrant, file: invalid })).t, 'error');
+  }
+  const partial = await toDrop(fileGrant);
+  assert.equal((await upload(partial.grant, payload.subarray(0, 10))).status, 400);
+  assert.equal((await upload(partial.grant)).status, 403);
+  const permission = await toDrop(fileGrant);
+  assert.equal((await toDrop(invoke(permission.grant))).t, 'error');
+  assert.equal((await upload(permission.grant, payload, a.token)).status, 403);
+  assert.deepEqual(await (await upload(permission.grant)).json(), { t: 'result', value: { status: 'saved' } });
+  assert.equal((await upload(permission.grant)).status, 403);
+  const { file: _, ...messageGrant } = fileGrant;
+  for (const args of [{ kind: 'text', text: 'hi' }, { kind: 'link', text: 'https://example.org/' }]) {
+    const message = await toDrop({ ...messageGrant, operation: 'message', args });
+    assert.deepEqual((await toDrop(invoke(message.grant))).value, { status: 'saved' });
+  }
+  assert.equal((await a.api({ t: 'restart', name: 'drop' })).body.t, 'ok');
+  await a.ready('drop');
+  const inbox = await a.page('drop');
+  const saved = await until(async () => inbox.messages.find(m => m.t === 'inbox'), 'persistent inbox');
+  assert.deepEqual(saved.items.map((i: any) => i.kind), ['link', 'text', 'file']);
+  assert.equal(saved.used, payload.length);
+  const queryDrop = (t: string, args?: string) => ({ t: 'query', query: { t, args }, ref: 'drop' });
+  const downloadedDrop = await inbox.answer(queryDrop('download', saved.items[2].id), 'file');
+  assert.equal(downloadedDrop.name, 'report.bin');
+  assert.ok(payload.equals(Buffer.from(await (await fetch(a.base + downloadedDrop.url)).arrayBuffer())));
+  assert.equal((await fetch(a.base + downloadedDrop.url)).status, 404);
+  const available = (await inbox.answer(queryDrop('outbox'), 'result')).value;
+  assert.deepEqual(available.map((f: any) => f.name), ['outgoing.txt']);
+  const sourceFile = await inbox.answer(queryDrop('source', available[0].id), 'file');
+  const secondFile = await inbox.answer(queryDrop('source', available[0].id), 'file');
+  assert.equal(await (await fetch(a.base + sourceFile.url)).text(), 'from Desk');
+  assert.equal(await (await fetch(a.base + secondFile.url)).text(), 'from Desk');
+  const deleted = await inbox.answer({ t: 'do', do: { t: 'remove', args: saved.items[2].id } }, 'inbox');
+  assert.equal(deleted.used, 0);
+  inbox.close();
+  console.log('PASS: Drop file, text and link delivery, one-use upload and download, limits, shared folder, persistence and deletion');
+
   if (site || process.argv.includes('--browser')) {
     for (const builtin of ['files', 'processes']) {
       assert.equal((await a.api({ t: 'on', name: builtin, on: true })).body.t, 'ok');
@@ -435,6 +506,8 @@ try {
       await c.start();
       await c.cli('add', '--link', jobs);
       await c.ready('jobs');
+      await c.cli('add', drop);
+      await c.ready('drop');
       const dc = await (await fetch(c.base + '/.well-known/peek')).json() as any;
       fleet = [
         { base: a.base, id: da.id, name: 'Desk', host: 'desk.test', token: other },
@@ -443,6 +516,16 @@ try {
       ];
     }
     await verifyBrowser(a, async () => { await a.stop(); await a.start(); await a.ready(name); await a.ready('jobs'); if (screen) await a.ready('screen-experiment'); }, self[1], screen, site, fleet);
+    if (site) {
+      const destination = hosts.find(host => host.name === 'c')!;
+      const received = await destination.page('drop');
+      const snapshot = await until(async () => received.messages.find(m => m.t === 'inbox'), 'Studio inbox');
+      assert.equal(snapshot.items.length, 1);
+      assert.equal(snapshot.items[0].name, 'outgoing.txt');
+      const file = await received.answer(queryDrop('download', snapshot.items[0].id), 'file');
+      assert.equal(await (await fetch(destination.base + file.url)).text(), 'from Desk');
+      received.close();
+    }
   }
 
   // A ticket follows its installation through a host restart, but never a reinstall.
@@ -451,7 +534,6 @@ try {
   const resumed = await a.page(name, oldTicket);
   await until(async () => resumed.messages.find(m => m.t === 'notes'), 'same-config restart');
   const newManager = await a.page('plugins');
-  await a.cli('remote-install', 'on');
   assert.equal((await newManager.answer({ t: 'remove', name }, 'ok')).t, 'ok');
   assert.equal((await a.ticket(name)).status, 404);
   await a.cli('add', archive); await a.ready(name);

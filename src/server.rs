@@ -22,7 +22,8 @@ use axum::serve::{IncomingStream, Listener};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc::unbounded_channel, Semaphore};
 
 use crate::engine::Out;
 use crate::operations::{self, Effect};
@@ -57,6 +58,8 @@ const CLIP_OFFER_TTL: Duration = Duration::from_secs(60);
 /// in all; the oldest go first.
 const CLIP_OFFERS_MAX: usize = 8;
 const CLIP_OFFERS_MAX_BYTES: usize = 4 * MAX_CLIPBOARD_IMAGE;
+/// At most four 64 MiB files can be staged for delivery at once.
+static UPLOADS: Semaphore = Semaphore::const_new(4);
 /// At most one Ctrl+Alt+Del to Windows per host in this long.
 const SAS_EVERY: Duration = Duration::from_secs(2);
 
@@ -167,6 +170,7 @@ pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Resul
         .route("/api/pair", post(pair).options(preflight))
         .route("/api/provider/{name}", post(provider).options(preflight))
         .route("/api/operations/{name}", post(operation).options(preflight))
+        .route("/api/operations/{name}/file", post(operation_file).options(preflight))
         .route("/api/update", post(update).options(preflight))
         .route("/api/restart", post(restart).options(preflight))
         .route("/api/plugins", post(plugins_api).options(preflight))
@@ -373,7 +377,7 @@ fn cors(shared: &Shared, req: &HeaderMap) -> HeaderMap {
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         }
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
-        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type, authorization"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type, authorization, x-peek-grant, x-peek-source"));
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
         if req.contains_key("access-control-request-private-network") {
             h.insert("access-control-allow-private-network", HeaderValue::from_static("true"));
@@ -595,7 +599,7 @@ async fn operation(
                 "installation": spec.installation, "contract": spec.contract, "operations": spec.operations,
             }))
         }
-        Grant { source, installation, contract, operation, effect, args } => {
+        Grant { source, installation, contract, operation, effect, args, file } => {
             // The source ID scopes this browser's selection. It is never a
             // credential. Authority on this host comes from its own pairing.
             if source == shared.pairing.host_id || source.is_empty() || source.len() > 128
@@ -603,10 +607,19 @@ async fn operation(
             {
                 return error(StatusCode::BAD_REQUEST, "source");
             }
+            let Some(declared) = spec.operations.get(&operation) else {
+                return error(StatusCode::CONFLICT, "operation changed or unavailable");
+            };
             if installation != spec.installation || contract != spec.contract
-                || !spec.operations.get(&operation).is_some_and(|op| op.effect == effect)
+                || declared.effect != effect
+                || declared.file != file.is_some()
             {
                 return error(StatusCode::CONFLICT, "operation changed or unavailable");
+            }
+            if let Some(file) = &file {
+                if let Err(why) = file.validate() {
+                    return error(StatusCode::BAD_REQUEST, why);
+                }
             }
             if shared.view_only && effect == Effect::Write {
                 return error(StatusCode::FORBIDDEN, VIEW_ONLY);
@@ -614,14 +627,14 @@ async fn operation(
             if args.to_string().len() > operations::MAX_ARGS {
                 return error(StatusCode::BAD_REQUEST, "arguments too large");
             }
-            let grant = operations::Grant { spec, client: client.id, source, operation, args };
+            let grant = operations::Grant { spec, client: client.id, source, operation, args, file };
             match shared.operations.lock().unwrap().issue(grant) {
                 Some(token) => reply(json!({ "t": "grant", "grant": token })),
                 None => error(StatusCode::SERVICE_UNAVAILABLE, "could not issue grant"),
             }
         }
         Invoke { grant, source } => {
-            let spent = shared.operations.lock().unwrap().take(&grant, &client.id, &source, &spec);
+            let spent = shared.operations.lock().unwrap().take(&grant, &client.id, &source, &spec, false);
             let Some(approved) = spent else {
                 return error(StatusCode::FORBIDDEN, "grant invalid, expired or already used");
             };
@@ -634,19 +647,132 @@ async fn operation(
                 "effect": op.effect, "args": approved.args,
             });
             let channel = shared.next_id.fetch_add(1, Ordering::Relaxed);
-            let Some(answer) = link.operation(&spec, channel, &payload.to_string()).await else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
-            };
-            if answer.len() > operations::MAX_RESPONSE {
-                return error(StatusCode::BAD_GATEWAY, "provider response too large");
-            }
-            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
-            match answer["t"].as_str() {
-                Some("result") if answer.get("value").is_some() => reply(json!({ "t": "result", "value": answer["value"] })),
-                Some("error") => reply(json!({ "t": "error", "why": answer["why"].as_str().unwrap_or("operation failed") })),
-                _ => error(StatusCode::BAD_GATEWAY, "invalid provider response"),
-            }
+            operation_answer(&shared, &headers, link.operation(&spec, channel, &payload.to_string()).await)
         }
+    }
+}
+
+/// Receive the bytes for a file-capable operation. Authentication and the
+/// one-use grant are checked before the request body is read, so an upload
+/// cannot consume memory or disk without an approved destination operation.
+async fn operation_file(
+    State(shared): State<Arc<Shared>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let headers = request.headers().clone();
+    let error = |status, why: &str| host_reply(&shared, &headers, status, serde_json::json!({ "t": "error", "why": why }));
+    if !from_web(&shared, &headers) {
+        return error(StatusCode::FORBIDDEN, "origin");
+    }
+    let Some(client) = bearer_token(&headers).and_then(|token| shared.pairing.check(token)) else {
+        return error(StatusCode::FORBIDDEN, "paired browser required");
+    };
+    if shared.view_only {
+        return error(StatusCode::FORBIDDEN, VIEW_ONLY);
+    }
+    let Ok(_upload_permit) = UPLOADS.try_acquire() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "uploads busy");
+    };
+    if headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()) != Some("application/octet-stream") {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content type");
+    }
+    let Some(grant_token) = headers.get("x-peek-grant").and_then(|value| value.to_str().ok()) else {
+        return error(StatusCode::BAD_REQUEST, "grant");
+    };
+    let Some(source) = headers.get("x-peek-source").and_then(|value| value.to_str().ok()) else {
+        return error(StatusCode::BAD_REQUEST, "source");
+    };
+    let Some(link) = shared.plugins.get(&name) else {
+        return error(StatusCode::NOT_FOUND, "no such provider");
+    };
+    let Some(spec) = link.remote() else {
+        return error(StatusCode::NOT_FOUND, "provider has no operations");
+    };
+    let Some(grant) = shared.operations.lock().unwrap().take(grant_token, &client.id, source, &spec, true) else {
+        return error(StatusCode::FORBIDDEN, "grant invalid, expired or already used");
+    };
+    let Some(file) = grant.file else {
+        return error(StatusCode::CONFLICT, "operation does not accept a file");
+    };
+    let Some(declared) = spec.operations.get(&grant.operation) else {
+        return error(StatusCode::CONFLICT, "operation changed or unavailable");
+    };
+    if !declared.file || declared.effect != Effect::Write {
+        return error(StatusCode::CONFLICT, "operation does not accept a file");
+    }
+    if let Some(length) = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()) {
+        if length.parse::<u64>().ok() != Some(file.size) {
+            return error(StatusCode::BAD_REQUEST, "file size");
+        }
+    }
+
+    let Ok(Ok(temp)) = tokio::task::spawn_blocking(tempfile::NamedTempFile::new).await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "cannot create upload");
+    };
+    // The TempPath removes the upload on every exit, including cancellation.
+    // Close the writer before dispatch so the provider can open it on Windows.
+    let (writer, path) = temp.into_parts();
+    let mut output = tokio::io::BufWriter::with_capacity(128 << 10, tokio::fs::File::from_std(writer));
+    let mut body = request.into_body().into_data_stream();
+    let expected = file.size;
+    let uploaded = tokio::time::timeout(Duration::from_secs(120), async {
+        let mut total = 0u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|_| ())?;
+            total = total.checked_add(chunk.len() as u64).ok_or(())?;
+            if total > expected || total > operations::MAX_FILE_SIZE {
+                return Err(());
+            }
+            output.write_all(&chunk).await.map_err(|_| ())?;
+        }
+        output.flush().await.map_err(|_| ())?;
+        (total == expected).then_some(()).ok_or(())
+    }).await;
+    drop(output);
+    if !matches!(uploaded, Ok(Ok(()))) {
+        return error(StatusCode::BAD_REQUEST, "incomplete or oversized file");
+    }
+
+    // The grant was spent before upload. Recheck the pairing and declaration
+    // after the potentially slow body transfer before invoking the provider.
+    let Some(token) = bearer_token(&headers) else {
+        return error(StatusCode::FORBIDDEN, "paired browser required");
+    };
+    if shared.pairing.check(token).is_none_or(|current| current.id != client.id) {
+        return error(StatusCode::FORBIDDEN, "pairing changed");
+    }
+    let Some(current_link) = shared.plugins.get(&name) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+    };
+    let Some(current_spec) = current_link.remote() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+    };
+    if !Arc::ptr_eq(&current_link, &link) || !Arc::ptr_eq(&current_spec, &spec) {
+        return error(StatusCode::CONFLICT, "operation changed or unavailable");
+    }
+    let payload = serde_json::json!({
+        "t": "operation", "contract": spec.contract, "name": grant.operation,
+        "effect": declared.effect, "args": grant.args,
+        "file": { "name": file.name, "size": file.size, "path": &*path },
+    });
+    let channel = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    operation_answer(&shared, &headers, current_link.operation(&spec, channel, &payload.to_string()).await)
+}
+
+fn operation_answer(shared: &Shared, headers: &HeaderMap, answer: Option<String>) -> Response {
+    let error = |status, why: &str| host_reply(shared, headers, status, serde_json::json!({ "t": "error", "why": why }));
+    let Some(answer) = answer else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "provider unavailable");
+    };
+    if answer.len() > operations::MAX_RESPONSE {
+        return error(StatusCode::BAD_GATEWAY, "provider response too large");
+    }
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+    match answer["t"].as_str() {
+        Some("result") if answer.get("value").is_some() => host_reply(shared, headers, StatusCode::OK, serde_json::json!({ "t": "result", "value": answer["value"] })),
+        Some("error") => host_reply(shared, headers, StatusCode::OK, serde_json::json!({ "t": "error", "why": answer["why"].as_str().unwrap_or("operation failed") })),
+        _ => error(StatusCode::BAD_GATEWAY, "invalid provider response"),
     }
 }
 
@@ -1805,7 +1931,7 @@ mod tests {
         let mut web = HeaderMap::new();
         web.insert(header::ORIGIN, HeaderValue::from_static("https://peek.example.com"));
         let allowed = preflight(state.clone(), web.clone()).await;
-        assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "content-type, authorization");
+        assert_eq!(allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "content-type, authorization, x-peek-grant, x-peek-source");
 
         let mut bearer = web.clone();
         bearer.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer test-token"));

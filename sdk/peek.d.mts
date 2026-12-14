@@ -33,11 +33,12 @@ export type View = Item[] | {
 type Async<T> = T | Promise<T>;
 type Handler = (args: unknown) => unknown;
 export type RemoteEffect = 'read' | 'write';
-export type RemoteOperation = {
-  label: string;
-  effect: RemoteEffect;
-  run: (args: unknown) => Async<unknown>;
-};
+/** The temporary path is valid only during the operation. Never use name as a path. */
+export type ReceivedFile = Readonly<{ name: string; size: number; path: string }>;
+export type RemoteOperation = { label: string } & (
+  | { effect: RemoteEffect; file?: false; run: (args: unknown) => Async<unknown> }
+  | { effect: 'write'; file: true; run: (args: unknown, file: ReceivedFile) => Async<unknown> }
+);
 export type Remote = {
   contract: string;
   operations: Record<string, RemoteOperation>;

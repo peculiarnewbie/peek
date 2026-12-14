@@ -11,13 +11,18 @@ function fixture() {
   const machines: Machine[] = [desk, studio];
   const about = (machine: Machine) => ({
     t: 'operations', machine: machine.id, installation: 'original', contract: 'peek.jobs.v1', viewOnly: false,
-    operations: { summary: { effect: 'read', label: 'Totals' }, run: { effect: 'write', label: 'Run' } },
+    operations: {
+      summary: { effect: 'read', label: 'Totals' }, run: { effect: 'write', label: 'Run' },
+      upload: { effect: 'write', label: 'Save a file', file: true },
+    },
   });
   const source = about(desk), target = about(studio);
   const requests: { url: string; body: Record<string, unknown>; authorization: string }[] = [];
   const replies: { value?: unknown; error?: string }[] = [];
   globalThis.fetch = (async (url, init) => {
-    const body = JSON.parse(String(init?.body));
+    const body = init?.body instanceof File
+      ? { t: 'file', data: init.body, headers: new Headers(init.headers) }
+      : JSON.parse(String(init?.body));
     requests.push({ url: String(url), body, authorization: new Headers(init?.headers).get('authorization')! });
     if (body.t === 'describe') return Response.json(String(url).includes('desk.test') ? source : target);
     if (body.t === 'grant') return Response.json({ t: 'grant', grant: 'destination-secret' });
@@ -31,7 +36,7 @@ function fixture() {
       if ('reason' in result) throw new Error(result.reason);
       return result.destination;
     },
-    async approve(_info, _target, args) { approvals.push(args); },
+    async approve(_info, _target, args, file) { approvals.push(file ? { args, file } : args); },
   };
   const session = machineSession({
     provider: 'jobs', ticket: 'page-ticket', source: desk, machines: () => machines,
@@ -41,10 +46,54 @@ function fixture() {
     await session.receive({ t: 'peek-pick-machine', ref: 'remote:1', operation }, activated);
     return replies.at(-1)?.value as string;
   };
-  const invoke = (handle: string, args: unknown = null) =>
-    session.receive({ t: 'peek-invoke-machine', ref: 'remote:2', handle, args }, false);
+  const invoke = (handle: string, args: unknown = null, file?: unknown) =>
+    session.receive({ t: 'peek-invoke-machine', ref: 'remote:2', handle, args, ...(file !== undefined && { file }) }, false);
   return { source, target, machines, requests, replies, approvals, pick, invoke, picker, session };
 }
+
+test('approve a file by name and size, then upload it once to the selected destination', async () => {
+  const f = fixture(), file = new File([new Uint8Array(8192)], 'report.pdf');
+  const handle = await f.pick('upload');
+  await f.invoke(handle, null, file);
+  const metadata = { name: file.name, size: file.size };
+  expect(f.approvals).toEqual([{ args: null, file: metadata }]);
+  expect(f.requests[3].body.file).toEqual(metadata);
+  const upload = f.requests[4];
+  expect(upload.url).toBe('https://studio.test/api/operations/jobs/file');
+  expect(upload.authorization).toBe('Bearer private-b');
+  expect(upload.body.data).toBe(file);
+  const headers = upload.body.headers as Headers;
+  expect(headers.get('x-peek-grant')).toBe('destination-secret');
+  expect(headers.get('x-peek-source')).toBe('a');
+  expect(headers.get('content-type')).toBe('application/octet-stream');
+  expect(f.replies.at(-1)?.value).toEqual({ count: 2 });
+  await f.invoke(handle, null, file);
+  expect(f.requests).toHaveLength(5);
+});
+
+test('a file requires two compatible write declarations, a real File and explicit approval', async () => {
+  const file = new File(['x'], 'x.txt');
+  for (const op of ['summary', 'run']) {
+    const f = fixture();
+    await f.invoke(await f.pick(op), null, file);
+    expect(f.approvals).toHaveLength(0);
+    expect(f.requests).toHaveLength(2);
+  }
+  for (const invalid of [undefined, { name: 'x', size: 1 }, new File([], '..'), new File([], 'x'.repeat(256))]) {
+    const f = fixture();
+    await f.invoke(await f.pick('upload'), null, invalid);
+    expect(f.approvals).toHaveLength(0);
+    expect(f.requests).toHaveLength(2);
+  }
+  const f = fixture();
+  f.target.operations.upload.file = false;
+  await f.pick('upload');
+  expect(f.replies[0].error).toContain('Incompatible');
+  const cancelled = fixture();
+  cancelled.picker.approve = async () => { throw new Error('Cancelled'); };
+  await cancelled.invoke(await cancelled.pick('upload'), null, file);
+  expect(cancelled.requests).toHaveLength(2);
+});
 
 test('the page sees only a single-use handle and the operation result', async () => {
   const f = fixture();

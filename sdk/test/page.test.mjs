@@ -122,6 +122,23 @@ test('only the negotiated parent supplies context and receives app-scoped naviga
   assert.equal(link.setRoute('later'), false);
 });
 
+test('files only go to a parent supporting file transfers', async () => {
+  const { link, messages, post } = page();
+  const handle = 'e'.repeat(32);
+  const file = new File(['hello'], 'hello.txt');
+  const caps = { t: 'peek-capabilities', version: 1, client: 'hosted', features: ['machine-operations'] };
+  post(caps);
+  await assert.rejects(link.invokeMachine(handle, null, { file }), /unavailable/);
+  post({ ...caps, features: [...caps.features, 'machine-files'] });
+  await assert.rejects(link.invokeMachine(handle, null, { file: {} }), /Expected a File/);
+  const upload = link.invokeMachine(handle, null, { file });
+  const { ref } = messages.at(-1);
+  assert.deepEqual(messages.at(-1), { t: 'peek-invoke-machine', handle, args: null, file, ref });
+  post({ t: 'peek-machine-result', ref, value: true });
+  assert.equal(await upload, true);
+  link.close();
+});
+
 test('hosted machine operations use a pinned parent and return only opaque handles', async () => {
   const { link, messages, post } = page();
   await assert.rejects(link.pickMachine('summary'), /unavailable/);

@@ -183,7 +183,7 @@ function PageFrame(props: { name: string; src: Opened; renew: () => void; route?
       post({
         t: 'peek-capabilities', version: 1, client: HOSTED ? 'hosted' : 'direct',
         features: ['theme', 'renew-ticket', 'changed', 'context', 'route', 'screen', 'settings',
-          ...(props.src.remoteTicket ? ['machine-operations'] : [])],
+          ...(props.src.remoteTicket ? ['machine-operations', 'machine-files'] : [])],
       });
       if (ready()) post(context());
       else setReady(true);
