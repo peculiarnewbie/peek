@@ -2,14 +2,18 @@
 import { onSettled } from 'solid-js';
 import { MachinesPage, pairFromUrl } from '../src/components/Devices';
 import { HostedScreen } from '../src/components/HostedScreen';
-import { favoritePath, navigate } from '../src/hosted';
+import { launcherPath, machines, navigate, screenPath } from '../src/hosted';
 
-export function Home() {
-  // The app icon's "Favorite" shortcut opens `/?favorite`.
-  onSettled(() => { if (new URLSearchParams(location.search).has('favorite')) navigate(favoritePath(), true); });
-  return <MachinesPage />;
+// An early tap takes priority over the app icon's shortcut.
+export function launchHome(id?: string) {
+  const machine = id && machines().find(m => m.id === id);
+  const to = machine ? screenPath(machine) : launcherPath(location.search);
+  if (to === '/') return false;
+  navigate(to, !machine);
+  return true;
 }
 
+export const Home = () => <MachinesPage />;
 export const PluginsPage = () => <MachinesPage plugins />;
 
 export function PairPage() {

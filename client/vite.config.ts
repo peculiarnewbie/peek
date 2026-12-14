@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +30,13 @@ const HOSTED_HEADERS = `/*
   Permissions-Policy: camera=(self), microphone=(), geolocation=()
 ${NEXT ? '  X-Robots-Tag: noindex\n' : ''}/assets/*
   Cache-Control: public, max-age=31536000, immutable
+/
+  Cache-Control: no-cache
 /index.html
   Cache-Control: no-cache
 /sw.js
+  Cache-Control: no-cache
+/manifest.webmanifest
   Cache-Control: no-cache
 /docs/*
   Cache-Control: no-cache
@@ -71,8 +76,36 @@ function loadAppWhenNeeded(html: string) {
   const preload = [...html.matchAll(/<link rel="modulepreload" href="([^"]+)"[^>]*>/g)].map(m => m[1]);
   const loader = readFileSync('site/home-loader.js', 'utf8').replace(/^\s*\/\/.*\n/gm, '')
     .replace("'%APP%'", JSON.stringify(entry[1])).replace("'%PRELOAD%'", JSON.stringify(preload));
-  writeFileSync(resolve(clientOutDir, 'index.html'),
-    html.replace(/<link rel="modulepreload"[^>]*>/g, '').replace(entry[0], `<script>${loader}</script>`));
+  const home = html.replace(/<link rel="modulepreload"[^>]*>/g, '').replace(entry[0], () => `<script>${loader}</script>`);
+  writeFileSync(resolve(clientOutDir, 'index.html'), home);
+  // Replace the machine's public/sw.js only in the hosted output, after
+  // prerendering has supplied the exact HTML (including Vite's hashed URLs).
+  writeFileSync(resolve(clientOutDir, 'sw.js'), hostedWorker(home, clientOutDir));
+  // Android reads these labels at installation. Keep the destinations in
+  // the browser so changing a slot never needs a new manifest or a new app.
+  const manifest = JSON.parse(readFileSync('public/manifest.webmanifest', 'utf8'));
+  const { icons } = manifest.shortcuts[0];
+  manifest.shortcuts = [
+    { name: 'Favorite', url: '/?favorite', icons },
+    { name: 'Shortcut A', url: '/?shortcut=a', icons },
+    { name: 'Shortcut B', url: '/?shortcut=b', icons },
+  ];
+  writeFileSync(resolve(clientOutDir, 'manifest.webmanifest'), JSON.stringify(manifest));
+}
+
+export function hostedWorker(home: string, dir: string) {
+  const integrity = (data: string | Buffer) => 'sha256-' + createHash('sha256').update(data).digest('base64');
+  const shell: Record<string, string> = { '/': integrity(home) };
+  const styles = [...home.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)];
+  if (!styles.length) throw new Error('home page: missing stylesheet');
+  for (const [, href] of styles) {
+    if (!/^\/assets\/[\w-]+-[\w-]{8}\.css$/.test(href)) throw new Error(`home page: unexpected stylesheet ${href}`);
+    shell[href] = integrity(readFileSync(resolve(dir, href.slice(1))));
+  }
+  const scripts = readdirSync(resolve(dir, 'assets')).filter(name => /^[\w-]+-[\w-]{8}\.js$/.test(name))
+    .map(name => '/assets/' + name);
+  return readFileSync(new URL('./site/sw.js', import.meta.url), 'utf8')
+    .replace("'%SHELL%'", JSON.stringify(shell)).replace("'%SCRIPTS%'", JSON.stringify(scripts));
 }
 
 async function hostedPlugins() {

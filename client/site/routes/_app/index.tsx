@@ -4,7 +4,7 @@
 // in a browser with machines paired, for the list; in any other, only when
 // someone starts adding one (site/home-loader.js, put in by vite.config.ts).
 import { createFileRoute } from '@tanstack/solid-router';
-import { createSignal, lazy, Loading, onSettled, Show } from 'solid-js';
+import { createSignal, lazy, onSettled, Show } from 'solid-js';
 import { Welcome } from '../../../src/components/Welcome';
 import { pageHead, SITE } from '../../seo';
 
@@ -28,7 +28,7 @@ const SOFTWARE = {
   image: `${SITE}/og.png`,
 };
 
-const Machines = lazy(() => import('../../app').then(m => ({ default: m.Home })));
+const Machines = lazy(() => import('../../app'), { export: 'Home' });
 
 export const Route = createFileRoute('/_app/')({
   head: () => ({
@@ -41,16 +41,29 @@ export const Route = createFileRoute('/_app/')({
   component: HomePage,
 });
 
+// The prerendered home loader leaves its launch intent on the welcome it
+// belongs to. Null means unpaired, undefined a subsequent visit or dev.
+type Start = { id?: string; tap?: Promise<void>; fail(): void };
+
 function HomePage() {
-  // Built, and first drawn, as the welcome; a browser with machines paired
-  // then shows its list (hidden until then by the `paired` class, _app.tsx).
-  const [paired, setPaired] = createSignal(false);
+  const [ready, setReady] = createSignal(false);
   onSettled(() => {
-    try { if ((localStorage.getItem('peek-machines') ?? '[]').length > 2) setPaired(true); } catch {}
+    const main = document.querySelector<HTMLElement & { peekHome?: Start | null }>('#devices.static');
+    const start = main?.peekHome;
+    if (start === null) return;
+    if (!start) {
+      try { if ((localStorage.getItem('peek-machines') ?? '[]').length <= 2) return; } catch { return; }
+    }
+    // Keep the original links live until the app can replace them. A tap
+    // already in progress goes straight to its screen, without probing a
+    // list the user has already left.
+    void Machines.preload().then(async app => {
+      if (start?.tap) await start.tap;
+      if (main?.isConnected && !app.launchHome(start?.id)) setReady(true);
+    }, error => {
+      if (start) start.fail();
+      else throw error;
+    });
   });
-  return (
-    <Show when={paired()} fallback={<Welcome />}>
-      <Loading fallback={<Welcome />}><Machines /></Loading>
-    </Show>
-  );
+  return <Show when={ready()} fallback={<Welcome />}><Machines /></Show>;
 }

@@ -213,7 +213,7 @@ export function Settings() {
               <Show when={info().id === 'stream'}><StreamSection /></Show>
               <Show when={info().id === 'keyboard'}><KeyboardSection /></Show>
               <Show when={info().id === 'general'}><GeneralSection /></Show>
-              <Show when={info().id === 'toolbar'}><ToolbarSection /></Show>
+              {HOSTED && <Show when={info().id === 'toolbar'}><ToolbarSection /></Show>}
               <Show when={info().id === 'plugins'}><PluginsSection /></Show>
               <Show when={info().id === 'machines'}><MachinesSection /></Show>
             </Show>

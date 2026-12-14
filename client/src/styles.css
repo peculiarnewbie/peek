@@ -153,6 +153,8 @@ body.sleeping #screen { filter: grayscale(1) brightness(.35); }
 .sm-empty { padding: 14px 0; }
 /* Hosted provider shortcuts (components/SettingsToolbar.tsx). */
 .toolbar-settings-intro { margin: 0 0 12px; }
+.sselect.app-shortcut { width: 100%; min-height: 40px; }
+.app-icon-settings .srow-head .val { overflow-wrap: anywhere; }
 .toolbar-settings-machine { padding: 12px 0; }
 .toolbar-settings-machine + .toolbar-settings-machine { border-top: 1px solid var(--line); }
 .toolbar-settings-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
@@ -377,7 +379,8 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 #devices > #settings, #devices > #settings-back { max-width: none; }
 /* The welcome the site is built with, while a browser with machines paired
    loads its list (site/routes/_app.tsx). */
-.paired #devices.static .intro, .paired #devices.static .dadd { visibility: hidden; }
+.paired #devices.static .intro, .paired #devices.static .dadd, .paired #devices.static .foot { display: none; }
+#devices.static .dtabs a { text-decoration: none; }
 .dhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .dhead h1 { font-size: 22px; font-weight: 650; letter-spacing: -.01em; margin: 0; }
 .hint.lead { font-size: 14px; margin: 0 auto 18px; }
