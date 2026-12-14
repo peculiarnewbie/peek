@@ -141,6 +141,21 @@ def publish(event):
                 _send(_TEXT, channel, event)
 
 
+def publish_binary(value):
+    """Send bytes to open app pages, evaluating a callable only when needed."""
+    with _dispatch:
+        recipients = [channel for channel, (place, _) in _channels.items() if place == "app"]
+        if not recipients:
+            return 0
+        data = value() if callable(value) else value
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("publish_binary expects bytes.")
+        payload = bytes(data)
+        for channel in recipients:
+            _send(_BINARY, channel, payload)
+        return len(recipients)
+
+
 def refresh():
     """Redraw open Stats views and app snapshots after an external change."""
     with _dispatch:
@@ -203,9 +218,10 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             return
         if kind == _OPEN:
             page = app is not None and message.get("from") == "page"
-            _channels[channel] = ("app", app.get("snapshot")) if page else ("card", None)
+            _channels.pop(channel, None)
             if page and app.get("snapshot"):
                 _send(_TEXT, channel, app["snapshot"]())
+            _channels[channel] = ("app", app.get("snapshot")) if page else ("card", None)
             return
         place, _ = _channels.get(channel, (None, None))
         if not place:
@@ -237,9 +253,11 @@ def define_plugin(*, card=None, stats=None, toolbar=None, app=None, actions=None
             return
         if kind == _BINARY:
             if not view_only and place == "app" and app.get("on_binary"):
-                data = app["on_binary"](message)
-                if data is not None:
-                    _send(_BINARY, channel, data)
+                response = app["on_binary"](message)
+                if isinstance(response, (bytes, bytearray, memoryview)):
+                    _send(_BINARY, channel, bytes(response))
+                elif isinstance(response, dict) and isinstance(response.get("t"), str):
+                    _send(_TEXT, channel, response)
             return
         if message.get("t") == "view":
             target = message.get("place", "card")

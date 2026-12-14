@@ -190,7 +190,7 @@ try {
   await Promise.all([desktop, tab, pairedManager, pairedPage].map(socket => socket.expectClose(4403)));
   assert.equal((await otherDesktop.answer({ t: 'ping', n: 2 }, 'pong')).n, 2);
   await otherManager.answer({ t: 'list' }, 'list');
-  await otherPage.answer({ t: 'do', do: { note: 'still connected' } }, 'notes');
+  await otherPage.answer({ t: 'do', do: { t: 'note', args: 'still connected' } }, 'notes');
   await until(async () => notes.messages.find(m => m.notes?.at(-1)?.text === 'still connected'), 'direct page still connected');
   assert.equal((await a.ticket('plugins', phone)).status, 403);
   await (await a.desktop(da.protocol, phone)).expectClose(4403);
@@ -199,9 +199,13 @@ try {
   otherDesktop.close(); otherManager.close(); otherPage.close();
   console.log('PASS: unpair closes every desktop tab, page and manager, blocks reuse and leaves another pairing connected');
 
-  const result = await notes.answer({ t: 'do', do: { note: 'hello from integration test' } }, 'notes');
-  assert.equal(result.notes.at(-1).text, 'hello from integration test');
+  const added = await notes.answer({ t: 'do', ref: 'add', do: { t: 'note', args: 'hello from integration test' } }, 'result');
+  assert.equal(added.ref, 'add');
+  await until(async () => notes.messages.some(m => m.notes?.at(-1)?.text === 'hello from integration test'), 'updated notes');
   await until(async () => notes.binary.length > 0, 'binary samples');
+  assert.equal(notes.binary[0].byteLength, 32 * Float32Array.BYTES_PER_ELEMENT);
+  notes.ws.send(Uint8Array.of(1, 2, 3));
+  await until(async () => notes.messages.some(m => m.t === 'got' && m.bytes === 3), 'binary acknowledgement');
   const wrongProvider = await a.page('plugins', oldTicket);
   await wrongProvider.expectClose(4403);
   assert.equal((await manager.answer({ t: 'restart', name }, 'ok')).t, 'ok');
@@ -307,7 +311,8 @@ try {
 
   await b.cli('add', archive); await b.ready(name);
   const readOnly = await b.page(name);
-  assert.equal((await readOnly.answer({ t: 'do', do: { note: 'refuse this' } }, 'error')).why, 'this machine is view-only');
+  assert.equal((await readOnly.answer({ t: 'do', do: { t: 'note', args: 'refuse this' } }, 'error')).why, 'this machine is view-only');
+  await until(async () => readOnly.binary.length > 0, 'view-only waveform');
   const readOnlyManager = await b.page('plugins');
   assert.equal((await readOnlyManager.answer({ t: 'restart', name }, 'error')).t, 'error');
   await a.cli('remote-install', 'off');

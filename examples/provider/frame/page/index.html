@@ -30,7 +30,8 @@
 <canvas id="chart"></canvas>
 
 <h2>Notes</h2>
-<form id="form"><input id="note" placeholder="Type a note, press Enter" autocomplete="off"><button>Add</button></form>
+<p>Up to 200 recent notes, cleared when this plugin restarts.</p>
+<form id="form"><input id="note" disabled maxlength="500" placeholder="Type a note, press Enter" autocomplete="off"><button disabled>Add</button></form>
 <ul id="notes"></ul>
 
 <h2>What this frame can and cannot do</h2>
@@ -41,31 +42,57 @@
 <script type="module">
 import { connect } from '/p/_sdk.js';
 
-let samples = new Float32Array(0), history = [];
+const history = [];
+const input = document.getElementById('note');
+const addButton = document.querySelector('#form button');
+const setStatus = s => document.getElementById('status').textContent = '· ' + s;
+let connected = false, readOnly = true, pending = false;
+function updateControls() {
+  input.disabled = !connected || readOnly;
+  addButton.disabled = input.disabled || pending;
+  if (connected) setStatus(readOnly ? 'view-only' : 'live');
+}
 const link = connect({
-  onOpen: () => setStatus('live'),
-  onClose: e => setStatus(e.code === 4403 ? 'refused: bad ticket' : 'reconnecting…'),
+  onClose(e) {
+    connected = false;
+    updateControls();
+    setStatus(e.code === 4403 ? 'refused: bad ticket' : 'reconnecting…');
+  },
   onBinary(data) {
-    samples = new Float32Array(data);
+    const samples = new Float32Array(data);
     history.push(samples[samples.length - 1]);
     if (history.length > 300) history.shift();
     bytesIn += data.byteLength;
   },
   onJson(m) {
-    if (m.t === 'notes') showNotes(m.notes);
+    if (m.t === 'notes') {
+      connected = true;
+      readOnly = m.viewOnly;
+      updateControls();
+      showNotes(m.notes);
+    }
     if (m.t === 'error') setStatus(m.why);
   },
 });
 let bytesIn = 0, rate = 0;
 setInterval(() => { rate = bytesIn; bytesIn = 0; }, 1000);
-const setStatus = s => document.getElementById('status').textContent = '· ' + s;
 
 // ---- notes: typing, which the stock pieces cannot do ----
-document.getElementById('form').onsubmit = e => {
+document.getElementById('form').onsubmit = async e => {
   e.preventDefault();
-  const input = document.getElementById('note');
-  if (input.value.trim()) link.send({ t: 'do', do: { note: input.value } });
-  input.value = '';
+  const draft = input.value;
+  if (addButton.disabled || !draft.trim()) return;
+  pending = true;
+  updateControls();
+  try {
+    await link.call('note', draft.trim());
+    if (input.value === draft) input.value = '';
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    pending = false;
+    addButton.disabled = input.disabled;
+  }
 };
 function showNotes(notes) {
   const ul = document.getElementById('notes');

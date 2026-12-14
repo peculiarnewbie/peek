@@ -70,6 +70,13 @@ const link = connect({
 whether the socket was open and the message was queued. Call `close()` to
 stop reconnecting, or `notifyChanged()` to ask the parent to refresh providers.
 
+The [Notes provider](../examples/provider/frame/provider.mjs) uses
+`await publishBinary(waveform)` to send a block of 32 floats to every open
+app page. The SDK calls `waveform` once per update while there are listeners.
+The [page](../examples/provider/frame/page/index.html) draws the samples in
+`onBinary` and submits text through `link.call('note', text)`. A successful
+action refreshes the notes snapshot on all open pages.
+
 When the page greets the parent and when route or tab visibility changes,
 the parent sends `{t:"peek-context",version:1,route,visible,viewOnly}` to
 the frame's origin. The SDK passes the last three fields to `onContext`.

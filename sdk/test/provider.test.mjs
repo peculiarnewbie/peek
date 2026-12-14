@@ -139,6 +139,41 @@ except TypeError:
 raise SystemExit(1)
 `;
 
+const binaryJs = `
+  import { definePlugin, publishBinary, refresh } from './peek.mjs';
+  let generated = 0;
+  await definePlugin({
+    app: {
+      snapshot: () => ({ t: 'state', generated }),
+      onBinary: data => ({ t: 'got', bytes: data.byteLength }),
+    },
+    async onScreen() {
+      await publishBinary(() => Uint8Array.from([++generated]));
+      await refresh();
+    },
+  });
+`;
+const binaryPy = `
+from peek import define_plugin, publish_binary, refresh
+generated = 0
+def make_binary():
+    global generated
+    generated += 1
+    return bytes([generated])
+def screen(_):
+    publish_binary(make_binary)
+    refresh()
+define_plugin(app={
+    "snapshot": lambda: {"t": "state", "generated": generated},
+    "on_binary": lambda data: {"t": "got", "bytes": len(data)},
+}, on_screen=screen)
+`;
+const binaryRuntimes = [
+  [process.execPath, '--input-type=module', '-e', binaryJs],
+  ['bun', '-e', binaryJs],
+  [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', binaryPy],
+];
+
 async function expectDefinitionFailure([program, ...args]) {
   const child = spawn(program, args, { cwd: new URL('../', import.meta.url), timeout: 10000 });
   const [code] = await once(child, 'close');
@@ -199,6 +234,110 @@ for (const runtime of runtimes) {
     ]);
   });
 }
+
+for (const command of binaryRuntimes) {
+  test(command[0] + ' lazily broadcasts app binary to writable and view-only pages', async () => {
+    const page = frame(1, 7, { from: 'page' });
+    const input = Buffer.concat([
+      frame(3, 0, { t: 'event', screen: 'idle' }),
+      frame(1, 42, {}),
+      page,
+      frame(1, 8, { from: 'page' }),
+      frame(3, 0, { t: 'event', screen: 'active' }),
+      frame(4, 8, Buffer.from([4, 2])),
+      frame(2, 7, null),
+      frame(2, 8, null),
+      frame(3, 0, { t: 'event', screen: 'active' }),
+    ]);
+    const expected = [
+      [7, '0', { places: [], page: 'page', events: ['screen'] }],
+      [3, '7', { t: 'state', generated: 0 }],
+      [3, '8', { t: 'state', generated: 0 }],
+      [4, '7', Buffer.from([1])],
+      [4, '8', Buffer.from([1])],
+      [3, '7', { t: 'state', generated: 1 }],
+      [3, '8', { t: 'state', generated: 1 }],
+    ];
+    assert.deepEqual(await run(command, input, true), expected);
+    assert.deepEqual(await run(command, input), [...expected, [3, '8', { t: 'got', bytes: 2 }]]);
+  });
+}
+
+test('a page cannot receive samples ahead of its initial snapshot', async () => {
+  const provider = `
+    import { definePlugin, publishBinary } from './peek.mjs';
+    await definePlugin({
+      app: { async snapshot() {
+        await Promise.resolve();
+        const sent = await publishBinary(Uint8Array.of(42));
+        return { t: 'ready', sent };
+      } },
+    });
+  `;
+  const input = Buffer.concat([frame(1, 7, { from: 'page' }), frame(1, 8, { from: 'page' })]);
+  const python = `
+from peek import define_plugin, publish_binary
+define_plugin(app={"snapshot": lambda: {"t": "ready", "sent": publish_binary(bytes([42]))}})
+`;
+  for (const command of [
+    [process.execPath, '--input-type=module', '-e', provider],
+    [process.platform === 'win32' ? 'python' : 'python3', '-B', '-c', python],
+  ]) {
+    const output = await run(command, input);
+    assert.deepEqual(output.slice(1), [
+      [3, '7', { t: 'ready', sent: 0 }],
+      [4, '7', Buffer.from([42])],
+      [3, '8', { t: 'ready', sent: 1 }],
+    ]);
+  }
+});
+
+test('a slow binary source skips a closed page even when its channel is reused', async () => {
+  const provider = `
+    import { definePlugin, publishBinary } from './peek.mjs';
+    let release, pending;
+    const gate = new Promise(resolve => { release = resolve; });
+    await definePlugin({
+      app: { snapshot: () => ({ t: 'ready' }) },
+      async onScreen(screen) {
+        if (screen === 'active') pending = publishBinary(async () => {
+          await gate;
+          return Uint8Array.of(42);
+        });
+        else { release(); await pending; }
+      },
+    });
+  `;
+  const page = frame(1, 7, { from: 'page' });
+  const input = Buffer.concat([
+    page, frame(1, 8, { from: 'page' }), frame(3, 0, { t: 'event', screen: 'active' }),
+    frame(2, 7, null), page, frame(3, 0, { t: 'event', screen: 'idle' }),
+  ]);
+  const output = await run([process.execPath, '--input-type=module', '-e', provider], input);
+  assert.deepEqual(output.filter(([kind]) => kind === 4), [[4, '8', Buffer.from([42])]]);
+});
+
+test('Notes shares snapshots and refuses edits on a view-only machine', async () => {
+  const file = fileURLToPath(new URL('../../examples/provider/frame/provider.mjs', import.meta.url));
+  const input = Buffer.concat([
+    frame(1, 9, { from: 'page' }),
+    frame(3, 9, { t: 'do', do: { t: 'note', args: 'hello from SDK' }, ref: 'note' }),
+  ]);
+  for (const viewOnly of [false, true]) {
+    const messages = await run([process.execPath, file], input, viewOnly);
+    assert.deepEqual(messages[0], [7, '0', { places: ['card'], page: 'page' }]);
+    assert.deepEqual(messages[1], [3, '9', { t: 'notes', notes: [], viewOnly }]);
+    const replies = messages.filter(([kind]) => kind === 3).map(([, , m]) => m);
+    assert.equal(replies[1].ref, 'note');
+    if (viewOnly) {
+      assert.equal(replies[1].why, 'This machine is view-only.');
+      assert.equal(replies.length, 2);
+    } else {
+      assert.equal(replies[1].t, 'result');
+      assert.equal(replies[2].notes[0].text, 'hello from SDK');
+    }
+  }
+});
 
 const toolbarInput = Buffer.concat([
   frame(1, 3, {}),
@@ -322,10 +461,12 @@ test('async refresh coalesces bursts and drops results for a closed channel', as
   ]);
 });
 
-test('the standalone Screen Blank folder ships the current provider SDK', () => {
-  const local = new URL('../../examples/provider/screen-blank/peek.mjs', import.meta.url);
-  assert.deepEqual(readFileSync(local), readFileSync(new URL('../peek.mjs', import.meta.url)));
-});
+for (const example of ['screen-blank', 'frame']) {
+  test(`the standalone ${example} folder ships the current provider SDK`, () => {
+    const local = new URL(`../../examples/provider/${example}/peek.mjs`, import.meta.url);
+    assert.deepEqual(readFileSync(local), readFileSync(new URL('../peek.mjs', import.meta.url)));
+  });
+}
 
 test('screen-blank offers an explicit, confirmed toolbar action without touching the display', async () => {
   const command = [process.execPath, fileURLToPath(new URL('../../examples/provider/screen-blank/index.mjs', import.meta.url))];

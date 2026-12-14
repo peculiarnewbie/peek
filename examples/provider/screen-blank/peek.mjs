@@ -109,12 +109,36 @@ export async function publish(event) {
   }
 }
 
+/**
+ * Broadcast one sample to ready app pages. Await each call for stdout
+ * backpressure. A lazy source runs only when at least one page is ready.
+ */
+export async function publishBinary(source) {
+  const pages = [...channels].filter(([, watch]) => watch.place === 'app' && watch.ready);
+  if (!pages.length) return 0;
+  const bytes = typeof source === 'function' ? await source() : source;
+  if (!(bytes instanceof Uint8Array)) throw new TypeError('publishBinary expects Uint8Array bytes.');
+  let sent = 0;
+  for (const [channel, watch] of pages) {
+    // A page may have closed or been replaced during generation or a write.
+    if (channels.get(channel) !== watch) continue;
+    await send(BINARY, channel, bytes);
+    sent++;
+  }
+  return sent;
+}
+
 async function subscribe(channel, place, snapshot, ref) {
-  const watch = { place, snapshot };
+  const watch = { place, snapshot, ready: !snapshot };
   channels.set(channel, watch);
   if (!snapshot) return;
-  // A timer firing during the first render must not overtake the initial view.
-  watch.opening = Promise.resolve(snapshot(ref)).then(message => send(TEXT, channel, message));
+  // Queue the snapshot before a timer can send samples. A large first view
+  // may still be draining when the timer checks for listeners.
+  watch.opening = Promise.resolve(snapshot(ref)).then(message => {
+    const written = send(TEXT, channel, message);
+    watch.ready = true;
+    return written;
+  });
   try { await watch.opening; } finally { delete watch.opening; }
 }
 
@@ -212,8 +236,9 @@ export async function definePlugin({ card, stats, toolbar, app, actions, queries
     }
     if (kind === BINARY) {
       if (viewOnly || place !== 'app' || !app.onBinary) return;
-      const bytes = await app.onBinary(message);
-      if (bytes) await send(BINARY, channel, bytes);
+      const response = await app.onBinary(message);
+      if (response instanceof Uint8Array) await send(BINARY, channel, response);
+      else if (typeof response?.t === 'string') await send(TEXT, channel, response);
       return;
     }
     if (message.t === 'view') {
