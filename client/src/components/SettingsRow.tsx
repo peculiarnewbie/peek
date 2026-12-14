@@ -69,7 +69,7 @@ export function Row(props: {
   key?: SettingKey; title: string; desc?: JSX.Element; value?: string; wide?: boolean; children?: JSX.Element;
 }) {
   return (
-    <div class={['srow', { wide: props.wide }]}>
+    <div class={['srow', { wide: props.wide }]} data-setting={props.key}>
       <div class="srow-text">
         <div class="srow-head">
           <span class="srow-title">{props.title}</span>

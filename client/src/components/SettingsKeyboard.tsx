@@ -2,9 +2,10 @@
 // and remaps, which nothing applies unless set up here.
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import { setRecordingKeys } from '../state';
-import { MAX_SEND_KEYS, same, setSetting, valueAt } from '../settings';
+import { MAX_DOES, MAX_SEND_KEYS, same, setSetting, valueAt, type SendKey } from '../settings';
 import { CLIENT_OS, comboLabel, keyLabel, KEYS, MOD_OF, MODS, modLabel, type KeyGroup, type Mod } from '../keynames';
 import type { Combo, KeyRule, ShortcutRule } from '../keymap';
+import { ALL_BUILT_IN, sameCombo } from '../sendkeys';
 import { Icon } from './Icons';
 import { Choice, Row, scope } from './SettingsRow';
 
@@ -224,30 +225,64 @@ function ShortcutRemaps() {
   );
 }
 
+/** A combination in the machine's names: one modifier alone is its name (Super). */
+const sendKeyLabel = (k: Combo) =>
+  !k.mods.length && MOD_OF[k.key] ? modLabel(MOD_OF[k.key], HOST_OS) : comboLabel(k.mods, k.key, HOST_OS);
+
+/** Which of the Send keys menu's own combinations it offers. */
+function BuiltInKeys() {
+  const hidden = () => valueAt(scope(), 'hideKeys');
+  const isShown = (k: Combo) => !hidden().some(h => sameCombo(h, k));
+  const toggle = (k: Combo) =>
+    setSetting(scope(), 'hideKeys', isShown(k) ? [...hidden(), k] : hidden().filter(h => !sameCombo(h, k)));
+  return (
+    <Row key="hideKeys" title="Send keys menu" wide
+      desc="The toolbar's Keys menu presses these on the machine, for combinations your desktop keeps for itself, so the browser never sees them. Click one to leave it out of the menu, or to put it back.">
+      <div class="rule-add">
+        <For each={ALL_BUILT_IN}>{b =>
+          <button class="modchip" tabindex={-1} aria-pressed={isShown(b.combo) ? 'true' : 'false'}
+            title={isShown(b.combo) ? 'In the menu: click to leave it out' : 'Left out: click to put it back'}
+            onClick={() => toggle(b.combo)}>
+            {sendKeyLabel(b.combo)}<Show when={b.windows}><span class="only"> · Windows</span></Show>
+          </button>
+        }</For>
+      </div>
+    </Row>
+  );
+}
+
 /** The user's own combinations in the toolbar's Send keys menu. Typed in
  *  rather than pressed: they are the ones this computer's desktop keeps. */
 function OwnKeys() {
   const list = () => valueAt(scope(), 'sendKeys');
-  const save = (next: Combo[]) => setSetting(scope(), 'sendKeys', next);
+  const save = (next: SendKey[]) => setSetting(scope(), 'sendKeys', next);
+  const put = (i: number, k: SendKey) => save(list().map((x, j) => j === i ? k : x));
+  /** What it does: none when left empty. */
+  const withDoes = (k: Combo, does: string | undefined): SendKey => {
+    const d = does?.trim().slice(0, MAX_DOES);
+    return d ? { mods: k.mods, key: k.key, does: d } : { mods: k.mods, key: k.key };
+  };
   const [draft, setDraft] = createSignal<Combo>({ mods: ['meta'], key: 'Tab' });
   const full = () => list().length >= MAX_SEND_KEYS;
   return (
-    <Row key="sendKeys" title="Send keys menu" wide
-      desc="Your own combinations in the toolbar's Send keys menu, for ones your desktop keeps for itself, so the browser never sees them.">
+    <Row key="sendKeys" title="Your own in the Send keys menu" wide
+      desc="Combinations of your own, after those above in the menu, each with what it does there if you like.">
       <div class="rules">
         <For each={list()}>{(k, i) =>
           <div class="sendkey">
-            <ComboField value={k} os={HOST_OS} label="Combination"
-              pick={v => save(list().map((x, j) => j === i() ? v : x))} />
+            <ComboField value={k} os={HOST_OS} label="Combination" pick={v => put(i(), withDoes(v, k.does))} />
+            <input class="sinput" placeholder="What it does" maxlength={MAX_DOES} value={k.does ?? ''}
+              aria-label={`What ${comboLabel(k.mods, k.key, HOST_OS)} does`}
+              onChange={e => put(i(), withDoes(k, e.currentTarget.value))} />
             <button class="tb icon" tabindex={-1} title="Remove" aria-label={`Remove ${comboLabel(k.mods, k.key, HOST_OS)}`}
               onClick={() => save(list().filter((_, j) => j !== i()))}><Icon name="x" /></button>
           </div>
         }</For>
         <div class="rule-add">
           <ComboField value={draft()} os={HOST_OS} label="New combination" pick={setDraft} />
-          <button class="btn small alt" tabindex={-1} disabled={full() || list().some(x => same(x, draft()))}
+          <button class="btn small alt" tabindex={-1} disabled={full() || list().some(x => sameCombo(x, draft()))}
             title={full() ? `The menu is full: ${MAX_SEND_KEYS} at most. Remove one to add another.` : undefined}
-            onClick={() => { if (!full()) save([...list(), draft()]); }}>{full() ? 'The menu is full' : 'Add to the menu'}</button>
+            onClick={() => { if (!full()) save([...list(), withDoes(draft(), undefined)]); }}>{full() ? 'The menu is full' : 'Add to the menu'}</button>
         </div>
       </div>
     </Row>
@@ -271,6 +306,7 @@ export function KeyboardSection() {
         desc={`When ${modLabel('meta')} goes to the machine. Outside fullscreen your own desktop acts on it too${MAC ? ', and Cmd shortcuts stay with the browser' : ''}.`} />
       <KeyRemaps />
       <ShortcutRemaps />
+      <BuiltInKeys />
       <OwnKeys />
     </>
   );

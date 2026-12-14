@@ -23,6 +23,11 @@ export type Scale = 'auto' | 1 | 2;
  *  computer's own desktop acts on it too. */
 export type MetaKey = 'fullscreen' | 'always' | 'never';
 
+/** One of the user's own in the Send keys menu, with what it does there. */
+export interface SendKey extends Combo { does?: string }
+/** The longest of those descriptions. */
+export const MAX_DOES = 40;
+
 export interface Settings {
   quality: Quality;
   scale: Scale;
@@ -41,13 +46,15 @@ export interface Settings {
   keyMap: KeyRule[];
   shortcuts: ShortcutRule[];
   /** Combinations of the user's own in the toolbar's Send keys menu. */
-  sendKeys: Combo[];
+  sendKeys: SendKey[];
+  /** Built-in combinations left out of the Send keys menu (sendkeys.ts). */
+  hideKeys: Combo[];
 }
 export type SettingKey = keyof Settings;
 
 export const DEFAULTS: Readonly<Settings> = {
   quality: 'med', scale: 'auto', soft: false, lossless: true, fps: 60, clipImages: true,
-  lockKeys: true, metaKey: 'fullscreen', keyMap: [], shortcuts: [], sendKeys: [],
+  lockKeys: true, metaKey: 'fullscreen', keyMap: [], shortcuts: [], sendKeys: [], hideKeys: [],
 };
 
 /** Where settings are being changed: all machines (null), or one, by id. */
@@ -70,7 +77,9 @@ const VALID: { [K in SettingKey]: (v: unknown) => boolean } = {
   metaKey: v => v === 'fullscreen' || v === 'always' || v === 'never',
   keyMap: v => Array.isArray(v) && v.every(r => r && isCode(r.from) && isCode(r.to)),
   shortcuts: v => Array.isArray(v) && v.every(r => r && isCombo(r.from) && isCombo(r.to) && !MOD_OF[r.from.key]),
-  sendKeys: v => Array.isArray(v) && v.every(isCombo),
+  sendKeys: v => Array.isArray(v) && v.every(k => isCombo(k)
+    && (k.does === undefined || typeof k.does === 'string' && k.does.length <= MAX_DOES)),
+  hideKeys: v => Array.isArray(v) && v.length <= 32 && v.every(isCombo),
 };
 
 /** What of a saved layer is valid. Past the Send keys menu's limit, the
@@ -80,7 +89,7 @@ export function clean(raw: unknown): Layer {
   if (raw && typeof raw === 'object') {
     for (const [k, v] of Object.entries(raw)) if (k in VALID && VALID[k as SettingKey](v)) layer[k] = v;
   }
-  if (layer.sendKeys) layer.sendKeys = (layer.sendKeys as Combo[]).slice(0, MAX_SEND_KEYS);
+  if (layer.sendKeys) layer.sendKeys = (layer.sendKeys as SendKey[]).slice(0, MAX_SEND_KEYS);
   return layer as Layer;
 }
 
