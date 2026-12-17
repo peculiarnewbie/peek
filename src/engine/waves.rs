@@ -28,17 +28,24 @@ fn admits(info: Option<Info>, rate: f64, baseline: Option<Duration>, flight: usi
 
 impl Session {
     pub(super) fn tcp_info(&self) -> Option<Info> {
-        if let Some(transport) = &self.transport {
-            return transport.tcp.as_deref().and_then(tcp_tune::info).map(|mut info| {
-                info.outstanding = info.outstanding.max(self.inflight_bytes);
-                info
-            });
-        }
-        let (at, mut info) = self.service_info?;
-        if at.elapsed() > Duration::from_millis(100) {
+        let info = if let Some(transport) = &self.transport {
+            transport.tcp.as_deref().and_then(tcp_tune::info)?
+        } else {
+            let (at, info) = self.service_info?;
+            if at.elapsed() > Duration::from_millis(100) {
+                return None;
+            }
+            info
+        };
+        // A loopback reverse proxy (such as `tailscale serve`) reports the
+        // localhost hop's ~50 us RTT instead of the real end-to-end path.
+        if info.min_rtt < Duration::from_millis(1)
+            && self.min_rtt.get().is_some_and(|b| b > Duration::from_millis(10))
+        {
             return None;
         }
-        // Frames sent since this service snapshot still count.
+        let mut info = info;
+        // Frames sent since this sample still count.
         info.outstanding = info.outstanding.max(self.inflight_bytes);
         Some(info)
     }

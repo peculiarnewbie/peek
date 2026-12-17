@@ -1603,7 +1603,11 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     if query.get("vis").is_none_or(|v| v != "0") {
         shared.plugins.set_screen_visible(id, true);
     }
-    if let Some(tcp) = &peer.tcp {
+    // Loopback sockets behind `tailscale serve` (or another local proxy) only
+    // observe the localhost hop, whose sub-millisecond RTT and huge delivery
+    // rate mislead TCP_INFO pacing and window sizing for the real client path.
+    let tcp = peer.tcp.filter(|_| !canonical(addr.ip()).is_loopback());
+    if let Some(tcp) = &tcp {
         crate::tcp_tune::tune(tcp);
     }
     let (tx, mut rx) = unbounded_channel::<Out>();
@@ -1614,7 +1618,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     // Dropping a committed delta would invalidate later copies and cache hits.
     let (frames, mut pictures) = tokio::sync::mpsc::channel(16);
     let overflow = Arc::new(tokio::sync::Notify::new());
-    let transport = Arc::new(screen::Transport::new(peer.tcp.clone()));
+    let transport = Arc::new(screen::Transport::new(tcp.clone()));
     let full = overflow.clone();
     let screen_sink: screen::Sink = Arc::new(move |out| {
         if frames.try_send(out).is_err() { full.notify_one(); }
@@ -1820,7 +1824,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
                         // the draw ACK, entirely inside the private pipe.
                         if last_service_sample.is_none_or(|at| at.elapsed() >= Duration::from_millis(100))
                             && message_tag(&text).as_deref() == Some("ack")
-                            && let Some(tcp) = peer.tcp.as_deref()
+                            && let Some(tcp) = tcp.as_deref()
                             && let Some(ack) = screen::provider_ack(&text, tcp)
                         {
                             last_service_sample = Some(Instant::now());

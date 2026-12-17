@@ -446,3 +446,36 @@ fn waves_sweep_in_scanline_order_and_fit_dense_text_in_one_shot_on_healthy_links
     s.commit_wave(now);
     assert!(!s.tiles.lossy.contains(&true));
 }
+
+#[test]
+fn loopback_proxy_tcp_info_does_not_collapse_wave_window_or_pipelining() {
+    let start = Instant::now();
+    let screen = painted(1024, 640, doc);
+    let mut s = established(&screen, start);
+    s.bw_bps = Some(1_250_000.); // 10 Mbps
+    s.min_rtt.update(Duration::from_millis(55), start);
+    s.service_info = Some((
+        start,
+        crate::tcp_tune::Info {
+            rtt: Duration::from_micros(60),
+            min_rtt: Duration::from_micros(50),
+            delivery_rate: Some(200_000_000),
+            ..Default::default()
+        },
+    ));
+    assert!(s.tcp_info().is_none());
+
+    let socket = Arc::new(Transport::new(None));
+    s.transport = Some(socket.clone());
+    s.tile_bytes = Some(600.);
+    s.tiles.lossy.fill(true);
+    let now = start + Duration::from_secs(1);
+    let first = s.repair_wave(&screen, now).unwrap();
+    assert!(first > waves::MAX_BYTES, "expected wave > 16 KiB on 10 Mbps / 55 ms link, got {first} B");
+    let _ = socket.take().unwrap();
+    s.commit_wave(now);
+    // Without acking wave 1 yet, wave 2 should pipeline once wire time elapses.
+    let next = now + Duration::from_millis(30);
+    let second = s.repair_wave(&screen, next);
+    assert!(second.is_some(), "second wave should pipeline within the 55 ms BDP window");
+}
