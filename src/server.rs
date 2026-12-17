@@ -158,6 +158,9 @@ pub enum Screen {
 }
 
 pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Result<()> {
+    if matches!(shared.screen, Screen::Here(_)) {
+        crate::engine::enable_warm_preview();
+    }
     let app = Router::new()
         .route("/", get(index))
         .route("/manifest.webmanifest", get(|| asset("application/manifest+json", MANIFEST)))
@@ -340,9 +343,10 @@ async fn asset(content_type: &'static str, body: &'static [u8]) -> impl IntoResp
     ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body)
 }
 
-// The machine page, and the same page gzipped by build.rs (which checks that
-// it expands to exactly these bytes). Nothing is compressed at run time.
+// All three representations are the same static page. Only an authenticated
+// socket can receive screen pixels.
 const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html"));
+const INDEX_BR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.br"));
 const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 
 // Takes the request itself: the HeaderMap extractor would copy every header.
@@ -352,22 +356,24 @@ async fn index(req: Request) -> Response {
         (header::CACHE_CONTROL, "no-cache"),
         (header::VARY, "Accept-Encoding"),
     ];
-    if accepts_gzip(req.headers()) {
-        (page, [(header::CONTENT_ENCODING, "gzip")], INDEX_GZ).into_response()
-    } else {
-        (page, INDEX).into_response()
+    match page_encoding(req.headers()) {
+        Encoding::Brotli => (page, [(header::CONTENT_ENCODING, "br")], INDEX_BR).into_response(),
+        Encoding::Gzip => (page, [(header::CONTENT_ENCODING, "gzip")], INDEX_GZ).into_response(),
+        Encoding::Identity => (page, INDEX).into_response(),
+        Encoding::None => (StatusCode::NOT_ACCEPTABLE, page).into_response(),
     }
 }
 
-/// Whether Accept-Encoding lets us send gzip (RFC 9110 12.5.3): named as
-/// `gzip` or `x-gzip`, or covered by `*`, with a q above 0 and no lower than
-/// identity's. Absent, empty or unreadable means identity. Allocates nothing.
-fn accepts_gzip(headers: &HeaderMap) -> bool {
-    // Explicit and wildcard weights, the lowest where a coding repeats.
-    let (mut gzip, mut identity, mut any) = (None::<f32>, None::<f32>, None::<f32>);
+#[derive(Debug, PartialEq, Eq)]
+enum Encoding { Brotli, Gzip, Identity, None }
+
+/// RFC 9110 12.5.3. Prefer br, gzip, then identity at equal weight.
+/// Keep the lowest weight across repeated entries, including exclusions.
+fn page_encoding(headers: &HeaderMap) -> Encoding {
+    let (mut br, mut gzip, mut identity, mut any) = (None, None, None, None);
     let lower = |slot: &mut Option<f32>, q: f32| *slot = Some(slot.map_or(q, |s| s.min(q)));
     for value in headers.get_all(header::ACCEPT_ENCODING) {
-        let Ok(value) = value.to_str() else { return false };
+        let Ok(value) = value.to_str() else { return Encoding::Identity };
         for item in value.split(',') {
             let mut parts = item.splitn(2, ';');
             let coding = parts.next().unwrap().trim();
@@ -380,7 +386,9 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                     .and_then(|(_, v)| qvalue(v.trim()))
                     .unwrap_or(0.0),
             };
-            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            if coding.eq_ignore_ascii_case("br") {
+                lower(&mut br, q);
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
                 lower(&mut gzip, q);
             } else if coding.eq_ignore_ascii_case("identity") {
                 lower(&mut identity, q);
@@ -389,11 +397,19 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
             }
         }
     }
+    let br = br.or(any).unwrap_or(0.0);
     let gzip = gzip.or(any).unwrap_or(0.0);
-    // Identity stays acceptable unless named; when named (or covered by `*`)
-    // and weighted above gzip, the client prefers it.
-    let identity = identity.or(any).unwrap_or(0.0);
-    gzip > 0.0 && gzip >= identity
+    // Implicit identity is a fallback even if no codings were advertised.
+    let plain = identity.or(any);
+    if br > 0.0 && br >= gzip && br >= plain.unwrap_or_default() {
+        Encoding::Brotli
+    } else if gzip > 0.0 && gzip >= plain.unwrap_or_default() {
+        Encoding::Gzip
+    } else if plain == Some(0.0) {
+        Encoding::None
+    } else {
+        Encoding::Identity
+    }
 }
 
 /// An RFC 9110 qvalue: 0 to 1 with at most three decimals.
@@ -1436,6 +1452,7 @@ async fn local_revoke(State(shared): State<Arc<Shared>>, headers: HeaderMap, bod
     }
     let id = String::from_utf8_lossy(&body).trim().to_string();
     if shared.pairing.revoke(&id) {
+        crate::engine::invalidate_preview();
         crate::log!("unpaired browser {id}");
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -1791,51 +1808,46 @@ mod tests {
     }
 
     #[test]
-    fn the_machine_page_goes_gzipped_only_where_accepted() {
-        for yes in [
-            "gzip",
-            "gzip, deflate, br, zstd",
-            "GZip",
-            "  br ,\tgzip  ",
-            "gzip;q=0.5",
-            "gzip ; Q=1.000",
-            "x-gzip",
-            "*",
-            "br;q=1, *;q=0.1",
-            "gzip;q=0.5, identity;q=0.5",
+    fn the_machine_page_prefers_the_best_acceptable_encoding() {
+        use Encoding::{Brotli, Gzip, Identity};
+        for (header, expected) in [
+            ("gzip, deflate, br, zstd", Brotli), ("  Br ,\tGZip  ", Brotli), ("*", Brotli),
+            ("br;q=1, *;q=0.1", Brotli), ("gzip;q=0, *", Brotli), ("br;q=0.1", Brotli),
+            ("gzip;q=0.5, *", Brotli), ("br, identity", Brotli), ("br, *;q=0", Brotli),
+            ("gzip", Gzip), ("gzip ; Q=1.000", Gzip), ("x-gzip", Gzip),
+            ("br;q=0.2, gzip;q=0.3", Gzip), ("gzip;q=0.5, identity;q=0.5", Gzip),
+            ("br;q=0, *", Gzip), ("br;q=abc, *", Gzip), ("br;q=0, gzip, identity;q=0", Gzip),
+            ("", Identity), ("identity", Identity), ("deflate, zstd", Identity), ("gzips", Identity),
+            ("gzip;q=0", Identity), ("gzip; q=0.000", Identity), ("GZIP;Q=0.0", Identity),
+            ("gzip;q=2", Identity), ("gzip;q=abc", Identity), ("gzip;q=0;q=1", Identity),
+            ("gzip;q", Identity), ("gzip;q=0.1234", Identity), ("gzip;q=-1", Identity),
+            ("br;q=0.4, gzip;q=0.5, identity", Identity), ("gzip, gzip;q=0", Identity),
+            ("br, br;q=0", Identity), ("br; q=0.000, gzip;q=0, *", Identity), (",;,", Identity),
+            ("*;q=0, identity", Identity), ("*;q=0", Encoding::None),
+            ("identity;q=0", Encoding::None), ("br;q=0, gzip;q=0, identity;q=0", Encoding::None),
         ] {
-            assert!(accepts_gzip(&encoding(&[yes])), "{yes:?}");
+            assert_eq!(page_encoding(&encoding(&[header])), expected, "{header:?}");
         }
-        assert!(accepts_gzip(&encoding(&["br", "gzip"])), "split over two headers");
-        for no in [
-            "",
-            "identity",
-            "br, deflate, zstd",
-            "gzips",
-            "gzip;q=0",
-            "gzip; q=0.000",
-            "GZIP;Q=0.0",
-            "gzip;q=0, *",
-            "*;q=0",
-            "gzip;q=2",
-            "gzip;q=abc",
-            "gzip;q=abc, *",
-            "gzip;q=0;q=1",
-            "gzip;q",
-            "gzip;q=0.1234",
-            "gzip;q=-1",
-            "gzip;q=0.5, identity",
-            "gzip;q=0.5, *",
-            "gzip, gzip;q=0",
-            ",;,",
-        ] {
-            assert!(!accepts_gzip(&encoding(&[no])), "{no:?}");
-        }
-        assert!(!accepts_gzip(&HeaderMap::new()), "no Accept-Encoding at all");
-        assert!(!accepts_gzip(&encoding(&["gzip", "gzip;q=0"])), "q=0 in a later header still excludes");
+        assert_eq!(page_encoding(&HeaderMap::new()), Identity);
+        assert_eq!(page_encoding(&encoding(&["gzip", "br"])), Brotli);
+        assert_eq!(page_encoding(&encoding(&["gzip, br", "br;q=0"])), Gzip);
+        assert_eq!(page_encoding(&encoding(&["gzip", "x-gzip;q=0"])), Identity);
         let mut odd = HeaderMap::new();
         odd.insert(header::ACCEPT_ENCODING, HeaderValue::from_bytes(b"gzip\xff").unwrap());
-        assert!(!accepts_gzip(&odd), "unreadable header means identity");
+        assert_eq!(page_encoding(&odd), Identity);
+    }
+
+    #[test]
+    fn the_brotli_page_expands_to_the_exact_embedded_page() {
+        use std::process::{Command, Stdio};
+        use std::io::Write;
+        assert!(INDEX_BR.len() < INDEX_GZ.len());
+        let mut child = Command::new(env!("PEEK_BUILD_JS"))
+            .args(["-e", "process.stdout.write(require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync(0)))"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(INDEX_BR).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout == INDEX);
     }
 
     #[test]
@@ -1851,20 +1863,26 @@ mod tests {
 
     #[tokio::test]
     async fn the_machine_page_says_how_it_was_encoded_and_that_it_varies() {
-        for (accept, gzip) in [(None, false), (Some("gzip, br"), true), (Some("gzip;q=0, br"), false)] {
+        for (accept, coding, expected) in [
+            (None, None, INDEX),
+            (Some("gzip, br"), Some("br"), INDEX_BR),
+            (Some("br;q=0, gzip"), Some("gzip"), INDEX_GZ),
+            (Some("gzip;q=0, br;q=0"), None, INDEX),
+            (Some("*;q=0"), None, &[][..]),
+        ] {
             let mut req = Request::new(axum::body::Body::empty());
             if let Some(a) = accept {
                 *req.headers_mut() = encoding(&[a]);
             }
             let res = index(req).await;
-            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.status(), if expected.is_empty() { StatusCode::NOT_ACCEPTABLE } else { StatusCode::OK });
             let h = res.headers();
             assert_eq!(h[header::CONTENT_TYPE], "text/html; charset=utf-8");
             assert_eq!(h[header::CACHE_CONTROL], "no-cache");
             assert_eq!(h[header::VARY], "Accept-Encoding");
-            assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), gzip.then_some("gzip"), "{accept:?}");
+            assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), coding, "{accept:?}");
             let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(&body[..], if gzip { INDEX_GZ } else { INDEX }, "{accept:?}");
+            assert_eq!(&body[..], expected, "{accept:?}");
         }
     }
 

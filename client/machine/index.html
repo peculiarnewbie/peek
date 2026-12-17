@@ -3,6 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,interactive-widget=resizes-content">
+<script type="text/peek-boot">
+import { cv, stage, layout, resizeScreen, effectiveScale, setBottomInset } from './src/screen';
+import { DEFAULTS, clean } from './src/settings';
+import { speculate } from './boot-script';
+document.removeEventListener('fullscreenchange', layout);
+try {
+  speculate({ cv, stage, layout, resizeScreen, effectiveScale, setBottomInset }, DEFAULTS, clean);
+} catch { /* Storage or speculation unavailable. Mount normally. */ }
+</script>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">

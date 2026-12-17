@@ -1,12 +1,15 @@
 //! Builds the browser client (client/, Solid + Vite, from client/machine/) into one HTML file,
-//! client/dist/index.html. The host embeds the plain and gzipped copies from OUT_DIR.
+//! client/dist/index.html. The host embeds the plain, gzip and Brotli copies from OUT_DIR.
 //! Needs Bun, or Node's npm.
 
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 
-const INPUTS: &[&str] = &["src", "public", "machine", "plugin-dev", "package.json", "bun.lock", "tsconfig.json", "vite.config.ts"];
+const INPUTS: &[&str] = &[
+    "src", "public", "machine", "plugin-dev", "package.json", "bun.lock", "tsconfig.json", "vite.config.ts",
+    "build-boot.mjs", "boot-script.ts",
+];
 
 fn main() {
     // Which release channel this build belongs to, and its full version: a
@@ -34,6 +37,9 @@ fn main() {
     run(&tool, &["run", "build"], client);
     // A separate entry point keeps all preview code off the desktop path.
     run(&tool, &["run", "build:plugin-dev"], client);
+    let js = if tool == "bun" { "bun" } else { "node" };
+    println!("cargo:rustc-env=PEEK_BUILD_JS={js}");
+    run(js, &["build-boot.mjs"], client);
     compress_page();
 }
 
@@ -41,7 +47,8 @@ fn main() {
 /// time. The same page always gives the same bytes: no file name, a zero
 /// modification time, and the fixed level.
 fn compress_page() {
-    let page = std::fs::read("client/dist/index.html").expect("client/dist/index.html after the client build");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let page = std::fs::read(out.join("index.html")).expect("machine page after build-boot.mjs");
     let mut gz = flate2::GzBuilder::new()
         .mtime(0)
         .write(Vec::new(), flate2::Compression::best());
@@ -51,9 +58,6 @@ fn compress_page() {
     let mut back = Vec::with_capacity(page.len());
     flate2::read::GzDecoder::new(gz.as_slice()).read_to_end(&mut back).unwrap();
     assert!(back == page, "the gzipped machine page does not expand to the page");
-    // Keep the pair together even if a separate client build replaces dist/.
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(out.join("index.html"), page).unwrap();
     std::fs::write(out.join("index.html.gz"), gz).unwrap();
 }
 

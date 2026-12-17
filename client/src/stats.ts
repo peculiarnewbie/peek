@@ -18,7 +18,17 @@ export const opened = performance.now();
 /** How long the screen took to show: from opening the socket (and, for the
  *  page's first connection, from navigating to the page) to the first frame
  *  drawn. Null until a connection made while watching has drawn one. */
-export const first: { connect: number | null; page: number | null } = { connect: null, page: null };
+export const first: Record<'connect' | 'page' | 'boot' | 'live', number | null> =
+  { connect: null, page: null, boot: null, live: null };
+
+/** Navigation-relative paint times. The early and live canvas share the same
+ *  performance clock, including time spent downloading and mounting the app. */
+export function recordFirst(started: number, pageLoad: boolean, live: number, boot?: number) {
+  first.boot = boot ?? null;
+  first.live = live;
+  first.connect = (boot ?? live) - started;
+  first.page = pageLoad ? boot ?? live : null;
+}
 
 export const countOut = (n: number) => { S.bytesOut += n; S.totalOut += n; };
 export const countIn = (n: number) => { S.bytesIn += n; S.totalIn += n; };

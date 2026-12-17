@@ -349,6 +349,7 @@ struct CopyOp {
 
 /// A scroll found in the last capture (one or more non-overlapping copies in
 /// sequential `drawImage` order, plus the residual tiles still to draw).
+#[derive(Clone)]
 struct ScreenScroll {
     copies: Vec<CopyOp>,
     /// Tiles still to draw once `copies` are done: those that changed outside
@@ -378,8 +379,9 @@ fn next_gen() -> u64 {
 }
 
 /// The latest image of one monitor, plus which tiles the last capture changed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Screen {
+    captured_at: Option<Instant>,
     width: usize,
     height: usize,
     cols: usize,
@@ -3265,9 +3267,270 @@ struct Stats {
     since: Option<Instant>,
 }
 
+/// One recent capture may be reused for a quick return. There is no
+/// screenshot route, idle capture, or timer that refreshes this image.
+const WARM_TTL: Duration = Duration::from_millis(1500);
+const WARM_MAX: usize = 30 * 1024;
+
+struct WarmPreview {
+    mon: usize,
+    generation: u64,
+    captured: Instant,
+    width: usize,
+    height: usize,
+    quality: u8,
+    jpeg: Vec<u8>,
+}
+
+impl WarmPreview {
+    fn encode(mon: usize, screen: &Screen, captured: Instant) -> Option<Self> {
+        let (width, height) = (screen.width, screen.height);
+        let factor = match width.max(height) {
+            1..=1024 => 2,
+            1025..=2048 => 4,
+            2049..=4096 => 8,
+            _ => return None,
+        };
+        let (pixels, w, h) = downscale(screen, Rect { x: 0, y: 0, w: width, h: height }, factor);
+        for quality in [50, 30, 18] {
+            let mut jpeg = Vec::new();
+            Encoder::new(&mut jpeg, quality).encode(&pixels, w as u16, h as u16, ColorType::Bgra).ok()?;
+            if jpeg.len() <= WARM_MAX {
+                jpeg.shrink_to_fit();
+                return Some(Self { mon, generation: screen.generation, captured, width, height, quality, jpeg });
+            }
+        }
+        None
+    }
+
+    fn send(&self, s: &mut Session, screen: &Screen, now: Instant) -> bool {
+        if !s.visible || s.seq != 0 || s.mon != self.mon || s.view.mon != self.mon
+            || screen.generation != self.generation || (screen.width, screen.height) != (self.width, self.height)
+            || now.saturating_duration_since(self.captured) >= WARM_TTL
+        {
+            return false;
+        }
+        let w = self.width.div_ceil(s.view.scale) as u16;
+        let h = self.height.div_ceil(s.view.scale) as u16;
+        let mut msg = Vec::with_capacity(HEADER + 12 + self.jpeg.len());
+        msg.push(1);
+        msg.extend(1u32.to_le_bytes());
+        msg.extend(w.to_le_bytes());
+        msg.extend(h.to_le_bytes());
+        msg.extend(1u16.to_le_bytes());
+        msg.extend(0u32.to_le_bytes()); // already encoded
+        msg.extend([self.quality, FLAG_SOFT]);
+        msg.extend([0; 4]);
+        msg.extend(w.to_le_bytes());
+        msg.extend(h.to_le_bytes());
+        msg.extend((self.jpeg.len() as u32).to_le_bytes());
+        msg.extend(&self.jpeg);
+
+        // No tile, copy or viewport state belongs to the thumbnail. Leaving
+        // dims empty queues a full sharp capture immediately, before ACK 1.
+        s.seq = 1;
+        s.last_send = now;
+        s.record_sent(1, now, msg.len(), Pass::Fresh);
+        s.diag.sent(Pass::Fresh, msg.len(), false);
+        (s.tx)(Out::Binary(msg));
+        true
+    }
+}
+
+#[derive(Default)]
+struct WarmCache {
+    preview: Option<WarmPreview>,
+    // Invalidates both completed and in-flight work, including a queued
+    // disconnect for the browser whose token was just revoked.
+    invalid_through: u64,
+    busy: bool,
+}
+
+impl WarmCache {
+    fn invalidate(&mut self) {
+        self.preview = None;
+        self.invalid_through = next_gen();
+    }
+
+    fn publish(&mut self, preview: WarmPreview) -> bool {
+        if preview.generation <= self.invalid_through || preview.captured.elapsed() >= WARM_TTL {
+            return false;
+        }
+        self.preview = Some(preview);
+        true
+    }
+}
+
+// Only the host with an in-process screen can synchronously invalidate the
+// slot on unpair. Standalone providers continue using normal progressive boot.
+static WARM: std::sync::OnceLock<std::sync::Mutex<WarmCache>> = std::sync::OnceLock::new();
+
+pub fn enable_warm_preview() {
+    WARM.get_or_init(Default::default);
+}
+
+pub fn invalidate_preview() {
+    if let Some(cache) = WARM.get() {
+        cache.lock().unwrap().invalidate();
+    }
+}
+
+/// Fail closed on a different session, Winlogon, UAC or a locked desktop.
+/// input_blocked() alone only detects an elevated foreground process.
+#[cfg(windows)]
+fn desktop_available() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session).is_err()
+            || session == 0 || session != WTSGetActiveConsoleSessionId() || platform::input_blocked()
+        {
+            return false;
+        }
+        let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return false };
+        let mut name = [0u16; 128];
+        let ok = GetUserObjectInformationW(
+            HANDLE(input.0), UOI_NAME, Some(name.as_mut_ptr().cast()), size_of_val(&name) as u32, None,
+        ).is_ok();
+        let _ = CloseDesktop(input);
+        ok && name.split(|&v| v == 0).next().is_some_and(|s| s.iter().copied().eq("Default".encode_utf16()))
+    }
+}
+
+/// Subscribe before checking the logind session. Any subsequent login1
+/// signal (lock, switch, logout, sleep), bus error or expiry ends the lease.
+/// All calls, including the initial property reads, run off the engine thread.
+/// Load libsystemd optionally so other Wayland systems retain ordinary startup.
+#[cfg(target_os = "linux")]
+fn while_unlocked(publish: impl FnOnce() -> Option<Duration>) -> Option<()> {
+    use libc::{c_char, c_int, c_void};
+    use std::ptr::null_mut;
+    type Bus = *mut c_void;
+    type Str = *const c_char;
+    type Handler = Option<unsafe extern "C" fn(Bus, Bus, Bus) -> c_int>;
+    let id = std::env::var("XDG_SESSION_ID").ok()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    // A leading digit is escaped in logind's D-Bus session object path.
+    let path = std::ffi::CString::new(format!("/org/freedesktop/login1/session/_3{id}")).ok()?;
+    struct Library(*mut c_void);
+    impl Drop for Library {
+        fn drop(&mut self) { unsafe { libc::dlclose(self.0); } }
+    }
+    // SAFETY: the functions have the signatures from sd-bus.h, are used on
+    // this thread only, and the bus is closed before unloading its library.
+    unsafe {
+        let handle = libc::dlopen(c"libsystemd.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if handle.is_null() { return None; }
+        let lib = Library(handle);
+        macro_rules! symbol {
+            ($name:literal, $ty:ty) => {{
+                let p = libc::dlsym(lib.0, $name.as_ptr());
+                if p.is_null() { return None; }
+                std::mem::transmute::<*mut c_void, $ty>(p)
+            }};
+        }
+        let open = symbol!(c"sd_bus_open_system", unsafe extern "C" fn(*mut Bus) -> c_int);
+        let close = symbol!(c"sd_bus_close_unref", unsafe extern "C" fn(Bus) -> Bus);
+        let timeout = symbol!(c"sd_bus_set_method_call_timeout", unsafe extern "C" fn(Bus, u64) -> c_int);
+        let subscribe = symbol!(c"sd_bus_add_match", unsafe extern "C" fn(Bus, *mut Bus, Str, Handler, Bus) -> c_int);
+        let property = symbol!(c"sd_bus_get_property_trivial",
+            unsafe extern "C" fn(Bus, Str, Str, Str, Str, Bus, c_char, Bus) -> c_int);
+        let process = symbol!(c"sd_bus_process", unsafe extern "C" fn(Bus, *mut Bus) -> c_int);
+        let wait = symbol!(c"sd_bus_wait", unsafe extern "C" fn(Bus, u64) -> c_int);
+        let mut bus = null_mut();
+        if open(&mut bus) < 0 { return None; }
+        let result = (|| {
+            if timeout(bus, 100_000) < 0
+                || subscribe(bus, null_mut(), c"type='signal',sender='org.freedesktop.login1'".as_ptr(), None, null_mut()) < 0
+            {
+                return None;
+            }
+            // Discard the connection's own initial NameAcquired.
+            while process(bus, null_mut()) > 0 {}
+            let read = |name: Str| {
+                let mut value: c_int = 0;
+                let result = property(bus, c"org.freedesktop.login1".as_ptr(), path.as_ptr(),
+                    c"org.freedesktop.login1.Session".as_ptr(), name, null_mut(), b'b' as c_char, (&raw mut value).cast());
+                (result >= 0).then_some(value != 0)
+            };
+            if !read(c"Active".as_ptr())? || read(c"LockedHint".as_ptr())? || process(bus, null_mut()) != 0 {
+                return None;
+            }
+            let left = publish()?;
+            wait(bus, left.as_micros() as u64);
+            Some(())
+        })();
+        close(bus);
+        result
+    }
+}
+
+#[cfg(windows)]
+fn while_unlocked(publish: impl FnOnce() -> Option<Duration>) -> Option<()> {
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
+    };
+    use windows::core::w;
+    // A message-only window on this worker has no other duties. Treat any
+    // wakeup as invalidation, including a lock or console disconnect, even
+    // when nobody connects again before expiry.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            Default::default(), w!("STATIC"), w!(""), Default::default(), 0, 0, 0, 0,
+            Some(HWND_MESSAGE), None, None, None,
+        ).ok()?;
+        let registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+        if registered {
+            if desktop_available() && let Some(left) = publish() {
+                let _ = MsgWaitForMultipleObjectsEx(None, left.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
+        let _ = DestroyWindow(hwnd);
+        registered.then_some(())
+    }
+}
+
+fn warm_on_idle(mon: usize, screen: &Arc<Screen>) {
+    let Some(cache) = WARM.get() else { return };
+    let Some(captured) = screen.captured_at else { return };
+    if captured.elapsed() >= WARM_TTL { return; }
+    {
+        let mut slot = cache.lock().unwrap();
+        if slot.busy || screen.generation <= slot.invalid_through { return; }
+        slot.busy = true;
+    }
+    let screen = screen.clone();
+    // No queue of work and never a wait on connect. The worker only borrows
+    // the already retained capture during downsampling and encoding.
+    let job = std::thread::Builder::new().name("preview".into()).spawn(move || {
+        let preview = WarmPreview::encode(mon, &screen, captured);
+        drop(screen);
+        if let Some(preview) = preview {
+            while_unlocked(|| {
+                if !cache.lock().unwrap().publish(preview) { return None; }
+                Some(WARM_TTL.saturating_sub(captured.elapsed()))
+            });
+        }
+        let mut slot = cache.lock().unwrap();
+        slot.preview = None;
+        slot.busy = false;
+    });
+    if job.is_err() { cache.lock().unwrap().busy = false; }
+}
+
 struct Engine {
     cap: Capture,
     screens: HashMap<usize, Screen>,
+    warm_from: Option<usize>,
     sessions: Vec<Session>,
     shared: Arc<Shared>,
     interval: Duration,
@@ -3309,6 +3572,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
     let mut e = Engine {
         cap: Capture::new(),
         screens: HashMap::new(),
+        warm_from: None,
         sessions: Vec::new(),
         shared,
         interval: Duration::from_secs_f64(1.0 / fps as f64),
@@ -3339,12 +3603,19 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
             {
                 high_res_timer = None;
             }
+            let parked = e.prepare_preview();
             let cmd = match rx.recv_timeout(IDLE_RELEASE) {
-                Ok(cmd) => cmd,
+                Ok(cmd) => {
+                    if let Some((mon, screen)) = parked {
+                        // Usually the worker has already released the raw
+                        // screen. Even an immediate return never joins it.
+                        e.screens.insert(mon, Arc::unwrap_or_clone(screen));
+                    }
+                    cmd
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    e.cap.release();
-                    e.screens.clear();
-                    e.last_capture = None;
+                    drop(parked);
+                    e.release_idle();
                     match rx.recv() {
                         Ok(cmd) => cmd,
                         Err(_) => return,
@@ -3422,6 +3693,34 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, fps: u32) {
 }
 
 impl Engine {
+    fn release_idle(&mut self) {
+        invalidate_preview();
+        self.cap.release();
+        self.screens.clear();
+        self.last_capture = None;
+    }
+
+    /// Share the existing pixels only across the idle wait. Active capture
+    /// never has to check a reference count or copy a screen for the cache.
+    fn prepare_preview(&mut self) -> Option<(usize, Arc<Screen>)> {
+        let mon = self.warm_from.take()?;
+        WARM.get()?;
+        let screen = self.screens.get(&mon)?;
+        if self.failing || screen.captured_at?.elapsed() >= WARM_TTL { return None; }
+        // A very short visit may close before Wayland arms copy_with_damage.
+        // Finish that single request interruptibly. The compositor watches
+        // for damage while the engine sleeps, without an idle capture loop.
+        #[cfg(target_os = "linux")]
+        if !matches!(self.cap.acquire(mon, Duration::from_millis(2), |_| {}), Ok(false)) {
+            // A dropped damage report also invalidates the retained base.
+            self.release_idle();
+            return None;
+        }
+        let screen = Arc::new(self.screens.remove(&mon)?);
+        warm_on_idle(mon, &screen);
+        Some((mon, screen))
+    }
+
     /// Time between captures: the host's limit, or slower if every client
     /// watching asked for fewer frames. Changes accumulate in between, so a
     /// slower rate sends less without losing anything.
@@ -3513,6 +3812,7 @@ impl Engine {
         drop(shared);
         // Cached frames belong to the old layout. An index may even refer to
         // a different screen now, so wait for a new capture before flushing.
+        invalidate_preview();
         self.screens.clear();
         for i in 0..self.sessions.len() {
             self.hello(i);
@@ -3557,9 +3857,37 @@ impl Engine {
         // If no visible session was watching this monitor, poll once without
         // blocking so a warm cached buffer picks up any change since it paused.
         if !was_watching {
+            // The Add that woke the idle engine must not itself interrupt
+            // this zero-time damage check. Other commands remain queued.
+            #[cfg(target_os = "linux")]
+            if let Some(wakeup) = &self.shared.engine.wakeup {
+                wakeup.clear();
+            }
             self.capture(Duration::ZERO, now);
         }
+        let mut sent_warm = false;
+        if self.sessions[index].seq == 0 && !self.failing
+            && let Some(cache) = WARM.get() && let Some(screen) = self.screens.get(&mon)
+        {
+            let mut slot = cache.lock().unwrap();
+            if let Some(preview) = &slot.preview {
+                #[cfg(windows)]
+                let valid = desktop_available();
+                #[cfg(target_os = "linux")]
+                let valid = true; // the worker holds the logind subscription
+                if !valid || preview.mon != mon || preview.generation != screen.generation {
+                    slot.invalidate();
+                } else {
+                    sent_warm = preview.send(&mut self.sessions[index], screen, Instant::now());
+                }
+            }
+        }
         self.flush(index, Instant::now());
+        if sent_warm {
+            // The sharp full resend has the same geometry. As with normal
+            // progressive startup, ACK 1 already validates this canvas.
+            self.sessions[index].viewport_waiting_for = Some(1);
+        }
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -3573,7 +3901,14 @@ impl Engine {
                 let was_watching = self.sessions[..i].iter().any(|s| s.visible && s.mon == mon);
                 self.flush_fresh(i, was_watching, now);
             }
-            Cmd::Remove { id } => self.sessions.retain(|s| s.id != id),
+            Cmd::Remove { id } => {
+                if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                    let s = self.sessions.remove(i);
+                    if s.visible && !self.sessions.iter().any(|s| s.visible) {
+                        self.warm_from = Some(s.mon);
+                    }
+                }
+            }
             Cmd::Ack { id, seq } => {
                 if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                     let now = Instant::now();
@@ -3611,6 +3946,9 @@ impl Engine {
                     }
                     // Changes from while it was asleep are not latency.
                     s.pending_since = None;
+                    if !visible && was_visible && !self.sessions.iter().any(|s| s.visible) {
+                        self.warm_from = Some(mon);
+                    }
                     if visible && !was_visible {
                         self.flush_fresh(i, was_watching, Instant::now());
                     }
@@ -3662,6 +4000,7 @@ impl Engine {
                     if resend(&self.sessions[i].view) != resend(&before) {
                         self.hello(i); // clamps the monitor index and forces a full resend
                         let mon = self.sessions[i].mon;
+                        if mon != prev_mon { invalidate_preview(); }
                         let was_watching = (was_visible && mon == prev_mon)
                             || self.sessions.iter().enumerate().any(|(j, s)| j != i && s.visible && s.mon == mon);
                         self.flush_fresh(i, was_watching, Instant::now());
@@ -3691,6 +4030,7 @@ impl Engine {
                     self.stats.capture += self.cap.last_cost;
                     // The image is as of just before it was copied off the GPU.
                     let captured = now.checked_sub(self.cap.last_cost).unwrap_or(now);
+                    screen.captured_at = Some(captured);
                     first_captured.get_or_insert(captured);
                     if self.failing {
                         self.failing = false;
@@ -3709,6 +4049,9 @@ impl Engine {
                 }
                 Ok(false) => {}
                 Err(err) => {
+                    invalidate_preview();
+                    // A failed poll cannot vouch for the old raw pixels either.
+                    self.screens.clear();
                     if !self.failing {
                         self.failing = true;
                         crate::log!("capture unavailable ({err}); retrying until it comes back");
@@ -4154,6 +4497,93 @@ mod tests {
             strip: false, pal: false, cache: false, webp: false,
         };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
+    }
+
+    #[test]
+    fn warm_preview_is_bounded_and_sharp_follows_without_an_ack() {
+        let now = Instant::now();
+        let screen = painted(1281, 769, doc);
+        let preview = WarmPreview::encode(2, &screen, now).unwrap();
+        assert!(preview.jpeg.len() <= WARM_MAX);
+        assert_eq!(jpeg_size(&preview.jpeg), (321, 193));
+        for scale in [1, 2] {
+            let mut s = session(Quality::Med, false, now);
+            s.view.scale = scale;
+            s.view.mon = 2;
+            s.mon = 2;
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.tx = Arc::new(move |out| tx.send(out).unwrap());
+            assert!(preview.send(&mut s, &screen, now));
+            assert!(!preview.send(&mut s, &screen, now));
+            let Out::Binary(msg) = rx.try_recv().unwrap() else { panic!("expected a preview") };
+            assert_eq!(&msg[..5], &[1, 1, 0, 0, 0]);
+            assert_eq!(&msg[9..15], &[1, 0, 0, 0, 0, 0]);
+            assert_eq!(msg[16], FLAG_SOFT);
+            assert_eq!(&msg[5..9], &msg[21..25]);
+            assert_eq!(u16::from_le_bytes([msg[5], msg[6]]) as usize, screen.width.div_ceil(scale));
+            assert_eq!(u16::from_le_bytes([msg[7], msg[8]]) as usize, screen.height.div_ceil(scale));
+            assert_eq!(u32::from_le_bytes(msg[25..29].try_into().unwrap()) as usize, preview.jpeg.len());
+            assert_eq!(&msg[29..], preview.jpeg);
+            assert_eq!(s.inflight_bytes, msg.len());
+            assert_eq!(s.dims, (0, 0));
+            assert_eq!(s.canvas_gen, None);
+            assert!(s.send_ready_at(now).is_none());
+            let sharp = s.next_frame(&screen, now).unwrap();
+            assert_eq!((s.seq, sharp.pass, sharp.factor), (2, Pass::Fresh, scale));
+            assert_ne!(sharp.frame.msg[16] & FLAG_REFINE, 0);
+            assert_eq!(s.canvas_gen, Some(screen.generation));
+        }
+    }
+
+    #[test]
+    fn warm_preview_misses_leave_progressive_startup_untouched() {
+        let now = Instant::now();
+        let mut screen = painted(1200, 800, noise);
+        let preview = WarmPreview::encode(0, &screen, now).unwrap();
+        let mut s = session(Quality::Med, false, now);
+        s.visible = false;
+        assert!(!preview.send(&mut s, &screen, now));
+        s.visible = true;
+        s.view.mon = 1;
+        assert!(!preview.send(&mut s, &screen, now));
+        s.view.mon = 0;
+        s.mon = 1;
+        assert!(!preview.send(&mut s, &screen, now));
+        s.mon = 0;
+        assert!(!preview.send(&mut s, &screen, now + WARM_TTL));
+        screen.generation = next_gen();
+        assert!(!preview.send(&mut s, &screen, now));
+        assert_eq!((s.seq, s.inflight_bytes, s.dims), (0, 0, (0, 0)));
+        let cold = s.next_frame(&screen, now).unwrap();
+        assert_eq!(s.seq, 1);
+        assert_eq!(cold.frame.msg[16], FLAG_SOFT);
+    }
+
+    #[test]
+    fn invalidation_rejects_a_preview_already_encoding_when_access_was_revoked() {
+        let mut cache = WarmCache::default();
+        let s = screen(320, 240);
+        assert!(cache.preview.is_none());
+        assert!(cache.publish(WarmPreview::encode(0, &s, Instant::now()).unwrap()));
+        cache.invalidate();
+        assert!(cache.preview.is_none());
+        assert!(!cache.publish(WarmPreview::encode(0, &s, Instant::now()).unwrap()));
+        let fresh = screen(320, 240);
+        assert!(!cache.publish(WarmPreview::encode(0, &fresh, Instant::now() - WARM_TTL).unwrap()));
+        assert!(cache.publish(WarmPreview::encode(0, &fresh, Instant::now()).unwrap()));
+    }
+
+    #[test]
+    #[ignore = "requires an active, unlocked desktop session"]
+    fn a_real_session_allows_only_a_bounded_preview_window() {
+        let start = Instant::now();
+        let mut published = false;
+        while_unlocked(|| {
+            published = true;
+            Some(Duration::from_millis(60))
+        });
+        assert!(published);
+        assert!(start.elapsed() >= Duration::from_millis(60));
     }
 
     #[test]
