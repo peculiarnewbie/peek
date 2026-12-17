@@ -28,6 +28,7 @@ use crate::screen::{Shared, Sink};
 use crate::webp;
 use crate::webp_lossy;
 
+pub(crate) mod opfs_cache;
 mod recovery;
 mod strike;
 mod viewport;
@@ -297,7 +298,8 @@ pub struct ViewChange {
 }
 
 pub enum Cmd {
-    Add { id: u64, tx: Sink, view: View, visible: bool, transport: Option<Arc<crate::screen::Transport>> },
+    Inventory { id: u64, mirror: Option<Box<opfs_cache::Mirror>> },
+    Add { id: u64, tx: Sink, view: View, visible: bool, pcache: u8, transport: Option<Arc<crate::screen::Transport>> },
     WaveStarted { id: u64, seq: u32, bytes: usize },
     Remove { id: u64 },
     Ack { id: u64, seq: u32, net: Option<[u32; 3]> },
@@ -1316,6 +1318,9 @@ struct Session {
     jpeg_primed: HashSet<(u8, bool)>,
     /// Mirror of the client's tile atlas when `view.cache` is enabled.
     tile_cache: TileCache,
+    persistent: Option<Box<opfs_cache::Mirror>>,
+    cache_pending: bool,
+    seed: Option<opfs_cache::Seed>,
 }
 
 /// One or more copies waiting for the next moving frame, with what to send
@@ -1464,6 +1469,9 @@ impl Session {
             last_stat: None,
             jpeg_primed: HashSet::new(),
             tile_cache: TileCache::default(),
+            persistent: None,
+            cache_pending: false,
+            seed: None,
         }
     }
 
@@ -2022,7 +2030,10 @@ impl Session {
             self.detail_edges.clear();
             self.tiles.reset(screen.cols * screen.rows, screen.cols, now);
             self.pending_copy = None;
-            self.tile_cache.reset();
+            self.seed = None;
+            if self.persistent.is_none() || self.view.scale != 1 {
+                self.tile_cache.reset();
+            }
         }
 
         self.check_detail(screen, now);
@@ -2060,7 +2071,14 @@ impl Session {
         if fresh && self.seq == 1 && self.last_ack_at.is_none()
             && let Some(factor) = screen.preview_factor(self.view.scale)
         {
-            // The entire canvas gets a plain JPEG. Skip tile hashes and leave
+            if self.view.cache && self.view.scale == 1
+                && let Some(cache) = &mut self.persistent
+                && let Some(frame) = cache.full_recall(screen, self.seq)
+            {
+                self.canvas_gen = Some(screen.generation);
+                return Some(Built { frame, pass, dirty_count: total, total, since, factor: 1 });
+            }
+            // The entire canvas gets a plain JPEG. Skip tile puts and leave
             // the atlas reset pending for the first frame with sharp tiles.
             let frame = frame_message_with_factor(
                 screen, &tiles, self.view.scale, factor, Quality::Lowest.moving(), FLAG_SOFT,
@@ -2096,7 +2114,9 @@ impl Session {
         }
         let mut encode_tiles = tiles;
         let mut cache_ctx = if use_cache {
-            let reset = self.tile_cache.take_reset();
+            let mut persistent = self.persistent.as_deref_mut().filter(|_| self.view.scale == 1);
+            let use_persistent = persistent.is_some();
+            let reset = !use_persistent && self.tile_cache.take_reset();
             let dirty_idx: Vec<usize> = encode_tiles
                 .iter()
                 .enumerate()
@@ -2110,14 +2130,18 @@ impl Session {
             let mut hits = Vec::new();
             let mut lookup = |t: usize, h, protected: bool| {
                 hashes[t] = Some(h);
-                if !protected && let Some(slot) = self.tile_cache.get(h) {
+                if protected { return; }
+                let slot = match persistent.as_deref_mut() {
+                    Some(m) => m.get(h),
+                    None => self.tile_cache.get(h),
+                };
+                if let Some(slot) = slot {
                     hits.push(CacheOp { tile: t as u16, slot });
                     encode_tiles[t] = false;
                 }
             };
-            // An atlas slot can hold a sharp JPEG. Only repairs with
-            // partially exact tiles need to check the edge mask.
-            if pass == Pass::Refine && !self.detail_edges.is_empty() {
+            // A protected edge must be repaired by a complete, exact draw.
+            if (pass == Pass::Refine || use_persistent) && !self.detail_edges.is_empty() {
                 for (t, h) in hashed {
                     lookup(t, h, self.detail_edges[t]);
                 }
@@ -2129,7 +2153,8 @@ impl Session {
             Some(CacheCtx {
                 cache: &mut self.tile_cache,
                 reset,
-                allow_all_drawn: pass != Pass::Moving,
+                allow_all_drawn: !use_persistent && pass != Pass::Moving,
+                persistent,
                 hits,
                 hashes,
             })
@@ -2979,7 +3004,8 @@ const FLAG_LOSSLESS: u8 = 8;
 const FLAG_COPY: u8 = 16;
 /// Frame flag: after any copies and before the rectangles, a tile-cache delta
 /// (`u8 hdr`, `u16 hits`, `(u16 tile, u16 slot)*`, `u16 puts`, `(u16 tile, u16 slot)*`).
-/// Only for a client that asked (`cache=1`).
+/// Only for a client that asked (`cache=1`). Header bit 2 identifies a
+/// negotiated OPFS delta, with a little-endian u64 hash after each put.
 const FLAG_CACHE: u8 = 32;
 
 /// Rectangle format codes (sent per rect whenever `FLAG_LOSSLESS` is set).
@@ -3022,8 +3048,9 @@ fn strip_jpeg_payload(jpg: &[u8]) -> Vec<u8> {
 
 struct CacheCtx<'a> {
     cache: &'a mut TileCache,
+    persistent: Option<&'a mut opfs_cache::Mirror>,
     reset: bool,
-    /// True on Fresh/Refine (all drawn tiles are sharp); false on Moving (only `exact` tiles are sharp).
+    /// Only the volatile atlas accepts sharp JPEGs from Fresh/Refine.
     allow_all_drawn: bool,
     /// Recalls found for tiles left out of `tiles`; a frame keeps only those
     /// no encoded rectangle covers.
@@ -3094,7 +3121,13 @@ fn frame_message_with_factor(
     let use_vp8l = lossless || (flags & FLAG_REFINE != 0 && opts.edges.is_some());
     let use_pal = opts.pal && factor == scale;
     let jpeg_only = !use_vp8l && !use_pal;
-    let rects = merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only);
+    // Bridging a gap between misses would re-encode an exact persistent
+    // hit, and on a moving pass may replace it with lossy pixels.
+    let rects = if opts.cache.as_ref().is_some_and(|c| c.persistent.is_some() && !c.hits.is_empty()) {
+        stack(tiles, screen.cols, screen.rows, screen.width, screen.height, false)
+    } else {
+        merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only)
+    };
     let mut covered = vec![false; tiles.len()];
     cover(&rects, screen.cols, &mut covered);
     // Merging can bridge clean tiles. Never overwrite a partial lossless
@@ -3222,7 +3255,8 @@ fn frame_message_with_factor(
             reset: ctx.reset,
             half_tile: scale == 2,
             hits: std::mem::take(&mut ctx.hits),
-            puts: Vec::new(),
+            persistent: ctx.persistent.is_some(),
+            ..CacheDelta::default()
         };
         // Drop any hit that coalescing pulled into an encoded rectangle
         // anyway: that rectangle draws over the recall, so the tile has its
@@ -3238,7 +3272,16 @@ fn frame_message_with_factor(
             }
             let h = ctx.hashes[t]
                 .unwrap_or_else(|| cache::hash_tile(&screen.buf, screen.width, screen.height, screen.cols, t));
-            if let Some(slot) = ctx.cache.put_if_new(h) {
+            let slot = if let Some(m) = &mut ctx.persistent {
+                if opts.edges.as_deref().and_then(|edges| edges.get(t)) == Some(&true) { continue; }
+                if delta.puts.len() == opfs_cache::SLOTS { break; }
+                let slot = m.put(h);
+                if slot.is_some() { delta.hashes.push(h); }
+                slot
+            } else {
+                ctx.cache.put_if_new(h)
+            };
+            if let Some(slot) = slot {
                 delta.puts.push(CacheOp { tile: t as u16, slot });
             }
         }
@@ -3270,7 +3313,7 @@ fn wire_message(
     screen: &Screen, scale: usize, quality: u8, wire_flags: u8, seq: u32,
     copies: &[CopyRect], cache_delta: Option<&CacheDelta>, parts: &[(Rect, u8, Vec<u8>)],
 ) -> Vec<u8> {
-    let cache_bytes = cache_delta.map_or(0, |d| 5 + (d.hits.len() + d.puts.len()) * 4);
+    let cache_bytes = cache_delta.map_or(0, |d| 5 + (d.hits.len() + d.puts.len()) * 4 + d.hashes.len() * 8);
     let mut msg = Vec::with_capacity(HEADER + cache_bytes + parts.iter().map(|(_, _, d)| d.len() + 13).sum::<usize>());
     msg.push(1u8);
     msg.extend_from_slice(&seq.to_le_bytes());
@@ -3290,18 +3333,7 @@ fn wire_message(
         }
     }
     if let Some(d) = cache_delta {
-        let hdr = u8::from(d.reset) | (u8::from(d.half_tile) << 1);
-        msg.push(hdr);
-        msg.extend_from_slice(&(d.hits.len() as u16).to_le_bytes());
-        for op in &d.hits {
-            msg.extend_from_slice(&op.tile.to_le_bytes());
-            msg.extend_from_slice(&op.slot.to_le_bytes());
-        }
-        msg.extend_from_slice(&(d.puts.len() as u16).to_le_bytes());
-        for op in &d.puts {
-            msg.extend_from_slice(&op.tile.to_le_bytes());
-            msg.extend_from_slice(&op.slot.to_le_bytes());
-        }
+        d.write(&mut msg);
     }
     for (r, fmt, data) in parts {
         for v in [r.x, r.y, r.w, r.h] {
@@ -3894,7 +3926,7 @@ impl Engine {
             .iter()
             .map(|m| serde_json::json!({ "w": m.width, "h": m.height }))
             .collect();
-        let hello = serde_json::json!({
+        let mut hello = serde_json::json!({
             "t": "hello",
             "monitors": list,
             "mon": s.mon,
@@ -3903,10 +3935,17 @@ impl Engine {
             "version": env!("PEEK_VERSION"),
             "viewport": 2,
         });
+        if s.cache_pending || s.persistent.is_some() {
+            hello["pcache"] = 1.into();
+        }
         s.send_text(hello.to_string());
     }
 
     fn flush_fresh(&mut self, index: usize, was_watching: bool, now: Instant) {
+        self.start_picture(index, was_watching, now, false);
+    }
+
+    fn start_picture(&mut self, index: usize, was_watching: bool, now: Instant, preview_only: bool) {
         if !self.sessions[index].visible {
             return;
         }
@@ -3942,6 +3981,7 @@ impl Engine {
                 }
             }
         }
+        if preview_only { return; }
         self.flush(index, Instant::now());
         if sent_warm {
             // The sharp full resend has the same geometry. As with normal
@@ -3952,15 +3992,29 @@ impl Engine {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Add { id, tx, view, visible, transport } => {
+            Cmd::Inventory { id, mirror } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id && s.cache_pending) {
+                    if let Some(mirror) = mirror {
+                        s.activate_cache(mirror, self.screens.get(&s.mon), Instant::now());
+                    } else {
+                        s.cache_pending = false;
+                    }
+                }
+            }
+            Cmd::Add { id, tx, view, visible, pcache, transport } => {
                 let now = Instant::now();
                 self.sessions.push(Session::new(id, tx, view, visible, now));
                 let i = self.sessions.len() - 1;
                 self.sessions[i].transport = transport;
+                self.sessions[i].cache_pending = pcache != 0;
                 self.hello(i);
                 let mon = self.sessions[i].mon;
                 let was_watching = self.sessions[..i].iter().any(|s| s.visible && s.mon == mon);
-                self.flush_fresh(i, was_watching, now);
+                // A hinted viewer restates visibility immediately after the
+                // inventory (or the bounded worker fallback). A ready boot
+                // thumbnail can still go out with hello, before either.
+                self.start_picture(i, was_watching, now, pcache == 2);
+                if pcache == 2 { self.sessions[i].visible = false; }
             }
             Cmd::Remove { id } => {
                 if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
@@ -4084,7 +4138,12 @@ impl Engine {
                         s.healthy_since = None;
                     }
                     if reset_cache {
-                        self.sessions[i].tile_cache.reset();
+                        let s = &mut self.sessions[i];
+                        if s.persistent.is_some() && s.view.scale == 1 {
+                            s.tile_cache.release();
+                        } else {
+                            s.tile_cache.reset();
+                        }
                     }
                     if resend(&self.sessions[i].view) != resend(&before) {
                         self.hello(i); // clamps the monitor index and forces a full resend
@@ -4240,7 +4299,9 @@ impl Engine {
             s.stalled(now);
         }
         let started = Instant::now();
-        if s.dims == (screen.width, screen.height) && s.wave_mode() {
+        if s.dims == (screen.width, screen.height) && s.wave_mode()
+            && !(s.persistent.is_some() && s.seq == 1)
+        {
             if s.has_motion() || s.pending_copy.is_some() {
                 if s.moving_ready_at().is_some_and(|at| at > now) { return None; }
             } else {
@@ -4274,6 +4335,11 @@ impl Engine {
         } else {
             frame.drawn.iter().filter(|&&d| d).count()
         };
+        if s.cache_pending && s.seq <= 2 && s.view.scale == 1 && !frame.exact.is_empty()
+            && frame.exact.len() <= u16::MAX as usize
+        {
+            s.seed = Some(opfs_cache::Seed { seq: s.seq, generation: screen.generation, exact: frame.exact });
+        }
         let mut msg = frame.msg;
         let done = Instant::now();
         let host = done.duration_since(since.unwrap_or(started).min(started));
@@ -6804,6 +6870,170 @@ mod tests {
         assert_eq!(fmts, vec![FMT_WEBP, FMT_PALETTE], "VP8L draws first, palette batch draws last");
     }
 
+    fn cache_session(now: Instant, offer: &[u8]) -> Session {
+        let mut s = session(Quality::Med, false, now);
+        s.view.cache = true;
+        s.view.pal = true;
+        s.activate_cache(Box::new(opfs_cache::Mirror::import(offer).unwrap()), None, now);
+        s
+    }
+
+    #[test]
+    fn persistent_reconnect_and_alt_tab_use_four_byte_hits_including_duplicates() {
+        let now = Instant::now();
+        let red = |_: usize, _: usize| [2, 8, 200];
+        let mut screen = painted(192, 64, red);
+        let hash = cache::hash_tile(&screen.buf, 192, 64, 3, 0);
+        let offer = [hash.to_le_bytes().as_slice(), &8191u16.to_le_bytes()].concat();
+        let mut s = cache_session(now, &offer);
+        let fresh = s.next_frame(&screen, now).unwrap();
+        assert_eq!(fresh.pass, Pass::Fresh);
+        let expected = [4, 3, 0, 0, 0, 255, 31, 1, 0, 255, 31, 2, 0, 255, 31, 0, 0];
+        assert_eq!(&fresh.frame.msg[HEADER..], &expected);
+        assert_eq!(fresh.frame.recalled, [true; 3]);
+        s.acked = s.seq;
+        capture_for(&mut screen, &mut [&mut s], noise);
+        let movement = s.next_frame(&screen, now + Duration::from_millis(20)).unwrap();
+        assert_eq!(movement.frame.msg[16] & FLAG_CACHE, 0);
+        s.acked = s.seq;
+        capture_for(&mut screen, &mut [&mut s], red);
+        let back = s.next_frame(&screen, now + Duration::from_millis(40)).unwrap();
+        assert_eq!(back.pass, Pass::Moving);
+        assert_eq!(&back.frame.msg[HEADER..], &expected);
+        assert_eq!(s.tiles.lossy, [false; 3]);
+    }
+
+    #[test]
+    fn persistent_puts_are_deduplicated_exact_and_never_previews_or_jpegs() {
+        let now = Instant::now();
+        let mut s = cache_session(now, &[]);
+        let screen = painted(128, 64, |_, _| [1, 2, 3]);
+        let hash = cache::hash_tile(&screen.buf, 128, 64, 2, 0);
+        let msg = s.next_frame(&screen, now).unwrap().frame.msg;
+        assert_eq!(&msg[HEADER..HEADER+9], &[4, 0, 0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(&msg[HEADER+9..HEADER+17], &hash.to_le_bytes());
+        let mut s = cache_session(now, &[]);
+        let photo = painted(128, 64, noise);
+        let jpeg = s.next_frame(&photo, now).unwrap().frame;
+        assert!(!jpeg.exact.contains(&true));
+        assert_eq!(jpeg.msg[16] & FLAG_CACHE, 0);
+        let mut s = cache_session(now, &[]);
+        let dense = painted(1920, 1080, doc);
+        let preview = s.next_frame(&dense, now).unwrap().frame;
+        assert_eq!(preview.msg[16], FLAG_SOFT);
+        let hash = cache::hash_tile(&dense.buf, dense.width, dense.height, dense.cols, 0);
+        assert_eq!(s.persistent.as_mut().unwrap().get(hash), None);
+        let repaired = s.next_frame(&dense, now).unwrap().frame;
+        assert!(repaired.exact[0]);
+        assert_eq!(repaired.msg[HEADER], 4);
+        assert!(s.persistent.as_mut().unwrap().get(hash).is_some());
+        let mut returning = session(Quality::Med, false, now);
+        returning.view.cache = true;
+        returning.activate_cache(s.persistent.take().unwrap(), None, now);
+        let fast = returning.next_frame(&dense, now).unwrap();
+        assert_eq!((fast.pass, fast.factor), (Pass::Fresh, 1));
+        assert_eq!(fast.frame.msg.len(), HEADER + 5 + 4 * dense.cols * dense.rows);
+        assert_eq!(fast.frame.recalled, dense.changed);
+    }
+
+    #[test]
+    fn persistent_partial_patch_does_not_seed_or_override_a_protected_edge() {
+        let now = Instant::now();
+        let screen = painted(128, 64, |x, _| [x as u8 / 64, 2, 3]);
+        let mut s = cache_session(now, &[]);
+        let mut edges = Vec::new();
+        let mut cache = CacheCtx {
+            cache: &mut s.tile_cache, persistent: s.persistent.as_deref_mut(), reset: false,
+            allow_all_drawn: false, hits: Vec::new(), hashes: vec![None; 2],
+        };
+        let mut opts = FrameOpts {
+            cache: Some(&mut cache), edges: Some(&mut edges),
+            patch: Some((Rect { x: 0, y: 0, w: 72, h: 64 }, vec![0], &[true, true])),
+            ..Default::default()
+        };
+        let patch = frame_message_with_factor(&screen, &[false; 2], 1, 1, 70, FLAG_REFINE, 1, &[], &mut opts);
+        assert_eq!(patch.exact, [true, false]);
+        assert_eq!(edges, [false, true]);
+        let hash = cache::hash_tile(&screen.buf, 128, 64, 2, 1);
+        assert_eq!(s.persistent.as_mut().unwrap().get(hash), None);
+        s.next_frame(&screen, now).unwrap();
+        assert!(s.persistent.as_mut().unwrap().get(hash).is_some());
+        s.acked = s.seq;
+        s.detail_edges = edges;
+        s.tiles.lossy[1] = true;
+        let repair = s.next_frame(&screen, now + Duration::from_secs(2)).unwrap();
+        assert_eq!(repair.pass, Pass::Refine);
+        assert!(repair.frame.recalled.is_empty());
+        assert!(repair.frame.exact[1]);
+    }
+
+    #[test]
+    fn cold_seed_is_ordered_after_the_certified_frame_and_invalidated_on_change() {
+        let now = Instant::now();
+        for changed in [false, true] {
+            let screen = painted(128, 64, |_, _| [8, 2, 3]);
+            let mut s = session(Quality::Med, false, now);
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.tx = Arc::new(move |out| tx.send(out).unwrap());
+            s.view.cache = true;
+            s.cache_pending = true;
+            Engine::send_frame(&mut s, &screen, &mut Stats::default(), now).unwrap();
+            let Out::Binary(first) = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(first[HEADER], 1, "normal 1024-slot reset");
+            s.ack(s.seq, now);
+            if changed { s.seq += 1; }
+            s.activate_cache(Box::new(opfs_cache::Mirror::import(&[]).unwrap()), Some(&screen), now);
+            if changed {
+                assert!(rx.try_recv().is_err());
+            } else {
+                let Out::Binary(seed) = rx.try_recv().unwrap() else { panic!() };
+                assert_eq!(&seed[9..11], &[0, 0], "no second encode");
+                assert_eq!(&seed[HEADER..HEADER+5], &[4, 0, 0, 1, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_full_size_and_volatile_half_size_do_not_share_pixels() {
+        let now = Instant::now();
+        let screen = painted(128, 64, |_, _| [1, 2, 3]);
+        let mut s = cache_session(now, &[]);
+        s.next_frame(&screen, now).unwrap();
+        s.dims = (0, 0);
+        s.view.scale = 2;
+        let half = s.next_frame(&screen, now).unwrap().frame;
+        assert_eq!(half.msg[HEADER], 3, "ordinary half-tile reset");
+        assert!(half.recalled.is_empty());
+        s.dims = (0, 0);
+        s.view.scale = 1;
+        let full = s.next_frame(&screen, now).unwrap().frame;
+        assert_eq!(full.msg[HEADER], 4);
+        assert_eq!(full.recalled, [true; 2]);
+        assert_eq!(cache::CACHE_SLOTS, 1024);
+    }
+
+    #[test]
+    fn persistent_wave_only_assigns_a_slot_when_the_writer_claims_it() {
+        let now = Instant::now();
+        let screen = painted(128, 64, |_, _| [45, 23, 89]);
+        let mut s = cache_session(now, &[]);
+        s.transport = Some(Arc::new(crate::screen::Transport::new(None)));
+        s.dims = (128, 64);
+        s.tiles.reset(2, 2, now);
+        s.tiles.dirty.fill(false);
+        s.tiles.lossy.fill(true);
+        let key = cache::hash_tile(&screen.buf, 128, 64, 2, 0);
+        let due = now + Duration::from_secs(2);
+        s.repair_wave(&screen, due).unwrap();
+        s.cancel_wave(due);
+        assert_eq!(s.persistent.as_mut().unwrap().get(key), None);
+        s.repair_wave(&screen, due).unwrap();
+        let msg = s.transport.as_ref().unwrap().take().unwrap();
+        assert_eq!(&msg[HEADER..HEADER+5], &[4, 0, 0, 1, 0]);
+        s.commit_wave(due);
+        assert_eq!(s.persistent.as_mut().unwrap().get(key), Some(0));
+    }
+
     #[test]
     fn tile_cache_recalls_previously_seen_tiles_with_zero_rects() {
         let t0 = Instant::now();
@@ -6868,6 +7098,7 @@ mod tests {
         let mut cache = TileCache::default();
         let mut ctx = CacheCtx {
             cache: &mut cache,
+            persistent: None,
             reset: false,
             allow_all_drawn: false,
             hits: vec![CacheOp { tile: 1, slot: 0 }],
@@ -6890,6 +7121,7 @@ mod tests {
         // A recall that survives is sharp, yet not certified exact.
         let mut ctx = CacheCtx {
             cache: &mut cache,
+            persistent: None,
             reset: false,
             allow_all_drawn: false,
             hits: vec![CacheOp { tile: 2, slot: 0 }],

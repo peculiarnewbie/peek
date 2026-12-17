@@ -3,6 +3,7 @@
 import { FMT_JPEG, PROTOCOL } from './src/screen-protocol';
 import type { Settings, StreamValues } from './src/settings';
 import { store } from './src/util';
+import { cacheMode } from './src/opfs-policy';
 
 export const MON_KEY = 'mon-size:';
 export function remembered(url: string) {
@@ -22,6 +23,10 @@ export function socketUrl(base: string, token: string, c: StreamValues & { mon: 
     vis: flag(visible), copy: flag(extras), strip: flag(extras), pal: flag(extras && hasPalette()),
     cache: flag(extras && hasCache()), webp: flag(extras), stat: flag(stat),
   });
+  if (!plugin && extras && token && scale === 1) {
+    const mode = cacheMode(base);
+    if (mode) q.set('pcache', String(mode));
+  }
   // Plugins use a page ticket and have no separate clipboard image route.
   if (plugin) { q.delete('token'); q.set('ticket', token); }
   else q.set('clipurl', '1');

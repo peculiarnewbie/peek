@@ -11,6 +11,7 @@ import { logEvent, recordFrame, recordHost, setHostInfo, setRecording, type Host
 import { areaH, areaW, cv, ctx, effectiveScale, onViewChange, resizeScreen, shownRect, stage, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
+import { clearTiles, closeTiles, PersistentTiles } from './opfs-cache';
 import { dropPages, fromProvider } from './views';
 import type { PairOffer } from './components/PairDevice';
 import { codeInUrl, pairFromHash, pairHooks, setPairError, setPairing } from './pair-here';
@@ -50,7 +51,12 @@ function takeToken() {
   // `#code=…` is a pairing code, not a token (pair-here.ts).
   if (codeInUrl()) return '';
   const t = location.hash.slice(1);
-  if (t) { store.set('token', t); history.replaceState(null, '', location.pathname); }
+  if (t) {
+    const old = store.get('token');
+    if (old && old !== t) void clearTiles(machineUrl(), false);
+    store.set('token', t);
+    history.replaceState(null, '', location.pathname);
+  }
   return t;
 }
 let token = HOSTED || SCREEN_PLUGIN ? '' : takeToken() || store.get('token') || '';
@@ -62,6 +68,7 @@ if (!HOSTED && !SCREEN_PLUGIN) {
     connState = { kind: 'pairing' };
   };
   pairHooks.done = next => {
+    if (token && token !== next) void clearTiles(machineUrl(), false);
     token = next;
     setPairing('');
     setPairError('');
@@ -120,6 +127,7 @@ function hideEarly(dropPainted = false) {
 }
 /** The tile atlas of `ws`, released with it. */
 let wsAtlas: TileAtlas | null = null;
+let wsTiles: PersistentTiles | undefined;
 /** Whether this socket's host was last told to send `stat` messages. */
 let statAsked = false;
 let retry = 250;
@@ -239,6 +247,8 @@ function closeSocket() {
   viewport.unbind();
   wsAtlas?.dispose();
   wsAtlas = null;
+  wsTiles?.dispose();
+  wsTiles = undefined;
   if (sock) {
     sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
     if (sock.readyState === WebSocket.CONNECTING || sock.readyState === WebSocket.OPEN) sock.close();
@@ -316,13 +326,15 @@ export function connect() {
   askedMon = cfg.mon;
   statAsked = wantStats();
   const url = socketUrl(t.url, t.token, cfg, scale, active(), statAsked, extras, SCREEN_PLUGIN);
+  const cacheRequest = /&pcache=([12])(?:&|$)/.exec(url)?.[1] ?? null;
   const pending = !HOSTED && !SCREEN_PLUGIN ? window.peekBoot : undefined;
   if (pending) {
     delete window.peekBoot;
     const initial = new URL(pending.url);
     // A different identity must never inherit a socket. All other changes
     // (including dock size, focus and settings) reconcile over this one.
-    if (initial.searchParams.get('token') === t.token && initial.origin + initial.pathname === t.url) {
+    if (initial.searchParams.get('token') === t.token && initial.origin + initial.pathname === t.url &&
+        initial.searchParams.get('pcache') === cacheRequest) {
       early = pending;
       const showEarly = active() && initial.searchParams.get('mon') === String(cfg.mon);
       if (!showEarly) {
@@ -346,6 +358,15 @@ export function connect() {
   let chain = Promise.resolve();
   const jpegTemplates = new Map<number, JpegTemplate>();
   const atlas = wsAtlas = extras && hasCache() ? new TileAtlas(() => recover(sock, 'tile atlas lost')) : null;
+  const tiles = wsTiles = cacheRequest ? new PersistentTiles(t.url, t.token, cacheRequest === '2', {
+    inventory: bytes => { if (sock === ws) sendBinary(3, bytes); },
+    resume: () => { if (sock === ws) send({ t: 'vis', v: active() }); },
+    recover: (degrade = true) => {
+      if (sock !== ws) return;
+      if (degrade) extras = false;
+      recover(sock, 'persistent tile cache unavailable');
+    },
+  }) : undefined;
   sock.binaryType = 'arraybuffer';
   sock.onerror = () => { if (ws === sock) hideEarly(); };
   sock.onopen = () => {
@@ -359,7 +380,7 @@ export function connect() {
     // Pausing or resuming while the socket was still connecting (focus often
     // arrives just after a reload) could not be sent; restate where we are now.
     if (SCREEN_PLUGIN || reconcile) sendCfg(cfg);
-    send({ t: 'vis', v: active() });
+    if (!tiles?.waiting) send({ t: 'vis', v: active() });
     send({ t: 'clipimg', on: wantImages() });
     // Only if it changed: every `cfg` is a note to the host's core too.
     if (wantStats() !== statAsked) send({ t: 'cfg', stat: (statAsked = wantStats()) });
@@ -370,6 +391,7 @@ export function connect() {
       countIn(e.data.length);
       const msg: HostMsg = JSON.parse(e.data);
       if (msg.t === 'hello') {
+        tiles?.hello(msg.pcache);
         if (msg.mon !== askedMon) { hideEarly(); viewport.unbind(sock); }
         askedMon = msg.mon;
         viewport.bind(sock, hint => sock === ws && send(hint), extras ? msg.viewport ?? 0 : 0, chain);
@@ -390,7 +412,7 @@ export function connect() {
         const preview = early?.preview;
         const frame = decodeFrame(buf, jpegTemplates, preview?.buf === buf ? preview.image : undefined);
         if (preview?.buf === buf) early!.preview = undefined;
-        chain = chain.then(() => drawFrame(sock, frame, arrived, atlas)).catch(err => console.error(err));
+        chain = chain.then(() => drawFrame(sock, frame, arrived, atlas, tiles)).catch(err => console.error(err));
       } catch (err) { recover(sock, 'could not read a frame', err); }
     }
   };
@@ -400,6 +422,8 @@ export function connect() {
     hideEarly();
     logEvent('close', { code: e.code });
     ws = null;
+    if (!SCREEN_PLUGIN) void closeTiles(t.url, e.code, tiles);
+    wsTiles = undefined;
     viewport.unbind(sock);
     setLive(false);
     setBlocked(false);
@@ -474,7 +498,7 @@ export function connect() {
 }
 
 type HostMsg =
-  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean; version?: string; viewport?: number }
+  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean; version?: string; viewport?: number; pcache?: number }
   // How the host sees its stream to this browser (statlog.ts).
   | HostStat
   | { t: 'cur'; c: string }
@@ -646,6 +670,7 @@ async function drawFrame(
   frame: ReturnType<typeof decodeFrame>,
   arrived: number,
   atlas: TileAtlas | null,
+  tiles?: PersistentTiles,
 ) {
   const { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, copies, cache, size, decoded } = frame;
   /** How far its images were stretched onto the canvas (statlog.ts). */
@@ -656,6 +681,10 @@ async function drawFrame(
   try {
     // A socket since replaced or given up: its frames are not this one's.
     if (sock !== ws) return;
+    if (cache?.persistent) {
+      if (!tiles) throw new Error('persistent tiles without negotiation');
+      atlas?.dispose();
+    }
     const hasEarlyOps = copies.length > 0 || (cache != null && cache.hits.length > 0);
     if (hasEarlyOps) {
       resizeScreen(W, H);
@@ -666,8 +695,16 @@ async function drawFrame(
         ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
       }
       if (cache?.hits.length) {
-        if (!atlas) throw new Error('tile recall without a tile cache');
-        atlas.applyHits(ctx, W, H, cache.halfTile, cache.hits);
+        if (cache.persistent) {
+          const { bitmap, x, y } = await tiles!.recall(cache.hits, W, H);
+          try {
+            if (sock !== ws) return;
+            ctx.drawImage(bitmap, x, y);
+          } finally { bitmap.close(); }
+        } else {
+          if (!atlas) throw new Error('tile recall without a tile cache');
+          atlas.applyHits(ctx, W, H, cache.halfTile, cache.hits);
+        }
       }
     }
     ({ parts, at: decodedAt } = await decoded);
@@ -687,7 +724,7 @@ async function drawFrame(
         if (part.bm.width) stretch = Math.max(stretch, Math.round(part.w / part.bm.width));
       }
     }
-    if (cache?.puts.length) {
+    if (cache?.puts.length && !cache.persistent) {
       if (!atlas) throw new Error('tile store without a tile cache');
       atlas.applyPuts(cv, W, H, cache.halfTile, cache.puts);
     }
@@ -730,7 +767,10 @@ async function drawFrame(
   const drawn = firstFrameDrawn;
   if (drawn) { firstFrameDrawn = undefined; drawn(); }
   // Report the first frame before installing any viewport listeners.
-  if (acknowledged) viewport.afterAck?.(sock);
+  if (acknowledged) {
+    viewport.afterAck?.(sock);
+    if (sock === ws) tiles?.afterAck(cv, cache?.persistent ? cache.puts : undefined);
+  }
 }
 
 /** The monitor the host was last asked for on this socket. */

@@ -44,7 +44,7 @@ const ctx = {
   isContextLost: () => ctxLost,
 };
 
-const first: { connect: number | null; page: number | null } = { connect: null, page: null };
+const { first } = await import('../src/stats');
 mock.module('../src/screen', () => ({
   cv, ctx, stage, view, effectiveScale: () => 1, onViewChange: (f: () => void) => viewChanges.push(f),
   areaW: () => 16, areaH: () => 9, shownRect: () => ({ left: 0, top: 0, width: 16 * view.z, height: 9 * view.z }),
@@ -57,12 +57,8 @@ mock.module('../src/state', () => ({
   setSentScale: () => {}, setViewOnly: () => {}, sleeping: () => false, statsMode: () => 'off', tabHidden: () => false,
   viewOnly: () => false, wantImages: () => false,
 }));
-mock.module('../src/stats', () => ({
-  countIn: () => {}, countOut: () => {}, first, ping: { n: 0, at: 0 }, resetTick: () => {}, tick: () => {},
-  S: { frames: 0, rects: 0, host: 0, client: 0, lastSize: 0, lastKind: '', rtt: 0, pongs: 0 },
-}));
 mock.module('../src/hosted', () => ({
-  BLOCKED_HELP: '', HOSTED: true, current: () => ({ host: 'desk.test', token: 't', name: 'Desk' }),
+  BLOCKED_HELP: '', HOSTED: false, current: () => ({ host: 'desk.test', token: 't', name: 'Desk' }),
   localAccess: () => 'granted', requestRepair: () => {},
   machines: () => [], reach: {}, updateMachine: () => {}, about: async () => null, learn: () => {},
 }));
@@ -118,9 +114,13 @@ const original = {
   OffscreenCanvas: (globalThis as Record<string, unknown>).OffscreenCanvas, now: performance.now,
   consoleError: console.error, localStorage: globalThis.localStorage, document: globalThis.document,
   requestAnimationFrame: globalThis.requestAnimationFrame,
+  window: globalThis.window, location: globalThis.location, screen: globalThis.screen,
+  devicePixelRatio: globalThis.devicePixelRatio, innerWidth: globalThis.innerWidth, innerHeight: globalThis.innerHeight,
 };
 const saved = new Map<string, string>();
 Object.assign(globalThis, {
+  window: {}, location: { protocol: 'https:', host: 'desk.test', hash: '' }, screen: { width: 16, height: 9 },
+  devicePixelRatio: 1, innerWidth: 16, innerHeight: 9,
   WebSocket: FakeSocket, createImageBitmap: fakeCreateImageBitmap, OffscreenCanvas: FakeOffscreenCanvas,
   localStorage: original.localStorage ?? {
     getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v),
@@ -134,7 +134,7 @@ let skew = 0;
 performance.now = () => original.now.call(performance) + skew;
 console.error = () => {};
 
-const { connect, disconnect, onFirstFrame, sendCfg } = await import('../src/connection');
+const { connect, connectionState, disconnect, onFirstFrame, sendCfg } = await import('../src/connection');
 const { cfg } = await import('../src/state');
 const { setRecording, snapshot } = await import('../src/statlog');
 
@@ -203,6 +203,53 @@ beforeEach(() => {
   live().open();
 });
 afterEach(() => disconnect());
+
+describe('speculative connection', () => {
+  test('a scale mismatch reconciles on the existing socket and the overlay lasts through draw', async () => {
+    const url = live().url.replace('scale=1', 'scale=2');
+    disconnect();
+    sockets.length = 0;
+    const sock = new FakeSocket(url);
+    const started = performance.now() - 100;
+    const buf = frame({ seq: 1, rects: [{ id: 'first' }] });
+    const bitmap = new FakeBitmap('boot', 64);
+    window.peekBoot = {
+      socket: sock as unknown as WebSocket, url, started, inset: 0, painted: started + 40,
+      adopt: () => ops.push('adopt'), align() {}, hide: () => ops.push('hide'),
+      cancel: () => { throw new Error('unexpected second socket'); },
+      preview: { buf, image: Promise.resolve(bitmap as unknown as ImageBitmap) },
+      replay() { sock.open(); sock.hello(); sock.frame(buf); sock.frame(frame({ seq: 2, rects: [{ id: 'sharp' }] })); },
+    };
+    connect();
+    expect(window.peekBoot).toBeUndefined();
+    expect(ops).toEqual(['adopt']);
+    expect(sockets).toHaveLength(1);
+    expect(sock.sent.map(m => JSON.parse(m)).find(m => m.t === 'cfg').scale).toBe(1);
+    await decode('sharp');
+    expect(decodes.map(d => d.id)).toEqual(['sharp']);
+    expect(ops).toEqual(['adopt', 'resize 128x64', 'img boot', 'hide', 'img sharp']);
+    expect(bitmap.closed).toBeTrue();
+    expect(sock.acks()).toEqual([1, 2]);
+    expect(first.connect).toBe(40);
+    expect(first.page).toBe(started + 40);
+    expect(first.live!).toBeGreaterThanOrEqual(started + 100);
+  });
+
+  test('a buffered 4403 follows the ordinary login path without opening another socket', () => {
+    const url = live().url;
+    disconnect();
+    sockets.length = 0;
+    const sock = new FakeSocket(url);
+    window.peekBoot = {
+      socket: sock as unknown as WebSocket, url, started: 0, inset: 0,
+      adopt() {}, align() {}, hide() {}, cancel() {},
+      replay() { sock.open(); sock.close(); sock.onclose?.({ code: 4403 }); },
+    };
+    connect();
+    expect(connectionState().kind).toBe('auth_failed');
+    expect(sockets).toHaveLength(1);
+  });
+});
 
 describe('frames that draw', () => {
   test('draw in socket order, then acknowledge, close their images and count the first frame', async () => {

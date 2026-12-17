@@ -20,6 +20,8 @@ use crate::server::{MAX_CLIPBOARD, MAX_CLIPBOARD_IMAGE};
 /// The first byte of a binary message says what it is. From a client: an
 /// image pasted there, as PNG, for the host's clipboard.
 const BIN_CLIPBOARD_PNG: u8 = 1;
+/// One exact inventory per negotiated connection. Safe for view-only peers.
+pub(crate) const BIN_INVENTORY: u8 = 3;
 /// To a client: an image copied on the host, as PNG. (Frames are 1.)
 const BIN_OUT_CLIPBOARD_PNG: u8 = 2;
 /// How many times the watcher looks again at a clipboard change it could
@@ -242,6 +244,7 @@ pub struct Session {
     id: u64,
     mon: usize,
     held: Held,
+    inventory_pending: bool,
     /// The query that would open this session as it is now: the one it was
     /// opened with, brought up to date with what the client has asked for
     /// since.
@@ -274,7 +277,15 @@ pub(crate) fn open_socket(
         query.get(key).and_then(|v| v.parse().ok())
     }
     let mon = param(query, "mon").unwrap_or(0usize);
+    // 1 opens after ACK 1, 2 offers an existing inventory before vis.
+    let cache = query.get("cache").is_some_and(|v| v == "1");
+    let pcache = match query.get("pcache").filter(|_| cache).map(String::as_str) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    };
     let _ = shared.engine.send(Cmd::Add {
+        pcache,
         id,
         tx: sink.clone(),
         transport,
@@ -292,13 +303,17 @@ pub(crate) fn open_socket(
             stat: query.get("stat").is_some_and(|v| v == "1"),
             strip: query.get("strip").is_some_and(|v| v == "1"),
             pal: query.get("pal").is_some_and(|v| v == "1"),
-            cache: query.get("cache").is_some_and(|v| v == "1"),
+            cache,
             webp: query.get("webp").is_some_and(|v| v == "1"),
         },
         visible: query.get("vis").is_none_or(|v| v != "0"),
     });
     shared.peers.lock().unwrap().insert(id, sink);
-    let session = Session { id, mon, held: Held::default(), query: query.clone(), changed: false };
+    // A restarted screen provider has no mirror. Its replayed OPEN must
+    // immediately send a volatile reset instead of waiting for a second offer.
+    let mut query = query.clone();
+    if pcache != 0 { query.remove("pcache"); }
+    let session = Session { id, mon, inventory_pending: pcache != 0, held: Held::default(), query, changed: pcache != 0 };
     session.want_images(shared);
     session
 }
@@ -532,6 +547,12 @@ impl Session {
     pub fn binary(&mut self, shared: &Shared, bytes: &[u8]) {
         let Some((&kind, body)) = bytes.split_first() else { return };
         match kind {
+            BIN_INVENTORY => {
+                if std::mem::take(&mut self.inventory_pending) {
+                    let mirror = engine::opfs_cache::Mirror::import(body).map(Box::new);
+                    let _ = shared.engine.send(Cmd::Inventory { id: self.id, mirror });
+                }
+            }
             BIN_CLIPBOARD_PNG => {
                 if !shared.clipboard || shared.view_only || body.is_empty() || body.len() > MAX_CLIPBOARD_IMAGE {
                     return;
@@ -740,6 +761,42 @@ mod tests {
         assert!(matches!(event(r#"{"t":"type","s":"hi"}"#), Input::Typing));
         assert!(matches!(event(r#"{"t":"w","dy":120}"#), Input::Scroll));
         session.close(&shared);
+    }
+
+    #[test]
+    fn inventory_is_negotiated_once_and_allowed_for_viewers() {
+        let mut shared = shared(vec![]);
+        shared.view_only = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        for (mode, body, expected) in [("0", vec![3], None), ("1", vec![3, 0], Some(false)), ("2", vec![3], Some(true))] {
+            let query = HashMap::from([("pcache".to_string(), mode.to_string()), ("cache".to_string(), "1".into())]);
+            let mut s = open(&shared, 19, &query, Arc::new(|_| {}));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Add { id: 19, .. })));
+            s.binary(&shared, &body);
+            match expected {
+                None => assert!(rx.try_recv().is_err()),
+                Some(valid) => assert!(matches!(rx.try_recv(), Ok(Cmd::Inventory { id: 19, mirror }) if mirror.is_some() == valid)),
+            }
+            s.binary(&shared, &[3]);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn provider_reopen_does_not_wait_for_an_already_sent_inventory() {
+        let mut shared = shared(vec![]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        let query = HashMap::from([("pcache".into(), "2".into()), ("cache".into(), "1".into())]);
+        let mut s = open(&shared, 9, &query, Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { pcache: 2, .. })));
+        s.message(&shared, r#"{"t":"vis","v":true}"#);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Visible { visible: true, .. })));
+        let replay = s.changed().unwrap();
+        assert!(!replay.contains_key("pcache"));
+        let _new = open(&shared, 9, replay, Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { pcache: 0, visible: true, view: View { cache: true, .. }, .. })));
     }
 
     #[test]

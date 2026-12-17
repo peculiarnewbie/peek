@@ -10,6 +10,7 @@ const RECHECK: Duration = Duration::from_millis(5);
 
 pub(super) struct Pending {
     drawn: Vec<bool>,
+    puts: Option<CacheDelta>,
     bytes: usize,
 }
 
@@ -53,6 +54,9 @@ impl Session {
 
     pub(super) fn commit_wave(&mut self, now: Instant) {
         let Some(wave) = self.wave.take() else { return };
+        if let (Some(cache), Some(puts)) = (&mut self.persistent, wave.puts) {
+            cache.commit_wave(puts);
+        }
         self.seq = self.seq.wrapping_add(1);
         let mut count = 0;
         for (t, &on) in wave.drawn.iter().enumerate() {
@@ -122,7 +126,7 @@ impl Session {
         due[..n].sort_unstable();
         let started = Instant::now();
         let mut selected = vec![false; self.tiles.lossy.len()];
-        let frame = loop {
+        let (frame, puts) = loop {
             selected.fill(false);
             for &(_, _, t) in &due[..n] {
                 selected[t] = true;
@@ -145,18 +149,30 @@ impl Session {
                 &[],
                 &mut opts,
             );
-            if frame.msg.len() <= MAX_BYTES || n == 1 {
-                break frame;
+            let puts = self.persistent.as_ref()
+                .filter(|_| self.view.cache && self.view.scale == 1 && frame.exact.len() <= u16::MAX as usize)
+                .map(|cache| cache.plan_wave(screen, &frame.exact))
+                .filter(|delta| !delta.is_empty());
+            let bytes = frame.msg.len() + puts.as_ref().map_or(0, |d| 5 + 12 * d.puts.len());
+            if bytes <= MAX_BYTES || n == 1 {
+                break (frame, puts);
             }
             // One unusually rich row can defeat any bytes/tile estimate.
             // Retry only the leading subset. A single tile always progresses.
-            n = (n * TARGET / frame.msg.len()).clamp(1, n - 1);
+            n = (n * TARGET / bytes).clamp(1, n - 1);
         };
         let mut msg = frame.msg;
+        if let Some(delta) = &puts {
+            // Waves have no copies. Insert the section before rectangle 0.
+            let mut header = Vec::with_capacity(5 + 12 * delta.puts.len());
+            delta.write(&mut header);
+            msg[16] |= FLAG_CACHE;
+            msg.splice(HEADER..HEADER, header);
+        }
         let bytes = msg.len();
         self.wave_retry = None;
         msg[11..15].copy_from_slice(&(started.elapsed().as_micros().min(u32::MAX as u128) as u32).to_le_bytes());
-        self.wave = Some(Pending { drawn: frame.drawn, bytes });
+        self.wave = Some(Pending { drawn: frame.drawn, bytes, puts });
         if let Some(transport) = &self.transport {
             transport.offer(msg);
         } else {

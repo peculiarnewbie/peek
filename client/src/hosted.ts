@@ -13,6 +13,7 @@ import { forgetToolbar } from './toolbar';
 import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
 import { store } from './util';
+import { clearTiles } from './opfs-cache';
 
 export const HOSTED = import.meta.env.MODE === 'hosted';
 export { cleanHost, parseLink } from './links';
@@ -176,6 +177,8 @@ export function requestRepair(host: string) {
 }
 
 export function forget(id: string) {
+  const m = list.find(m => m.id === id);
+  if (m) void clearTiles(`wss://${m.host}/ws`);
   setMachines(list.filter(m => m.id !== id));
   forgetMachine(id);
   forgetToolbar(id);
@@ -396,6 +399,7 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   // changed since (reinstalled, or now run as the service) would otherwise
   // stay listed, and its page would keep using the old token.
   for (const old of list) if (old.host === host || old.id === machine.id) {
+    void clearTiles(`wss://${old.host}/ws`);
     dropCards(old.id);
     clearPendingPlugins(old.id);
     if (old.id !== machine.id) forgetShortcuts(old.id);

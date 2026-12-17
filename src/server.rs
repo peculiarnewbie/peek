@@ -1693,14 +1693,15 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, stream.next()).await {
         let text = match msg {
             Message::Text(text) => text,
-            // Only the screen takes binary from the client (a pasted image).
+            // A tile inventory is a screen capability, including for viewers.
             Message::Binary(bytes) => {
-                if !shared.view_only {
-                    match (&shared.screen, &mut session) {
-                        (Screen::Here(screen), Some(session)) => session.binary(screen, &bytes),
-                        (Screen::Provider(link), _) => link.binary(id, &bytes),
-                        (Screen::Here(_), None) => {}
-                    }
+                if bytes.first() == Some(&screen::BIN_INVENTORY) {
+                    if bytes.len() > 1 + crate::engine::opfs_cache::MAX_INVENTORY { continue; }
+                } else if shared.view_only { continue; }
+                match (&shared.screen, &mut session) {
+                    (Screen::Here(screen), Some(session)) => session.binary(screen, &bytes),
+                    (Screen::Provider(link), _) => link.binary(id, &bytes),
+                    (Screen::Here(_), None) => {}
                 }
                 continue;
             }

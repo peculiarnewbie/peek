@@ -7,11 +7,13 @@ export { FMT_JPEG, FMT_WEBP, FMT_JPEG_STRIPPED, FMT_PALETTE, FLAG_CACHE } from '
 export interface CacheOp {
   tile: number;
   slot: number;
+  hash?: bigint;
 }
 
 export interface CacheDelta {
   reset: boolean;
   halfTile: boolean;
+  persistent: boolean;
   hits: CacheOp[];
   puts: CacheOp[];
 }
@@ -22,6 +24,8 @@ export function parseCacheDelta(dv: DataView, off: number): { delta: CacheDelta;
   off += 1;
   const reset = (hdr & 1) !== 0;
   const halfTile = (hdr & 2) !== 0;
+  const persistent = (hdr & 4) !== 0;
+  if (persistent && (reset || halfTile)) throw new Error('invalid persistent cache header');
   const hitCount = dv.getUint16(off, true);
   off += 2;
   const hits: CacheOp[] = new Array(hitCount);
@@ -30,11 +34,16 @@ export function parseCacheDelta(dv: DataView, off: number): { delta: CacheDelta;
   }
   const putCount = dv.getUint16(off, true);
   off += 2;
+  if (persistent && putCount > 8192) throw new Error('too many persistent puts');
   const puts: CacheOp[] = new Array(putCount);
   for (let i = 0; i < putCount; i++, off += 4) {
     puts[i] = { tile: dv.getUint16(off, true), slot: dv.getUint16(off + 2, true) };
+    if (persistent) {
+      puts[i].hash = dv.getBigUint64(off + 4, true);
+      off += 8;
+    }
   }
-  return { delta: { reset, halfTile, hits, puts }, nextOff: off };
+  return { delta: { reset, halfTile, persistent, hits, puts }, nextOff: off };
 }
 
 /** 1024-slot (32 x 32 tiles = 2048 x 2048 px) OffscreenCanvas tile atlas. */

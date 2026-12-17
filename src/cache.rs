@@ -25,9 +25,34 @@ pub struct CacheDelta {
     pub half_tile: bool,
     pub hits: Vec<CacheOp>,
     pub puts: Vec<CacheOp>,
+    /// Header bit 2. Only persistent puts carry a content key, after the slot.
+    pub persistent: bool,
+    pub hashes: Vec<u64>,
 }
 
 impl CacheDelta {
+    pub fn persistent() -> Self {
+        Self { persistent: true, ..Self::default() }
+    }
+
+    pub fn write(&self, msg: &mut Vec<u8>) {
+        let hdr = u8::from(self.reset) | (u8::from(self.half_tile) << 1) | (u8::from(self.persistent) << 2);
+        msg.push(hdr);
+        msg.extend_from_slice(&(self.hits.len() as u16).to_le_bytes());
+        for op in &self.hits {
+            msg.extend_from_slice(&op.tile.to_le_bytes());
+            msg.extend_from_slice(&op.slot.to_le_bytes());
+        }
+        msg.extend_from_slice(&(self.puts.len() as u16).to_le_bytes());
+        for (i, op) in self.puts.iter().enumerate() {
+            msg.extend_from_slice(&op.tile.to_le_bytes());
+            msg.extend_from_slice(&op.slot.to_le_bytes());
+            if self.persistent {
+                msg.extend_from_slice(&self.hashes[i].to_le_bytes());
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.reset && self.hits.is_empty() && self.puts.is_empty()
     }
@@ -94,8 +119,19 @@ impl Default for TileCache {
 }
 
 impl TileCache {
+    /// Drop the volatile table while the full-scale OPFS mirror is active.
+    pub fn release(&mut self) {
+        self.slots = Vec::new();
+        self.by_hash = HashMap::new();
+        self.next_free = 0;
+        self.needs_reset = false;
+    }
+
     /// Forget all cached slots and mark the next frame to emit `reset = 1`.
     pub fn reset(&mut self) {
+        if self.slots.is_empty() {
+            *self = Self::default();
+        }
         for s in &mut self.slots {
             s.used = false;
             s.last_use = 0;

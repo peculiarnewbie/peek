@@ -2,7 +2,10 @@
 // pairing a device with it; on the hosted site, every paired machine.
 import { createSignal, For, Show } from 'solid-js';
 import { shownId, showSettings } from '../actions';
-import { machine } from '../connection';
+import { connect, disconnect, machine } from '../connection';
+import { machineUrl } from '../../boot-script';
+import { cacheMode, canCache } from '../opfs-policy';
+import { clearTiles, enableTiles } from '../opfs-cache';
 import {
   current, HOSTED, machines, navigate, openMachine, pagePath, probeAll, reach, type Machine,
 } from '../hosted';
@@ -12,7 +15,27 @@ import { checkUpdate, restartHost, upgrade, updating } from '../update';
 import { own, setOwn } from '../views';
 import { baseFor, FleetUpdates, upgradeMachine } from './Devices';
 import { PairDevice } from './PairDevice';
-import { Row } from './SettingsRow';
+import { ON_OFF, Row, Segmented } from './SettingsRow';
+
+function RememberTiles(props: { url: string; connected: boolean }) {
+  const [enabled, setEnabled] = createSignal(cacheMode(props.url) !== 0);
+  const change = (on: boolean) => {
+    if (on === enabled()) return;
+    if (on && !enableTiles(props.url)) return;
+    setEnabled(on);
+    // Close a live mirror before deleting its slots.
+    if (props.connected) disconnect();
+    if (!on) void clearTiles(props.url);
+    if (props.connected) connect();
+  };
+  return (
+    <Show when={canCache()}>
+      <Row title="Remember screen tiles" desc="Experimental. Saves up to 128 MiB of this machine’s screen unencrypted in this browser for faster returns at full resolution. Off clears saved tiles.">
+        <Segmented options={ON_OFF} selected={v => enabled() === v} pick={change} />
+      </Row>
+    </Show>
+  );
+}
 
 /** A machine's reachability in words, as on its card (Devices.tsx). */
 const STATUS = {
@@ -73,6 +96,9 @@ function OwnMachine() {
           <Show when={error()}><p class="vtext wrong" style={{ 'margin-top': '8px' }}>{error()}</p></Show>
         </Row>
       </Show>
+      <Show when={!SCREEN_PLUGIN && machine()?.token}>
+        <RememberTiles url={machineUrl()} connected />
+      </Show>
       <Show when={!SCREEN_PLUGIN && !viewOnly()}>
         <Row title="Pair a device" wide><PairDevice /></Row>
       </Show>
@@ -128,6 +154,7 @@ function HostedMachine(props: { m: Machine }) {
         {why => <p class="vtext busy" role="status">{why()}</p>}
       </Show>
       <Show when={error()}><p class="vtext wrong">{error()}</p></Show>
+      <RememberTiles url={`wss://${props.m.host}/ws`} connected={connectedShown()} />
       <Show when={connectedShown() && !viewOnly()}>
         <Row title="Pair a device" wide><PairDevice /></Row>
       </Show>
