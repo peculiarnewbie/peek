@@ -340,11 +340,70 @@ async fn asset(content_type: &'static str, body: &'static [u8]) -> impl IntoResp
     ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body)
 }
 
-async fn index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
-        include_str!("../client/dist/index.html"),
-    )
+// The machine page, and the same page gzipped by build.rs (which checks that
+// it expands to exactly these bytes). Nothing is compressed at run time.
+const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html"));
+const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+
+// Takes the request itself: the HeaderMap extractor would copy every header.
+async fn index(req: Request) -> Response {
+    let page = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::VARY, "Accept-Encoding"),
+    ];
+    if accepts_gzip(req.headers()) {
+        (page, [(header::CONTENT_ENCODING, "gzip")], INDEX_GZ).into_response()
+    } else {
+        (page, INDEX).into_response()
+    }
+}
+
+/// Whether Accept-Encoding lets us send gzip (RFC 9110 12.5.3): named as
+/// `gzip` or `x-gzip`, or covered by `*`, with a q above 0 and no lower than
+/// identity's. Absent, empty or unreadable means identity. Allocates nothing.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    // Explicit and wildcard weights, the lowest where a coding repeats.
+    let (mut gzip, mut identity, mut any) = (None::<f32>, None::<f32>, None::<f32>);
+    let lower = |slot: &mut Option<f32>, q: f32| *slot = Some(slot.map_or(q, |s| s.min(q)));
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else { return false };
+        for item in value.split(',') {
+            let mut parts = item.splitn(2, ';');
+            let coding = parts.next().unwrap().trim();
+            // Only one optional weight is valid. A malformed explicit entry
+            // must not fall back to a wildcard or override an earlier q=0.
+            let q = match parts.next() {
+                None => 1.0,
+                Some(weight) => weight.split_once('=')
+                    .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+                    .and_then(|(_, v)| qvalue(v.trim()))
+                    .unwrap_or(0.0),
+            };
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                lower(&mut gzip, q);
+            } else if coding.eq_ignore_ascii_case("identity") {
+                lower(&mut identity, q);
+            } else if coding == "*" {
+                lower(&mut any, q);
+            }
+        }
+    }
+    let gzip = gzip.or(any).unwrap_or(0.0);
+    // Identity stays acceptable unless named; when named (or covered by `*`)
+    // and weighted above gzip, the client prefers it.
+    let identity = identity.or(any).unwrap_or(0.0);
+    gzip > 0.0 && gzip >= identity
+}
+
+/// An RFC 9110 qvalue: 0 to 1 with at most three decimals.
+fn qvalue(v: &str) -> Option<f32> {
+    let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
+    if !matches!(whole, "0" | "1") || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let q: f32 = v.parse().ok()?;
+    (q <= 1.0).then_some(q)
 }
 
 /// Constant-time comparison, so response timing says nothing about the token.
@@ -1722,6 +1781,92 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encoding(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn the_machine_page_goes_gzipped_only_where_accepted() {
+        for yes in [
+            "gzip",
+            "gzip, deflate, br, zstd",
+            "GZip",
+            "  br ,\tgzip  ",
+            "gzip;q=0.5",
+            "gzip ; Q=1.000",
+            "x-gzip",
+            "*",
+            "br;q=1, *;q=0.1",
+            "gzip;q=0.5, identity;q=0.5",
+        ] {
+            assert!(accepts_gzip(&encoding(&[yes])), "{yes:?}");
+        }
+        assert!(accepts_gzip(&encoding(&["br", "gzip"])), "split over two headers");
+        for no in [
+            "",
+            "identity",
+            "br, deflate, zstd",
+            "gzips",
+            "gzip;q=0",
+            "gzip; q=0.000",
+            "GZIP;Q=0.0",
+            "gzip;q=0, *",
+            "*;q=0",
+            "gzip;q=2",
+            "gzip;q=abc",
+            "gzip;q=abc, *",
+            "gzip;q=0;q=1",
+            "gzip;q",
+            "gzip;q=0.1234",
+            "gzip;q=-1",
+            "gzip;q=0.5, identity",
+            "gzip;q=0.5, *",
+            "gzip, gzip;q=0",
+            ",;,",
+        ] {
+            assert!(!accepts_gzip(&encoding(&[no])), "{no:?}");
+        }
+        assert!(!accepts_gzip(&HeaderMap::new()), "no Accept-Encoding at all");
+        assert!(!accepts_gzip(&encoding(&["gzip", "gzip;q=0"])), "q=0 in a later header still excludes");
+        let mut odd = HeaderMap::new();
+        odd.insert(header::ACCEPT_ENCODING, HeaderValue::from_bytes(b"gzip\xff").unwrap());
+        assert!(!accepts_gzip(&odd), "unreadable header means identity");
+    }
+
+    #[test]
+    fn the_gzipped_machine_page_is_the_page_and_built_the_same_every_time() {
+        use std::io::Read;
+        assert!(INDEX_GZ.len() < INDEX.len());
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(INDEX_GZ).read_to_end(&mut back).unwrap();
+        assert!(back == INDEX, "gzip copy does not expand to the page");
+        // Gzip header: magic, deflate, no flags (so no file name), zero mtime.
+        assert_eq!(&INDEX_GZ[..8], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn the_machine_page_says_how_it_was_encoded_and_that_it_varies() {
+        for (accept, gzip) in [(None, false), (Some("gzip, br"), true), (Some("gzip;q=0, br"), false)] {
+            let mut req = Request::new(axum::body::Body::empty());
+            if let Some(a) = accept {
+                *req.headers_mut() = encoding(&[a]);
+            }
+            let res = index(req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let h = res.headers();
+            assert_eq!(h[header::CONTENT_TYPE], "text/html; charset=utf-8");
+            assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(h[header::VARY], "Accept-Encoding");
+            assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), gzip.then_some("gzip"), "{accept:?}");
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], if gzip { INDEX_GZ } else { INDEX }, "{accept:?}");
+        }
+    }
 
     #[test]
     fn a_view_only_host_passes_on_looking_and_not_acting() {

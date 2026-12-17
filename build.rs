@@ -1,6 +1,8 @@
 //! Builds the browser client (client/, Solid + Vite, from client/machine/) into one HTML file,
-//! client/dist/index.html, which server.rs embeds. Needs Bun, or Node's npm.
+//! client/dist/index.html. The host embeds the plain and gzipped copies from OUT_DIR.
+//! Needs Bun, or Node's npm.
 
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -32,6 +34,27 @@ fn main() {
     run(&tool, &["run", "build"], client);
     // A separate entry point keeps all preview code off the desktop path.
     run(&tool, &["run", "build:plugin-dev"], client);
+    compress_page();
+}
+
+/// Gzips the machine page once here, so the host never compresses at run
+/// time. The same page always gives the same bytes: no file name, a zero
+/// modification time, and the fixed level.
+fn compress_page() {
+    let page = std::fs::read("client/dist/index.html").expect("client/dist/index.html after the client build");
+    let mut gz = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::best());
+    gz.write_all(&page).unwrap();
+    let gz = gz.finish().unwrap();
+    // What the host sends must expand to exactly the page it would send otherwise.
+    let mut back = Vec::with_capacity(page.len());
+    flate2::read::GzDecoder::new(gz.as_slice()).read_to_end(&mut back).unwrap();
+    assert!(back == page, "the gzipped machine page does not expand to the page");
+    // Keep the pair together even if a separate client build replaces dist/.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("index.html"), page).unwrap();
+    std::fs::write(out.join("index.html.gz"), gz).unwrap();
 }
 
 /// Bun if it is installed, otherwise npm.

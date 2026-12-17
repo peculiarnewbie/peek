@@ -1,3 +1,4 @@
+import { PROTOCOL, CLOSE_BAD_ORIGIN, CLOSE_BAD_TOKEN, CLOSE_OUTDATED, FLAG_COPY } from './screen-protocol';
 import { createEffect, createRoot } from 'solid-js';
 import { SCREEN_PLUGIN } from './plugin-mode';
 // The WebSocket to the host: connecting, reconnecting, decoding frames.
@@ -7,7 +8,7 @@ import {
 } from './state';
 import { countIn, countOut, first, ping, resetTick, S, tick } from './stats';
 import { logEvent, recordFrame, recordHost, setHostInfo, setRecording, type HostStat } from './statlog';
-import { cv, ctx, effectiveScale, onViewChange, resizeScreen, view } from './screen';
+import { areaH, areaW, cv, ctx, effectiveScale, onViewChange, resizeScreen, shownRect, stage, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
 import { store } from './util';
 import { dropPages, fromProvider } from './views';
@@ -17,19 +18,16 @@ import {
   drawPaletteBatch, FLAG_CACHE, FMT_JPEG, FMT_JPEG_STRIPPED, FMT_PALETTE, FMT_WEBP,
   parseCacheDelta, primeJpegTemplate, spliceStrippedJpeg, TileAtlas, type CacheDelta, type JpegTemplate,
 } from './codecs';
+import { createViewport, gridRect, type Snapshot } from './viewport';
 
 const HAS_PALETTE = typeof DecompressionStream === 'function';
 const HAS_CACHE = typeof OffscreenCanvas === 'function';
+// On repeated frame failures, reconnect without optional encodings or
+// references. Keep the user's lossless text setting independent of these.
+let extras = true;
 let palTileImg: ImageData | null = null;
 let palTileU32: Uint32Array | null = null;
 const pal32 = new Uint32Array(128);
-
-/** Must match the host's wire format version. */
-const PROTOCOL = 4;
-// Close codes from the host (server.rs).
-const CLOSE_BAD_ORIGIN = 4401;
-const CLOSE_BAD_TOKEN = 4403;
-const CLOSE_OUTDATED = 4426;
 
 export type ConnectionState =
   | { kind: 'idle' }
@@ -112,6 +110,8 @@ const RETRY = { label: 'Retry', run: () => { setMessage('Reconnecting…'); conn
 let failures = 0;
 
 let ws: WebSocket | null = null;
+/** The tile atlas of `ws`, released with it. */
+let wsAtlas: TileAtlas | null = null;
 /** Whether this socket's host was last told to send `stat` messages. */
 let statAsked = false;
 let retry = 250;
@@ -174,14 +174,21 @@ function scaleSent(scale: 1 | 2) {
 /** Tells the host all of the stream settings. */
 export function sendCfg(c: Cfg) {
   const scale = wireScale(c);
+  // A region of the old monitor means nothing on the new one.
+  if (c.mon !== askedMon) viewport.monitor();
   // `copy`: this client does FLAG_COPY (see drawFrame).
   // `auto`: Resolution is Auto, allowing adaptive quarter-res backoff under congestion.
   const values = {
     q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps,
-    soft: c.soft, lossless: c.lossless, copy: true, strip: true, pal: HAS_PALETTE,
-    cache: HAS_CACHE, webp: true,
+    soft: c.soft, lossless: c.lossless, copy: extras, strip: extras, pal: extras && HAS_PALETTE,
+    cache: extras && HAS_CACHE, webp: extras,
   };
-  if (send({ t: 'cfg', ...values })) { scaleSent(scale); logEvent('cfg', values); }
+  if (send({ t: 'cfg', ...values })) {
+    scaleSent(scale);
+    logEvent('cfg', values);
+    askedMon = c.mon;
+    viewport.changed(true);
+  }
 }
 
 // With 'auto', ask again as the window, the zoom or the monitor changes, but
@@ -194,9 +201,13 @@ function checkScale(now = false, mon?: Monitor) {
   const want = wireScale(cfg, mon);
   if (want === lastScale) return;
   if (!now) scaleTimer = setTimeout(() => checkScale(true), 250);
-  else if (send({ t: 'cfg', scale: want, auto: true })) { scaleSent(want); logEvent('cfg', { scale: want, auto: true }); }
+  else if (send({ t: 'cfg', scale: want, auto: true })) {
+    scaleSent(want);
+    logEvent('cfg', { scale: want, auto: true });
+    viewport.changed(true);
+  }
 }
-onViewChange(() => checkScale());
+onViewChange(() => { checkScale(); viewport.changed(); });
 addEventListener('resize', () => checkScale());
 
 /** First byte of a binary message to the screen (screen.rs): an image pasted here, as PNG. */
@@ -220,6 +231,9 @@ function closeSocket() {
   pendingReconnect = false;
   const sock = ws;
   ws = null;
+  viewport.unbind();
+  wsAtlas?.dispose();
+  wsAtlas = null;
   if (sock) {
     sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
     if (sock.readyState === WebSocket.CONNECTING || sock.readyState === WebSocket.OPEN) sock.close();
@@ -232,6 +246,8 @@ export function disconnect() {
   connState = { kind: 'idle' };
   retry = 250;
   failures = 0;
+  recoveredAt = -Infinity;
+  extras = true;
   firstFrameFrom = null;
   firstFrameDrawn = undefined;
   setLive(false);
@@ -239,6 +255,43 @@ export function disconnect() {
   dropPages();
   setMonitors([]);
   ctx.clearRect(0, 0, cv.width, cv.height);
+}
+
+/** When the last recovery started, and how long the one after it waits. */
+let recoveredAt = -Infinity;
+let recoverDelay = 0;
+/** A recovery more than this long after the last one starts at once again. */
+const RECOVER_CALM_MS = 10000;
+/** Set from the canvas's own events: its pixels are gone until it is restored. */
+let canvasLost = false;
+cv.addEventListener('contextlost', () => { canvasLost = true; if (ws) recover(ws, 'canvas lost'); });
+cv.addEventListener('contextrestored', () => { canvasLost = false; });
+const canvasOk = () => !canvasLost && !ctx.isContextLost?.();
+
+/** Later frames depend on this one's pixels. Drop the socket and start fresh. */
+function recover(sock: WebSocket, why: string, err?: unknown) {
+  if (ws !== sock) return;
+  const now = performance.now();
+  // Failing again soon after waits longer each time, as reconnects do.
+  recoverDelay = now - recoveredAt > RECOVER_CALM_MS ? 0 : Math.min(Math.max(recoverDelay * 2, 250), 3000);
+  if (recoverDelay) extras = false;
+  recoveredAt = now;
+  console.error(`peek could not keep the picture up to date (${why}). Reconnecting…`, err ?? '');
+  logEvent('recover', { why, delay: recoverDelay });
+  // A first frame still to come is still the one the click waits for.
+  const from = firstFrameFrom, pageLoad = fromPageLoad;
+  closeSocket();
+  setLive(false);
+  setBlocked(false);
+  dropPages();
+  connState = { kind: 'reconnecting', attempt: 1, delayMs: recoverDelay };
+  if (recoverDelay) setMessage('Reconnecting…');
+  const again = () => {
+    connect();
+    if (from != null && firstFrameFrom != null) { firstFrameFrom = from; fromPageLoad = pageLoad; }
+  };
+  if (!tabHidden() && !sleeping()) retryTimer = setTimeout(again, recoverDelay);
+  else pendingReconnect = true;
 }
 
 export function connect() {
@@ -252,16 +305,17 @@ export function connect() {
   rememberedMon = remembered(t.url);
   const scale = wireScale();
   scaleSent(scale);
+  askedMon = cfg.mon;
   const q = new URLSearchParams({
     v: String(PROTOCOL), token: t.token, q: cfg.quality, scale: String(scale), auto: cfg.scale === 'auto' ? '1' : '0',
     fps: String(cfg.fps), soft: cfg.soft ? '1' : '0', lossless: cfg.lossless ? '1' : '0', mon: String(cfg.mon),
     vis: active() ? '1' : '0',
     // Scrolled content may come as a copy within the canvas (FLAG_COPY).
-    copy: '1',
-    strip: '1',
-    pal: HAS_PALETTE ? '1' : '0',
-    cache: HAS_CACHE ? '1' : '0',
-    webp: '1',
+    copy: extras ? '1' : '0',
+    strip: extras ? '1' : '0',
+    pal: extras && HAS_PALETTE ? '1' : '0',
+    cache: extras && HAS_CACHE ? '1' : '0',
+    webp: extras ? '1' : '0',
     stat: (statAsked = wantStats()) ? '1' : '0',
   });
   // Images copied on the host come by HTTP (/api/clip/{id}), not in the
@@ -277,7 +331,7 @@ export function connect() {
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();
   const jpegTemplates = new Map<number, JpegTemplate>();
-  const atlas = HAS_CACHE ? new TileAtlas() : null;
+  const atlas = wsAtlas = extras && HAS_CACHE ? new TileAtlas(() => recover(sock, 'tile atlas lost')) : null;
   sock.binaryType = 'arraybuffer';
   sock.onopen = () => {
     if (ws !== sock) return;
@@ -299,7 +353,13 @@ export function connect() {
     if (ws !== sock) return;
     if (typeof e.data === 'string') {
       countIn(e.data.length);
-      onJson(JSON.parse(e.data));
+      const msg: HostMsg = JSON.parse(e.data);
+      if (msg.t === 'hello') {
+        if (msg.mon !== askedMon) viewport.unbind(sock);
+        askedMon = msg.mon;
+        viewport.bind(sock, hint => sock === ws && send(hint), extras ? msg.viewport ?? 0 : 0, chain);
+      }
+      onJson(msg);
     } else {
       const buf = e.data as ArrayBuffer;
       countIn(buf.byteLength);
@@ -313,7 +373,7 @@ export function connect() {
       try {
         const frame = decodeFrame(buf, jpegTemplates);
         chain = chain.then(() => drawFrame(sock, frame, arrived, atlas)).catch(err => console.error(err));
-      } catch (err) { console.error(err); }
+      } catch (err) { recover(sock, 'could not read a frame', err); }
     }
   };
   sock.onclose = e => {
@@ -321,6 +381,7 @@ export function connect() {
     if (ws !== sock) return;
     logEvent('close', { code: e.code });
     ws = null;
+    viewport.unbind(sock);
     setLive(false);
     setBlocked(false);
     dropPages();
@@ -386,7 +447,7 @@ export function connect() {
 }
 
 type HostMsg =
-  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean; version?: string }
+  | { t: 'hello'; monitors: Monitor[]; mon: number; viewOnly: boolean; clipboard: boolean; version?: string; viewport?: number }
   // How the host sees its stream to this browser (statlog.ts).
   | HostStat
   | { t: 'cur'; c: string }
@@ -477,11 +538,13 @@ type FramePart =
   | { kind: 'img'; x: number; y: number; w: number; h: number; bm: ImageBitmap }
   | { kind: 'pal'; data: Uint8Array };
 type CopyRect = { sx: number; sy: number; dx: number; dy: number; w: number; h: number };
-/** Frame flag: part of the canvas moves before anything is drawn (a scroll). */
-const FLAG_COPY = 16;
 
 function discardParts(jobs: Promise<FramePart>[]) {
   for (const job of jobs) void job.then(p => { if (p.kind === 'img') p.bm.close(); }, () => {});
+}
+
+function closeParts(parts: FramePart[] | null) {
+  if (parts) for (const part of parts) if (part.kind === 'img') part.bm.close();
 }
 
 function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>) {
@@ -563,8 +626,10 @@ async function drawFrame(
   /** How far its images were stretched onto the canvas (statlog.ts). */
   let stretch = 0;
   let parts: FramePart[] | null = null;
+  let settled = false;
   let decodedAt = arrived;
   try {
+    // A socket since replaced or given up: its frames are not this one's.
     if (sock !== ws) return;
     const hasEarlyOps = copies.length > 0 || (cache != null && cache.hits.length > 0);
     if (hasEarlyOps) {
@@ -576,13 +641,15 @@ async function drawFrame(
         ctx.drawImage(cv, c.sx, c.sy, c.w, c.h, c.dx, c.dy, c.w, c.h);
       }
       if (cache?.hits.length) {
-        atlas?.applyHits(ctx, W, H, cache.halfTile, cache.hits);
+        if (!atlas) throw new Error('tile recall without a tile cache');
+        atlas.applyHits(ctx, W, H, cache.halfTile, cache.hits);
       }
     }
     ({ parts, at: decodedAt } = await decoded);
-    if (sock !== ws || (!parts && !hasEarlyOps)) return;
+    settled = true;
+    if (sock !== ws) return;
+    if (!parts) throw new Error('could not decode a frame');
     if (!hasEarlyOps) resizeScreen(W, H);
-    if (!parts) return;
     for (const part of parts) {
       if (part.kind === 'pal') {
         if (!palTileImg) {
@@ -596,18 +663,24 @@ async function drawFrame(
       }
     }
     if (cache?.puts.length) {
-      atlas?.applyPuts(cv, W, H, cache.halfTile, cache.puts);
+      if (!atlas) throw new Error('tile store without a tile cache');
+      atlas.applyPuts(cv, W, H, cache.halfTile, cache.puts);
     }
+    if (!canvasOk()) throw new Error('canvas lost');
+  } catch (err) {
+    // Not acknowledged: the host would build its next frames on it.
+    recover(sock, 'could not draw a frame', err);
+    return;
   } finally {
-    if (parts) for (const part of parts) if (part.kind === 'img') part.bm.close();
-    // Acknowledge even a frame that failed to decode, or the host waits out
-    // its stall timeout before sending the next one. Never on a socket
-    // since replaced: its frames are not this one's.
-    if (sock === ws && sock.readyState === WebSocket.OPEN) {
-      const ack = JSON.stringify({ t: 'ack', s: seq });
-      sock.send(ack);
-      countOut(ack.length);
-    }
+    if (settled) closeParts(parts);
+    else void decoded.then(d => closeParts(d.parts));
+  }
+  // Acknowledged only once drawn, and never on a socket since replaced.
+  const acknowledged = sock === ws && sock.readyState === WebSocket.OPEN;
+  if (acknowledged) {
+    const ack = JSON.stringify({ t: 'ack', s: seq });
+    sock.send(ack);
+    countOut(ack.length);
   }
   if (firstFrameFrom != null) {
     const now = performance.now();
@@ -632,6 +705,51 @@ async function drawFrame(
   });
   const drawn = firstFrameDrawn;
   if (drawn) { firstFrameDrawn = undefined; drawn(); }
+  // Report the first frame before installing any viewport listeners.
+  if (acknowledged) viewport.afterAck?.(sock);
+}
+
+/** The monitor the host was last asked for on this socket. */
+let askedMon = 0;
+const pointerOpts = { capture: true, passive: true };
+const viewport = createViewport({
+  snapshot: viewportNow,
+  schedule: f => { requestAnimationFrame(f); },
+  now: () => performance.now(),
+  watchPointers(on) {
+    const down = (e: PointerEvent) => { if (active()) on.down(e.pointerId, e.pointerType, e.isPrimary); };
+    stage.addEventListener('pointerdown', down, pointerOpts);
+    return () => stage.removeEventListener('pointerdown', down, pointerOpts);
+  },
+  watchContact(on) {
+    const up = (e: PointerEvent) => on.up(e.pointerId);
+    const move = (e: PointerEvent) => {
+      if (e.buttons === 0 && (e.pointerType === 'mouse' || e.pointerType === 'pen')) up(e);
+      else on.move(e.pointerId);
+    };
+    const reset = () => on.reset();
+    addEventListener('pointermove', move, pointerOpts);
+    addEventListener('pointerup', up, pointerOpts);
+    addEventListener('pointercancel', up, pointerOpts);
+    addEventListener('lostpointercapture', up, pointerOpts);
+    addEventListener('blur', reset);
+    return () => {
+      removeEventListener('pointermove', move, pointerOpts);
+      removeEventListener('pointerup', up, pointerOpts);
+      removeEventListener('pointercancel', up, pointerOpts);
+      removeEventListener('lostpointercapture', up, pointerOpts);
+      removeEventListener('blur', reset);
+    };
+  },
+});
+
+/** The region shown, only while zoomed in, watching, at full resolution, and
+ *  with a canvas that is the whole monitor; otherwise none. */
+function viewportNow(): Snapshot {
+  const w = cv.width, h = cv.height, mon = monitors()[cfg.mon];
+  const r = active() && cfg.lossless && lastScale === 1 && view.z > 1 && mon?.w === w && mon.h === h
+    ? gridRect(shownRect(), areaW(), areaH()) : null;
+  return { mon: cfg.mon, w, h, r };
 }
 
 /** The host's own figures (`stat`) are wanted for the record kept for
@@ -641,7 +759,11 @@ const wantStats = () => keepRecord() || statsMode() !== 'off';
 createRoot(() => {
   // For the record kept for Stats' Download (statlog.ts).
   createEffect(keepRecord, setRecording);
-  createEffect(active, v => logEvent(v ? 'active' : 'inactive'));
+  createEffect(active, v => {
+    logEvent(v ? 'active' : 'inactive');
+    // On resume, let the vis message go out before restating the region.
+    if (v) viewport.changed(); else viewport.inactive();
+  });
   createEffect(wantStats, on => { if (live() && on !== statAsked) send({ t: 'cfg', stat: (statAsked = on) }); });
   // Pause offline reconnect attempts while paused or hidden; resume at once on return.
   createEffect(() => !tabHidden() && !sleeping(), awake => {

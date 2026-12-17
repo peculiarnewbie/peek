@@ -28,6 +28,8 @@ use crate::screen::{Shared, Sink};
 use crate::webp;
 use crate::webp_lossy;
 
+mod viewport;
+
 /// Tile edge in pixels. A multiple of 16 so JPEG blocks line up at the seams.
 pub const TILE: usize = 64;
 /// Frames sent but not yet drawn by the client while large frames are in
@@ -126,10 +128,8 @@ const WAYLAND_WAIT: Duration = Duration::from_secs(1);
 const INPUT_POLL: Duration = Duration::from_millis(33);
 /// With nobody watching for this long, capture resources are released.
 const IDLE_RELEASE: Duration = Duration::from_secs(5);
-/// A client that has not acknowledged anything for this long is assumed to
-/// have lost an ack rather than to still be drawing. Clients ack every frame,
-/// even one they failed to decode, so this means a badly stalled link and is
-/// treated as severe congestion.
+/// A client that has not acknowledged anything for this long is treated as
+/// severely congested. A viewer that detects a decode failure reconnects.
 const STALL: Duration = Duration::from_secs(8);
 /// Pause between attempts while capture is failing (lock screen, UAC prompt).
 const RETRY: Duration = Duration::from_millis(300);
@@ -160,6 +160,8 @@ const SCROLL_FUZZY_MAX_BAD_PM: usize = 5;
 /// at least this share (in percent) of those changed in its region.
 const SCROLL_MIN_COPIED: usize = 12;
 const SCROLL_MIN_SHARE: usize = 35;
+/// More copies than this in one scroll go out as tiles instead.
+const SCROLL_MAX_COPIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
@@ -295,6 +297,7 @@ pub enum Cmd {
     Remove { id: u64 },
     Ack { id: u64, seq: u32 },
     Visible { id: u64, visible: bool },
+    Viewport { id: u64, mon: usize, w: usize, h: usize, r: Option<[u8; 4]>, drag: bool },
     Configure { id: u64, change: ViewChange },
 }
 
@@ -408,6 +411,31 @@ enum Probe {
 }
 
 impl Screen {
+    /// On connect, estimate the cost of a sharp picture without encoding it
+    /// twice. As in looks_flat, count pixels unlike both neighbours. The
+    /// 301 kB two-pane fixture has about 90k of them. Leave room for sampling
+    /// variation while keeping sparse screens sharp in one frame.
+    fn preview_factor(&self, scale: usize) -> Option<usize> {
+        const STEP: usize = 257; // Walk across tile boundaries and text baselines.
+        const PREVIEW_PIXELS: usize = 512 * 1024;
+        let pixels = self.width * self.height;
+        if pixels <= 1024 * 768 * scale * scale {
+            return None;
+        }
+        let mut needed = (80_000 * scale * scale).div_ceil(STEP);
+        let rgb = |i: usize| &self.buf[i * 4..i * 4 + 3];
+        for i in (self.width..pixels).step_by(STEP) {
+            if rgb(i) != rgb(i - 1) && rgb(i) != rgb(i - self.width) {
+                needed -= 1;
+                if needed == 0 {
+                    // Keep the overview around half a megapixel or less up to 4K.
+                    return Some(if scale == 1 && pixels <= 4 * PREVIEW_PIXELS { 2 } else { 4 });
+                }
+            }
+        }
+        None
+    }
+
     /// Fold a captured frame into the buffer, recording changed tiles. With
     /// `detect_scroll`, also look for a scroll (see [`ScreenScroll`]).
     fn update(&mut self, px: Pixels<'_>, detect_scroll: bool) {
@@ -794,8 +822,9 @@ impl Screen {
 
     /// Once `changed` is known: extract one or more clean copy rectangles (per
     /// connected component, or row-stacked runs when L-shaped around static
-    /// chrome), sort them in safe sequential `drawImage` order, and compute
-    /// what residual tiles still need drawing.
+    /// chrome), sort them in sequential `drawImage` order, and compute what
+    /// residual tiles still need drawing, including any a copy reads after
+    /// an earlier one wrote there ([`repair_copy_reads`]).
     fn accept_scroll(&mut self, px: &Pixels<'_>, candidates: Vec<ScrollCandidate>, damaged: bool) -> Option<ScreenScroll> {
         let total_tiles = self.cols * self.rows;
         let mut residual = self.changed.clone();
@@ -972,17 +1001,67 @@ impl Screen {
         if copies.is_empty() || total_saved < SCROLL_MIN_COPIED || total_saved * 100 < total_region_changed * SCROLL_MIN_SHARE {
             return None;
         }
-        // Only damaged pixels were read into the buffer, but matching read
-        // the whole new picture there; read in the rest of each destination
-        // too, so the buffer is what the client will show.
+        // Matching sees the full image, even with partial damage. Read
+        // every matched destination before dropping copies or falling back
+        // to tiles, so those tiles also come from the current image.
         if damaged {
             for op in &copies {
                 let d = op.copy;
                 self.diff_rect(px, DamageRect { x: d.dst_x, y: d.dst_y, w: d.w, h: d.h });
             }
         }
+        if copies.len() > 1 {
+            // Exceptional fragmentation goes out as tiles rather than
+            // checking every pair of copies.
+            if copies.len() > SCROLL_MAX_COPIES {
+                return None;
+            }
+            let saved = total_saved.saturating_sub(repair_copy_reads(&copies, &mut residual, &self.changed, self.cols));
+            if saved < SCROLL_MIN_COPIED || saved * 100 < total_region_changed * SCROLL_MIN_SHARE {
+                return None;
+            }
+            // Skip a copy if every destination tile will be redrawn.
+            // Removing a write cannot introduce a new read conflict.
+            copies.retain(|op| {
+                let d = op.copy.dst_tiles();
+                (d.r0..d.r1).any(|ty| residual[ty * self.cols + d.c0..ty * self.cols + d.c1].contains(&false))
+            });
+        }
         Some(ScreenScroll { copies, residual })
     }
+}
+
+/// Copies run one after another on one canvas, so each reads what the ones
+/// before it wrote, though every copy was matched against the picture before
+/// any of them. Mark for drawing after the copies each destination tile whose
+/// source an earlier copy wrote over, mapping only the overlap onto it (and
+/// so also catching any copy that reads one already spoiled). A copy reads
+/// its own source before writing (`drawImage` of a canvas onto itself), so it
+/// never spoils itself. Returns how many changed tiles the copies no longer
+/// save.
+fn repair_copy_reads(ops: &[CopyOp], residual: &mut [bool], changed: &[bool], cols: usize) -> usize {
+    let mut lost = 0;
+    for (i, later) in ops.iter().enumerate().skip(1) {
+        let b = later.copy;
+        for earlier in &ops[..i] {
+            let a = earlier.copy;
+            let (x, y) = (a.dst_x.max(b.src_x), a.dst_y.max(b.src_y));
+            let right = (a.dst_x + a.w).min(b.src_x + b.w);
+            let bottom = (a.dst_y + a.h).min(b.src_y + b.h);
+            if x >= right || y >= bottom {
+                continue;
+            }
+            let (c0, c1) = ((b.dst_x + x - b.src_x) / TILE, (b.dst_x + right - b.src_x).div_ceil(TILE));
+            let (r0, r1) = ((b.dst_y + y - b.src_y) / TILE, (b.dst_y + bottom - b.src_y).div_ceil(TILE));
+            for t in (r0..r1).flat_map(|r| r * cols + c0..r * cols + c1) {
+                if !residual[t] {
+                    residual[t] = true;
+                    lost += usize::from(changed[t]);
+                }
+            }
+        }
+    }
+    lost
 }
 
 /// 64-bit FNV-1a signature of 16 evenly spaced pixels across `[x0, x1)` of `row`,
@@ -1153,6 +1232,12 @@ struct Session {
     /// Screen size this session's tile state was built for; (0, 0) forces a
     /// full resend.
     dims: (usize, usize),
+    viewport: Option<viewport::Viewport>,
+    /// The new canvas becomes eligible for hints only after its own draw.
+    viewport_waiting_for: Option<u32>,
+    pending_detail: Option<viewport::Detail>,
+    /// Partly exact tiles that must finish losslessly, even after a pan or zoom out.
+    detail_edges: Vec<bool>,
     tiles: Tiles,
     /// When the oldest change this client has not been sent yet was
     /// captured; reported per frame so the client can show latency.
@@ -1323,6 +1408,10 @@ impl Session {
             mon: 0,
             visible,
             dims: (0, 0),
+            viewport: None,
+            viewport_waiting_for: None,
+            pending_detail: None,
+            detail_edges: Vec::new(),
             tiles: Tiles::default(),
             pending_since: None,
             seq: 0,
@@ -1363,6 +1452,10 @@ impl Session {
     /// what is left, when this client's canvas is known to show `prev_gen`,
     /// or else as changed tiles.
     fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
+        self.pending_detail = None;
+        if let Some(v) = &mut self.viewport {
+            v.covered = None;
+        }
         match screen.probe {
             Probe::None => {}
             Probe::NoMatch => self.diag.missed += 1,
@@ -1519,9 +1612,15 @@ impl Session {
         }
     }
 
-    /// When a refine may go out: with nothing in flight, or paced.
+    /// Normally refine with nothing in flight, or paced. The only repair
+    /// owed immediately after packet one is for a startup preview. Let it
+    /// follow while the preview is on the wire, saving a round trip.
     fn refine_room_at(&self, now: Instant) -> Option<Instant> {
-        if self.in_flight() == 0 { Some(now) } else { self.paced_at(now) }
+        if self.in_flight() == 0 || (self.seq == 1 && self.last_ack_at.is_none()) {
+            Some(now)
+        } else {
+            self.paced_at(now)
+        }
     }
 
     /// How long `bytes` take on the wire at the measured throughput.
@@ -1577,9 +1676,12 @@ impl Session {
         if healthy && self.bw_bps.is_none_or(|bw| bw >= FAST_LINK_BPS) {
             return usize::MAX;
         }
-        let target = self.bw_bps.map_or(REFINE_MIN_BYTES, |bw| (bw * REFINE_WIRE_SECS).clamp(REFINE_MIN_BYTES, REFINE_MAX_BYTES));
         let per_tile = self.tile_bytes.unwrap_or(DEFAULT_TILE_BYTES).max(1.0);
-        ((target / per_tile) as usize).max(MIN_REFINE_TILES)
+        ((self.refine_target() / per_tile) as usize).max(MIN_REFINE_TILES)
+    }
+
+    fn refine_target(&self) -> f64 {
+        self.bw_bps.map_or(REFINE_MIN_BYTES, |bw| (bw * REFINE_WIRE_SECS).clamp(REFINE_MIN_BYTES, REFINE_MAX_BYTES))
     }
 
     fn large_motion_hold_until(&self) -> Option<Instant> {
@@ -1617,6 +1719,10 @@ impl Session {
     }
 
     fn note_motion_bytes(&mut self, factor: usize, bytes: usize, tiles: usize) {
+        // A mixed overview and full-size patch estimates none of the ordinary scales.
+        if factor == 8 {
+            return;
+        }
         if tiles >= MOTION_SAMPLE_TILES {
             let h = (factor.trailing_zeros() as usize).min(2);
             self.motion_bytes[h] = Some(ewma(self.motion_bytes[h], bytes as f64 / tiles as f64));
@@ -1709,6 +1815,9 @@ impl Session {
             }
         }
         self.acked = seq;
+        if self.viewport_waiting_for.is_some_and(|fresh| seq.wrapping_sub(fresh) as i32 >= 0) {
+            self.viewport_waiting_for = None;
+        }
         if self.in_flight() == 0 {
             self.inflight_bytes = 0;
             self.link_free = None;
@@ -1852,16 +1961,41 @@ impl Session {
         }
     }
 
+    fn next_tiles(&mut self, screen: &Screen, now: Instant, fresh: bool, moving_ready: bool) -> Option<(Vec<bool>, Pass)> {
+        let room = self.refine_room_at(now).is_some_and(|at| at <= now);
+        if (self.effective_viewport().is_some() || !self.detail_edges.is_empty()) && !(moving_ready && self.has_motion()) {
+            if !room {
+                return None;
+            }
+            if self.pending_detail.is_some() {
+                // The VP8L bytes are ready. Run the ordinary frame and atlas
+                // accounting with no additional tiles to encode.
+                return Some((vec![false; self.tiles.dirty.len()], Pass::Refine));
+            }
+            return self.viewport_repairs(screen, now);
+        }
+        let refine_ready = room && self.large_motion_hold_until().is_none_or(|at| at <= now);
+        let refine_after = self.refine_after();
+        let max_tiles = self.refine_budget();
+        self.tiles.next(now, fresh, moving_ready, refine_ready, refine_after, max_tiles)
+    }
+
     /// The next frame this client is owed of `screen`, if any, with its
     /// tile state updated as though it were sent.
     fn next_frame(&mut self, screen: &Screen, now: Instant) -> Option<Built> {
         let fresh = self.dims != (screen.width, screen.height);
         if fresh {
             self.dims = (screen.width, screen.height);
+            self.viewport_waiting_for = Some(self.seq.wrapping_add(1));
+            self.viewport = None;
+            self.pending_detail = None;
+            self.detail_edges.clear();
             self.tiles.reset(screen.cols * screen.rows, screen.cols, now);
             self.pending_copy = None;
             self.tile_cache.reset();
         }
+
+        self.check_detail(screen, now);
 
         let moving_ready = self.moving_ready_at().is_none_or(|at| at <= now);
         // If an odd-delta copy at `scale > 1` wasn't composed to even before the
@@ -1887,26 +2021,40 @@ impl Session {
             let before = self.tiles.lossy.clone();
             (self.tiles.take_moving(now), Pass::Moving, Some(before))
         } else {
-            let refine_ready = self.refine_room_at(now).is_some_and(|at| at <= now)
-                && self.large_motion_hold_until().is_none_or(|at| at <= now);
-            let refine_after = self.refine_after();
-            let max_tiles = self.refine_budget();
-            let (tiles, pass) = self.tiles.next(now, fresh, moving_ready, refine_ready, refine_after, max_tiles)?;
+            let (tiles, pass) = self.next_tiles(screen, now, fresh, moving_ready)?;
             (tiles, pass, None)
         };
         let total = tiles.len();
+        let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
+        self.seq = self.seq.wrapping_add(1);
+        if fresh && self.seq == 1 && self.last_ack_at.is_none()
+            && let Some(factor) = screen.preview_factor(self.view.scale)
+        {
+            // The entire canvas gets a plain JPEG. Skip tile hashes and leave
+            // the atlas reset pending for the first frame with sharp tiles.
+            let frame = frame_message_with_factor(
+                screen, &tiles, self.view.scale, factor, Quality::Lowest.moving(), FLAG_SOFT,
+                self.seq, &[], &mut FrameOpts::default(),
+            );
+            self.canvas_gen = Some(screen.generation);
+            self.tiles.lossy.fill(true);
+            // Make these tiles due now. Motion still takes priority and
+            // starts its own stillness timer on the tiles it changes.
+            let changed_at = now.checked_sub(self.refine_after()).unwrap_or(now);
+            self.tiles.changed_at.fill(changed_at);
+            return Some(Built { frame, pass, dirty_count: total, total, since, factor });
+        }
         let dirty_count = tiles.iter().filter(|&&t| t).count();
         let (quality, flags) = self.frame_params(pass, dirty_count, total);
         let factor = self.encode_factor(pass, flags, dirty_count);
-        let since = if pass == Pass::Refine { None } else { self.pending_since.take() };
-
-        self.seq = self.seq.wrapping_add(1);
         let copy_rects: Vec<CopyRect> = ready_copies.as_ref().map(|ops| ops.iter().map(|o| o.copy).collect()).unwrap_or_default();
         let use_pal = self.view.pal && self.view.lossless && flags & FLAG_SOFT == 0 && factor == self.view.scale;
         let use_webp_lossy = self.view.webp && webp_lossy::AVAILABLE && pass == Pass::Moving;
         let use_cache = self.view.cache && tiles.len() <= u16::MAX as usize;
+        let candidate = self.effective_viewport().filter(|_| {
+            pass == Pass::Moving && ready_copies.is_none() && dirty_count * 2 > total
+        }).and_then(|v| v.candidate(self, now));
         let mut encode_tiles = tiles;
-        let mut cache_hit = Vec::new();
         let mut cache_ctx = if use_cache {
             let reset = self.tile_cache.take_reset();
             let dirty_idx: Vec<usize> = encode_tiles
@@ -1920,13 +2068,22 @@ impl Session {
                 .collect();
             let mut hashes = vec![None; encode_tiles.len()];
             let mut hits = Vec::new();
-            cache_hit.resize(encode_tiles.len(), false);
-            for (t, h) in hashed {
+            let mut lookup = |t: usize, h, protected: bool| {
                 hashes[t] = Some(h);
-                if let Some(slot) = self.tile_cache.get(h) {
+                if !protected && let Some(slot) = self.tile_cache.get(h) {
                     hits.push(CacheOp { tile: t as u16, slot });
                     encode_tiles[t] = false;
-                    cache_hit[t] = true;
+                }
+            };
+            // An atlas slot can hold a sharp JPEG. Only repairs with
+            // partially exact tiles need to check the edge mask.
+            if pass == Pass::Refine && !self.detail_edges.is_empty() {
+                for (t, h) in hashed {
+                    lookup(t, h, self.detail_edges[t]);
+                }
+            } else {
+                for (t, h) in hashed {
+                    lookup(t, h, false);
                 }
             }
             Some(CacheCtx {
@@ -1935,12 +2092,28 @@ impl Session {
                 allow_all_drawn: pass != Pass::Moving,
                 hits,
                 hashes,
-                hit_mask: &cache_hit,
             })
         } else {
             None
         };
+        let (patch, factor, flags, use_pal) = match candidate.and_then(|p| p.encode(screen, &encode_tiles)) {
+            Some(viewport::Delivery::Separate(detail)) => {
+                self.pending_detail = Some(detail);
+                (None, 8, FLAG_SOFT, false)
+            }
+            Some(viewport::Delivery::Inline(r, data)) => (Some((r, data)), 8, FLAG_SOFT, false),
+            None if self.pending_detail.is_some() => {
+                debug_assert!(pass == Pass::Refine && dirty_count == 0);
+                (self.pending_detail.take().map(viewport::Detail::payload), 1, FLAG_REFINE, false)
+            }
+            None => (None, factor, flags, use_pal),
+        };
+        if let Some((r, _)) = &patch && let Some(v) = &mut self.viewport {
+            v.covered = Some(*r);
+        }
         let mut opts = FrameOpts {
+            edges: (patch.is_some() || !self.detail_edges.is_empty()).then_some(&mut self.detail_edges),
+            patch: patch.map(|(r, bytes)| (r, bytes, self.tiles.lossy.as_slice())),
             pal: use_pal,
             strip: self.view.strip,
             webp_lossy: use_webp_lossy,
@@ -1951,7 +2124,7 @@ impl Session {
         if let (Some(ops), Some(lossy)) = (ready_copies, before) {
             self.tiles.carry_all(&ops, &frame.drawn, &lossy, now, screen.width, screen.height);
         }
-        self.tiles.sent(&frame.drawn, &frame.exact, pass == Pass::Moving, now);
+        self.tiles.sent(&frame, pass == Pass::Moving, now);
         if pass != Pass::Refine {
             // Everything this client lacked is on its way.
             self.canvas_gen = Some(screen.generation);
@@ -2039,7 +2212,7 @@ struct Built {
 struct Tiles {
     /// Tiles the client does not have the current content of.
     dirty: Vec<bool>,
-    /// Tiles the client has, but only at the lower "moving" quality.
+    /// Tiles the client has only as a preview or at moving quality.
     lossy: Vec<bool>,
     /// When each tile last went out as a moving update.
     changed_at: Vec<Instant>,
@@ -2049,7 +2222,7 @@ struct Tiles {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
-    /// The whole picture, sharp: just connected or the view changed.
+    /// The whole picture on connect or a view change. May be a preview on connect.
     Fresh,
     /// Regions that changed, at the "moving" quality.
     Moving,
@@ -2184,10 +2357,12 @@ impl Tiles {
     }
 
     /// Record what a frame drew (see [`Frame`]): drawn tiles now have that
-    /// frame's quality, blurry for a moving pass unless drawn losslessly.
-    fn sent(&mut self, drawn: &[bool], exact: &[bool], moving: bool, now: Instant) {
-        for t in (0..drawn.len()).filter(|&t| drawn[t]) {
-            let lossy = moving && !exact.get(t).copied().unwrap_or(false);
+    /// frame's quality, blurry for a moving pass unless drawn losslessly or
+    /// recalled from the client's atlas, which holds only sharp tiles.
+    fn sent(&mut self, frame: &Frame, moving: bool, now: Instant) {
+        let flag = |v: &[bool], t: usize| v.get(t).copied().unwrap_or(false);
+        for t in (0..frame.drawn.len()).filter(|&t| frame.drawn[t]) {
+            let lossy = moving && !flag(&frame.exact, t) && !flag(&frame.recalled, t);
             if lossy && !self.lossy[t] {
                 self.changed_at[t] = now;
             }
@@ -2401,6 +2576,7 @@ fn downscale(screen: &Screen, r: Rect, f: usize) -> (Vec<u8>, usize, usize) {
         match f {
             2 => downscale_row::<2>(screen, r, oy, emit),
             4 => downscale_row::<4>(screen, r, oy, emit),
+            8 => downscale_row::<8>(screen, r, oy, emit),
             _ => unreachable!("unsupported JPEG scale {f}"),
         }
     }
@@ -2742,7 +2918,7 @@ const HEADER: usize = 17;
 const FLAG_FULL_CHROMA: u8 = 1;
 /// Frame flag: a sharp re-send of regions that went out blurry.
 const FLAG_REFINE: u8 = 2;
-/// Frame flag: encoded at half the canvas resolution, to be stretched.
+/// Frame flag: encoded below canvas resolution, to be stretched.
 const FLAG_SOFT: u8 = 4;
 /// Frame flag: each rectangle carries a format byte (0 JPEG, 1 WebP,
 /// 2 stripped JPEG, 3 palette+deflate batch) between its position and its length.
@@ -2799,14 +2975,17 @@ struct CacheCtx<'a> {
     reset: bool,
     /// True on Fresh/Refine (all drawn tiles are sharp); false on Moving (only `exact` tiles are sharp).
     allow_all_drawn: bool,
+    /// Recalls found for tiles left out of `tiles`; a frame keeps only those
+    /// no encoded rectangle covers.
     hits: Vec<CacheOp>,
     hashes: Vec<Option<u64>>,
-    hit_mask: &'a [bool],
 }
 
 /// Optional bandwidth features negotiated for a single frame build.
 #[derive(Default)]
 struct FrameOpts<'a> {
+    patch: Option<(Rect, Vec<u8>, &'a [bool])>,
+    edges: Option<&'a mut Vec<bool>>,
     pal: bool,
     strip: bool,
     webp_lossy: bool,
@@ -2820,8 +2999,13 @@ struct Frame {
     /// Tiles the frame draws: those asked for, and more when a coarse merge
     /// takes in whole rows.
     drawn: Vec<bool>,
-    /// Of those, the ones drawn losslessly (none without FLAG_LOSSLESS).
+    /// Of those, the ones drawn losslessly (none without FLAG_LOSSLESS):
+    /// RGB-exact at the canvas scale.
     exact: Vec<bool>,
+    /// Of those, the ones recalled from the client's tile atlas (empty
+    /// without recalls). Sharp, since only sharp tiles are put there, but
+    /// not certified exact: a sharp pass may have drawn them as JPEG.
+    recalled: Vec<bool>,
 }
 
 /// Build one frame message for a canvas of the screen shrunk by `scale`.
@@ -2862,6 +3046,15 @@ fn frame_message_with_factor(
     let rects = merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only);
     let mut covered = vec![false; tiles.len()];
     cover(&rects, screen.cols, &mut covered);
+    // Merging can bridge clean tiles. Never overwrite a partial lossless
+    // patch in such a gap, even temporarily or after the viewer zooms out.
+    let rects = if let Some(edges) = opts.edges.as_deref()
+        && viewport::exclude_clean_edges(edges, tiles, &mut covered)
+    {
+        stack(&covered, screen.cols, screen.rows, screen.width, screen.height, false)
+    } else {
+        rects
+    };
     let jpeg_chunk_rows = CHUNK_ROWS * factor;
 
     // 1. Optional bit-exact palette+deflate batch on tiles with <= 16 distinct
@@ -2878,7 +3071,7 @@ fn frame_message_with_factor(
     //    When `use_vp8l` is active, flat tiles with >16 distinct colors (e.g.
     //    ClearType text, colored icons, syntax highlighting) still go through
     //    lossless VP8L while photo tiles go through JPEG/lossy-WebP.
-    let (lossless, jpeg, vp8l_exact, exact) = if use_vp8l {
+    let (lossless, jpeg, vp8l_exact, mut exact) = if use_vp8l {
         let mut vp8l_exact: Vec<bool> = (0..tiles.len())
             .into_par_iter()
             .map(|t| covered[t] && !pal_mask[t] && looks_flat(screen, t))
@@ -2886,7 +3079,15 @@ fn frame_message_with_factor(
         let photo: Vec<bool> = (0..tiles.len())
             .map(|t| covered[t] && !pal_mask[t] && !vp8l_exact[t])
             .collect();
-        let spans = photo_spans(&covered, &photo, screen.cols);
+        let mut spans = photo_spans(&covered, &photo, screen.cols);
+        if flags & FLAG_REFINE != 0 && let Some(edges) = opts.edges.as_deref() {
+            for (t, &edge) in edges.iter().enumerate() {
+                if edge && covered[t] && !pal_mask[t] {
+                    spans[t] = false;
+                    vp8l_exact[t] = true;
+                }
+            }
+        }
         let jpeg = stack(&spans, screen.cols, screen.rows, screen.width, screen.height, false);
         for (e, &d) in vp8l_exact.iter_mut().zip(&spans) {
             *e &= !d;
@@ -2947,11 +3148,24 @@ fn frame_message_with_factor(
         parts.push((canvas, FMT_PALETTE, pal_bytes));
     }
 
+    if let Some(edges) = opts.edges.as_deref_mut() {
+        for (edge, &drawn) in edges.iter_mut().zip(&covered) {
+            if drawn {
+                *edge = false;
+            }
+        }
+        if let Some((r, data, pending)) = opts.patch.take() {
+            viewport::mark(screen, r, pending, &mut covered, &mut exact, edges);
+            parts.push((r, FMT_WEBP, data));
+        } else if !edges.contains(&true) {
+            edges.clear();
+        }
+    }
     if parts.iter().any(|(_, fmt, _)| *fmt != FMT_JPEG) {
         wire_flags |= FLAG_LOSSLESS;
     }
 
-    let mut exact = exact;
+    let mut recalled = Vec::new();
     let cache_delta = if let Some(ctx) = opts.cache.as_deref_mut() {
         let mut delta = CacheDelta {
             reset: ctx.reset,
@@ -2959,7 +3173,9 @@ fn frame_message_with_factor(
             hits: std::mem::take(&mut ctx.hits),
             puts: Vec::new(),
         };
-        // Drop any hit that coalescing pulled into an encoded rectangle anyway.
+        // Drop any hit that coalescing pulled into an encoded rectangle
+        // anyway: that rectangle draws over the recall, so the tile has its
+        // codec's quality, not the recall's (see the merge below).
         delta.hits.retain(|op| !covered[op.tile as usize]);
         // Only insert sharp tiles (Fresh/Refine, or single-pass exact Palette/VP8L).
         for t in 0..covered.len() {
@@ -2975,16 +3191,13 @@ fn frame_message_with_factor(
                 delta.puts.push(CacheOp { tile: t as u16, slot });
             }
         }
-        // Merge cache hits into `covered` and `exact` so Session marks them clean and sharp.
-        if ctx.hit_mask.iter().any(|&h| h) {
-            if exact.len() < covered.len() {
-                exact.resize(covered.len(), false);
-            }
-            for (t, &hit) in ctx.hit_mask.iter().enumerate() {
-                if hit {
-                    covered[t] = true;
-                    exact[t] = true;
-                }
+        // The recalls that survived draw their tiles: Session marks them
+        // clean and, being recalled, sharp.
+        if !delta.hits.is_empty() {
+            recalled.resize(covered.len(), false);
+            for op in &delta.hits {
+                covered[op.tile as usize] = true;
+                recalled[op.tile as usize] = true;
             }
         }
         if !delta.is_empty() {
@@ -3040,7 +3253,7 @@ fn frame_message_with_factor(
         msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
         msg.extend_from_slice(data);
     }
-    Frame { msg, drawn: covered, exact }
+    Frame { msg, drawn: covered, exact, recalled }
 }
 
 #[derive(Default)]
@@ -3267,6 +3480,12 @@ impl Engine {
             // refine may be paced ahead of acks (`refine_room_at`).
             let refine = s.pending_copy.is_none().then(|| {
                 let room = s.refine_room_at(now)?;
+                if s.effective_viewport().is_some() {
+                    if s.pending_detail.is_some() {
+                        return Some(room);
+                    }
+                    return s.viewport_deadlines(now).map(|(_, at)| at).min().map(|due| due.max(room));
+                }
                 let due = s.tiles.refine_deadlines(s.refine_after()).map(|(_, at)| at).min()?;
                 Some(s.large_motion_hold_until().map_or(due, |hold| due.max(hold)).max(room))
             });
@@ -3309,21 +3528,22 @@ impl Engine {
         s.pending_since = None;
         s.canvas_gen = None;
         s.pending_copy = None;
+        s.viewport = None;
+        s.pending_detail = None;
         let list: Vec<_> = monitors
             .iter()
             .map(|m| serde_json::json!({ "w": m.width, "h": m.height }))
             .collect();
-        s.send_text(
-            serde_json::json!({
-                "t": "hello",
-                "monitors": list,
-                "mon": s.mon,
-                "viewOnly": self.shared.view_only,
-                "clipboard": self.shared.clipboard,
-                "version": env!("PEEK_VERSION"),
-            })
-            .to_string(),
-        );
+        let hello = serde_json::json!({
+            "t": "hello",
+            "monitors": list,
+            "mon": s.mon,
+            "viewOnly": self.shared.view_only,
+            "clipboard": self.shared.clipboard,
+            "version": env!("PEEK_VERSION"),
+            "viewport": 2,
+        });
+        s.send_text(hello.to_string());
     }
 
     fn flush_fresh(&mut self, index: usize, was_watching: bool, now: Instant) {
@@ -3373,6 +3593,11 @@ impl Engine {
                     }
                 }
             }
+            Cmd::Viewport { id, mon, w, h, r, drag } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    s.set_viewport(mon, (w, h), r, drag, Instant::now());
+                }
+            }
             Cmd::Visible { id, visible } => {
                 if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                     let mon = self.sessions[i].mon;
@@ -3380,6 +3605,10 @@ impl Engine {
                     let was_visible = self.sessions[i].visible;
                     let s = &mut self.sessions[i];
                     s.visible = visible;
+                    if !visible {
+                        s.viewport = None;
+                        s.pending_detail = None;
+                    }
                     // Changes from while it was asleep are not latency.
                     s.pending_since = None;
                     if visible && !was_visible {
@@ -3553,9 +3782,6 @@ impl Engine {
         if !s.visible || screen.width == 0 {
             return None;
         }
-        // A whole new picture (just connected, or switched monitor, quality or
-        // resolution) goes out sharp straight away rather than blurry and
-        // then again sharp.
         if let Some(at) = s.send_ready_at(now) {
             if at > now {
                 return None;
@@ -3564,7 +3790,13 @@ impl Engine {
         }
         let started = Instant::now();
         let Built { frame, pass, dirty_count, total, since, factor } = s.next_frame(screen, now)?;
-        let sharp_tiles = if pass == Pass::Moving { 0 } else { frame.drawn.iter().filter(|&&d| d).count() };
+        // Neither a reduced preview nor a standalone viewport patch with
+        // partial tiles measures the cost of sharpening a whole tile.
+        let sharp_tiles = if pass == Pass::Moving || factor > s.view.scale || dirty_count == 0 {
+            0
+        } else {
+            frame.drawn.iter().filter(|&&d| d).count()
+        };
         let mut msg = frame.msg;
         let done = Instant::now();
         let host = done.duration_since(since.unwrap_or(started).min(started));
@@ -3614,6 +3846,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod zoom;
 
     fn screen(width: usize, height: usize) -> Screen {
         let mut s = Screen::default();
@@ -3880,7 +4114,7 @@ mod tests {
         let frame = frame_message(&s, &sent, 1, 70, 0, 1, None);
         let drawn = vec![true; s.cols * s.rows];
         assert_eq!(frame.drawn, drawn);
-        tiles.sent(&frame.drawn, &frame.exact, true, at(10));
+        tiles.sent(&frame, true, at(10));
         // Once still and idle, everything drawn blurry is re-sent sharp.
         assert_eq!(tiles.next(at(150), false, true, true, REFINE_AFTER, usize::MAX), Some((drawn, Pass::Refine)));
     }
@@ -3920,6 +4154,113 @@ mod tests {
             strip: false, pal: false, cache: false, webp: false,
         };
         Session::new(1, Arc::new(|_| {}), view, true, t0)
+    }
+
+    #[test]
+    fn compact_fresh_pictures_are_sharp_in_one_frame() {
+        let now = Instant::now();
+        for screen in [painted(1109, 643, doc), painted(1920, 1080, |x, y| [x as u8 / 64, y as u8 / 64, 120])] {
+            let mut s = session(Quality::Med, false, now);
+            s.view.pal = true;
+            let first = s.next_frame(&screen, now).unwrap();
+            assert_eq!((first.pass, first.factor), (Pass::Fresh, 1));
+            assert_eq!(first.frame.exact, screen.changed);
+            assert!(!s.tiles.lossy.contains(&true));
+            assert!(s.next_frame(&screen, now + REFINE_AFTER).is_none());
+        }
+    }
+
+    #[test]
+    fn a_mid_size_text_canvas_crosses_the_preview_threshold_but_a_sparser_one_does_not() {
+        // Roughly 88k pixels unlike both neighbours, close to the two-pane
+        // startup fixture. Spacing the rows farther apart leaves about 70k.
+        let dots = |spacing| painted(1537, 913, |x, y| {
+            if x % 4 == 1 && y % spacing == 1 { [0; 3] } else { [255; 3] }
+        });
+        assert_eq!(dots(4).preview_factor(1), Some(2));
+        assert_eq!(dots(5).preview_factor(1), None);
+    }
+
+    #[test]
+    fn dense_startup_refines_before_the_first_ack_and_only_caches_sharp_pixels() {
+        let now = Instant::now();
+        let screen = painted(1920, 1080, doc);
+        let mut s = session(Quality::High, false, now);
+        s.view.fps = 1;
+        s.view.cache = true;
+        s.view.pal = true;
+        s.view.strip = true;
+        s.view.webp = true;
+        let hash = cache::hash_tile(&screen.buf, screen.width, screen.height, screen.cols, 0);
+        let preview = s.next_frame(&screen, now).unwrap();
+        assert_eq!((preview.pass, preview.factor, preview.frame.msg[16]), (Pass::Fresh, 2, FLAG_SOFT));
+        assert!(preview.frame.msg.len() < 160_000);
+        assert_eq!(preview.frame.drawn, screen.changed);
+        assert!(preview.frame.exact.is_empty() && preview.frame.recalled.is_empty());
+        assert_eq!(s.tile_cache.get(hash), None);
+        assert_eq!(s.tiles.lossy, screen.changed);
+        assert!(!s.has_motion());
+        s.record_sent(s.seq, now, preview.frame.msg.len(), preview.pass);
+
+        let repair = s.next_frame(&screen, now).expect("no stillness or ACK wait");
+        assert_eq!((repair.pass, repair.factor), (Pass::Refine, 1));
+        assert_eq!(&repair.frame.msg[15..17], &[95, FLAG_REFINE | FLAG_FULL_CHROMA | FLAG_LOSSLESS | FLAG_CACHE]);
+        assert_eq!(repair.frame.msg[HEADER], 1, "reset the atlas on the repair");
+        assert_eq!(repair.frame.exact, screen.changed);
+        assert!(repair.frame.recalled.is_empty());
+        assert!(s.tile_cache.get(hash).is_some());
+        assert!(!s.tiles.lossy.contains(&true));
+        s.record_sent(s.seq, now, repair.frame.msg.len(), repair.pass);
+        s.ack(s.seq, now);
+        assert!(s.next_frame(&screen, now + Duration::from_secs(3)).is_none());
+
+        // A replacement picture on an established socket is still single-shot.
+        s.dims = (0, 0);
+        let replacement = s.next_frame(&screen, now).unwrap();
+        assert_eq!(replacement.pass, Pass::Fresh);
+        assert_eq!(replacement.frame.msg[5..], repair.frame.msg[5..]);
+    }
+
+    #[test]
+    fn preview_preserves_an_odd_half_size_canvas_and_the_requested_still_codec() {
+        let now = Instant::now();
+        let screen = painted(2561, 1441, doc);
+        let mut s = session(Quality::Low, false, now);
+        s.view.scale = 2;
+        s.view.lossless = false;
+        let preview = s.next_frame(&screen, now).unwrap();
+        assert_eq!(preview.factor, 4);
+        let msg = &preview.frame.msg;
+        assert_eq!(u16::from_le_bytes(msg[5..7].try_into().unwrap()), 1281);
+        assert_eq!(u16::from_le_bytes(msg[7..9].try_into().unwrap()), 721);
+        assert_eq!(jpeg_size(&msg[HEADER + 12..]), (641, 256));
+        let repair = s.next_frame(&screen, now).unwrap();
+        assert_eq!((repair.pass, repair.factor), (Pass::Refine, 2));
+        assert_eq!(&repair.frame.msg[5..9], &msg[5..9]);
+        assert_eq!(&repair.frame.msg[15..17], &[75, FLAG_REFINE]);
+        assert!(repair.frame.exact.is_empty() && !s.tiles.lossy.contains(&true));
+    }
+
+    #[test]
+    fn motion_can_preempt_startup_and_restarts_only_its_own_timer() {
+        let now = Instant::now();
+        let mut screen = painted(1280, 720, doc);
+        let mut s = session(Quality::Med, false, now);
+        s.view.lossless = false;
+        let first = s.next_frame(&screen, now).unwrap();
+        assert_eq!(first.frame.msg[16], FLAG_SOFT);
+        // A whole row stays outside the JPEG coalescing of the repair.
+        capture_for(&mut screen, &mut [&mut s], |x, y| if y < TILE { [0; 3] } else { doc(x, y) });
+        let moved = s.next_frame(&screen, now).unwrap();
+        assert_eq!((moved.pass, moved.dirty_count), (Pass::Moving, screen.cols));
+        s.acked = s.seq;
+        let rest = s.next_frame(&screen, now).unwrap();
+        assert_eq!((rest.pass, rest.dirty_count), (Pass::Refine, rest.total - screen.cols));
+        assert!(!rest.frame.drawn[0] && s.tiles.lossy[0]);
+        s.acked = s.seq;
+        let final_row = s.next_frame(&screen, now + REFINE_AFTER).unwrap();
+        assert_eq!((final_row.pass, final_row.dirty_count), (Pass::Refine, screen.cols));
+        assert!(!s.tiles.lossy.contains(&true));
     }
 
     /// Send a frame of `bytes` at `at`, as `flush_once` records it.
@@ -4856,6 +5197,38 @@ mod tests {
     }
 
     #[test]
+    fn dropped_copy_under_partial_damage_is_read_back() {
+        // The second operation reads entirely from the first destination.
+        // Its replacement must include the rows missing from the damage list.
+        let (w, h) = (640, 640);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, false, doc);
+        let before = s.buf.clone();
+        let mut now = before.clone();
+        for y in 0..h {
+            let source = if y < 384 { y + 64 } else { y - 256 };
+            now[y * w * 4..][..w * 4].copy_from_slice(&before[source * w * 4..][..w * 4]);
+        }
+        let px = Pixels::bgra(w, h, w * 4, &now);
+        let region = TileRect { c0: 0, r0: 0, c1: s.cols, r1: s.rows };
+        let cs = [-64, 256]
+            .into_iter()
+            .map(|dy| {
+                let (matched_exact, matched_fuzzy) = s.match_tiles(&px, 0, dy, region, false);
+                ScrollCandidate { dx: 0, dy, region, matched_exact, matched_fuzzy }
+            })
+            .collect();
+        s.changed.fill(false);
+        // Damage touches every tile but accounts for only some of the rows.
+        for y in (0..h).step_by(TILE) {
+            s.diff_rect(&px, DamageRect { x: 0, y, w, h: 8 });
+        }
+        let sc = s.accept_scroll(&px, cs, true).expect("retained first copy");
+        assert_eq!(sc.copies.len(), 1);
+        assert!(same_rgb(&replay(&before, &s, &sc), &now));
+    }
+
+    #[test]
     fn a_scroll_under_damage_reads_in_the_whole_copy() {
         use crate::platform::DamageRect;
         // The compositor reports only part of the scrolled pane as damaged
@@ -5149,14 +5522,25 @@ mod tests {
         };
         let mut s = Session::new(1, Arc::new(|_| {}), view, true, t0);
         // The pane's size sharp sets the link: `sharp_secs` to send it all.
-        let fresh = s.next_frame(&screen, t0).unwrap();
+        let mut sharp = s.next_frame(&screen, t0).unwrap();
+        let preview = if sharp.factor > view.scale {
+            let (seq, bytes) = (s.seq, sharp.frame.msg.len());
+            s.record_sent(seq, t0, bytes, sharp.pass);
+            sharp = s.next_frame(&screen, t0).unwrap();
+            Some((seq, bytes))
+        } else {
+            None
+        };
         let pane = 1100.0 / 1920.0;
-        let pane_bytes = (fresh.frame.msg.len() as f64 * pane) as usize;
+        let pane_bytes = (sharp.frame.msg.len() as f64 * pane) as usize;
         let mut link = SimLink { bw: pane_bytes as f64 / sharp_secs, rtt: Duration::from_millis(rtt_ms), busy_until: None, frames: Default::default() };
+        if let Some((seq, bytes)) = preview {
+            link.send(seq, t0, bytes);
+        }
         s.last_send = t0;
-        s.record_sent(s.seq, t0, fresh.frame.msg.len(), Pass::Fresh);
-        s.note_tile_bytes(fresh.frame.msg.len(), fresh.frame.drawn.iter().filter(|&&d| d).count());
-        link.send(s.seq, t0, fresh.frame.msg.len());
+        s.record_sent(s.seq, t0, sharp.frame.msg.len(), sharp.pass);
+        s.note_tile_bytes(sharp.frame.msg.len(), sharp.frame.drawn.iter().filter(|&&d| d).count());
+        link.send(s.seq, t0, sharp.frame.msg.len());
 
         let start = 1000;
         let speed = 1.2; // px per ms
@@ -5911,6 +6295,281 @@ mod tests {
         assert!(sess.tiles.lossy.iter().all(|&l| !l), "cache hits are sharp, no refine");
         sess.acked = sess.seq;
         assert!(sess.next_frame(&s, at(300)).is_none());
+    }
+
+    #[test]
+    fn a_recall_an_encoded_rectangle_covers_keeps_that_rectangles_quality() {
+        let s = screen(TILE * 3, TILE);
+        let mut cache = TileCache::default();
+        let mut ctx = CacheCtx {
+            cache: &mut cache,
+            reset: false,
+            allow_all_drawn: false,
+            hits: vec![CacheOp { tile: 1, slot: 0 }],
+            hashes: vec![None; 3],
+        };
+        let mut opts = FrameOpts { cache: Some(&mut ctx), ..FrameOpts::default() };
+        // Tile 1 was found in the atlas, but coalescing draws one soft JPEG
+        // over all three tiles instead.
+        let f = frame_message_with_factor(&s, &[true, false, true], 1, 2, 70, FLAG_SOFT, 2, &[], &mut opts);
+        assert_eq!(f.msg[16] & FLAG_CACHE, 0, "the recall is not sent");
+        assert_eq!(f.drawn, [true, true, true]);
+        assert!(f.recalled.is_empty(), "nothing was recalled");
+        let mut tiles = Tiles::default();
+        let t0 = Instant::now();
+        tiles.reset(3, 3, t0);
+        tiles.next(t0, true, true, true, REFINE_AFTER, usize::MAX);
+        tiles.sent(&f, true, t0);
+        assert_eq!(tiles.lossy, [true, true, true], "tile 1 went out blurry like the rest");
+
+        // A recall that survives is sharp, yet not certified exact.
+        let mut ctx = CacheCtx {
+            cache: &mut cache,
+            reset: false,
+            allow_all_drawn: false,
+            hits: vec![CacheOp { tile: 2, slot: 0 }],
+            hashes: vec![None; 3],
+        };
+        let mut opts = FrameOpts { cache: Some(&mut ctx), ..FrameOpts::default() };
+        let f = frame_message_with_factor(&s, &[true, false, false], 1, 2, 70, FLAG_SOFT, 3, &[], &mut opts);
+        assert_eq!(f.msg[16] & FLAG_CACHE, FLAG_CACHE);
+        assert_eq!((f.drawn, f.recalled), (vec![true, false, true], vec![false, false, true]));
+        assert!(!f.exact.get(2).copied().unwrap_or(false));
+    }
+
+    #[test]
+    fn a_swallowed_recall_is_sharpened_once_still() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (TILE * 3, TILE);
+        let scene = |seeds: [u64; 3]| move |x: usize, y: usize| page(seeds[x / TILE], x, y);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, false, scene([1, 2, 3]));
+        let view = View {
+            mon: 0, quality: Quality::Med, scale: 1, auto_scale: false, fps: 0, soft: false, lossless: false,
+            copy: false, stat: false, strip: false, pal: false, cache: true, webp: false,
+        };
+        let mut sess = Session::new(1, Arc::new(|_| {}), view, true, t0);
+        // Fresh: every tile goes into the atlas, sharp.
+        assert_eq!(sess.next_frame(&s, at(0)).unwrap().pass, Pass::Fresh);
+        sess.acked = sess.seq;
+        capture_for(&mut s, &mut [&mut sess], scene([4, 5, 6]));
+        assert_eq!(sess.next_frame(&s, at(20)).unwrap().pass, Pass::Moving);
+        sess.acked = sess.seq;
+        // The middle tile returns to what the atlas holds; its neighbours
+        // change again, and one JPEG covers all three.
+        capture_for(&mut s, &mut [&mut sess], scene([7, 2, 8]));
+        let built = sess.next_frame(&s, at(40)).unwrap();
+        assert_eq!(built.pass, Pass::Moving);
+        assert_eq!(built.frame.msg[16] & FLAG_CACHE, 0, "the recall was swallowed");
+        assert_eq!(built.frame.drawn, [true, true, true]);
+        assert_eq!(sess.tiles.lossy, [true, true, true]);
+        sess.acked = sess.seq;
+        let refine = sess.next_frame(&s, at(1000)).expect("a refine follows");
+        assert_eq!((refine.pass, refine.frame.drawn), (Pass::Refine, vec![true, true, true]));
+        assert!(!sess.tiles.lossy.contains(&true));
+    }
+
+    /// A picture of `doc` whose pane above `split` scrolled up by `up` and
+    /// whose pane below scrolled down by `down`: each reads from across the
+    /// split.
+    fn opposed(split: usize, up: usize, down: usize) -> impl Fn(usize, usize) -> [u8; 3] {
+        move |x, y| if y < split { doc(x, y + up) } else { doc(x, y - down) }
+    }
+
+    #[test]
+    fn opposite_scrolls_can_read_one_anothers_destinations() {
+        // Also on a screen of partial edge tiles, whose copies are clipped.
+        for (w, h) in [(640, 512), (600, 500)] {
+            for reverse in [false, true] {
+                let mut s = Screen::default();
+                capture(&mut s, w, h, false, doc);
+                let before = s.buf.clone();
+                let mut now = Vec::with_capacity(w * h * 4);
+                let paint = opposed(256, 37, 29);
+                for y in 0..h {
+                    for x in 0..w {
+                        let [b, g, r] = paint(x, y);
+                        now.extend_from_slice(&[b, g, r, 0]);
+                    }
+                }
+                let px = Pixels::bgra(w, h, w * 4, &now);
+                let region = TileRect { c0: 0, r0: 0, c1: s.cols, r1: s.rows };
+                let mut candidates: Vec<ScrollCandidate> = [-37, 29]
+                    .into_iter()
+                    .map(|dy| {
+                        let (matched_exact, matched_fuzzy) = s.match_tiles(&px, 0, dy, region, false);
+                        ScrollCandidate { dx: 0, dy, region, matched_exact, matched_fuzzy }
+                    })
+                    .collect();
+                if reverse {
+                    candidates.reverse();
+                }
+                s.diff_all(&px);
+                let sc = s.accept_scroll(&px, candidates, false).expect("two opposite motions");
+                assert_eq!(sc.copies.len(), 2, "{w}x{h}");
+                assert!(same_rgb(&replay(&before, &s, &sc), &now), "{w}x{h} reverse={reverse}");
+                // What the repair added is needed: without it the client is wrong.
+                let mut repaired = vec![false; sc.residual.len()];
+                assert!(repair_copy_reads(&sc.copies, &mut repaired, &s.changed, s.cols) > 0);
+                let unrepaired: Vec<bool> = sc.residual.iter().zip(&repaired).map(|(&r, &x)| r && !x).collect();
+                let naive = ScreenScroll { copies: sc.copies.clone(), residual: unrepaired };
+                assert!(!same_rgb(&replay(&before, &s, &naive), &now), "{w}x{h} reverse={reverse}");
+                assert_eq!(sc.residual.iter().filter(|&&v| v).count(), s.cols, "{w}x{h}: one tile row");
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_of_an_earlier_write_repaints_only_what_it_lands_on() {
+        let make = |c: CopyRect| CopyOp {
+            copy: c,
+            dx: c.dst_x as isize - c.src_x as isize,
+            dy: c.dst_y as isize - c.src_y as isize,
+            fuzzy: false,
+        };
+        // A 9 px wide column written at x 128..137, then read by a copy
+        // whose source starts at x 65: one destination tile.
+        let a = CopyRect { src_x: 64, src_y: 0, dst_x: 128, dst_y: 0, w: 9, h: 64 };
+        let b = CopyRect { src_x: 65, src_y: 31, dst_x: 0, dst_y: 64, w: 64, h: 64 };
+        let mut mask = vec![false; 6];
+        let lost = repair_copy_reads(&[make(a), make(b)], &mut mask, &[true; 6], 3);
+        assert_eq!((mask, lost), (vec![false, false, false, true, false, false], 1));
+        // Reading up to, not into, the column repaints nothing.
+        let mut safe = vec![false; 6];
+        assert_eq!(repair_copy_reads(&[make(a), make(CopyRect { src_x: 64, ..b })], &mut safe, &[true; 6], 3), 0);
+        assert!(!safe.contains(&true));
+        // A tile already to be drawn, or one that did not change, is no loss.
+        let mut drawn = vec![false, false, false, true, false, false];
+        assert_eq!(repair_copy_reads(&[make(a), make(b)], &mut drawn, &[true; 6], 3), 0);
+        let mut same = vec![false; 6];
+        assert_eq!(repair_copy_reads(&[make(a), make(b)], &mut same, &[false; 6], 3), 0);
+        assert!(same[3]);
+
+        // One diagonal move split around a static block: ordered by rows,
+        // the second piece still reads what the first wrote.
+        let first = CopyRect { src_x: 0, src_y: 64, dst_x: 64, dst_y: 0, w: 192, h: 320 };
+        let second = CopyRect { src_x: 128, src_y: 128, dst_x: 192, dst_y: 64, w: 192, h: 128 };
+        let mut mask = vec![false; 7 * 6];
+        repair_copy_reads(&[make(first), make(second)], &mut mask, &[true; 42], 7);
+        let marked: Vec<usize> = (0..42).filter(|&t| mask[t]).collect();
+        // Second's source x 128..320 meets first's destination x 64..256 at
+        // x 128..256, y 128..256, which lands at x 192..320, y 64..192.
+        assert_eq!(marked, [7 + 3, 7 + 4, 14 + 3, 14 + 4]);
+    }
+
+    /// `buf` (`w` x `h` BGRA) as a canvas `scale` times smaller, each pixel
+    /// the mean of its block.
+    fn shrink(buf: &[u8], w: usize, h: usize, scale: usize) -> Vec<u8> {
+        let (cw, ch) = (w.div_ceil(scale), h.div_ceil(scale));
+        let mut out = vec![0u8; cw * ch * 4];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                for c in 0..3 {
+                    let (mut sum, mut n) = (0usize, 0usize);
+                    for y in cy * scale..((cy + 1) * scale).min(h) {
+                        for x in cx * scale..((cx + 1) * scale).min(w) {
+                            sum += buf[(y * w + x) * 4 + c] as usize;
+                            n += 1;
+                        }
+                    }
+                    out[(cy * cw + cx) * 4 + c] = (sum / n) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn opposed_panes_reach_the_canvas_right_at_any_scale_and_under_damage() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        // Even distances, so half-size canvases copy them too.
+        let paint = opposed(h / 2, 38, 30);
+        let mut now = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let [b, g, r] = paint(x, y);
+                now.extend_from_slice(&[b, g, r, 0]);
+            }
+        }
+        let whole = [DamageRect { x: 0, y: 0, w, h }];
+        for scale in [1, 2] {
+            for damaged in [false, true] {
+                let mut s = Screen::default();
+                capture(&mut s, w, h, true, doc);
+                let mut sess = copy_session(t0, scale, false);
+                sess.next_frame(&s, at(0)).unwrap();
+                sess.acked = sess.seq;
+                let before = s.buf.clone();
+                let prev = s.generation;
+                let px = Pixels { damage: damaged.then_some(&whole[..]), ..Pixels::bgra(w, h, w * 4, &now) };
+                s.update(px, true);
+                assert!(same_rgb(&s.buf, &now));
+                let sc = s.scroll.as_ref().expect("both panes scrolled");
+                assert_eq!(sc.copies.len(), 2);
+                sess.note_capture(&s, prev);
+                let built = sess.next_frame(&s, at(20)).unwrap();
+                let msg = &built.frame.msg;
+                assert_eq!(msg[16] & FLAG_COPY, FLAG_COPY, "scale {scale} damaged {damaged}");
+                let u16_at = |i: usize| u16::from_le_bytes([msg[i], msg[i + 1]]) as usize;
+                assert_eq!(u16_at(HEADER), 2);
+                // The client: copies in order on its canvas, then every tile
+                // the frame draws.
+                let (cw, ch) = (w.div_ceil(scale), h.div_ceil(scale));
+                let mut canvas = shrink(&before, w, h, scale);
+                let want = shrink(&now, w, h, scale);
+                for k in 0..2 {
+                    let [sx, sy, dx, dy, cw_, ch_] = std::array::from_fn(|i| u16_at(HEADER + 2 + 12 * k + 2 * i));
+                    let snap = canvas.clone();
+                    for r in 0..ch_ {
+                        canvas[((dy + r) * cw + dx) * 4..][..cw_ * 4].copy_from_slice(&snap[((sy + r) * cw + sx) * 4..][..cw_ * 4]);
+                    }
+                }
+                let tile = TILE / scale;
+                for t in (0..built.frame.drawn.len()).filter(|&t| built.frame.drawn[t]) {
+                    let (x0, y0) = (t % s.cols * tile, t / s.cols * tile);
+                    for y in y0..(y0 + tile).min(ch) {
+                        let row = (y * cw + x0) * 4..(y * cw + (x0 + tile).min(cw)) * 4;
+                        canvas[row.clone()].copy_from_slice(&want[row]);
+                    }
+                }
+                assert!(same_rgb(&canvas, &want), "scale {scale} damaged {damaged}");
+            }
+        }
+    }
+
+    #[test]
+    fn opposed_scrolls_a_frame_has_not_caught_up_with_go_as_tiles() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (w, h) = (640, 512);
+        let mut s = Screen::default();
+        capture(&mut s, w, h, true, doc);
+        let mut sess = copy_session(t0, 1, false);
+        sess.next_frame(&s, at(0)).unwrap();
+        sess.acked = sess.seq;
+        let shown = s.buf.clone();
+        capture_for(&mut s, &mut [&mut sess], opposed(h / 2, 38, 30));
+        assert!(sess.pending_copy.as_ref().is_some_and(|p| p.copies.len() == 2));
+        let first = s.changed.clone();
+        // A second capture before the frame leaves: two motions do not
+        // compose into one, so everything since the canvas goes as tiles.
+        capture_for(&mut s, &mut [&mut sess], opposed(h / 2, 76, 60));
+        assert!(sess.pending_copy.is_none());
+        let built = sess.next_frame(&s, at(20)).unwrap();
+        assert_eq!(built.frame.msg[16] & FLAG_COPY, 0);
+        for t in 0..first.len() {
+            let differs = {
+                let b = s.tile_box(t % s.cols, t / s.cols);
+                (b.y..b.y + b.h).any(|y| {
+                    let at = (y * w + b.x) * 4;
+                    !same_rgb(&shown[at..at + b.w * 4], &s.buf[at..at + b.w * 4])
+                })
+            };
+            assert!(!differs || built.frame.drawn[t], "tile {t} changed since the canvas");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { STREAM_PRESETS } from './screen-protocol';
 // Settings, in layers: built-in defaults, then what is set for all machines,
 // then what is set for one machine (the hosted site only: a machine's own
 // page knows of no other). Each layer holds only what was set in it, so a
@@ -189,11 +190,7 @@ export const STREAM_KEYS = ['quality', 'scale', 'soft', 'lossless', 'fps'] as co
 export type StreamValues = Pick<Settings, typeof STREAM_KEYS[number]>;
 export interface Preset { name: string; values: Partial<StreamValues>; own?: boolean }
 
-export const BUILT_IN: readonly Preset[] = [
-  { name: 'Saver', values: { quality: 'low', scale: 'auto', soft: true, fps: 30 } },
-  { name: 'Balanced', values: { quality: 'med', scale: 'auto', soft: false, fps: 60 } },
-  { name: 'Crisp', values: { quality: 'high', scale: 1, soft: false, fps: 60 } },
-];
+export const BUILT_IN: readonly Preset[] = STREAM_PRESETS;
 
 function loadPresets(): Preset[] {
   try {

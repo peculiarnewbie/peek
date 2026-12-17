@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  drawPaletteBatch,
   isStrippableJpeg,
   JPEG_HDR_LEN,
   parseCacheDelta,
@@ -8,6 +9,19 @@ import {
   unpackPaletteTile,
   type JpegTemplate,
 } from '../src/codecs';
+
+test('a truncated palette batch cannot count as a successful draw', () => {
+  let draws = 0;
+  const ctx = { putImageData: () => draws++ } as unknown as CanvasRenderingContext2D;
+  const draw = (data: number[]) => drawPaletteBatch(ctx, new Uint8Array(data), {} as ImageData,
+    new Uint32Array(4096), new Uint32Array(128));
+  const tile = [0, 0, 0, 0, 8, 1, 2, 10, 20, 30, 40, 50, 60, 0xff];
+  for (let n = 0; n < tile.length; n++) expect(() => draw(tile.slice(0, n))).toThrow();
+  expect(draws).toBe(0);
+  draw(tile);
+  expect(draws).toBe(1);
+  expect(() => draw([...tile, 0])).toThrow();
+});
 
 function fakeBaselineJpeg(w: number, h: number, scan: number[]): Uint8Array<ArrayBuffer> {
   const buf = new ArrayBuffer(JPEG_HDR_LEN + scan.length + 2);

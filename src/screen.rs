@@ -118,6 +118,8 @@ enum ClientMsg {
     Ack { s: u32 },
     #[serde(rename = "vis")]
     Visible { v: bool },
+    #[serde(rename = "viewport")]
+    Viewport { mon: usize, w: usize, h: usize, r: Option<[u8; 4]>, drag: bool },
     #[serde(rename = "cfg")]
     Configure {
         mon: Option<usize>,
@@ -289,6 +291,9 @@ impl Session {
                 self.remember("vis", flag(v));
                 self.want_images(shared);
                 let _ = shared.engine.send(Cmd::Visible { id, visible: v });
+            }
+            ClientMsg::Viewport { mon, w, h, r, drag } => {
+                let _ = shared.engine.send(Cmd::Viewport { id, mon, w, h, r, drag });
             }
             ClientMsg::ClipboardImages { on } => {
                 self.remember("img", flag(on));

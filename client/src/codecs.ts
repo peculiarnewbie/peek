@@ -2,11 +2,7 @@
 // - Self-priming stripped baseline JPEG reassembly (FMT_JPEG_STRIPPED = 2)
 // - Bit-packed palette tile unpacking from raw DEFLATE batches (FMT_PALETTE = 3)
 
-export const FMT_JPEG = 0;
-export const FMT_WEBP = 1;
-export const FMT_JPEG_STRIPPED = 2;
-export const FMT_PALETTE = 3;
-export const FLAG_CACHE = 32;
+export { FMT_JPEG, FMT_WEBP, FMT_JPEG_STRIPPED, FMT_PALETTE, FLAG_CACHE } from './screen-protocol';
 
 export interface CacheOp {
   tile: number;
@@ -46,8 +42,20 @@ export class TileAtlas {
   private cv: OffscreenCanvas | null = null;
   private ctx: OffscreenCanvasRenderingContext2D | null = null;
 
+  /** `onLost`: the atlas lost its pixels (context loss), so later recalls would be wrong. */
+  constructor(private readonly onLost?: () => void) {}
+  private lost = false;
+
+  /** Throws when the atlas cannot hold or give back what the host thinks it holds. */
+  private usable(): OffscreenCanvasRenderingContext2D {
+    if (!this.ctx || this.lost || this.ctx.isContextLost?.()) throw new Error('tile atlas unavailable');
+    return this.ctx;
+  }
+
   applyHits(dst: CanvasRenderingContext2D, W: number, H: number, halfTile: boolean, hits: CacheOp[]): void {
-    if (!this.cv || !hits.length) return;
+    if (!hits.length) return;
+    this.usable();
+    const src = this.cv!;
     const tilePx = halfTile ? 32 : 64;
     const cols = Math.ceil(W / tilePx);
     for (let i = 0; i < hits.length; i++) {
@@ -61,7 +69,7 @@ export class TileAtlas {
       if (bw <= 0 || bh <= 0) continue;
       const sx = (slot & 31) * 64;
       const sy = (slot >> 5) * 64;
-      dst.drawImage(this.cv, sx, sy, bw, bh, dx, dy, bw, bh);
+      dst.drawImage(src, sx, sy, bw, bh, dx, dy, bw, bh);
     }
   }
 
@@ -70,8 +78,9 @@ export class TileAtlas {
     if (!this.cv) {
       this.cv = new OffscreenCanvas(2048, 2048);
       this.ctx = this.cv.getContext('2d');
+      this.cv.addEventListener('contextlost', () => { this.lost = true; this.onLost?.(); });
     }
-    if (!this.ctx) return;
+    const ctx = this.usable();
     const tilePx = halfTile ? 32 : 64;
     const cols = Math.ceil(W / tilePx);
     for (let i = 0; i < puts.length; i++) {
@@ -85,7 +94,7 @@ export class TileAtlas {
       if (bw <= 0 || bh <= 0) continue;
       const sx = (slot & 31) * 64;
       const sy = (slot >> 5) * 64;
-      this.ctx.drawImage(src, dx, dy, bw, bh, sx, sy, bw, bh);
+      ctx.drawImage(src, dx, dy, bw, bh, sx, sy, bw, bh);
     }
   }
 
@@ -255,7 +264,9 @@ export function drawPaletteBatch(
     const bh = raw[p + 5];
     const n = raw[p + 6];
     p += 7;
-    if (n === 0 || n > 128 || bw === 0 || bw > 64 || bh === 0 || bh > 64 || p + n * 3 > end) break;
+    if (n === 0 || n > 128 || bw === 0 || bw > 64 || bh === 0 || bh > 64 || p + n * 3 > end) {
+      throw new Error('invalid palette tile');
+    }
     if (n === 1) {
       ctx.fillStyle = `rgb(${raw[p]},${raw[p + 1]},${raw[p + 2]})`;
       ctx.fillRect(cx, cy, bw, bh);
@@ -263,6 +274,8 @@ export function drawPaletteBatch(
       continue;
     }
     p = unpackPaletteTile(raw, p, bw, bh, n, tileU32, pal32);
+    if (p > end) throw new Error('incomplete palette indices');
     ctx.putImageData(tileImg, cx, cy, 0, 0, bw, bh);
   }
+  if (!end || p !== end) throw new Error('incomplete palette batch');
 }
