@@ -7,6 +7,9 @@ import { pathToFileURL } from 'node:url';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { build } from 'vite';
 
+const hasSuffix = (id, suffix) => id.replaceAll('\\', '/').endsWith(suffix);
+const isEntry = id => id === 'peek-head.js' || hasSuffix(id, '/peek-head.js');
+
 export async function bootPage(html) {
   const entry = /<script type="text\/peek-boot">([\s\S]*?)<\/script>/.exec(html);
   assert(entry && entry.index < html.indexOf('<script type="module"'));
@@ -14,16 +17,16 @@ export async function bootPage(html) {
     configFile: false, logLevel: 'error',
     plugins: [{
       name: 'peek-boot', enforce: 'pre',
-      resolveId(id) { if (id.endsWith('/peek-head.js')) return id; },
+      resolveId(id) { if (isEntry(id)) return id === 'peek-head.js' ? join(process.cwd(), id) : id; },
       load(id) {
-        if (id.endsWith('/peek-head.js')) return entry[1];
+        if (isEntry(id)) return entry[1];
         // screen.ts only reads application state to focus the live canvas.
-        if (id.endsWith('/state.ts')) return 'export const isTouch = () => false';
+        if (hasSuffix(id, '/state.ts')) return 'export const isTouch = () => false';
       },
       transform(code, id) {
         // Use the same defaults and validators, without initializing the
         // reactive store or migrating old settings before the app starts.
-        if (id.endsWith('/settings.ts')) {
+        if (hasSuffix(id, '/settings.ts')) {
           const end = code.indexOf('function migrate(');
           assert(end > 0);
           return code.slice(0, end);

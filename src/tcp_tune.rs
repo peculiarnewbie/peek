@@ -168,3 +168,26 @@ fn lowat_and_tcp_info_on_loopback() {
     assert_eq!(sample.notsent, 0);
     assert!(sample.delivery_rate.is_some());
 }
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn duplicate_and_tcp_info_on_loopback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut reader, (mut writer, _)) =
+        tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept()).unwrap();
+    let dup = duplicate(&writer).expect("duplicate Windows socket");
+    tune(&dup);
+    let before = info(&dup).expect("SIO_TCP_INFO before transfer");
+    writer.write_all(&[42; 8192]).await.unwrap();
+    let mut buf = [0u8; 8192];
+    reader.read_exact(&mut buf).await.unwrap();
+    reader.write_all(&[1]).await.unwrap();
+    let mut ack = [0u8; 1];
+    writer.read_exact(&mut ack).await.unwrap();
+    let after = info(&dup).expect("SIO_TCP_INFO after transfer");
+    eprintln!("before {before:?}, after {after:?}");
+    assert!(after.rtt > Duration::ZERO || after.min_rtt > Duration::ZERO);
+    assert_eq!(after.notsent, 0);
+}

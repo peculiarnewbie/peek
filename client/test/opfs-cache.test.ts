@@ -108,12 +108,18 @@ class FakeWorker {
   terminate() { this.stopped = true; this.flush = undefined; }
 }
 
-const original = {
-  localStorage: globalThis.localStorage, Worker: globalThis.Worker, navigator: globalThis.navigator,
-  isSecureContext: globalThis.isSecureContext, OffscreenCanvas: globalThis.OffscreenCanvas,
-  createImageBitmap: globalThis.createImageBitmap, location: globalThis.location,
+let original: {
+  localStorage: typeof globalThis.localStorage; Worker: typeof globalThis.Worker;
+  navigator: typeof globalThis.navigator; isSecureContext: typeof globalThis.isSecureContext;
+  OffscreenCanvas: typeof globalThis.OffscreenCanvas;
+  createImageBitmap: typeof globalThis.createImageBitmap; location: typeof globalThis.location;
 };
 beforeEach(() => {
+  original = {
+    localStorage: globalThis.localStorage, Worker: globalThis.Worker, navigator: globalThis.navigator,
+    isSecureContext: globalThis.isSecureContext, OffscreenCanvas: globalThis.OffscreenCanvas,
+    createImageBitmap: globalThis.createImageBitmap, location: globalThis.location,
+  };
   logs.length = 0;
   workers = []; clients = [];
   saved.clear();
