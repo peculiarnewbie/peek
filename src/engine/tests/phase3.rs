@@ -414,3 +414,35 @@ fn production_sender_orders_the_crop_motion_and_cancellable_repairs_at_half_canv
     assert!(socket.take().is_none());
     assert!(s.tiles.lossy.contains(&true));
 }
+
+#[test]
+fn waves_sweep_in_scanline_order_and_fit_dense_text_in_one_shot_on_healthy_links() {
+    let start = Instant::now();
+    let screen = painted(1024, 640, |x, y| if (x / 8 + y / 16) % 2 == 0 { [24, 24, 28] } else { [200, 210, 220] });
+    let mut s = established(&screen, start);
+    let socket = Arc::new(Transport::new(None));
+    s.transport = Some(socket.clone());
+    s.min_rtt.update(Duration::from_millis(30), start);
+    let now = start + Duration::from_secs(1);
+
+    // Slow link: multiple waves sweep top-to-bottom, not a circle around the cursor.
+    s.bw_bps = Some(500_000.);
+    s.tile_bytes = Some(1800.);
+    s.focus.input(Input::Pointer { x: 0.5, y: 0.5, down: true }, s.dims, now);
+    s.tiles.lossy.fill(true);
+    s.repair_wave(&screen, now).unwrap();
+    let first = socket.take().unwrap();
+    let first_y = parts(&first).iter().map(|p| p.1).min().unwrap();
+    assert_eq!(first_y, 0);
+    s.cancel_wave(now);
+
+    // Healthy 20 Mbps link with compact text tiles: all 160 tiles fit in one wave.
+    s.bw_bps = Some(2_500_000.);
+    s.tile_bytes = Some(200.);
+    s.tiles.lossy.fill(true);
+    let bytes = s.repair_wave(&screen, now).unwrap();
+    assert!(bytes <= 48 * 1024);
+    let _ = socket.take().unwrap();
+    s.commit_wave(now);
+    assert!(!s.tiles.lossy.contains(&true));
+}

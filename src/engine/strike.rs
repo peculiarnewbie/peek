@@ -62,12 +62,6 @@ impl Focus {
         }
     }
 
-    pub(super) fn point(&self, now: Instant) -> Option<(usize, usize)> {
-        let typing = self.typing.is_some_and(|at| now.saturating_duration_since(at) <= CARET_MEMORY);
-        let focus = if typing { self.caret.or(self.pointer) } else { self.pointer.or(self.caret) };
-        focus.map(|a| (a.x, a.y))
-    }
-
     // Small adjacent edits (including a caret blink without a key event)
     // supply a spatial anchor without arming eligibility on their own; real
     // user input must arm `until`.

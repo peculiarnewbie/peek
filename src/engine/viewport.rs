@@ -112,10 +112,6 @@ fn region((w, h): (usize, usize), cells: [u8; 4]) -> Option<Rect> {
 }
 
 impl Viewport {
-    pub(super) fn center(self) -> (usize, usize) {
-        (self.rect.x + self.rect.w / 2, self.rect.y + self.rect.h / 2)
-    }
-
     /// Prioritize a blurry tile only if some part visible now lies
     /// outside the last exact patch. The rest still needs normal repair.
     pub(super) fn needs_detail(self, t: usize, cols: usize) -> bool {

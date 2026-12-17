@@ -4,8 +4,8 @@
 use super::*;
 use crate::tcp_tune::{self, Info};
 
-const TARGET: usize = 12 * 1024;
 pub(super) const MAX_BYTES: usize = 16 * 1024;
+const HEALTHY_MAX_BYTES: usize = 48 * 1024;
 const RECHECK: Duration = Duration::from_millis(5);
 
 pub(super) struct Pending {
@@ -14,10 +14,14 @@ pub(super) struct Pending {
     bytes: usize,
 }
 
-fn admits(info: Option<Info>, rate: f64, baseline: Option<Duration>, flight: usize, bytes: usize) -> bool {
+fn window(info: Option<Info>, rate: f64, baseline: Option<Duration>) -> usize {
     let rtt = info.map(|i| i.min_rtt).filter(|&r| !r.is_zero()).or(baseline).unwrap_or_default();
     let slack = if info.is_some_and(|i| i.queue() > Duration::from_millis(25)) { 4096 } else { 8192 };
-    let budget = ((rate * rtt.as_secs_f64()) as usize).saturating_add(slack).clamp(MAX_BYTES, 64 * 1024);
+    ((rate * rtt.as_secs_f64()) as usize).saturating_add(slack).clamp(MAX_BYTES, 64 * 1024)
+}
+
+fn admits(info: Option<Info>, rate: f64, baseline: Option<Duration>, flight: usize, bytes: usize) -> bool {
+    let budget = window(info, rate, baseline);
     let queued = info.map_or(flight, |i| i.outstanding.max(flight));
     queued.saturating_add(bytes) <= budget && info.is_none_or(|i| i.notsent < MAX_BYTES)
 }
@@ -91,14 +95,23 @@ impl Session {
         }
         let rate = self.bw_bps.unwrap_or(500_000.);
         let info = self.tcp_info();
+        let baseline = self.min_rtt.get();
+        let budget = window(info, rate, baseline);
+        // Keep waves small (16 KiB) under congestion or on slow links, while
+        // letting healthy Wi-Fi/5G links sharpen a whole text pane in one shot.
+        let max_bytes = if self.congested || self.quality_backoff > 0 {
+            MAX_BYTES
+        } else {
+            ((rate * 0.025) as usize).clamp(MAX_BYTES, HEALTHY_MAX_BYTES).min(budget)
+        };
+        let target = max_bytes * 3 / 4;
         // Reserve a full wave before doing any compression. Never repeatedly
         // re-encode the same tiles while waiting for the kernel queue to drain.
-        if !admits(info, rate, self.min_rtt.get(), self.inflight_bytes, MAX_BYTES) {
+        if !admits(info, rate, baseline, self.inflight_bytes, max_bytes) {
             self.wave_retry = Some(now + RECHECK);
             return None;
         }
         let viewport = self.effective_viewport();
-        let focus = self.focus.point(now).or_else(|| viewport.map(|v| v.center()));
         let cols = screen.cols;
         let mut due = self
             .viewport_deadlines(now)
@@ -107,19 +120,16 @@ impl Session {
                     return None;
                 }
                 let outside = viewport.is_some_and(|v| !v.needs_detail(t, cols));
-                let distance = focus.map_or(0, |(x, y)| {
-                    let dx = (t % cols * TILE + TILE / 2).abs_diff(x);
-                    let dy = (t / cols * TILE + TILE / 2).abs_diff(y);
-                    dx * dx + dy * dy
-                });
-                Some((outside, distance, t))
+                Some((outside, t))
             })
             .collect::<Vec<_>>();
         if due.is_empty() {
             return None;
         }
 
-        let mut n = ((TARGET as f64 / self.tile_bytes.unwrap_or(DEFAULT_TILE_BYTES).max(1.)) as usize).clamp(1, 32).min(due.len());
+        let mut n = ((target as f64 / self.tile_bytes.unwrap_or(DEFAULT_TILE_BYTES).max(1.)) as usize)
+            .max(1)
+            .min(due.len());
         if n < due.len() {
             due.select_nth_unstable(n);
         }
@@ -128,7 +138,7 @@ impl Session {
         let mut selected = vec![false; self.tiles.lossy.len()];
         let (frame, puts) = loop {
             selected.fill(false);
-            for &(_, _, t) in &due[..n] {
+            for &(_, t) in &due[..n] {
                 selected[t] = true;
             }
             let (quality, flags) = self.frame_params(Pass::Refine, n, selected.len());
@@ -154,12 +164,12 @@ impl Session {
                 .map(|cache| cache.plan_wave(screen, &frame.exact))
                 .filter(|delta| !delta.is_empty());
             let bytes = frame.msg.len() + puts.as_ref().map_or(0, |d| 5 + 12 * d.puts.len());
-            if bytes <= MAX_BYTES || n == 1 {
+            if bytes <= max_bytes || n == 1 {
                 break (frame, puts);
             }
             // One unusually rich row can defeat any bytes/tile estimate.
             // Retry only the leading subset. A single tile always progresses.
-            n = (n * TARGET / bytes).clamp(1, n - 1);
+            n = (n * target / bytes).clamp(1, n - 1);
         };
         let mut msg = frame.msg;
         if let Some(delta) = &puts {
