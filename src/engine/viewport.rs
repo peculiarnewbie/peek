@@ -61,6 +61,7 @@ impl Session {
         if !self.visible || mon != self.mon || dims != self.dims || self.viewport_waiting_for.is_some() {
             return;
         }
+        self.cancel_wave(now);
         self.viewport = cells.and_then(|cells| {
             if self.view.scale != 1 || !self.view.lossless {
                 return None;
@@ -111,9 +112,13 @@ fn region((w, h): (usize, usize), cells: [u8; 4]) -> Option<Rect> {
 }
 
 impl Viewport {
+    pub(super) fn center(self) -> (usize, usize) {
+        (self.rect.x + self.rect.w / 2, self.rect.y + self.rect.h / 2)
+    }
+
     /// Prioritize a blurry tile only if some part visible now lies
     /// outside the last exact patch. The rest still needs normal repair.
-    fn needs_detail(self, t: usize, cols: usize) -> bool {
+    pub(super) fn needs_detail(self, t: usize, cols: usize) -> bool {
         let r = self.rect;
         if !intersects(r, t, cols) {
             return false;
@@ -171,7 +176,7 @@ impl Plan {
         let (_, data) = encode_lossless(screen, self.rect, 1, &all);
         if data.len() <= self.inline {
             Some(Delivery::Inline(r, data))
-        } else if data.len() <= self.limit {
+        } else if data.len() <= self.limit && data.len() + HEADER + 13 <= waves::MAX_BYTES {
             Some(Delivery::Separate(Detail { rect: r, generation: screen.generation, data }))
         } else {
             None

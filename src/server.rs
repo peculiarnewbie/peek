@@ -198,8 +198,9 @@ pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Resul
 
 /// Both ends of a connection: who it is from, and which of our addresses it
 /// reached.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Peer {
+    tcp: Option<Arc<std::net::TcpStream>>,
     remote: SocketAddr,
     local: Option<SocketAddr>,
 }
@@ -224,7 +225,11 @@ impl Listener for NoDelay {
 
 impl Connected<IncomingStream<'_, NoDelay>> for Peer {
     fn connect_info(stream: IncomingStream<'_, NoDelay>) -> Self {
-        Peer { remote: *stream.remote_addr(), local: stream.io().local_addr().ok() }
+        Peer {
+            remote: *stream.remote_addr(),
+            local: stream.io().local_addr().ok(),
+            tcp: crate::tcp_tune::duplicate(stream.io()),
+        }
     }
 }
 
@@ -1481,7 +1486,7 @@ async fn ws(
     }
     upgrade
         .max_message_size((MAX_CLIPBOARD * 4).max(MAX_CLIPBOARD_IMAGE) + 4096)
-        .on_upgrade(move |socket| client(socket, shared, query, addr, web))
+        .on_upgrade(move |socket| client(socket, shared, query, peer, web))
 }
 
 /// The messages the server answers itself, or passes to a provider by
@@ -1572,7 +1577,8 @@ fn from_provider(name: &str, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> scr
 
 /// `web`: opened by the hosted client, which always needs a token (a paired
 /// one, or the host's own), even on a host started with `--no-token`.
-async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<String, String>, addr: SocketAddr, web: bool) {
+async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<String, String>, peer: Peer, web: bool) {
+    let addr = peer.remote;
     let given = query.get("token").map_or("", String::as_str);
     let Some(access) = authenticate(&shared, given, web) else {
         crate::log!("bad token from {}", addr.ip());
@@ -1597,13 +1603,27 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     if query.get("vis").is_none_or(|v| v != "0") {
         shared.plugins.set_screen_visible(id, true);
     }
+    if let Some(tcp) = &peer.tcp {
+        crate::tcp_tune::tune(tcp);
+    }
     let (tx, mut rx) = unbounded_channel::<Out>();
     let reply = tx.clone();
     // The providers this socket has a channel on.
     let mut opened: HashMap<String, String> = HashMap::new();
+    // Keep the screen bounded even if a blocked writer stops draining.
+    // Dropping a committed delta would invalidate later copies and cache hits.
+    let (frames, mut pictures) = tokio::sync::mpsc::channel(16);
+    let overflow = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(screen::Transport::new(peer.tcp.clone()));
+    let full = overflow.clone();
+    let screen_sink: screen::Sink = Arc::new(move |out| {
+        if frames.try_send(out).is_err() { full.notify_one(); }
+    });
     let mut session = match &shared.screen {
-        Screen::Here(screen) => Some(screen::open(screen, id, &query, Arc::new(move |out| drop(tx.send(out))))),
+        Screen::Here(screen) => Some(screen::open_socket(screen, id, &query, screen_sink, Some(transport.clone()))),
         Screen::Provider(link) => {
+            // The service provider reserves each wave against browser
+            // ACKs before it crosses the process boundary.
             link.open_to(id, &query, tx);
             None
         }
@@ -1616,7 +1636,14 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     let (sink, stream) = socket.split();
     let revoked = access.revoked();
     tokio::pin!(revoked);
-    let mut stream = stream.take_until(revoked);
+    let stopped = async {
+        tokio::select! {
+            _ = &mut revoked => true,
+            _ = overflow.notified() => false,
+        }
+    };
+    tokio::pin!(stopped);
+    let mut stream = stream.take_until(stopped);
     // The writer owns the sink for its whole lifetime. On revocation we
     // abort it and reclaim the sink, bypassing queued frames and blocked sends.
     let sink = Arc::new(tokio::sync::Mutex::new(sink));
@@ -1626,20 +1653,34 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         let mut sink = output.lock().await;
         let mut ping = tokio::time::interval(PING_EVERY);
         loop {
-            let msg = tokio::select! {
-                out = rx.recv() => match out {
-                    Some(Out::Text(text)) => Message::Text(text.into()),
-                    Some(Out::Binary(mut bytes)) if clip_url && bytes.len() > 1 && bytes[0] == BIN_OUT_CLIPBOARD_PNG => {
-                        bytes.remove(0);
-                        match clips.clip_offers.put(bytes) {
-                            Some(id) => Message::Text(serde_json::json!({ "t": "clipimg", "id": id }).to_string().into()),
-                            None => continue,
+            let out = tokio::select! {
+                out = pictures.recv(), if matches!(clips.screen, Screen::Here(_)) => out,
+                _ = transport.ready.notified() => match transport.claim(&mut pictures) {
+                    Some((out, seq)) => {
+                        if let (Some(seq), Screen::Here(screen), Out::Binary(msg)) = (seq, &clips.screen, &out) {
+                            screen.wave_started(id, seq, msg.len());
                         }
+                        Some(out)
                     }
-                    Some(Out::Binary(bytes)) => Message::Binary(bytes.into()),
-                    None => break,
+                    None => continue,
                 },
-                _ = ping.tick() => Message::Ping(Default::default()),
+                out = rx.recv() => out,
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() { break; }
+                    continue;
+                }
+            };
+            let msg = match out {
+                Some(Out::Text(text)) => Message::Text(text.into()),
+                Some(Out::Binary(mut bytes)) if clip_url && bytes.len() > 1 && bytes[0] == BIN_OUT_CLIPBOARD_PNG => {
+                    bytes.remove(0);
+                    match clips.clip_offers.put(bytes) {
+                        Some(id) => Message::Text(serde_json::json!({ "t": "clipimg", "id": id }).to_string().into()),
+                        None => continue,
+                    }
+                }
+                Some(Out::Binary(bytes)) => Message::Binary(bytes.into()),
+                None => break,
             };
             if sink.send(msg).await.is_err() {
                 break;
@@ -1647,6 +1688,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         }
     });
 
+    let mut last_service_sample: Option<Instant> = None;
     // Browsers answer pings on their own, so silence means the client is gone.
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, stream.next()).await {
         let text = match msg {
@@ -1771,7 +1813,21 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
                 }
                 match (&shared.screen, &mut session) {
                     (Screen::Here(screen), Some(session)) => session.message(screen, &text),
-                    (Screen::Provider(link), _) => link.text(id, &text),
+                    (Screen::Provider(link), _) => {
+                        // Only the service owns the socket. Send its latest
+                        // path measurements to the capture provider with
+                        // the draw ACK, entirely inside the private pipe.
+                        if last_service_sample.is_none_or(|at| at.elapsed() >= Duration::from_millis(100))
+                            && message_tag(&text).as_deref() == Some("ack")
+                            && let Some(tcp) = peer.tcp.as_deref()
+                            && let Some(ack) = screen::provider_ack(&text, tcp)
+                        {
+                            last_service_sample = Some(Instant::now());
+                            link.text(id, &ack);
+                        } else {
+                            link.text(id, &text);
+                        }
+                    }
                     (Screen::Here(_), None) => {}
                 }
             }
@@ -1784,7 +1840,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         (Screen::Provider(link), _) => link.close(id),
         (Screen::Here(_), None) => {}
     }
-    if stream.is_stopped() {
+    if stream.take_result() == Some(true) {
         close_revoked(&mut *sink.lock().await).await;
     }
     drop((stream, sink));
@@ -2106,11 +2162,11 @@ mod tests {
             let res = plugins_api(state.clone(), headers, body).await;
             assert_eq!(res.status(), StatusCode::OK);
         }
-        let peer = ConnectInfo(Peer { remote: listen, local: Some(listen) });
+        let peer = ConnectInfo(Peer { remote: listen, local: Some(listen), tcp: None });
         for (headers, body) in [(web, with_body.clone()), (bearer.clone(), Bytes::new())] {
             let res = frame_ticket(state.clone(), Path(PLUGINS.into()), headers.clone(), body.clone()).await;
             assert_eq!(res.status(), StatusCode::OK);
-            let res = update(state.clone(), peer, headers.clone(), body.clone()).await;
+            let res = update(state.clone(), peer.clone(), headers.clone(), body.clone()).await;
             assert_eq!(res.status(), StatusCode::FORBIDDEN);
             let reply = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["why"], VIEW_ONLY);

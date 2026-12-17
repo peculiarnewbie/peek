@@ -9,11 +9,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::engine::{self, Cmd, Out, Quality, View, ViewChange};
+use crate::engine::{self, Cmd, Input, Out, Quality, View, ViewChange};
 use crate::platform::{self, Monitor, input};
 use crate::server::{MAX_CLIPBOARD, MAX_CLIPBOARD_IMAGE};
 
@@ -28,6 +28,50 @@ const CLIP_READ_TRIES: u32 = 4;
 
 /// Where a session's output goes: a socket's queue, or a provider's pipe.
 pub type Sink = Arc<dyn Fn(Out) + Send + Sync>;
+
+/// One cancellable frame between the engine and the socket. The writer
+/// claims it immediately before starting a WebSocket send. Until then the
+/// engine can withdraw it without consuming a sequence number.
+pub(crate) struct Transport {
+    pub tcp: Option<Arc<std::net::TcpStream>>,
+    pub ready: tokio::sync::Notify,
+    wave: Mutex<Option<Vec<u8>>>,
+}
+
+impl Transport {
+    pub fn new(tcp: Option<Arc<std::net::TcpStream>>) -> Self {
+        Self { tcp, ready: tokio::sync::Notify::new(), wave: Mutex::default() }
+    }
+
+    pub fn offer(&self, bytes: Vec<u8>) {
+        let old = self.wave.lock().unwrap().replace(bytes);
+        debug_assert!(old.is_none());
+        self.ready.notify_one();
+    }
+
+    pub fn take(&self) -> Option<Vec<u8>> {
+        self.wave.lock().unwrap().take()
+    }
+
+    /// A normal frame may have arrived between polling the FIFO and
+    /// observing the notification. Keep sequence order even in that race.
+    pub fn claim(&self, fifo: &mut tokio::sync::mpsc::Receiver<Out>) -> Option<(Out, Option<u32>)> {
+        let mut slot = self.wave.lock().unwrap();
+        if let Ok(earlier) = fifo.try_recv() {
+            self.ready.notify_one();
+            return Some((earlier, None));
+        }
+        let bytes = slot.take()?;
+        let seq = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        Some((Out::Binary(bytes), Some(seq)))
+    }
+}
+
+impl Shared {
+    pub fn wave_started(&self, id: u64, seq: u32, bytes: usize) {
+        let _ = self.engine.send(Cmd::WaveStarted { id, seq, bytes });
+    }
+}
 
 pub struct EngineSender {
     tx: Sender<Cmd>,
@@ -115,7 +159,7 @@ enum ClientMsg {
     #[serde(rename = "ping")]
     Ping { n: u32 },
     #[serde(rename = "ack")]
-    Ack { s: u32 },
+    Ack { s: u32, #[serde(default)] net: Option<[u32; 3]> },
     #[serde(rename = "vis")]
     Visible { v: bool },
     #[serde(rename = "viewport")]
@@ -161,6 +205,14 @@ enum ClientMsg {
     /// says, as a client from before this does not know the message.
     #[serde(rename = "clipimg")]
     ClipboardImages { on: bool },
+}
+
+/// Internal service-to-provider metadata. The browser ACK remains v4.
+pub(crate) fn provider_ack(text: &str, tcp: &std::net::TcpStream) -> Option<String> {
+    let ClientMsg::Ack { s, .. } = serde_json::from_str(text).ok()? else { return None };
+    let info = crate::tcp_tune::info(tcp)?;
+    let net = [info.rtt.as_micros() as u32, info.min_rtt.as_micros() as u32, info.outstanding as u32];
+    Some(serde_json::json!({ "t": "ack", "s": s, "net": net }).to_string())
 }
 
 /// What one client is currently holding down, so it can be let go of.
@@ -212,6 +264,12 @@ fn flag(on: bool) -> String {
 
 /// Open a session from the query a client connected with.
 pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sink) -> Session {
+    open_socket(shared, id, query, sink, None)
+}
+
+pub(crate) fn open_socket(
+    shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sink, transport: Option<Arc<Transport>>,
+) -> Session {
     fn param<T: std::str::FromStr>(query: &HashMap<String, String>, key: &str) -> Option<T> {
         query.get(key).and_then(|v| v.parse().ok())
     }
@@ -219,6 +277,7 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
     let _ = shared.engine.send(Cmd::Add {
         id,
         tx: sink.clone(),
+        transport,
         view: View {
             mon,
             quality: query.get("q").and_then(|q| Quality::parse(q)).unwrap_or(Quality::Med),
@@ -278,14 +337,17 @@ impl Session {
         };
         let id = self.id;
         let inject = !shared.view_only;
+        let hint = |input| {
+            let _ = shared.engine.send(Cmd::Input { id, input, at: Instant::now() });
+        };
         match msg {
             ClientMsg::Ping { n } => {
                 if let Some(sink) = shared.peers.lock().unwrap().get(&self.id) {
                     sink(Out::Text(serde_json::json!({"t":"pong","n":n}).to_string()));
                 }
             }
-            ClientMsg::Ack { s } => {
-                let _ = shared.engine.send(Cmd::Ack { id, seq: s });
+            ClientMsg::Ack { s, net } => {
+                let _ = shared.engine.send(Cmd::Ack { id, seq: s, net });
             }
             ClientMsg::Visible { v } => {
                 self.remember("vis", flag(v));
@@ -363,6 +425,7 @@ impl Session {
                     if shared.verbose {
                         crate::log!("move {px},{py}");
                     }
+                    hint(Input::Pointer { x, y, down: false });
                     if inject {
                         input::mouse_move(px, py);
                     }
@@ -374,6 +437,7 @@ impl Session {
                 }
                 if let Some((px, py)) = to_pixel(shared, self.mon, x, y) {
                     let down = d != 0;
+                    hint(Input::Pointer { x, y, down });
                     if shared.verbose {
                         crate::log!("move {px},{py}");
                         crate::log!("button {b} {}", if down { "down" } else { "up" });
@@ -390,6 +454,7 @@ impl Session {
                 }
             }
             ClientMsg::Wheel { dx, dy } => {
+                hint(Input::Scroll);
                 if shared.verbose {
                     crate::log!("wheel dx={dx} dy={dy}");
                 }
@@ -408,6 +473,7 @@ impl Session {
                 if shared.verbose {
                     crate::log!("key {c} {}", if down { "down" } else { "up" });
                 }
+                if down { hint(Input::Typing); }
                 if inject {
                     input::key(&c, down);
                 }
@@ -421,6 +487,7 @@ impl Session {
                 if shared.verbose {
                     crate::log!("type {} chars", s.chars().count());
                 }
+                if !s.is_empty() && s.len() <= MAX_CLIPBOARD { hint(Input::Typing); }
                 if inject && s.len() <= MAX_CLIPBOARD {
                     input::text(&s);
                 }
@@ -653,6 +720,39 @@ mod tests {
             clip_last_image: Mutex::default(),
             images_to: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn client_input_reaches_the_right_engine_session_without_injecting_on_a_view_only_host() {
+        let mut shared = shared(vec![Monitor { x: -1920, y: 0, width: 1920, height: 1080 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        let mut session = open(&shared, 83, &HashMap::new(), Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { id: 83, .. })));
+        let mut event = |text| {
+            session.message(&shared, text);
+            let Ok(Cmd::Input { id: 83, input, .. }) = rx.try_recv() else { panic!("no input for {text}") };
+            input
+        };
+        assert!(matches!(event(r#"{"t":"m","x":0.45,"y":0.6}"#), Input::Pointer { x: 0.45, y: 0.6, down: false }));
+        assert!(matches!(event(r#"{"t":"b","x":0.1,"y":0.2,"b":0,"d":1}"#), Input::Pointer { x: 0.1, y: 0.2, down: true }));
+        assert!(matches!(event(r#"{"t":"k","c":"KeyA","d":1}"#), Input::Typing));
+        assert!(matches!(event(r#"{"t":"type","s":"hi"}"#), Input::Typing));
+        assert!(matches!(event(r#"{"t":"w","dy":120}"#), Input::Scroll));
+        session.close(&shared);
+    }
+
+    #[test]
+    fn a_repair_offer_cannot_overtake_a_previous_frame_or_survive_withdrawal() {
+        let transport = Transport::new(None);
+        let (tx, mut fifo) = tokio::sync::mpsc::channel(2);
+        tx.try_send(Out::Binary(vec![1, 4, 0, 0, 0])).ok().unwrap();
+        transport.offer(vec![1, 5, 0, 0, 0]);
+        assert!(matches!(transport.claim(&mut fifo), Some((Out::Binary(b), None)) if b[1] == 4));
+        assert!(matches!(transport.claim(&mut fifo), Some((Out::Binary(_), Some(5)))));
+        transport.offer(vec![1, 6, 0, 0, 0]);
+        assert!(transport.take().is_some());
+        assert!(transport.claim(&mut fifo).is_none());
     }
 
     #[test]

@@ -28,7 +28,11 @@ use crate::screen::{Shared, Sink};
 use crate::webp;
 use crate::webp_lossy;
 
+mod recovery;
+mod strike;
 mod viewport;
+mod waves;
+pub use strike::Input;
 
 /// Tile edge in pixels. A multiple of 16 so JPEG blocks line up at the seams.
 pub const TILE: usize = 64;
@@ -293,9 +297,11 @@ pub struct ViewChange {
 }
 
 pub enum Cmd {
-    Add { id: u64, tx: Sink, view: View, visible: bool },
+    Add { id: u64, tx: Sink, view: View, visible: bool, transport: Option<Arc<crate::screen::Transport>> },
+    WaveStarted { id: u64, seq: u32, bytes: usize },
     Remove { id: u64 },
-    Ack { id: u64, seq: u32 },
+    Ack { id: u64, seq: u32, net: Option<[u32; 3]> },
+    Input { id: u64, input: Input, at: Instant },
     Visible { id: u64, visible: bool },
     Viewport { id: u64, mon: usize, w: usize, h: usize, r: Option<[u8; 4]>, drag: bool },
     Configure { id: u64, change: ViewChange },
@@ -1234,6 +1240,12 @@ struct Session {
     /// Screen size this session's tile state was built for; (0, 0) forces a
     /// full resend.
     dims: (usize, usize),
+    transport: Option<Arc<crate::screen::Transport>>,
+    service_info: Option<(Instant, crate::tcp_tune::Info)>,
+    wave: Option<waves::Pending>,
+    wave_retry: Option<Instant>,
+    recovery: recovery::Recovery,
+    focus: strike::Focus,
     viewport: Option<viewport::Viewport>,
     /// The new canvas becomes eligible for hints only after its own draw.
     viewport_waiting_for: Option<u32>,
@@ -1410,6 +1422,12 @@ impl Session {
             mon: 0,
             visible,
             dims: (0, 0),
+            transport: None,
+            service_info: None,
+            wave: None,
+            wave_retry: None,
+            recovery: recovery::Recovery::default(),
+            focus: strike::Focus::default(),
             viewport: None,
             viewport_waiting_for: None,
             pending_detail: None,
@@ -1454,6 +1472,10 @@ impl Session {
     /// what is left, when this client's canvas is known to show `prev_gen`,
     /// or else as changed tiles.
     fn note_capture(&mut self, screen: &Screen, prev_gen: u64) {
+        if self.wave.is_some() || self.wave_retry.is_some() {
+            self.cancel_wave(Instant::now());
+        }
+        self.locate_strike(screen);
         self.pending_detail = None;
         if let Some(v) = &mut self.viewport {
             v.covered = None;
@@ -1618,6 +1640,8 @@ impl Session {
     /// owed immediately after packet one is for a startup preview. Let it
     /// follow while the preview is on the wire, saving a round trip.
     fn refine_room_at(&self, now: Instant) -> Option<Instant> {
+        if self.wave.is_some() { return None; }
+        let now = self.wave_retry.map_or(now, |at| at.max(now));
         if self.in_flight() == 0 || (self.seq == 1 && self.last_ack_at.is_none()) {
             Some(now)
         } else {
@@ -1845,6 +1869,7 @@ impl Session {
     /// No ack for `STALL`: forget what is in flight and back off as far as
     /// possible, as for severe congestion.
     fn stalled(&mut self, now: Instant) {
+        self.recovery = recovery::Recovery::default();
         self.acked = self.seq;
         self.inflight_bytes = 0;
         self.link_free = None;
@@ -1896,6 +1921,9 @@ impl Session {
 
         let Some(baseline) = baseline else { return };
         let excess = rtt.saturating_sub(baseline);
+        if self.view.auto_scale || self.transport.is_some() {
+            self.recovery_ack(sent, now, excess);
+        }
         self.diag.ack(excess);
         // Frames are sized and paced to the measured link, so a frame's own
         // time on the wire is expected: only waiting beyond it is queueing.
@@ -2047,6 +2075,9 @@ impl Session {
             return Some(Built { frame, pass, dirty_count: total, total, since, factor });
         }
         let dirty_count = tiles.iter().filter(|&&t| t).count();
+        if pass == Pass::Moving && ready_copies.is_none() && (1..=2).contains(&dirty_count) {
+            self.focus.learn(&tiles, screen.cols, now);
+        }
         let (quality, flags) = self.frame_params(pass, dirty_count, total);
         let factor = self.encode_factor(pass, flags, dirty_count);
         let copy_rects: Vec<CopyRect> = ready_copies.as_ref().map(|ops| ops.iter().map(|o| o.copy).collect()).unwrap_or_default();
@@ -2056,6 +2087,13 @@ impl Session {
         let candidate = self.effective_viewport().filter(|_| {
             pass == Pass::Moving && ready_copies.is_none() && dirty_count * 2 > total
         }).and_then(|v| v.candidate(self, now));
+        if pass == Pass::Moving && ready_copies.is_none() && candidate.is_none()
+            && let Some((frame, factor)) = self.scale_probe(screen, &tiles, dirty_count, factor, quality, now)
+        {
+            self.tiles.sent(&frame, true, now);
+            self.canvas_gen = Some(screen.generation);
+            return Some(Built { frame, pass, dirty_count, total, since, factor });
+        }
         let mut encode_tiles = tiles;
         let mut cache_ctx = if use_cache {
             let reset = self.tile_cache.take_reset();
@@ -2127,6 +2165,16 @@ impl Session {
             self.tiles.carry_all(&ops, &frame.drawn, &lossy, now, screen.width, screen.height);
         }
         self.tiles.sent(&frame, pass == Pass::Moving, now);
+        if pass == Pass::Moving && !self.detail_edges.is_empty() {
+            for (edge, &lossy) in self.detail_edges.iter_mut().zip(&self.tiles.lossy) {
+                if *edge && !lossy {
+                    *edge = false;
+                }
+            }
+            if !self.detail_edges.contains(&true) {
+                self.detail_edges.clear();
+            }
+        }
         if pass != Pass::Refine {
             // Everything this client lacked is on its way.
             self.canvas_gen = Some(screen.generation);
@@ -3042,7 +3090,8 @@ fn frame_message_with_factor(
 ) -> Frame {
     let mut wire_flags = if !copies.is_empty() { flags | FLAG_COPY } else { flags };
     let full_chroma = flags & FLAG_FULL_CHROMA != 0;
-    let use_vp8l = flags & FLAG_LOSSLESS != 0;
+    let lossless = flags & FLAG_LOSSLESS != 0;
+    let use_vp8l = lossless || (flags & FLAG_REFINE != 0 && opts.edges.is_some());
     let use_pal = opts.pal && factor == scale;
     let jpeg_only = !use_vp8l && !use_pal;
     let rects = merge_with_coalesce(tiles, screen.cols, screen.rows, screen.width, screen.height, jpeg_only);
@@ -3076,7 +3125,7 @@ fn frame_message_with_factor(
     let (lossless, jpeg, vp8l_exact, mut exact) = if use_vp8l {
         let mut vp8l_exact: Vec<bool> = (0..tiles.len())
             .into_par_iter()
-            .map(|t| covered[t] && !pal_mask[t] && looks_flat(screen, t))
+            .map(|t| lossless && covered[t] && !pal_mask[t] && looks_flat(screen, t))
             .collect();
         let photo: Vec<bool> = (0..tiles.len())
             .map(|t| covered[t] && !pal_mask[t] && !vp8l_exact[t])
@@ -3212,7 +3261,16 @@ fn frame_message_with_factor(
         None
     };
 
-    let cache_bytes = cache_delta.as_ref().map_or(0, |d| 5 + (d.hits.len() + d.puts.len()) * 4);
+    let msg = wire_message(screen, scale, quality, wire_flags, seq, copies, cache_delta.as_ref(), &parts);
+    Frame { msg, drawn: covered, exact, recalled }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_message(
+    screen: &Screen, scale: usize, quality: u8, wire_flags: u8, seq: u32,
+    copies: &[CopyRect], cache_delta: Option<&CacheDelta>, parts: &[(Rect, u8, Vec<u8>)],
+) -> Vec<u8> {
+    let cache_bytes = cache_delta.map_or(0, |d| 5 + (d.hits.len() + d.puts.len()) * 4);
     let mut msg = Vec::with_capacity(HEADER + cache_bytes + parts.iter().map(|(_, _, d)| d.len() + 13).sum::<usize>());
     msg.push(1u8);
     msg.extend_from_slice(&seq.to_le_bytes());
@@ -3231,7 +3289,7 @@ fn frame_message_with_factor(
             }
         }
     }
-    if let Some(d) = &cache_delta {
+    if let Some(d) = cache_delta {
         let hdr = u8::from(d.reset) | (u8::from(d.half_tile) << 1);
         msg.push(hdr);
         msg.extend_from_slice(&(d.hits.len() as u16).to_le_bytes());
@@ -3245,7 +3303,7 @@ fn frame_message_with_factor(
             msg.extend_from_slice(&op.slot.to_le_bytes());
         }
     }
-    for (r, fmt, data) in &parts {
+    for (r, fmt, data) in parts {
         for v in [r.x, r.y, r.w, r.h] {
             msg.extend_from_slice(&(v as u16).to_le_bytes());
         }
@@ -3255,7 +3313,7 @@ fn frame_message_with_factor(
         msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
         msg.extend_from_slice(data);
     }
-    Frame { msg, drawn: covered, exact, recalled }
+    msg
 }
 
 #[derive(Default)]
@@ -3777,7 +3835,7 @@ impl Engine {
             let moving = s.has_motion().then(|| s.moving_ready_at().unwrap_or(now).max(ready));
             // A pending copy needs the canvas as it is: no refine first. A
             // refine may be paced ahead of acks (`refine_room_at`).
-            let refine = s.pending_copy.is_none().then(|| {
+            let refine = (s.pending_copy.is_none() && !(moving.is_some() && s.wave_mode())).then(|| {
                 let room = s.refine_room_at(now)?;
                 if s.effective_viewport().is_some() {
                     if s.pending_detail.is_some() {
@@ -3824,7 +3882,9 @@ impl Engine {
         let monitors = self.shared.monitors.read().unwrap().clone();
         let s = &mut self.sessions[index];
         s.mon = s.view.mon.min(monitors.len().saturating_sub(1));
+        s.cancel_wave(Instant::now());
         s.dims = (0, 0);
+        s.focus = strike::Focus::default();
         s.pending_since = None;
         s.canvas_gen = None;
         s.pending_copy = None;
@@ -3892,10 +3952,11 @@ impl Engine {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Add { id, tx, view, visible } => {
+            Cmd::Add { id, tx, view, visible, transport } => {
                 let now = Instant::now();
                 self.sessions.push(Session::new(id, tx, view, visible, now));
                 let i = self.sessions.len() - 1;
+                self.sessions[i].transport = transport;
                 self.hello(i);
                 let mon = self.sessions[i].mon;
                 let was_watching = self.sessions[..i].iter().any(|s| s.visible && s.mon == mon);
@@ -3909,7 +3970,7 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Ack { id, seq } => {
+            Cmd::Ack { id, seq, net } => {
                 if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                     let now = Instant::now();
                     let s = &mut self.sessions[i];
@@ -3917,6 +3978,14 @@ impl Engine {
                     let mut unblocked = false;
                     if (seq.wrapping_sub(s.acked) as i32) > 0 && (s.seq.wrapping_sub(seq) as i32) >= 0 {
                         let was_blocked = s.in_flight() >= s.max_inflight();
+                        if s.transport.is_none() && net.is_some() {
+                            s.service_info = net.map(|[rtt, min_rtt, bytes]| (now, crate::tcp_tune::Info {
+                                rtt: Duration::from_micros(rtt as u64),
+                                min_rtt: Duration::from_micros(min_rtt as u64),
+                                outstanding: bytes as usize,
+                                ..Default::default()
+                            }));
+                        }
                         s.ack(seq, now);
                         unblocked = s.visible && was_blocked && s.in_flight() < s.max_inflight();
                         self.poll_capture |= unblocked;
@@ -3926,6 +3995,23 @@ impl Engine {
                     if !unblocked && self.sessions[i].has_motion() {
                         self.flush(i, now);
                     }
+                }
+            }
+            Cmd::WaveStarted { id, seq, bytes } => {
+                self.stats.frames += 1;
+                self.stats.bytes += bytes;
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id && s.seq.wrapping_add(1) == seq) {
+                    s.commit_wave(Instant::now());
+                }
+            }
+            Cmd::Input { id, input, at } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id && s.visible) {
+                    if !matches!(input, Input::Pointer { down: false, .. }) {
+                        s.cancel_wave(at);
+                        s.pending_detail = None;
+                        s.wave_retry = Some(at + REFINE_AFTER);
+                    }
+                    s.focus.input(input, s.dims, at);
                 }
             }
             Cmd::Viewport { id, mon, w, h, r, drag } => {
@@ -3939,6 +4025,7 @@ impl Engine {
                     let was_watching = self.sessions.iter().enumerate().any(|(j, s)| j != i && s.visible && s.mon == mon);
                     let was_visible = self.sessions[i].visible;
                     let s = &mut self.sessions[i];
+                    s.cancel_wave(Instant::now());
                     s.visible = visible;
                     if !visible {
                         s.viewport = None;
@@ -3956,6 +4043,7 @@ impl Engine {
             }
             Cmd::Configure { id, change } => {
                 if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                    self.sessions[i].cancel_wave(Instant::now());
                     let prev_mon = self.sessions[i].mon;
                     let was_visible = self.sessions[i].visible;
                     let v = &mut self.sessions[i].view;
@@ -3986,6 +4074,7 @@ impl Engine {
                     let reset_cache = v.cache != before.cache || resend(v) != resend(&before);
                     if reset_backoff {
                         let s = &mut self.sessions[i];
+                        s.recovery = recovery::Recovery::default();
                         s.quality_backoff = 0;
                         s.slow_acks = 0;
                         s.moderate_acks = 0;
@@ -4021,10 +4110,23 @@ impl Engine {
         for (n, &mon) in self.wanted.iter().enumerate() {
             let timeout = if n == 0 { timeout } else { Duration::ZERO };
             // Look for scrolls only for a client that can use them.
-            let detect = self.sessions.iter().any(|s| s.mon == mon && s.visible && s.view.copy);
+            let mut detect = false;
+            let mut watch = false;
+            for s in self.sessions.iter().filter(|s| s.mon == mon && s.visible) {
+                detect |= s.view.copy;
+                watch |= s.focus.active(now);
+            }
             let screen = self.screens.entry(mon).or_default();
             let prev_gen = screen.generation;
-            match self.cap.acquire(mon, timeout, |px| screen.update(px, detect)) {
+            match self.cap.acquire(mon, timeout, |px| {
+                if watch {
+                    let captured = Instant::now();
+                    for s in self.sessions.iter_mut().filter(|s| s.mon == mon) {
+                        s.watch_input(screen, &px, captured);
+                    }
+                }
+                screen.update(px, detect);
+            }) {
                 Ok(true) => {
                     let now = Instant::now();
                     self.stats.capture += self.cap.last_cost;
@@ -4040,6 +4142,8 @@ impl Engine {
                         for s in self.sessions.iter_mut().filter(|s| s.mon == mon) {
                             if s.dims == (screen.width, screen.height) {
                                 s.note_capture(screen, prev_gen);
+                            } else if s.wave.is_some() {
+                                s.cancel_wave(now);
                             }
                             if s.visible {
                                 s.pending_since.get_or_insert(captured);
@@ -4122,6 +4226,10 @@ impl Engine {
     fn flush_once(&mut self, index: usize, now: Instant) -> Option<Pass> {
         let s = &mut self.sessions[index];
         let screen = self.screens.get(&s.mon)?;
+        Self::send_frame(s, screen, &mut self.stats, now)
+    }
+
+    fn send_frame(s: &mut Session, screen: &Screen, stats: &mut Stats, now: Instant) -> Option<Pass> {
         if !s.visible || screen.width == 0 {
             return None;
         }
@@ -4132,6 +4240,32 @@ impl Engine {
             s.stalled(now);
         }
         let started = Instant::now();
+        if s.dims == (screen.width, screen.height) && s.wave_mode() {
+            if s.has_motion() || s.pending_copy.is_some() {
+                if s.moving_ready_at().is_some_and(|at| at > now) { return None; }
+            } else {
+                s.check_detail(screen, now);
+                if s.pending_detail.is_none() {
+                    let bytes = s.repair_wave(screen, now)?;
+                    stats.encode += started.elapsed();
+                    if s.transport.is_none() {
+                        stats.frames += 1;
+                        stats.bytes += bytes;
+                    }
+                    return Some(Pass::Refine);
+                }
+            }
+        }
+        if let Some(mut msg) = s.first_strike(screen, now) {
+            let done = Instant::now();
+            let host = done.duration_since(s.pending_since.unwrap_or(started).min(started));
+            msg[11..15].copy_from_slice(&(host.as_micros().min(u32::MAX as u128) as u32).to_le_bytes());
+            stats.frames += 1;
+            stats.bytes += msg.len();
+            s.record_sent(s.seq, done, msg.len(), Pass::Moving);
+            s.diag.sent(Pass::Moving, msg.len(), false);
+            (s.tx)(Out::Binary(msg));
+        }
         let Built { frame, pass, dirty_count, total, since, factor } = s.next_frame(screen, now)?;
         // Neither a reduced preview nor a standalone viewport patch with
         // partial tiles measures the cost of sharpening a whole tile.
@@ -4144,9 +4278,9 @@ impl Engine {
         let done = Instant::now();
         let host = done.duration_since(since.unwrap_or(started).min(started));
         msg[11..15].copy_from_slice(&(host.as_micros().min(u32::MAX as u128) as u32).to_le_bytes());
-        self.stats.encode += done - started;
-        self.stats.frames += 1;
-        self.stats.bytes += msg.len();
+        stats.encode += done - started;
+        stats.frames += 1;
+        stats.bytes += msg.len();
         s.last_send = done;
         s.record_sent(s.seq, done, msg.len(), pass);
         s.diag.sent(pass, msg.len(), msg[16] & FLAG_COPY != 0);
@@ -4190,6 +4324,7 @@ impl Engine {
 mod tests {
     use super::*;
 
+    mod phase3;
     mod zoom;
 
     fn screen(width: usize, height: usize) -> Screen {
