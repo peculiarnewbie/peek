@@ -10,6 +10,20 @@
 <h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
 <h3>New</h3>
 <ul>
+  <li>Dense screens now open with a quick preview first, precompressed Brotli
+    delivery, an early connection before the full UI mounts, and faster
+    stride-guided lossless WebP compression that cuts dense text size and
+    speeds up browser decoding.</li>
+  <li>When you zoom in on a slower connection, Peek shows a quick preview and
+    sharpens the area in view first, holding off background sharpening while you
+    drag and remembering which parts of the picture are already sharp as you pan.</li>
+  <li>Clicks and keystrokes next to moving video jump ahead of background frames,
+    background repairs cancel cleanly on pans and scrolls using kernel TCP
+    pacing, and connections recover full resolution promptly after a slow link
+    clears up.</li>
+  <li>Turn on <strong>Settings → Machines → Remember screen tiles</strong> to
+    keep a local origin-private (OPFS) tile cache (up to 8,192 tiles) across
+    Alt-Tabs and reconnects.</li>
   <li>The hosted app shows saved machines as it opens. You can tap one while peek loads
     and checks which machines are online. Repeat visits reuse the saved page.</li>
   <li>Choose two more machines or plugin pages under <strong>Settings → Shortcuts</strong>.
@@ -55,6 +69,10 @@
 </ul>
 <h3>Fixed</h3>
 <ul>
+  <li>Scrolling two panes at once could leave pieces of the old picture on screen.
+    Peek now redraws those areas and requests a fresh picture if the browser fails to draw a frame.</li>
+  <li>The machine page downloads in a smaller, compressed form on browsers that support gzip.</li>
+  <li>The Stats panel is now shorter and scrollable on phones and narrow screens so it no longer covers the desktop.</li>
   <li>Drop-down lists in Settings now open when tapped on a phone or tablet.</li>
   <li>The Send keys menu opens under the Keys button.</li>
   <li>A card asking to refresh now updates just that card. A changed record also updates the
