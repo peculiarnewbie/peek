@@ -7,8 +7,8 @@ import { onSettled } from 'solid-js';
 import { IconSprite } from '../../src/components/Icons';
 import appCss from '../../src/styles.css?url';
 
-// A browser with machines paired sees its list once the code has loaded; the
-// introduction the page was built with stays hidden until then.
+// Hide the introduction before first paint. The inline home loader draws the
+// saved list at the end of the page, or clears this hint for invalid storage.
 const PAIRED = `try{if((localStorage.getItem('peek-machines')||'[]').length>2)document.documentElement.classList.add('paired')}catch(e){}`;
 
 export const Route = createFileRoute('/_app')({

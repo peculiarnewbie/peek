@@ -8,7 +8,7 @@ import { createStore } from 'solid-js';
 import { clearPendingPlugins, refreshPlugins, type PluginList } from './plugins';
 import { dropCards, refreshCards, type ProviderAbout } from './views';
 import { cleanHost } from './links';
-import { isRoute, screenParts } from './app-navigation';
+import { isProvider, isRoute, screenParts } from './app-navigation';
 import { forgetToolbar } from './toolbar';
 import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
@@ -72,6 +72,7 @@ export const PLUGINS_PATH = '/plugins';
 const baseSlug = (m: Machine) => m.host.split(/[.:]/)[0].toLowerCase();
 const slug = (m: Machine) =>
   list.filter(o => baseSlug(o) === baseSlug(m)).length > 1 ? m.id : baseSlug(m);
+const machineAt = (paired: Machine[], name: string) => paired.find(m => slug(m) === name || m.id === name);
 export const screenPath = (m: Machine) => SCREEN + slug(m);
 // The favorite machine or machine/app: what the app icon's "Favorite" shortcut (long-press
 // the icon) opens, at `/?favorite`. Without one, the shortcut opens the list.
@@ -82,13 +83,64 @@ export function setFavorite(id: string | null, app?: string, route?: string | nu
   setFavoriteRaw(key);
   if (key) store.set('favorite', key); else localStorage.removeItem('peek-favorite');
 }
-/** Where the Favorite shortcut leads. */
-export function favoritePath() {
-  const [id, app, route] = (favorite() ?? '').split('/');
-  const m = list.find(m => m.id === id);
-  if (!m) return '/';
-  return app ? pagePath(m, app, route) : screenPath(m);
+
+// The app icon's menu has fixed URLs. Only this browser knows which machine
+// and page each one opens. Keep the id, since hosts and their slugs can change.
+export const shortcutSlots = ['a', 'b'] as const;
+type ShortcutSlot = typeof shortcutSlots[number];
+// Ordinary launches and the machine's own client never need to read the slots.
+const readShortcuts = () => createStore({ a: store.get('shortcut-a'), b: store.get('shortcut-b') });
+let slots: ReturnType<typeof readShortcuts>;
+const shortcutState = () => slots ??= readShortcuts();
+export const shortcut = (slot: ShortcutSlot) => shortcutState()[0][slot];
+
+/** Pages advertised on the last visit, even while the machine is away. */
+export function shortcutApps(m: Machine): string[] {
+  if (!Array.isArray(m.providers)) return [];
+  const items = m.plugins?.items;
+  return m.providers.filter(p => {
+    if (p?.frame !== true || !isProvider(p.name) || p.name === 'plugins') return false;
+    const item = Array.isArray(items) && items.find(i => i?.name === p.name);
+    return !item || (item.on && !item.missing?.length);
+  }).map(p => p.name);
 }
+
+function shortcutPath(key: string | null, starred = false) {
+  if (!key) return '/';
+  const [id, app, route, extra] = key.split('/');
+  const m = list.find(m => m.id === id);
+  if (!m || extra !== undefined || (route !== undefined && (!starred || !isRoute(route)))) return '/';
+  // A host name can also be another machine's id. Never open the wrong desktop.
+  const name = slug(m);
+  if (!isRoute(name) || machineAt(list, name) !== m) return '/';
+  if (app === undefined) return screenPath(m);
+  if (!isProvider(app) || app === 'plugins') return '/';
+  // A page can be starred before its machine has reported its providers.
+  if ((!starred || m.providers) && !shortcutApps(m).includes(app)) return '/';
+  return pagePath(m, app, route);
+}
+
+export function setShortcut(slot: ShortcutSlot, key: string | null) {
+  if (key && shortcutPath(key) === '/') return;
+  const [, setShortcuts] = shortcutState();
+  setShortcuts(s => { s[slot] = key || null; });
+  if (key) store.set('shortcut-' + slot, key); else localStorage.removeItem('peek-shortcut-' + slot);
+}
+
+export const favoritePath = () => shortcutPath(favorite(), true);
+
+export function launcherPath(search: string): string {
+  if (search === '?favorite') return favoritePath();
+  if (search === '?shortcut=a') return shortcutPath(shortcut('a'));
+  if (search === '?shortcut=b') return shortcutPath(shortcut('b'));
+  return '/';
+}
+
+function forgetShortcuts(id: string) {
+  if (favorite()?.split('/')[0] === id) setFavorite(null);
+  for (const slot of shortcutSlots) if (shortcut(slot)?.split('/')[0] === id) setShortcut(slot, null);
+}
+
 export const [path, setPath] = createSignal(location.pathname);
 siteRouter()?.subscribe('onBeforeLoad', e => setPath(e.toLocation.pathname));
 export function navigate(to: string, replace = false) {
@@ -103,7 +155,7 @@ export const onScreenPage = () => path().startsWith(SCREEN);
 /** The machine this page shows, or null on the list. */
 export const current = () => {
   const name = screenParts(path())[0]?.toLowerCase();
-  return (name && machines().find(m => slug(m) === name || m.id === name)) || null;
+  return (name && machineAt(machines(), name)) || null;
 };
 /** The provider whose own page is shown in place of the screen, if one is
  *  (`/screen/<machine>/<provider>`: see components/Frame.tsx). */
@@ -129,7 +181,7 @@ export function forget(id: string) {
   forgetToolbar(id);
   dropCards(id);
   clearPendingPlugins(id);
-  if (favorite()?.split('/')[0] === id) setFavorite(null);
+  forgetShortcuts(id);
 }
 
 export function updateMachine(id: string, patch: Partial<Machine>) {
@@ -346,6 +398,7 @@ export async function pair(hostText: string, code: string): Promise<Machine> {
   for (const old of list) if (old.host === host || old.id === machine.id) {
     dropCards(old.id);
     clearPendingPlugins(old.id);
+    if (old.id !== machine.id) forgetShortcuts(old.id);
   }
   setMachines([...list.filter(m => m.id !== machine.id && m.host !== host), machine]);
   probeGen++;
