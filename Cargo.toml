@@ -42,6 +42,10 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 libwebp-sys2 = { version = "0.2.0", features = ["static"] }
 
+[build-dependencies]
+# Gzips the machine page at build time (build.rs).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
 # Tests check src/webp.rs against it, byte for byte, and decode with it.
 image-webp = "0.2.4"

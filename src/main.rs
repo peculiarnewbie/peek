@@ -17,6 +17,7 @@ mod power;
 mod provider;
 mod screen;
 mod server;
+mod tcp_tune;
 mod vitals;
 mod webp;
 mod webp_lossy;

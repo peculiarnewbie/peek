@@ -1,10 +1,13 @@
 //! Lossless WebP (VP8L) encoding of opaque images, one row at a time.
 //!
-//! Uses subtract-green and "pixel above" prediction, runs of the previous
-//! residual, and a color cache when it reduces the encoded size. The Huffman
+//! The first pass sizes the predictor/run streams (with and without a color
+//! cache) and, on structured images, plans 2D copies. The second pass writes
+//! only the smallest stream. All state is local to one band. The Huffman
 //! builder is adapted from image-webp 0.2.4 by the image-rs developers
-//! (https://github.com/image-rs/image-webp, MIT or Apache-2.0). The encoder
-//! asks for each row twice and keeps only the current and previous row.
+//! (https://github.com/image-rs/image-webp, MIT or Apache-2.0).
+
+#[path = "webp/stride.rs"]
+mod stride;
 
 use std::collections::BinaryHeap;
 
@@ -60,6 +63,23 @@ impl Frequencies {
 pub fn encode(width: usize, height: usize, mut row: impl FnMut(usize, &mut [[u8; 3]])) -> Vec<u8> {
     assert!((1..=16384).contains(&width) && (1..=16384).contains(&height), "WebP sizes are 1 to 16384");
 
+    // The stock histogram pass doubles as the matcher's input. Its exact
+    // size includes both cache choices, all 24 run prefixes, extra bits,
+    // all channels, trees and padding. No speculative second stock encode.
+    let mut search = stride::Search::new(width, height);
+    let stock = stock_header(width, height, |y, out| {
+        row(y, out);
+        search.push(y, out);
+    });
+    if let Some(plan) = search.finish()
+        && let Some(out) = plan.encode(width, height, stock.2, &mut row)
+    {
+        return out;
+    }
+    write_stock(width, height, stock, &mut row)
+}
+
+fn stock_header(width: usize, height: usize, mut row: impl FnMut(usize, &mut [[u8; 3]])) -> (BitWriter, ImageCodes, usize) {
     // Count both variants in one pass. A run repeats the last residual, which
     // is already in the cache, so it needs no extra lookups or insertions.
     let mut frequencies = Frequencies::new();
@@ -78,20 +98,13 @@ pub fn encode(width: usize, height: usize, mut row: impl FnMut(usize, &mut [[u8;
             }
         }
         Symbol::Run(n) => {
-            let (symbol, extra) = run_symbol(n);
-            frequencies.green[RUN_START + symbol as usize] += 1;
+            let (symbol, extra) = prefix(n);
+            frequencies.green[RUN_START + symbol] += 1;
             run_extra_bits += usize::from(extra);
         }
     });
 
-    // RIFF and VP8L chunk headers, sizes filled in at the end.
-    let mut w = BitWriter { out: Vec::with_capacity(128), buffer: 0, nbits: 0 };
-    w.out.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0");
-    w.write_bits(0x2f, 8); // signature
-    w.write_bits(width as u64 - 1, 14);
-    w.write_bits(height as u64 - 1, 14);
-    w.write_bits(0, 1); // alpha not used
-    w.write_bits(0, 3); // version
+    let mut w = BitWriter::new(width, height);
     w.write_bits(0b101, 3); // subtract-green transform
     // Predictor transform in 512-pixel blocks, every block "pixel above".
     w.write_bits(0b111001, 6);
@@ -108,27 +121,24 @@ pub fn encode(width: usize, height: usize, mut row: impl FnMut(usize, &mut [[u8;
         cached
     });
     let plain = encode_header(w, &frequencies, false, run_extra_bits);
-    let (mut w, codes, size) = cached.filter(|cached| cached.2 < plain.2).unwrap_or(plain);
+    cached.filter(|cached| cached.2 < plain.2).unwrap_or(plain)
+}
+
+fn write_stock(
+    width: usize,
+    height: usize,
+    (mut w, codes, size): (BitWriter, ImageCodes, usize),
+    row: &mut impl FnMut(usize, &mut [[u8; 3]]),
+) -> Vec<u8> {
     w.out.reserve(size - w.out.len());
 
     // Pass 2: the pixels.
     if codes.use_cache {
-        write_pixels::<true>(&mut w, &codes, width, height, &mut row);
+        write_pixels::<true>(&mut w, &codes, width, height, row);
     } else {
-        write_pixels::<false>(&mut w, &codes, width, height, &mut row);
+        write_pixels::<false>(&mut w, &codes, width, height, row);
     }
-    w.flush();
-
-    let mut out = w.out;
-    let frame = out.len() - 20;
-    if frame % 2 == 1 {
-        out.push(0);
-    }
-    debug_assert_eq!(out.len(), size);
-    let riff = out.len() as u32 - 8;
-    out[4..8].copy_from_slice(&riff.to_le_bytes());
-    out[16..20].copy_from_slice(&(frame as u32).to_le_bytes());
-    out
+    w.finish(size)
 }
 
 struct ImageCodes {
@@ -136,6 +146,25 @@ struct ImageCodes {
     red: [(u16, u8); 256],
     blue: [(u16, u8); 256],
     use_cache: bool,
+}
+
+impl ImageCodes {
+    fn write(w: &mut BitWriter, frequencies: &Frequencies, use_cache: bool) -> (Self, u64) {
+        let mut codes = ImageCodes { green: [(0, 0); GREEN_SIZE], red: [(0, 0); 256], blue: [(0, 0); 256], use_cache };
+        let green_size = if use_cache { GREEN_SIZE } else { CACHE_START };
+        let green_bits = write_channel(w, &frequencies.green[..green_size], &mut codes.green[..green_size]);
+        let red_bits = write_channel(w, &frequencies.red, &mut codes.red);
+        let blue_bits = write_channel(w, &frequencies.blue, &mut codes.blue);
+        (codes, green_bits + red_bits + blue_bits)
+    }
+
+    fn literal(&self, out: &mut BitWriter, [r, g, b]: [u8; 3]) {
+        let (green, lg) = self.green[g as usize];
+        let (red, lr) = self.red[r as usize];
+        let (blue, lb) = self.blue[b as usize];
+        let code = u64::from(green) | u64::from(red) << lg | u64::from(blue) << (lg + lr);
+        out.write_bits(code, lg + lr + lb);
+    }
 }
 
 fn encode_header(
@@ -150,18 +179,11 @@ fn encode_header(
     }
     w.write_bits(0, 1); // no meta Huffman codes
 
-    let mut codes = ImageCodes {
-        green: [(0, 0); GREEN_SIZE], red: [(0, 0); 256], blue: [(0, 0); 256], use_cache,
-    };
-    let green_size = if use_cache { GREEN_SIZE } else { CACHE_START };
-    let green_bits = write_channel(&mut w, &frequencies.green[..green_size], &mut codes.green[..green_size]);
-    let red_bits = write_channel(&mut w, &frequencies.red, &mut codes.red);
-    let blue_bits = write_channel(&mut w, &frequencies.blue, &mut codes.blue);
+    let (codes, bits) = ImageCodes::write(&mut w, frequencies, use_cache);
     write_simple_huffman_tree(&mut w, 0, None); // alpha: always 0 after prediction
     write_simple_huffman_tree(&mut w, 1, None); // distance: the previous pixel
 
-    let bits = w.out.len() as u64 * 8 + u64::from(w.nbits) + green_bits + red_bits + blue_bits + run_extra_bits as u64;
-    let size = bits.div_ceil(8).next_multiple_of(2) as usize; // RIFF padding
+    let size = w.file_size(bits + run_extra_bits as u64);
     (w, codes, size)
 }
 
@@ -194,17 +216,11 @@ fn write_pixels<const CACHE: bool>(
                 return;
             }
             let [_, r, g, b] = argb.to_be_bytes();
-            let (green, lg) = codes.green[g as usize];
-            let (red, lr) = codes.red[r as usize];
-            let (blue, lb) = codes.blue[b as usize];
-            let code = u64::from(green) | u64::from(red) << lg | u64::from(blue) << (lg + lr);
-            w.write_bits(code, lg + lr + lb);
+            codes.literal(w, [r, g, b]);
         }
         Symbol::Run(n) => {
-            let (symbol, extra) = run_symbol(n);
-            let (code, len) = codes.green[RUN_START + symbol as usize];
-            let bits = (n as u64 - 1) & ((1 << extra) - 1);
-            w.write_bits(u64::from(code) | bits << len, len + extra);
+            let (symbol, extra) = prefix(n);
+            w.write_extra(codes.green[RUN_START + symbol], n, extra);
         }
     });
 }
@@ -226,7 +242,7 @@ fn residuals(width: usize, height: usize, row: &mut impl FnMut(usize, &mut [[u8;
         row(y, &mut cur);
         // Predict from the pixel above. The first row instead uses the
         // pixel to the left, with black at the top-left corner.
-        let mut predict = |(pixel, predicted): (&[u8; 3], &[u8; 3])| {
+        let mut predict = |pixel: &[u8; 3], predicted: &[u8; 3], last: &mut u32, run: &mut usize| {
             let res = if pixel == predicted {
                 0
             } else {
@@ -235,21 +251,44 @@ fn residuals(width: usize, height: usize, row: &mut impl FnMut(usize, &mut [[u8;
                 let g = g.wrapping_sub(pg);
                 u32::from_be_bytes([0, r.wrapping_sub(pr).wrapping_sub(g), g, b.wrapping_sub(pb).wrapping_sub(g)])
             };
-            if last == res && run < 4096 {
-                run += 1;
+            if *last == res && *run < 4096 {
+                *run += 1;
                 return;
             }
-            if run > 0 {
-                emit(Symbol::Run(run));
-                run = 0;
+            if *run > 0 {
+                emit(Symbol::Run(*run));
+                *run = 0;
             }
             emit(Symbol::Pixel(res));
-            last = res;
+            *last = res;
         };
         if y == 0 {
-            cur.iter().zip(std::iter::once(&[0; 3]).chain(&cur)).for_each(predict);
+            for (p, left) in cur.iter().zip(std::iter::once(&[0; 3]).chain(&cur)) {
+                predict(p, left, &mut last, &mut run);
+            }
+        } else if width >= 32 && (cur[..16] == prev[..16] || cur[width - 16..] == prev[width - 16..]) {
+            // A flat margin suggests more identical spans in this row.
+            // Extend zero residual runs eight at a time, leaving the exact
+            // 4096 restart to the scalar path. Skip this on textured rows.
+            const N: usize = 8;
+            let (pixels, tail) = cur.as_chunks::<N>();
+            let (above, end) = prev.as_chunks::<N>();
+            for (a, b) in pixels.iter().zip(above) {
+                if last == 0 && run <= 4096 - N && a == b {
+                    run += N;
+                } else {
+                    for (p, q) in a.iter().zip(b) {
+                        predict(p, q, &mut last, &mut run);
+                    }
+                }
+            }
+            for (p, q) in tail.iter().zip(end) {
+                predict(p, q, &mut last, &mut run);
+            }
         } else {
-            cur.iter().zip(&prev).for_each(&mut predict);
+            for (p, q) in cur.iter().zip(&prev) {
+                predict(p, q, &mut last, &mut run);
+            }
         }
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -258,15 +297,14 @@ fn residuals(width: usize, height: usize, row: &mut impl FnMut(usize, &mut [[u8;
     }
 }
 
-/// The length prefix symbol and extra bits for a run of `n` (LZ77 length).
-fn run_symbol(n: usize) -> (u16, u8) {
+/// VP8L uses the same prefix scheme for lengths and mapped distances.
+fn prefix(n: usize) -> (usize, u8) {
+    debug_assert!((1..=1 << 20).contains(&n));
     if n <= 4 {
-        return (n as u16 - 1, 0);
+        return (n - 1, 0);
     }
-    let len = n as u16 - 1;
-    let highest_bit = len.ilog2() as u16;
-    let second_highest_bit = (len >> (highest_bit - 1)) & 1;
-    (2 * highest_bit + second_highest_bit, (highest_bit - 1) as u8)
+    let high = (n - 1).ilog2() as usize;
+    (2 * high + (((n - 1) >> (high - 1)) & 1), high as u8 - 1)
 }
 
 #[derive(Clone)]
@@ -277,6 +315,43 @@ struct BitWriter {
 }
 
 impl BitWriter {
+    fn new(width: usize, height: usize) -> Self {
+        // RIFF and VP8L chunk headers, sizes filled in at the end.
+        let mut w = BitWriter { out: Vec::with_capacity(128), buffer: 0, nbits: 0 };
+        w.out.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0");
+        w.write_bits(0x2f, 8); // signature
+        w.write_bits(width as u64 - 1, 14);
+        w.write_bits(height as u64 - 1, 14);
+        w.write_bits(0, 1); // alpha not used
+        w.write_bits(0, 3); // version
+        w
+    }
+
+    fn file_size(&self, data_bits: u64) -> usize {
+        let bits = self.out.len() as u64 * 8 + u64::from(self.nbits) + data_bits;
+        bits.div_ceil(8).next_multiple_of(2) as usize
+    }
+
+    fn finish(mut self, size: usize) -> Vec<u8> {
+        self.flush();
+
+        let mut out = self.out;
+        let frame = out.len() - 20;
+        if frame % 2 == 1 {
+            out.push(0);
+        }
+        debug_assert_eq!(out.len(), size);
+        let riff = out.len() as u32 - 8;
+        out[4..8].copy_from_slice(&riff.to_le_bytes());
+        out[16..20].copy_from_slice(&(frame as u32).to_le_bytes());
+        out
+    }
+
+    fn write_extra(&mut self, (code, len): (u16, u8), n: usize, extra: u8) {
+        let bits = (n as u64 - 1) & ((1 << extra) - 1);
+        self.write_bits(u64::from(code) | bits << len, len + extra);
+    }
+
     fn write_bits(&mut self, bits: u64, nbits: u8) {
         debug_assert!(nbits <= 64);
         self.buffer |= bits << self.nbits;
@@ -548,6 +623,14 @@ mod tests {
 
     fn verify(name: &str, w: usize, h: usize, pixel: impl Fn(usize, usize) -> [u8; 3]) -> (Vec<u8>, usize) {
         let px: Vec<_> = (0..w * h).map(|i| pixel(i % w, i / w)).collect();
+        let got = round_trip(name, w, &px);
+        let baseline = reference(w, h, &px).len();
+        eprintln!("{name}: {} bytes vs {baseline} with image-webp", got.len());
+        (got, baseline)
+    }
+
+    fn round_trip(name: &str, w: usize, px: &[[u8; 3]]) -> Vec<u8> {
+        let h = px.len() / w;
         let mut rows = 0;
         let got = encode(w, h, |y, row| {
             assert_eq!(y, rows % h, "{name}");
@@ -555,14 +638,32 @@ mod tests {
             row.copy_from_slice(&px[y * w..][..w]);
         });
         assert_eq!(rows, h * 2, "{name}");
-        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&got)).unwrap();
+        check_pixels(name, w, px, &got);
+        got
+    }
+
+    pub(super) fn check_pixels(name: &str, w: usize, px: &[[u8; 3]], got: &[u8]) {
+        let h = px.len() / w;
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(got)).unwrap();
         assert_eq!(decoder.dimensions(), (w as u32, h as u32), "{name}");
         let mut buf = vec![0; decoder.output_buffer_size().unwrap()];
         decoder.read_image(&mut buf).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(buf, px.as_flattened(), "{name}");
-        let baseline = reference(w, h, &px).len();
-        eprintln!("{name}: {} bytes vs {baseline} with image-webp", got.len());
-        (got, baseline)
+        if buf != px.as_flattened() {
+            let first = buf.iter().zip(px.as_flattened()).position(|(a, b)| a != b);
+            panic!("{name}: first differing RGB byte {first:?}");
+        }
+    }
+
+    fn compare_stock(name: &str, w: usize, px: &[[u8; 3]]) -> (Vec<u8>, Vec<u8>) {
+        let h = px.len() / w;
+        let mut row = |y: usize, dst: &mut [[u8; 3]]| dst.copy_from_slice(&px[y * w..][..w]);
+        let header = stock_header(w, h, &mut row);
+        let stock = write_stock(w, h, header, &mut row);
+        check_pixels(name, w, px, &stock);
+        let got = round_trip(name, w, px);
+        eprintln!("{name} {w}x{h}: {} vs {} stock bytes", got.len(), stock.len());
+        assert!(got.len() <= stock.len(), "{name}");
+        (got, stock)
     }
 
     const GLYPH: [u8; 9] = [
@@ -596,6 +697,8 @@ mod tests {
     fn round_trips_small_and_flat_regions() {
         let (one, _) = verify("1x1", 1, 1, |_, _| [1, 2, 3]);
         assert!(!uses_cache(&one));
+        verify("7x5", 7, 5, text);
+        verify("63x64", 63, 64, text);
         verify("1x5", 1, 5, |_, y| [y as u8, 2, 3]);
         verify("5x1", 5, 1, |x, _| [1, 2, 3 + x as u8]);
         verify("black with runs past 4096", 300, 40, |_, _| [0; 3]);
@@ -662,5 +765,214 @@ mod tests {
             }
         });
         assert!(tile.len() < baseline);
+    }
+
+    fn color(i: usize) -> [u8; 3] {
+        [(i * 31) as u8, (i * 13) as u8, (i / 256 + 27) as u8]
+    }
+
+    #[test]
+    fn indexed_color_boundaries_and_odd_row_padding() {
+        let w = 513;
+        for n in [2, 3, 4, 5, 16, 17, 255, 256] {
+            let mut px: Vec<_> = (0..w * 177)
+                .map(|i| {
+                    let x = (i % w) / 6;
+                    let y = (i / w) % 37;
+                    let key = ((x + y * 86) as u32).wrapping_mul(0x9e3779b1);
+                    color((key ^ (key >> 17)) as usize % n)
+                })
+                .collect();
+            let (got, _) = compare_stock("palette", w, &px);
+            assert_eq!(got[25] & 7, 7, "{n} colors should use indexing");
+            let size_minus_one = (got[25] >> 3) | (got[26] << 5);
+            assert_eq!(usize::from(size_minus_one) + 1, n);
+            // A new color after the probe must never alias index zero.
+            *px.last_mut().unwrap() = color(256);
+            let (got, stock) = compare_stock("late palette overflow", w, &px);
+            assert!(got == stock);
+        }
+    }
+
+    // A small bitmap font keeps these tests independent of installed fonts.
+    // Use variable line lengths, indentation, spacing and edge coverage.
+    fn text_band(width: usize, binary: bool, proportional: bool) -> Vec<[u8; 3]> {
+        const FONT: [[u8; 7]; 10] = [
+            [14, 17, 19, 21, 25, 17, 14],
+            [4, 12, 4, 4, 4, 4, 14],
+            [14, 17, 1, 2, 4, 8, 31],
+            [30, 1, 1, 14, 1, 1, 30],
+            [2, 6, 10, 18, 31, 2, 2],
+            [31, 16, 16, 30, 1, 1, 30],
+            [14, 16, 16, 30, 17, 17, 14],
+            [31, 1, 2, 4, 8, 8, 8],
+            [14, 17, 17, 14, 17, 17, 14],
+            [14, 17, 17, 15, 1, 1, 14],
+        ];
+        let mut px = vec![[18; 3]; width * 256];
+        let mut state = 113u32;
+        for y in (3..242).step_by(18) {
+            for pane in (0..width).step_by(960) {
+                let mut x = pane + 6 + (y * 7 + pane) % 84;
+                let end = width.min(pane + 840 - (y * 11 + pane) % 320);
+                // Repeated numeric tokens interspersed with changing values.
+                let mut token = 0;
+                let mut remaining = 0;
+                while x + 7 < end {
+                    if remaining == 0 {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        token = [1204, 3621, 7318, 8241, 9821, 4023, 6379, state as usize][(state >> 29) as usize];
+                        remaining = 4;
+                    }
+                    let c = token % 10;
+                    token /= 10;
+                    remaining -= 1;
+                    for (gy, &bits) in FONT[c].iter().enumerate() {
+                        for gx in 0..5 {
+                            if bits & (16 >> gx) == 0 {
+                                continue;
+                            }
+                            for dy in 0..2 {
+                                let i = (y + gy * 2 + dy) * width + x + gx;
+                                px[i] = [if binary { 230 } else { 210 + (gy * 2 + dy) as u8 }; 3];
+                                if !binary {
+                                    px[i + 1] = [40 + ((gy * 31 + gx * 5 + c * 7 + dy * 11) % 140) as u8; 3];
+                                }
+                            }
+                        }
+                    }
+                    x += if proportional { 7 + c % 5 } else { 9 };
+                    if remaining == 0 {
+                        x += 9;
+                    }
+                }
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn compresses_dense_code_bands_without_indexing_gray_ramps() {
+        for w in [1920, 3840] {
+            let px = text_band(w, false, false);
+            let (got, stock) = compare_stock("code", w, &px);
+            assert_eq!(got[25] & 15, 5, "subtract-green only");
+            assert!(got.len() * 5 <= stock.len() * 2);
+        }
+    }
+
+    #[test]
+    fn binary_terminal_and_proportional_text() {
+        for (name, binary) in [("terminal", true), ("proportional", false)] {
+            let px = text_band(1920, binary, !binary);
+            let (got, stock) = compare_stock(name, 1920, &px);
+            assert_eq!(got[25] & 7, if binary { 7 } else { 5 });
+            assert!(got.len() < stock.len());
+        }
+    }
+
+    #[test]
+    fn chart_crosses_the_rgb_history_window() {
+        let w = 1920;
+        let mut px = vec![[245, 248, 255]; w * 256];
+        for y in (12..256).step_by(32) {
+            px[y * w..][..w].fill([201, 205, 212]);
+        }
+        for x in 0..w {
+            for curve in 0..4 {
+                let y = 18 + curve * 60 + (x / (curve + 1) % 51usize).abs_diff(25);
+                px[y * w + x] = color(curve);
+                px[(y + 1) * w + x] = color(x % 300);
+            }
+        }
+        let (got, stock) = compare_stock("line chart", w, &px);
+        assert!(got.len() < stock.len());
+    }
+
+    #[test]
+    fn noise_controls_keep_the_stock_stream() {
+        for percent in [2, 12, 20, 100] {
+            let mut state = 0x13a7_9482u32;
+            let px: Vec<_> = (0..1920 * 256)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    if state % 100 >= percent {
+                        [112; 3]
+                    } else if percent == 2 || percent == 20 {
+                        [if state >> 31 == 0 { 0 } else { 255 }; 3]
+                    } else {
+                        let [r, g, b, _] = state.to_le_bytes();
+                        [r, g, b]
+                    }
+                })
+                .collect();
+            let (got, stock) = compare_stock("noise", 1920, &px);
+            assert!(got == stock, "{percent}% noise");
+        }
+    }
+
+    #[test]
+    fn photo_crop_keeps_the_stock_stream() {
+        // 64x48 at +410+350 in the stride experiment's mountains photo
+        // control, stored as VP8 to keep this test independent of ImageMagick.
+        const CROP: &[u8] = &[
+            82, 73, 70, 70, 182, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 170, 0, 0, 0, 240, 6, 0, 157, 1, 42, 64, 0, 48, 0, 62,
+            165, 68, 153, 73, 38, 36, 34, 33, 45, 92, 205, 176, 192, 20, 137, 103, 0, 201, 76, 54, 133, 1, 40, 42, 119, 52, 202,
+            218, 40, 59, 165, 72, 156, 86, 54, 104, 37, 101, 28, 8, 249, 228, 95, 150, 144, 80, 209, 45, 20, 195, 121, 186, 128,
+            0, 254, 240, 124, 208, 139, 146, 8, 4, 67, 142, 28, 23, 103, 94, 107, 11, 188, 145, 200, 154, 13, 197, 96, 155, 136,
+            243, 136, 255, 11, 184, 38, 158, 190, 212, 141, 181, 161, 38, 16, 121, 27, 209, 129, 205, 10, 126, 38, 103, 69, 77,
+            225, 48, 97, 156, 178, 56, 236, 76, 161, 84, 99, 204, 55, 229, 218, 180, 248, 173, 192, 61, 99, 218, 201, 125, 213,
+            97, 136, 133, 161, 92, 73, 113, 25, 46, 159, 104, 37, 69, 144, 173, 30, 216, 195, 127, 196, 103, 100, 9, 31, 41, 207,
+            88, 69, 0, 0,
+        ];
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(CROP)).unwrap();
+        let mut rgb = vec![0; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut rgb).unwrap();
+        let (got, stock) = compare_stock("photo crop", 64, rgb.as_chunks::<3>().0);
+        assert!(got == stock);
+    }
+
+    #[test]
+    fn awkward_dimensions_and_palette_changes() {
+        for i in 0..80 {
+            let w = [1, 3, 8, 9, 13, 31, 79, 132, 261, 4097][i % 10];
+            let h = if w > 1000 { 8 } else { 1 + i * 59 % 170 };
+            let px: Vec<_> = (0..w * h)
+                .map(|j| {
+                    let k = (j % w / 6 + j / w * 3) % (2 + i % 17);
+                    if i % 3 == 0 && j / w < 70 { [k as u8; 3] } else { color(k) }
+                })
+                .collect();
+            compare_stock("awkward block", w, &px);
+        }
+    }
+
+    #[test]
+    fn bounded_match_list_falls_back_on_too_many_short_runs() {
+        let w = 1920;
+        let mut state = 113u32;
+        let mut px = Vec::with_capacity(w * 256);
+        for _ in 0..w * 256 / 6 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = state.to_le_bytes();
+            px.extend([[r, g, b]; 6]);
+        }
+        let (got, stock) = compare_stock("copy budget", w, &px);
+        assert!(got == stock);
+    }
+
+    #[test]
+    fn late_size_guard_retains_the_predictor_on_a_gradient() {
+        let w = 512;
+        let px: Vec<_> = (0..w * 151).map(|i| [((i % w) / 5 + i / w) as u8; 3]).collect();
+        let mut search = stride::Search::new(w, 151);
+        for (y, row) in px.chunks_exact(w).enumerate() {
+            search.push(y, row);
+        }
+        assert!(search.finish().is_some(), "must reach the final size comparison");
+        let (got, stock) = compare_stock("gradient", w, &px);
+        assert!(got == stock);
     }
 }

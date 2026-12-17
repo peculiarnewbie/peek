@@ -158,6 +158,9 @@ pub enum Screen {
 }
 
 pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Result<()> {
+    if matches!(shared.screen, Screen::Here(_)) {
+        crate::engine::enable_warm_preview();
+    }
     let app = Router::new()
         .route("/", get(index))
         .route("/manifest.webmanifest", get(|| asset("application/manifest+json", MANIFEST)))
@@ -195,8 +198,9 @@ pub async fn serve(shared: Arc<Shared>, listener: TcpListener) -> std::io::Resul
 
 /// Both ends of a connection: who it is from, and which of our addresses it
 /// reached.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Peer {
+    tcp: Option<Arc<std::net::TcpStream>>,
     remote: SocketAddr,
     local: Option<SocketAddr>,
 }
@@ -221,7 +225,11 @@ impl Listener for NoDelay {
 
 impl Connected<IncomingStream<'_, NoDelay>> for Peer {
     fn connect_info(stream: IncomingStream<'_, NoDelay>) -> Self {
-        Peer { remote: *stream.remote_addr(), local: stream.io().local_addr().ok() }
+        Peer {
+            remote: *stream.remote_addr(),
+            local: stream.io().local_addr().ok(),
+            tcp: crate::tcp_tune::duplicate(stream.io()),
+        }
     }
 }
 
@@ -340,11 +348,83 @@ async fn asset(content_type: &'static str, body: &'static [u8]) -> impl IntoResp
     ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body)
 }
 
-async fn index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
-        include_str!("../client/dist/index.html"),
-    )
+// All three representations are the same static page. Only an authenticated
+// socket can receive screen pixels.
+const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html"));
+const INDEX_BR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.br"));
+const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+
+// Takes the request itself: the HeaderMap extractor would copy every header.
+async fn index(req: Request) -> Response {
+    let page = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::VARY, "Accept-Encoding"),
+    ];
+    match page_encoding(req.headers()) {
+        Encoding::Brotli => (page, [(header::CONTENT_ENCODING, "br")], INDEX_BR).into_response(),
+        Encoding::Gzip => (page, [(header::CONTENT_ENCODING, "gzip")], INDEX_GZ).into_response(),
+        Encoding::Identity => (page, INDEX).into_response(),
+        Encoding::None => (StatusCode::NOT_ACCEPTABLE, page).into_response(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Encoding { Brotli, Gzip, Identity, None }
+
+/// RFC 9110 12.5.3. Prefer br, gzip, then identity at equal weight.
+/// Keep the lowest weight across repeated entries, including exclusions.
+fn page_encoding(headers: &HeaderMap) -> Encoding {
+    let (mut br, mut gzip, mut identity, mut any) = (None, None, None, None);
+    let lower = |slot: &mut Option<f32>, q: f32| *slot = Some(slot.map_or(q, |s| s.min(q)));
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else { return Encoding::Identity };
+        for item in value.split(',') {
+            let mut parts = item.splitn(2, ';');
+            let coding = parts.next().unwrap().trim();
+            // Only one optional weight is valid. A malformed explicit entry
+            // must not fall back to a wildcard or override an earlier q=0.
+            let q = match parts.next() {
+                None => 1.0,
+                Some(weight) => weight.split_once('=')
+                    .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+                    .and_then(|(_, v)| qvalue(v.trim()))
+                    .unwrap_or(0.0),
+            };
+            if coding.eq_ignore_ascii_case("br") {
+                lower(&mut br, q);
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                lower(&mut gzip, q);
+            } else if coding.eq_ignore_ascii_case("identity") {
+                lower(&mut identity, q);
+            } else if coding == "*" {
+                lower(&mut any, q);
+            }
+        }
+    }
+    let br = br.or(any).unwrap_or(0.0);
+    let gzip = gzip.or(any).unwrap_or(0.0);
+    // Implicit identity is a fallback even if no codings were advertised.
+    let plain = identity.or(any);
+    if br > 0.0 && br >= gzip && br >= plain.unwrap_or_default() {
+        Encoding::Brotli
+    } else if gzip > 0.0 && gzip >= plain.unwrap_or_default() {
+        Encoding::Gzip
+    } else if plain == Some(0.0) {
+        Encoding::None
+    } else {
+        Encoding::Identity
+    }
+}
+
+/// An RFC 9110 qvalue: 0 to 1 with at most three decimals.
+fn qvalue(v: &str) -> Option<f32> {
+    let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
+    if !matches!(whole, "0" | "1") || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let q: f32 = v.parse().ok()?;
+    (q <= 1.0).then_some(q)
 }
 
 /// Constant-time comparison, so response timing says nothing about the token.
@@ -1377,6 +1457,7 @@ async fn local_revoke(State(shared): State<Arc<Shared>>, headers: HeaderMap, bod
     }
     let id = String::from_utf8_lossy(&body).trim().to_string();
     if shared.pairing.revoke(&id) {
+        crate::engine::invalidate_preview();
         crate::log!("unpaired browser {id}");
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -1405,7 +1486,7 @@ async fn ws(
     }
     upgrade
         .max_message_size((MAX_CLIPBOARD * 4).max(MAX_CLIPBOARD_IMAGE) + 4096)
-        .on_upgrade(move |socket| client(socket, shared, query, addr, web))
+        .on_upgrade(move |socket| client(socket, shared, query, peer, web))
 }
 
 /// The messages the server answers itself, or passes to a provider by
@@ -1496,7 +1577,8 @@ fn from_provider(name: &str, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> scr
 
 /// `web`: opened by the hosted client, which always needs a token (a paired
 /// one, or the host's own), even on a host started with `--no-token`.
-async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<String, String>, addr: SocketAddr, web: bool) {
+async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<String, String>, peer: Peer, web: bool) {
+    let addr = peer.remote;
     let given = query.get("token").map_or("", String::as_str);
     let Some(access) = authenticate(&shared, given, web) else {
         crate::log!("bad token from {}", addr.ip());
@@ -1521,13 +1603,31 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     if query.get("vis").is_none_or(|v| v != "0") {
         shared.plugins.set_screen_visible(id, true);
     }
+    // Loopback sockets behind `tailscale serve` (or another local proxy) only
+    // observe the localhost hop, whose sub-millisecond RTT and huge delivery
+    // rate mislead TCP_INFO pacing and window sizing for the real client path.
+    let tcp = peer.tcp.filter(|_| !canonical(addr.ip()).is_loopback());
+    if let Some(tcp) = &tcp {
+        crate::tcp_tune::tune(tcp);
+    }
     let (tx, mut rx) = unbounded_channel::<Out>();
     let reply = tx.clone();
     // The providers this socket has a channel on.
     let mut opened: HashMap<String, String> = HashMap::new();
+    // Keep the screen bounded even if a blocked writer stops draining.
+    // Dropping a committed delta would invalidate later copies and cache hits.
+    let (frames, mut pictures) = tokio::sync::mpsc::channel(16);
+    let overflow = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(screen::Transport::new(tcp.clone()));
+    let full = overflow.clone();
+    let screen_sink: screen::Sink = Arc::new(move |out| {
+        if frames.try_send(out).is_err() { full.notify_one(); }
+    });
     let mut session = match &shared.screen {
-        Screen::Here(screen) => Some(screen::open(screen, id, &query, Arc::new(move |out| drop(tx.send(out))))),
+        Screen::Here(screen) => Some(screen::open_socket(screen, id, &query, screen_sink, Some(transport.clone()))),
         Screen::Provider(link) => {
+            // The service provider reserves each wave against browser
+            // ACKs before it crosses the process boundary.
             link.open_to(id, &query, tx);
             None
         }
@@ -1540,7 +1640,14 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
     let (sink, stream) = socket.split();
     let revoked = access.revoked();
     tokio::pin!(revoked);
-    let mut stream = stream.take_until(revoked);
+    let stopped = async {
+        tokio::select! {
+            _ = &mut revoked => true,
+            _ = overflow.notified() => false,
+        }
+    };
+    tokio::pin!(stopped);
+    let mut stream = stream.take_until(stopped);
     // The writer owns the sink for its whole lifetime. On revocation we
     // abort it and reclaim the sink, bypassing queued frames and blocked sends.
     let sink = Arc::new(tokio::sync::Mutex::new(sink));
@@ -1550,20 +1657,34 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         let mut sink = output.lock().await;
         let mut ping = tokio::time::interval(PING_EVERY);
         loop {
-            let msg = tokio::select! {
-                out = rx.recv() => match out {
-                    Some(Out::Text(text)) => Message::Text(text.into()),
-                    Some(Out::Binary(mut bytes)) if clip_url && bytes.len() > 1 && bytes[0] == BIN_OUT_CLIPBOARD_PNG => {
-                        bytes.remove(0);
-                        match clips.clip_offers.put(bytes) {
-                            Some(id) => Message::Text(serde_json::json!({ "t": "clipimg", "id": id }).to_string().into()),
-                            None => continue,
+            let out = tokio::select! {
+                out = pictures.recv(), if matches!(clips.screen, Screen::Here(_)) => out,
+                _ = transport.ready.notified() => match transport.claim(&mut pictures) {
+                    Some((out, seq)) => {
+                        if let (Some(seq), Screen::Here(screen), Out::Binary(msg)) = (seq, &clips.screen, &out) {
+                            screen.wave_started(id, seq, msg.len());
                         }
+                        Some(out)
                     }
-                    Some(Out::Binary(bytes)) => Message::Binary(bytes.into()),
-                    None => break,
+                    None => continue,
                 },
-                _ = ping.tick() => Message::Ping(Default::default()),
+                out = rx.recv() => out,
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() { break; }
+                    continue;
+                }
+            };
+            let msg = match out {
+                Some(Out::Text(text)) => Message::Text(text.into()),
+                Some(Out::Binary(mut bytes)) if clip_url && bytes.len() > 1 && bytes[0] == BIN_OUT_CLIPBOARD_PNG => {
+                    bytes.remove(0);
+                    match clips.clip_offers.put(bytes) {
+                        Some(id) => Message::Text(serde_json::json!({ "t": "clipimg", "id": id }).to_string().into()),
+                        None => continue,
+                    }
+                }
+                Some(Out::Binary(bytes)) => Message::Binary(bytes.into()),
+                None => break,
             };
             if sink.send(msg).await.is_err() {
                 break;
@@ -1571,18 +1692,20 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         }
     });
 
+    let mut last_service_sample: Option<Instant> = None;
     // Browsers answer pings on their own, so silence means the client is gone.
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, stream.next()).await {
         let text = match msg {
             Message::Text(text) => text,
-            // Only the screen takes binary from the client (a pasted image).
+            // A tile inventory is a screen capability, including for viewers.
             Message::Binary(bytes) => {
-                if !shared.view_only {
-                    match (&shared.screen, &mut session) {
-                        (Screen::Here(screen), Some(session)) => session.binary(screen, &bytes),
-                        (Screen::Provider(link), _) => link.binary(id, &bytes),
-                        (Screen::Here(_), None) => {}
-                    }
+                if bytes.first() == Some(&screen::BIN_INVENTORY) {
+                    if bytes.len() > 1 + crate::engine::opfs_cache::MAX_INVENTORY { continue; }
+                } else if shared.view_only { continue; }
+                match (&shared.screen, &mut session) {
+                    (Screen::Here(screen), Some(session)) => session.binary(screen, &bytes),
+                    (Screen::Provider(link), _) => link.binary(id, &bytes),
+                    (Screen::Here(_), None) => {}
                 }
                 continue;
             }
@@ -1695,7 +1818,21 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
                 }
                 match (&shared.screen, &mut session) {
                     (Screen::Here(screen), Some(session)) => session.message(screen, &text),
-                    (Screen::Provider(link), _) => link.text(id, &text),
+                    (Screen::Provider(link), _) => {
+                        // Only the service owns the socket. Send its latest
+                        // path measurements to the capture provider with
+                        // the draw ACK, entirely inside the private pipe.
+                        if last_service_sample.is_none_or(|at| at.elapsed() >= Duration::from_millis(100))
+                            && message_tag(&text).as_deref() == Some("ack")
+                            && let Some(tcp) = tcp.as_deref()
+                            && let Some(ack) = screen::provider_ack(&text, tcp)
+                        {
+                            last_service_sample = Some(Instant::now());
+                            link.text(id, &ack);
+                        } else {
+                            link.text(id, &text);
+                        }
+                    }
                     (Screen::Here(_), None) => {}
                 }
             }
@@ -1708,7 +1845,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
         (Screen::Provider(link), _) => link.close(id),
         (Screen::Here(_), None) => {}
     }
-    if stream.is_stopped() {
+    if stream.take_result() == Some(true) {
         close_revoked(&mut *sink.lock().await).await;
     }
     drop((stream, sink));
@@ -1722,6 +1859,93 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, query: HashMap<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encoding(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn the_machine_page_prefers_the_best_acceptable_encoding() {
+        use Encoding::{Brotli, Gzip, Identity};
+        for (header, expected) in [
+            ("gzip, deflate, br, zstd", Brotli), ("  Br ,\tGZip  ", Brotli), ("*", Brotli),
+            ("br;q=1, *;q=0.1", Brotli), ("gzip;q=0, *", Brotli), ("br;q=0.1", Brotli),
+            ("gzip;q=0.5, *", Brotli), ("br, identity", Brotli), ("br, *;q=0", Brotli),
+            ("gzip", Gzip), ("gzip ; Q=1.000", Gzip), ("x-gzip", Gzip),
+            ("br;q=0.2, gzip;q=0.3", Gzip), ("gzip;q=0.5, identity;q=0.5", Gzip),
+            ("br;q=0, *", Gzip), ("br;q=abc, *", Gzip), ("br;q=0, gzip, identity;q=0", Gzip),
+            ("", Identity), ("identity", Identity), ("deflate, zstd", Identity), ("gzips", Identity),
+            ("gzip;q=0", Identity), ("gzip; q=0.000", Identity), ("GZIP;Q=0.0", Identity),
+            ("gzip;q=2", Identity), ("gzip;q=abc", Identity), ("gzip;q=0;q=1", Identity),
+            ("gzip;q", Identity), ("gzip;q=0.1234", Identity), ("gzip;q=-1", Identity),
+            ("br;q=0.4, gzip;q=0.5, identity", Identity), ("gzip, gzip;q=0", Identity),
+            ("br, br;q=0", Identity), ("br; q=0.000, gzip;q=0, *", Identity), (",;,", Identity),
+            ("*;q=0, identity", Identity), ("*;q=0", Encoding::None),
+            ("identity;q=0", Encoding::None), ("br;q=0, gzip;q=0, identity;q=0", Encoding::None),
+        ] {
+            assert_eq!(page_encoding(&encoding(&[header])), expected, "{header:?}");
+        }
+        assert_eq!(page_encoding(&HeaderMap::new()), Identity);
+        assert_eq!(page_encoding(&encoding(&["gzip", "br"])), Brotli);
+        assert_eq!(page_encoding(&encoding(&["gzip, br", "br;q=0"])), Gzip);
+        assert_eq!(page_encoding(&encoding(&["gzip", "x-gzip;q=0"])), Identity);
+        let mut odd = HeaderMap::new();
+        odd.insert(header::ACCEPT_ENCODING, HeaderValue::from_bytes(b"gzip\xff").unwrap());
+        assert_eq!(page_encoding(&odd), Identity);
+    }
+
+    #[test]
+    fn the_brotli_page_expands_to_the_exact_embedded_page() {
+        use std::process::{Command, Stdio};
+        use std::io::Write;
+        assert!(INDEX_BR.len() < INDEX_GZ.len());
+        let mut child = Command::new(env!("PEEK_BUILD_JS"))
+            .args(["-e", "process.stdout.write(require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync(0)))"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(INDEX_BR).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout == INDEX);
+    }
+
+    #[test]
+    fn the_gzipped_machine_page_is_the_page_and_built_the_same_every_time() {
+        use std::io::Read;
+        assert!(INDEX_GZ.len() < INDEX.len());
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(INDEX_GZ).read_to_end(&mut back).unwrap();
+        assert!(back == INDEX, "gzip copy does not expand to the page");
+        // Gzip header: magic, deflate, no flags (so no file name), zero mtime.
+        assert_eq!(&INDEX_GZ[..8], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn the_machine_page_says_how_it_was_encoded_and_that_it_varies() {
+        for (accept, coding, expected) in [
+            (None, None, INDEX),
+            (Some("gzip, br"), Some("br"), INDEX_BR),
+            (Some("br;q=0, gzip"), Some("gzip"), INDEX_GZ),
+            (Some("gzip;q=0, br;q=0"), None, INDEX),
+            (Some("*;q=0"), None, &[][..]),
+        ] {
+            let mut req = Request::new(axum::body::Body::empty());
+            if let Some(a) = accept {
+                *req.headers_mut() = encoding(&[a]);
+            }
+            let res = index(req).await;
+            assert_eq!(res.status(), if expected.is_empty() { StatusCode::NOT_ACCEPTABLE } else { StatusCode::OK });
+            let h = res.headers();
+            assert_eq!(h[header::CONTENT_TYPE], "text/html; charset=utf-8");
+            assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(h[header::VARY], "Accept-Encoding");
+            assert_eq!(h.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), coding, "{accept:?}");
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], expected, "{accept:?}");
+        }
+    }
 
     #[test]
     fn a_view_only_host_passes_on_looking_and_not_acting() {
@@ -1943,11 +2167,11 @@ mod tests {
             let res = plugins_api(state.clone(), headers, body).await;
             assert_eq!(res.status(), StatusCode::OK);
         }
-        let peer = ConnectInfo(Peer { remote: listen, local: Some(listen) });
+        let peer = ConnectInfo(Peer { remote: listen, local: Some(listen), tcp: None });
         for (headers, body) in [(web, with_body.clone()), (bearer.clone(), Bytes::new())] {
             let res = frame_ticket(state.clone(), Path(PLUGINS.into()), headers.clone(), body.clone()).await;
             assert_eq!(res.status(), StatusCode::OK);
-            let res = update(state.clone(), peer, headers.clone(), body.clone()).await;
+            let res = update(state.clone(), peer.clone(), headers.clone(), body.clone()).await;
             assert_eq!(res.status(), StatusCode::FORBIDDEN);
             let reply = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["why"], VIEW_ONLY);

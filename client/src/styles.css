@@ -221,9 +221,9 @@ button.origin:hover { text-decoration: underline; }
 /* ---- stats ---- */
 /* Below the toolbar's row, so the two never overlap on narrow windows. */
 #stats { position: fixed; top: 56px; left: 8px; z-index: 2; width: min(320px, calc(100vw - 16px)); display: none;
-  max-height: calc(100vh - 64px); overflow-y: auto; scrollbar-width: thin; }
-#stats.show { display: block; }
-#stats-head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 6px 0 14px;
+  flex-direction: column; max-height: calc(100vh - 64px); overflow: hidden; }
+#stats.show { display: flex; }
+#stats-head { flex: none; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 6px 0 14px;
   cursor: grab; touch-action: none; }
 #stats.dragging #stats-head { cursor: grabbing; }
 #stats-head button { cursor: pointer; }
@@ -234,7 +234,26 @@ button.origin:hover { text-decoration: underline; }
 body:not(.touch) #stats:not(:hover):not(.pinned):not(.dragging) #stats-body { display: none; }
 #stats:hover #stats-sum, #stats.pinned #stats-sum, #stats.dragging #stats-sum,
 body.touch #stats-sum { visibility: hidden; }
-#stats-body { padding: 2px 14px 14px; }
+#stats-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; scrollbar-width: thin; padding: 2px 14px 14px; }
+body.touch #stats { width: min(280px, calc(100vw - 16px)); }
+body.touch #stats-head { height: 34px; padding: 0 4px 0 10px; }
+body.touch #stats-body { padding: 2px 10px 10px; }
+body.touch #stats .tiles { gap: 6px; }
+body.touch #stats .tile { padding: 6px 8px; }
+body.touch #stats .tile .v { font-size: 16px; }
+body.touch #stats .section { margin-top: 10px; }
+body.touch #stats #chart { height: 52px; }
+@media (max-width: 640px) {
+  #stats { width: min(280px, calc(100vw - 16px)); }
+  #stats-head { height: 34px; padding: 0 4px 0 10px; }
+  #stats-body { padding: 2px 10px 10px; }
+  #stats .tiles { gap: 6px; }
+  #stats .tile { padding: 6px 8px; }
+  #stats .tile .v { font-size: 16px; }
+  #stats .section { margin-top: 10px; }
+  #stats #chart { height: 52px; }
+}
 .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .tile { padding: 8px 10px; border-radius: 8px; background: rgba(255, 255, 255, .04); }
 .tile .k { font-size: 12px; color: var(--muted); }

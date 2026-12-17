@@ -1,22 +1,28 @@
 // Settings kept in this browser (settings.ts): what survives a reload.
-import { beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { Combo } from '../src/keymap';
 
 /** localStorage, as settings.ts reads it on load. */
 const saved = new Map<string, string>();
-(globalThis as { localStorage?: unknown }).localStorage = {
-  getItem: (k: string) => saved.get(k) ?? null,
-  setItem: (k: string, v: string) => { saved.set(k, v); },
-};
+let originalLocalStorage: unknown;
 
 const combos = (n: number): Combo[] =>
   Array.from({ length: n }, (_, i) => ({ mods: ['ctrl'], key: `F${i + 1}` }));
 
 let settings: typeof import('../src/settings');
 beforeAll(async () => {
+  originalLocalStorage = globalThis.localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => saved.get(k) ?? null,
+    setItem: (k: string, v: string) => { saved.set(k, v); },
+  };
   // Saved by a build that let the Send keys menu grow past its limit.
   saved.set('peek-settings', JSON.stringify({ all: { sendKeys: combos(40), quality: 'high' }, machines: { m1: { sendKeys: combos(3) } } }));
-  settings = await import('../src/settings');
+  const fresh = '../src/settings.ts?send-keys-limit';
+  settings = await import(fresh);
+});
+afterAll(() => {
+  (globalThis as { localStorage?: unknown }).localStorage = originalLocalStorage;
 });
 
 describe('the Send keys menu\'s limit', () => {

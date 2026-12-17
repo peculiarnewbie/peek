@@ -9,17 +9,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::engine::{self, Cmd, Out, Quality, View, ViewChange};
+use crate::engine::{self, Cmd, Input, Out, Quality, View, ViewChange};
 use crate::platform::{self, Monitor, input};
 use crate::server::{MAX_CLIPBOARD, MAX_CLIPBOARD_IMAGE};
 
 /// The first byte of a binary message says what it is. From a client: an
 /// image pasted there, as PNG, for the host's clipboard.
 const BIN_CLIPBOARD_PNG: u8 = 1;
+/// One exact inventory per negotiated connection. Safe for view-only peers.
+pub(crate) const BIN_INVENTORY: u8 = 3;
 /// To a client: an image copied on the host, as PNG. (Frames are 1.)
 const BIN_OUT_CLIPBOARD_PNG: u8 = 2;
 /// How many times the watcher looks again at a clipboard change it could
@@ -28,6 +30,50 @@ const CLIP_READ_TRIES: u32 = 4;
 
 /// Where a session's output goes: a socket's queue, or a provider's pipe.
 pub type Sink = Arc<dyn Fn(Out) + Send + Sync>;
+
+/// One cancellable frame between the engine and the socket. The writer
+/// claims it immediately before starting a WebSocket send. Until then the
+/// engine can withdraw it without consuming a sequence number.
+pub(crate) struct Transport {
+    pub tcp: Option<Arc<std::net::TcpStream>>,
+    pub ready: tokio::sync::Notify,
+    wave: Mutex<Option<Vec<u8>>>,
+}
+
+impl Transport {
+    pub fn new(tcp: Option<Arc<std::net::TcpStream>>) -> Self {
+        Self { tcp, ready: tokio::sync::Notify::new(), wave: Mutex::default() }
+    }
+
+    pub fn offer(&self, bytes: Vec<u8>) {
+        let old = self.wave.lock().unwrap().replace(bytes);
+        debug_assert!(old.is_none());
+        self.ready.notify_one();
+    }
+
+    pub fn take(&self) -> Option<Vec<u8>> {
+        self.wave.lock().unwrap().take()
+    }
+
+    /// A normal frame may have arrived between polling the FIFO and
+    /// observing the notification. Keep sequence order even in that race.
+    pub fn claim(&self, fifo: &mut tokio::sync::mpsc::Receiver<Out>) -> Option<(Out, Option<u32>)> {
+        let mut slot = self.wave.lock().unwrap();
+        if let Ok(earlier) = fifo.try_recv() {
+            self.ready.notify_one();
+            return Some((earlier, None));
+        }
+        let bytes = slot.take()?;
+        let seq = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        Some((Out::Binary(bytes), Some(seq)))
+    }
+}
+
+impl Shared {
+    pub fn wave_started(&self, id: u64, seq: u32, bytes: usize) {
+        let _ = self.engine.send(Cmd::WaveStarted { id, seq, bytes });
+    }
+}
 
 pub struct EngineSender {
     tx: Sender<Cmd>,
@@ -115,9 +161,11 @@ enum ClientMsg {
     #[serde(rename = "ping")]
     Ping { n: u32 },
     #[serde(rename = "ack")]
-    Ack { s: u32 },
+    Ack { s: u32, #[serde(default)] net: Option<[u32; 3]> },
     #[serde(rename = "vis")]
     Visible { v: bool },
+    #[serde(rename = "viewport")]
+    Viewport { mon: usize, w: usize, h: usize, r: Option<[u8; 4]>, drag: bool },
     #[serde(rename = "cfg")]
     Configure {
         mon: Option<usize>,
@@ -161,6 +209,14 @@ enum ClientMsg {
     ClipboardImages { on: bool },
 }
 
+/// Internal service-to-provider metadata. The browser ACK remains v4.
+pub(crate) fn provider_ack(text: &str, tcp: &std::net::TcpStream) -> Option<String> {
+    let ClientMsg::Ack { s, .. } = serde_json::from_str(text).ok()? else { return None };
+    let info = crate::tcp_tune::info(tcp)?;
+    let net = [info.rtt.as_micros() as u32, info.min_rtt.as_micros() as u32, info.outstanding as u32];
+    Some(serde_json::json!({ "t": "ack", "s": s, "net": net }).to_string())
+}
+
 /// What one client is currently holding down, so it can be let go of.
 #[derive(Default)]
 struct Held {
@@ -188,6 +244,7 @@ pub struct Session {
     id: u64,
     mon: usize,
     held: Held,
+    inventory_pending: bool,
     /// The query that would open this session as it is now: the one it was
     /// opened with, brought up to date with what the client has asked for
     /// since.
@@ -210,13 +267,28 @@ fn flag(on: bool) -> String {
 
 /// Open a session from the query a client connected with.
 pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sink) -> Session {
+    open_socket(shared, id, query, sink, None)
+}
+
+pub(crate) fn open_socket(
+    shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sink, transport: Option<Arc<Transport>>,
+) -> Session {
     fn param<T: std::str::FromStr>(query: &HashMap<String, String>, key: &str) -> Option<T> {
         query.get(key).and_then(|v| v.parse().ok())
     }
     let mon = param(query, "mon").unwrap_or(0usize);
+    // 1 opens after ACK 1, 2 offers an existing inventory before vis.
+    let cache = query.get("cache").is_some_and(|v| v == "1");
+    let pcache = match query.get("pcache").filter(|_| cache).map(String::as_str) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    };
     let _ = shared.engine.send(Cmd::Add {
+        pcache,
         id,
         tx: sink.clone(),
+        transport,
         view: View {
             mon,
             quality: query.get("q").and_then(|q| Quality::parse(q)).unwrap_or(Quality::Med),
@@ -231,13 +303,17 @@ pub fn open(shared: &Shared, id: u64, query: &HashMap<String, String>, sink: Sin
             stat: query.get("stat").is_some_and(|v| v == "1"),
             strip: query.get("strip").is_some_and(|v| v == "1"),
             pal: query.get("pal").is_some_and(|v| v == "1"),
-            cache: query.get("cache").is_some_and(|v| v == "1"),
+            cache,
             webp: query.get("webp").is_some_and(|v| v == "1"),
         },
         visible: query.get("vis").is_none_or(|v| v != "0"),
     });
     shared.peers.lock().unwrap().insert(id, sink);
-    let session = Session { id, mon, held: Held::default(), query: query.clone(), changed: false };
+    // A restarted screen provider has no mirror. Its replayed OPEN must
+    // immediately send a volatile reset instead of waiting for a second offer.
+    let mut query = query.clone();
+    if pcache != 0 { query.remove("pcache"); }
+    let session = Session { id, mon, inventory_pending: pcache != 0, held: Held::default(), query, changed: pcache != 0 };
     session.want_images(shared);
     session
 }
@@ -276,19 +352,25 @@ impl Session {
         };
         let id = self.id;
         let inject = !shared.view_only;
+        let hint = |input| {
+            let _ = shared.engine.send(Cmd::Input { id, input, at: Instant::now() });
+        };
         match msg {
             ClientMsg::Ping { n } => {
                 if let Some(sink) = shared.peers.lock().unwrap().get(&self.id) {
                     sink(Out::Text(serde_json::json!({"t":"pong","n":n}).to_string()));
                 }
             }
-            ClientMsg::Ack { s } => {
-                let _ = shared.engine.send(Cmd::Ack { id, seq: s });
+            ClientMsg::Ack { s, net } => {
+                let _ = shared.engine.send(Cmd::Ack { id, seq: s, net });
             }
             ClientMsg::Visible { v } => {
                 self.remember("vis", flag(v));
                 self.want_images(shared);
                 let _ = shared.engine.send(Cmd::Visible { id, visible: v });
+            }
+            ClientMsg::Viewport { mon, w, h, r, drag } => {
+                let _ = shared.engine.send(Cmd::Viewport { id, mon, w, h, r, drag });
             }
             ClientMsg::ClipboardImages { on } => {
                 self.remember("img", flag(on));
@@ -358,6 +440,7 @@ impl Session {
                     if shared.verbose {
                         crate::log!("move {px},{py}");
                     }
+                    hint(Input::Pointer { x, y, down: false });
                     if inject {
                         input::mouse_move(px, py);
                     }
@@ -369,6 +452,7 @@ impl Session {
                 }
                 if let Some((px, py)) = to_pixel(shared, self.mon, x, y) {
                     let down = d != 0;
+                    hint(Input::Pointer { x, y, down });
                     if shared.verbose {
                         crate::log!("move {px},{py}");
                         crate::log!("button {b} {}", if down { "down" } else { "up" });
@@ -385,6 +469,7 @@ impl Session {
                 }
             }
             ClientMsg::Wheel { dx, dy } => {
+                hint(Input::Scroll);
                 if shared.verbose {
                     crate::log!("wheel dx={dx} dy={dy}");
                 }
@@ -403,6 +488,7 @@ impl Session {
                 if shared.verbose {
                     crate::log!("key {c} {}", if down { "down" } else { "up" });
                 }
+                if down { hint(Input::Typing); }
                 if inject {
                     input::key(&c, down);
                 }
@@ -416,6 +502,7 @@ impl Session {
                 if shared.verbose {
                     crate::log!("type {} chars", s.chars().count());
                 }
+                if !s.is_empty() && s.len() <= MAX_CLIPBOARD { hint(Input::Typing); }
                 if inject && s.len() <= MAX_CLIPBOARD {
                     input::text(&s);
                 }
@@ -460,6 +547,12 @@ impl Session {
     pub fn binary(&mut self, shared: &Shared, bytes: &[u8]) {
         let Some((&kind, body)) = bytes.split_first() else { return };
         match kind {
+            BIN_INVENTORY => {
+                if std::mem::take(&mut self.inventory_pending) {
+                    let mirror = engine::opfs_cache::Mirror::import(body).map(Box::new);
+                    let _ = shared.engine.send(Cmd::Inventory { id: self.id, mirror });
+                }
+            }
             BIN_CLIPBOARD_PNG => {
                 if !shared.clipboard || shared.view_only || body.is_empty() || body.len() > MAX_CLIPBOARD_IMAGE {
                     return;
@@ -648,6 +741,75 @@ mod tests {
             clip_last_image: Mutex::default(),
             images_to: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn client_input_reaches_the_right_engine_session_without_injecting_on_a_view_only_host() {
+        let mut shared = shared(vec![Monitor { x: -1920, y: 0, width: 1920, height: 1080 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        let mut session = open(&shared, 83, &HashMap::new(), Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { id: 83, .. })));
+        let mut event = |text| {
+            session.message(&shared, text);
+            let Ok(Cmd::Input { id: 83, input, .. }) = rx.try_recv() else { panic!("no input for {text}") };
+            input
+        };
+        assert!(matches!(event(r#"{"t":"m","x":0.45,"y":0.6}"#), Input::Pointer { x: 0.45, y: 0.6, down: false }));
+        assert!(matches!(event(r#"{"t":"b","x":0.1,"y":0.2,"b":0,"d":1}"#), Input::Pointer { x: 0.1, y: 0.2, down: true }));
+        assert!(matches!(event(r#"{"t":"k","c":"KeyA","d":1}"#), Input::Typing));
+        assert!(matches!(event(r#"{"t":"type","s":"hi"}"#), Input::Typing));
+        assert!(matches!(event(r#"{"t":"w","dy":120}"#), Input::Scroll));
+        session.close(&shared);
+    }
+
+    #[test]
+    fn inventory_is_negotiated_once_and_allowed_for_viewers() {
+        let mut shared = shared(vec![]);
+        shared.view_only = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        for (mode, body, expected) in [("0", vec![3], None), ("1", vec![3, 0], Some(false)), ("2", vec![3], Some(true))] {
+            let query = HashMap::from([("pcache".to_string(), mode.to_string()), ("cache".to_string(), "1".into())]);
+            let mut s = open(&shared, 19, &query, Arc::new(|_| {}));
+            assert!(matches!(rx.try_recv(), Ok(Cmd::Add { id: 19, .. })));
+            s.binary(&shared, &body);
+            match expected {
+                None => assert!(rx.try_recv().is_err()),
+                Some(valid) => assert!(matches!(rx.try_recv(), Ok(Cmd::Inventory { id: 19, mirror }) if mirror.is_some() == valid)),
+            }
+            s.binary(&shared, &[3]);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn provider_reopen_does_not_wait_for_an_already_sent_inventory() {
+        let mut shared = shared(vec![]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.engine.tx = tx;
+        let query = HashMap::from([("pcache".into(), "2".into()), ("cache".into(), "1".into())]);
+        let mut s = open(&shared, 9, &query, Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { pcache: 2, .. })));
+        s.message(&shared, r#"{"t":"vis","v":true}"#);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Visible { visible: true, .. })));
+        let replay = s.changed().unwrap();
+        assert!(!replay.contains_key("pcache"));
+        let _new = open(&shared, 9, replay, Arc::new(|_| {}));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Add { pcache: 0, visible: true, view: View { cache: true, .. }, .. })));
+    }
+
+    #[test]
+    fn a_repair_offer_cannot_overtake_a_previous_frame_or_survive_withdrawal() {
+        let transport = Transport::new(None);
+        let (tx, mut fifo) = tokio::sync::mpsc::channel(2);
+        tx.try_send(Out::Binary(vec![1, 4, 0, 0, 0])).ok().unwrap();
+        transport.offer(vec![1, 5, 0, 0, 0]);
+        assert!(matches!(transport.claim(&mut fifo), Some((Out::Binary(b), None)) if b[1] == 4));
+        assert!(matches!(transport.claim(&mut fifo), Some((Out::Binary(_), Some(5)))));
+        transport.offer(vec![1, 6, 0, 0, 0]);
+        assert!(transport.take().is_some());
+        assert!(transport.claim(&mut fifo).is_none());
     }
 
     #[test]

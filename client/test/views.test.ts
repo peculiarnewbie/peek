@@ -15,6 +15,8 @@ const original = { fetch: globalThis.fetch, document: globalThis.document, local
 mock.module('../src/hosted', () => ({
   machines: () => machines, reach, updateMachine: (_id: string, patch: Partial<Machine>) => updates.push(patch),
   about: async () => null, learn: () => {},
+  // Named for connection-recovery.test.ts: the first file to mock a module sets its exports for the run.
+  BLOCKED_HELP: '', HOSTED: false, current: () => null, localAccess: () => 'granted', requestRepair: () => {},
 }));
 Object.assign(globalThis, {
   document: { hidden: true },

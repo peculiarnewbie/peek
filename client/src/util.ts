@@ -1,8 +1,10 @@
 /** Settings and UI state that survive a reload, per browser. */
 export const store = {
-  get: (key: string): string | null => localStorage.getItem('peek-' + key),
+  get: (key: string): string | null => {
+    try { return localStorage.getItem('peek-' + key); } catch { return null; }
+  },
   set: (key: string, value: string | number | boolean): void => {
-    localStorage.setItem('peek-' + key, String(value));
+    try { localStorage.setItem('peek-' + key, String(value)); } catch { /* storage blocked or full */ }
   },
 };
 

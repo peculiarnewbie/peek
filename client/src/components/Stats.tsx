@@ -4,7 +4,7 @@ import { setStats, toggleStatsPin } from '../actions';
 import { cv, focusScreen } from '../screen';
 import { send } from '../connection';
 import { current, HOSTED } from '../hosted';
-import { active, cfg, keepRecord, live, sentScale, sleeping, statsMode, statsPinned, tabHidden } from '../state';
+import { active, cfg, isTouch, keepRecord, live, sentScale, sleeping, statsMode, statsPinned, tabHidden } from '../state';
 import { first, L, opened, RATE_SECONDS, rate, S, shown } from '../stats';
 import { downloadStats, hostSince, lastMovingFrame, lastQualityStep, latestHost, type HostRec } from '../statlog';
 import { bytes, duration, ms, perSec, store } from '../util';
@@ -90,11 +90,15 @@ export function Stats() {
     return { x: 8, y: 56 };
   })();
   function place() {
-    const x = Math.min(Math.max(pos.x, 0), Math.max(innerWidth - (box.offsetWidth || 320), 0));
-    const y = Math.min(Math.max(pos.y, 0), Math.max(innerHeight - HEAD, 0));
+    const compact = isTouch() || innerWidth <= 640;
+    const head = compact ? 34 : HEAD;
+    const x = Math.min(Math.max(pos.x, 0), Math.max(innerWidth - (box.offsetWidth || (compact ? 280 : 320)), 0));
+    const y = Math.min(Math.max(pos.y, 0), Math.max(innerHeight - head, 0));
     box.style.left = x + 'px';
     box.style.top = y + 'px';
-    box.style.maxHeight = Math.max(innerHeight - y - 8, HEAD) + 'px';
+    const avail = Math.max(innerHeight - y - 8, head);
+    // Keep the panel short and scrollable on phones so the desktop stays visible.
+    box.style.maxHeight = (compact ? Math.min(avail, Math.max(Math.round(innerHeight * 0.4), 210)) : avail) + 'px';
   }
 
   // While dragging, the window takes every pointer event first (capture phase)

@@ -3,7 +3,7 @@
 import { setSleep } from './actions';
 import './input';
 import './touch';
-import { focusScreen, layout } from './screen';
+import { focusScreen, layout, setBottomInset } from './screen';
 import { cfg, setFullscreen } from './state';
 
 let booted = false;
@@ -21,7 +21,10 @@ export function boot() {
     if (target.closest?.('button') || (e.pointerType === 'touch' && !field)) e.preventDefault();
   }, true);
   document.addEventListener('fullscreenchange', () => setFullscreen(!!document.fullscreenElement));
-  layout();
+  // Until the keyboard's ResizeObserver runs, keep the very same fit the
+  // machine page used while downloading the app.
+  if (window.peekBoot?.inset) setBottomInset(window.peekBoot.inset);
+  else layout();
   // Opened in the background (a restored tab, a second monitor): start paused.
   if (cfg.autoSleep && !document.hasFocus()) setSleep(true, true);
   focusScreen();
