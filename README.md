@@ -136,6 +136,11 @@ target/release/peek            (Linux, from inside the Wayland session)
 Building needs [Bun](https://bun.sh) (or Node) as well as Rust: the browser
 client is bundled as part of the build.
 
+[Download Peek for Android](https://peek.peculiarnewbie.com/android/) for Android 13 and newer.
+[Peek Hosted](android/hosted/README.md) bundles the hosted Solid client and
+connects directly over Tailscale. Pair it once on the phone. The
+[earlier Android app](android/README.md) remains available for LAN HTTP.
+
 It prints URLs ending in `#<token>`, each saying where it works (this
 machine, your network, Tailscale). Open the one for your network or
 Tailscale on another device. The browser remembers the token after

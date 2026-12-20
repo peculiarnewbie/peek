@@ -1,0 +1,7 @@
+app,run,state,content_ms,tap_ms,response_ms
+hosted,1,cold,1096,1670,357
+hosted,1,return,460,1671,249
+hosted,2,cold,1095,1667,342
+hosted,2,return,491,1669,298
+hosted,3,cold,1053,1669,315
+hosted,3,return,495,1672,249

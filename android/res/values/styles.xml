@@ -1,0 +1,15 @@
+<resources>
+    <style name="PeekTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101212</item>
+        <item name="android:windowSplashScreenBackground">#101212</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+        <item name="android:colorAccent">#86E1AE</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:alertDialogTheme">@style/PeekDialog</item>
+    </style>
+    <style name="PeekDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/sheet</item>
+        <item name="android:colorAccent">#86E1AE</item>
+    </style>
+</resources>
