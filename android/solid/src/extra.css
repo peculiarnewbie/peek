@@ -1,0 +1,24 @@
+/* Native Solid-on-One layout adjustments for Peek. */
+html, body { background: transparent; }
+.pk-root { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; background: #0d0d0d; }
+.pk-root.screen-live { background: transparent; }
+.pk-body { position: relative; width: 100%; height: 100%; }
+.pk-root.screen-live #stage { background: transparent; }
+.pk-root.screen-live #screen { background: transparent; }
+/* Browsers centre a button's content and dim a placeholder by themselves. */
+.btn { display: flex; align-items: center; justify-content: center; }
+input::placeholder, textarea::placeholder { color: #757575; }
+
+/* App updates. The banner takes its height from the list of machines. */
+#update-banner { position: absolute; left: 0; right: 0; bottom: 0; height: 52px; z-index: 7; display: flex; align-items: center; justify-content: center; border-top: 1px solid var(--line); background: var(--raised); color: var(--ink); font-size: 14px; font-weight: 600; }
+.pk-body.has-update #devices { bottom: 52px; }
+#app-updates { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 8; overflow-y: auto; padding: 16px; background: var(--page); }
+.au-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.au-head h2 { margin: 0; font-size: 20px; font-weight: 600; }
+.au-card { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; padding: 16px; }
+.au-card p { margin: 0; }
+.au-card .btn { height: 44px; }
+.au-title { font-size: 16px; font-weight: 600; }
+.au-track { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+.au-bar { height: 6px; border-radius: 3px; background: var(--s1); }
+.au-open { margin: 6px 0 0 -11px; }

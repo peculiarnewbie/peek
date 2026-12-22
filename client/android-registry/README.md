@@ -8,6 +8,10 @@
 | [`/android/apk`](https://peek.peculiarnewbie.com/android/apk) | Temporary redirect to the current hosted APK |
 | `/android/hosted.json` and `/android/peek-hosted-N.apk` | Signed hosted release and immutable APK |
 | `PUT /android/publish-hosted` | Authenticated hosted release upload |
+| `/android/app` | Peek, the native app: download link and checksum |
+| `/android/app.json`, `/android/peek-app-N.apk` and `/android/peek-app-M-N.patch` | Signed Peek release, immutable APK and patches from earlier ones |
+| `/android/solid` | Redirect to `/android/app`, its address when it was first published |
+| `PUT /android/app/<file>` | Authenticated Peek upload, one file at a time |
 | `/android/native` | Earlier Android client with LAN support |
 | `/android/native.json` and `/android/peek-android-N.apk` | Native signed manifest and immutable APK |
 | `PUT /android/publish-native` | Authenticated native release upload |
@@ -24,6 +28,12 @@ manifest key and signing certificate are shared with the earlier Android client.
 The package, storage, scope, version sequence and immutable APK paths are separate.
 The primary page and redirect switch together after the first successful upload.
 The Android association lists only the hosted app and the release certificate.
+
+For **Peek** (`dev.peek.app`), the native app, follow [its guide](../../android/solid/README.md#publish-a-release).
+The APK and patches are uploaded first, each with its SHA-256, and are not
+offered to anyone until `app.json` names them. The Worker then checks the
+signature, scope, certificate, sizes and digests, and that the version goes up.
+It has the same signing certificate and manifest key as Peek Hosted.
 
 For the **earlier Android client**, use [the native release command](../../android/README.md#publish-a-native-release).
 The native channel accepts an APK signed for `dev.peek.mobile`. Its separate

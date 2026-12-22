@@ -174,3 +174,61 @@ test('Android links bind to the hosted package and release cert, leaving other r
   assert.equal((await mf.dispatchFetch(endpoint + 'x')).status, 404);
   assert.equal((await mf.dispatchFetch(endpoint, { method: 'PUT' })).status, 405);
 });
+
+const appUrl = url + 'app/';
+const auth = { authorization: 'Bearer ' + token };
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const upload = (name, bytes, headers = {}) => mf.dispatchFetch(appUrl + name, { method: 'PUT', body: Buffer.from(bytes),
+  headers: { ...auth, 'x-sha256': sha(bytes), ...headers } }).then(async res => { await res.text(); return res.status; });
+function appManifest({ version = 4, apk = 'app4', patches = [], key = native.privateKey, ...more } = {}) {
+  const body = JSON.stringify({ scope: 'dev.peek.app/app/1', name: '0.4.0', apk: item(version, apk), patches,
+    certificate: 'fc89805e98dfdbfc77db09616a3868b48aee646cc3488f3cf052cd16b7c6dfa8', ...more });
+  return JSON.stringify({ body, signature: sign('sha256', Buffer.from(body), key).toString('base64') });
+}
+
+test('Peek app: files first, then the signed manifest that names them', async () => {
+  assert.equal((await get('app')).status, 404);
+  const old = await get('solid');
+  assert.deepEqual([old.status, old.headers.get('location')], [302, '/android/app']);
+  assert.equal((await get('app.json')).status, 404);
+  assert.equal(await upload('peek-app-4.apk', 'app4', { authorization: 'Bearer no' }), 401);
+  assert.equal(await upload('peek-app-4.apk', 'app4', { 'x-sha256': sha('other') }), 400);
+  assert.equal(await upload('peek-app-4.apk', 'app4', { 'x-sha256': '' }), 400);
+  for (const name of ['peek-hosted-9.apk', 'hosted.json', 'peek-app-04.apk', 'x/peek-app-4.apk', ''])
+    assert.equal(await upload(name, 'app4'), 404, name);
+  assert.equal(await upload('app.json', appManifest()), 400, 'the APK is not there yet');
+  assert.equal(await upload('peek-app-4.apk', 'app4'), 200);
+  assert.equal(await upload('peek-app-4.apk', 'app4'), 200, 'a retry is fine');
+  assert.equal(await upload('peek-app-4.apk', 'other'), 409);
+  assert.equal((await get('app.json')).status, 404, 'no release until the manifest');
+  for (const bad of [{ key: privateKey }, { scope: 'dev.peek.hosted/hosted/1' }, { certificate: sha('x') },
+    { name: '<b>' }, { apk: 'other' }, { patches: null }])
+    assert.equal(await upload('app.json', appManifest(bad)), 400, JSON.stringify(bad));
+  assert.equal(await upload('app.json', appManifest()), 200);
+  assert.equal(await (await get('peek-app-4.apk')).text(), 'app4');
+  const page = await (await get('app')).text();
+  assert.match(page, /Peek for Android/);
+  assert.match(page, /href="\/android\/peek-app-4.apk"/);
+});
+
+test('Peek app: a patch is part of the release, and nothing goes backwards', async () => {
+  const patch = { from: 4, fromSha256: sha('app4'), size: 2, sha256: sha('p5') };
+  const next = { version: 5, apk: 'app5', name: '0.5.0', patches: [patch] };
+  assert.equal(await upload('peek-app-5.apk', 'app5'), 200);
+  assert.equal(await upload('app.json', appManifest(next)), 400, 'the patch is not there yet');
+  assert.equal(await upload('peek-app-4-5.patch', 'p5'), 200);
+  assert.equal(await upload('app.json', appManifest({ ...next, patches: [{ ...patch, from: 5 }] })), 400);
+  assert.equal(await upload('app.json', appManifest({ ...next, patches: [{ ...patch, size: 6 }] })), 400);
+  assert.equal(await upload('app.json', appManifest(next)), 200);
+  assert.equal(await upload('app.json', appManifest(next)), 200, 'a retry is fine');
+  assert.equal(await upload('app.json', appManifest()), 409);
+  assert.equal(await (await get('peek-app-4-5.patch')).text(), 'p5');
+  const manifest = await get('app.json');
+  assert.equal(manifest.headers.get('cache-control'), 'no-store');
+  assert.equal(JSON.parse((await manifest.json()).body).apk.version, 5);
+  // The other channels do not notice.
+  assert.equal((await get('native')).status, 200);
+  const bucket = await mf.getR2Bucket('RELEASES');
+  await bucket.put('app.json', await (await get('native.json')).text());
+  for (const path of ['app', 'app.json']) assert.equal((await get(path)).status, 503);
+});

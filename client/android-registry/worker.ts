@@ -1,8 +1,9 @@
 import { Buffer } from 'node:buffer';
-import { createHash, timingSafeEqual, verify } from 'node:crypto';
+import { createHash, verify } from 'node:crypto';
 import { landing } from './landing.ts';
+import { authorized, certificate, headers, problem, valid, type Artifact } from './shared.ts';
+import { appFile, appPage, appRelease, manifest, publishApp } from './app.ts';
 
-export type Artifact = { version: number; size: number; sha256: string };
 export type Release =
   | { scope: 'dev.peek.preview/hosted/1'; apk: Artifact; viewer: Artifact }
   | { scope: 'dev.peek.mobile/native/1' | 'dev.peek.hosted/hosted/1'; apk: Artifact; name: string; certificate: string };
@@ -10,7 +11,6 @@ export type Release =
 const preview = 'release.json';
 const native = 'native.json';
 const hosted = 'hosted.json';
-const certificate = 'fc89805e98dfdbfc77db09616a3868b48aee646cc3488f3cf052cd16b7c6dfa8';
 type Pointer = typeof preview | typeof native | typeof hosted;
 const apkName = (pointer: Pointer, version: number) =>
   (pointer === native ? 'peek-android-' : pointer === hosted ? 'peek-hosted-' : 'peek-') + version + '.apk';
@@ -18,22 +18,6 @@ const apkName = (pointer: Pointer, version: number) =>
 const prefix = '/android/';
 const maxViewer = 2 * 1024 * 1024;
 const maxApk = 8 * 1024 * 1024;
-const headers = {
-  'Cache-Control': 'no-store',
-  'X-Content-Type-Options': 'nosniff',
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-  'Referrer-Policy': 'no-referrer',
-};
-
-function problem(status: number, message: string) {
-  return new Response(message, { status, headers });
-}
-
-function valid(item: Artifact, limit: number) {
-  return item && Number.isInteger(item.version) && item.version > 0 && item.version <= 2100000000 &&
-    Number.isInteger(item.size) && item.size > 0 && item.size <= limit &&
-    typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256);
-}
 
 // This is the exact UTF-8 string verified by Android, including its field order.
 function checked(raw: string, env: Env, pointer: Pointer): Release | null {
@@ -64,13 +48,6 @@ async function latest(env: Env, pointer: Pointer) {
   const release = checked(raw, env, pointer);
   if (!release) throw new Error('Invalid stored release');
   return { raw, release, etag: object.etag };
-}
-
-function authorized(request: Request, secret: string) {
-  if (!secret) return false;
-  const expected = Buffer.from('Bearer ' + secret);
-  const received = Buffer.from(request.headers.get('authorization') ?? '');
-  return received.length === expected.length && timingSafeEqual(received, expected);
 }
 
 function retained(before: Artifact, after: Artifact) {
@@ -140,9 +117,10 @@ async function serve(request: Request, env: Env) {
   if (request.method === 'PUT' && name === 'publish') return publish(request, env, preview);
   if (request.method === 'PUT' && name === 'publish-hosted') return publish(request, env, hosted);
   if (request.method === 'PUT' && name === 'publish-native') return publish(request, env, native);
+  if (request.method === 'PUT' && name.startsWith('app/')) return publishApp(request, env, name.slice('app/'.length));
   if (!['GET', 'HEAD'].includes(request.method)) return problem(405, 'Method not allowed');
   const head = request.method === 'HEAD';
-  if (/^(peek-(?:android-|hosted-)?[1-9]\d{0,9}\.apk|viewer-[1-9]\d{0,9}\.html)$/.test(name)) {
+  if (/^(peek-(?:android-|hosted-)?[1-9]\d{0,9}\.apk|viewer-[1-9]\d{0,9}\.html)$/.test(name) || appFile.test(name)) {
     const object = await env.RELEASES.get(name);
     if (!object) return problem(404, 'Unknown file');
     // Never run downloaded viewer HTML in the origin that holds real browser pairings.
@@ -154,6 +132,15 @@ async function serve(request: Request, env: Env) {
       'Cache-Control': 'public, max-age=31536000, immutable, no-transform',
       'Content-Length': String(object.size),
       'ETag': object.httpEtag,
+    } });
+  }
+  // Its address for its first hours, when it was Peek Solid.
+  if (name === 'solid') return new Response(null, { status: 302, headers: { ...headers, Location: prefix + 'app' } });
+  if (name === 'app' || name === manifest) {
+    const current = await appRelease(env);
+    if (!current) return problem(404, 'No release has been published yet.');
+    return new Response(head ? null : name === manifest ? current.raw : appPage(current.release), { headers: {
+      ...headers, 'Content-Type': (name === manifest ? 'application/json' : 'text/html') + '; charset=utf-8',
     } });
   }
   if (!['', 'apk', 'preview', 'native', preview, native, hosted].includes(name)) return problem(404, 'Not found');

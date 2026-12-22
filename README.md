@@ -140,6 +140,8 @@ client is bundled as part of the build.
 [Peek Hosted](android/hosted/README.md) bundles the hosted Solid client and
 connects directly over Tailscale. Pair it once on the phone. The
 [earlier Android app](android/README.md) remains available for LAN HTTP.
+The [native app](android/solid/README.md), called just Peek, runs the same
+client without a web page and [updates itself](https://peek.peculiarnewbie.com/android/app).
 
 It prints URLs ending in `#<token>`, each saying where it works (this
 machine, your network, Tailscale). Open the one for your network or
