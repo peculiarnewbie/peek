@@ -6,7 +6,7 @@
 // and one with `peek plugin remote-install off` refuses installs and updates.
 import { createSignal, createStore } from 'solid-js';
 import { about, learn, machines, reach, updateMachine, type Machine } from './hosted';
-import { store } from './util';
+import { askConfirm, store } from './util';
 import { dropProviderCard, refreshCard } from './views';
 
 export interface PluginItem {
@@ -209,7 +209,7 @@ export const fetchTo = (m: Machine, source: string, expected?: string, update?: 
     if (missing.length) throw new Error(`${name} needs ${missing.join(', ')}, which ${m.name} does not have`);
     const version = d.version ? ` ${String(d.version)}` : '';
     const dependencies = d.dependencies ? 'It also installs npm dependencies. ' : '';
-    const ok = confirm(`${update ? 'Update' : 'Install'} ${name}${version} on ${m.name}?\n\n` +
+    const ok = await askConfirm(`${update ? 'Update' : 'Install'} ${name}${version} on ${m.name}?\n\n` +
       `${dependencies}It runs "${String(d.runs)}" there, with peek's rights on that machine (SYSTEM under the Windows ` +
       `service), so install only what you trust.\n\nFrom: ${stagedFrom}`);
     if (!ok || !machines().some(o => o.id === m.id && o.token === m.token)) return null;

@@ -5,7 +5,8 @@
 // where. Pairing itself, and the QR scanner, load only when used.
 import { createSignal, lazy, onSettled, Show } from 'solid-js';
 import { cleanHost, parseLink } from '../links';
-import { AddForm, Foot, Header, Intro } from './Intro';
+import { Foot } from './Foot';
+import { AddForm, Header, Intro } from './Intro';
 
 const QrScan = lazy(() => import('./QrScan').then(m => ({ default: m.QrScan })));
 

@@ -6,6 +6,7 @@ import {
   settingsOpen, sleeping, statsMode, touchMode, viewOnly,
 } from '../state';
 import { current, home, HOSTED } from '../hosted';
+import { askConfirm } from '../util';
 import { Icon } from './Icons';
 import { appPages, openPage } from './Frame';
 import { SendKeys } from './SendKeys';
@@ -51,7 +52,7 @@ export function Toolbar() {
   };
   const activate = async (shortcut: ToolbarShortcut) => {
     if (viewOnly() || shortcut.item.disabled || toolbarBusy(shortcut)) return;
-    if (shortcut.item.confirm && !confirm(shortcut.item.confirm)) return;
+    if (shortcut.item.confirm && !(await askConfirm(shortcut.item.confirm))) return;
     setFailure('');
     try { await invokeToolbar(shortcut, current()); }
     catch (error) {

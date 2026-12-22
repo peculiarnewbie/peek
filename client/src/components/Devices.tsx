@@ -12,10 +12,11 @@ import { showSettings } from '../actions';
 import { isProvider } from '../app-navigation';
 import { tabHidden } from '../state';
 import { checkQuietly, upgrade, updating } from '../update';
-import { store } from '../util';
+import { askConfirm, store } from '../util';
 import { cardError, cardItems, cardReport, cardStale, press, pressing, refreshCards, watchCards } from '../views';
 import { Icon } from './Icons';
-import { AddForm, Foot, Header, Intro } from './Intro';
+import { Foot } from './Foot';
+import { AddForm, Header, Intro } from './Intro';
 import { canScan, QrScan } from './QrScan';
 import { AppLink, PluginDetails, PluginsOverview } from './Plugins';
 import { Settings } from './Settings';
@@ -108,7 +109,7 @@ function Card(props: { m: Machine }) {
             <Icon name="star" />
           </button>
           <button class="dforget tb icon" tabindex={-1} title={`Forget ${props.m.name}`}
-            onClick={() => { if (confirm(`Forget ${props.m.name}? Pairing it again needs a new code.`)) forget(props.m.id); }}>
+            onClick={() => { void askConfirm(`Forget ${props.m.name}? Pairing it again needs a new code.`).then(ok => { if (ok) forget(props.m.id); }); }}>
             <Icon name="x" />
           </button>
         </div>

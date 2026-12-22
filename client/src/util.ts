@@ -24,3 +24,9 @@ export const duration = (t: number) => {
   const s = Math.floor(t / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
   return h ? `${h}h ${m % 60}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 };
+
+/** Confirm an action: synchronous `confirm()` on the web, overridable by native hosts. */
+export function askConfirm(message: string): Promise<boolean> {
+  const custom = (window as { peekConfirm?: (m: string) => Promise<boolean> }).peekConfirm;
+  return custom ? custom(message) : Promise.resolve(confirm(message));
+}

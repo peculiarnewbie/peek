@@ -7,7 +7,7 @@ import { current, HOSTED } from '../hosted';
 import { active, cfg, isTouch, keepRecord, live, sentScale, sleeping, statsMode, statsPinned, tabHidden } from '../state';
 import { first, L, opened, RATE_SECONDS, rate, S, shown } from '../stats';
 import { downloadStats, hostSince, lastMovingFrame, lastQualityStep, latestHost, type HostRec } from '../statlog';
-import { bytes, duration, ms, perSec, store } from '../util';
+import { askConfirm, bytes, duration, ms, perSec, store } from '../util';
 import { dropPages, own, pageProviders, pages, refreshOwn } from '../views';
 import { Icon } from './Icons';
 import { Figure, Items } from './View';
@@ -301,7 +301,7 @@ export function Stats() {
             </Show>
             <Items items={pages[name]?.items ?? []}
               onOpen={!SCREEN_PLUGIN && appPages().includes(name) ? route => openPage(name, route) : undefined}
-              onPress={item => { if (!item.confirm || confirm(item.confirm)) send({ t: 'to', p: name, m: { t: 'do', do: item.do } }); }} />
+              onPress={item => { void (item.confirm ? askConfirm(item.confirm) : Promise.resolve(true)).then(ok => { if (ok) send({ t: 'to', p: name, m: { t: 'do', do: item.do } }); }); }} />
           </div>
         )}</For>
 
