@@ -117,6 +117,14 @@ export function lookAgain() {
   if (Date.now() - attempted >= (failed ? RETRY : AGAIN)) void check();
 }
 
+/** Android forgot what it was doing, and what it had found: ask again. */
+export function startOver() {
+  for (const call of waiting.values()) call.reject(Error("Interrupted. Try again."));
+  waiting.clear();
+  attempted = 0;
+  become(null);
+}
+
 /** Whether this event was about updates. */
 export function updateEvent(kind: string, data: any): boolean {
   if (kind === "update") {

@@ -1,12 +1,15 @@
 package dev.peach.core;
 
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
 import android.widget.Toast;
 import dev.peek.app.Pixels;
+import dev.peek.app.PluginWebView;
 import dev.peek.app.QrOverlay;
 import dev.peek.app.Routes;
 import dev.peek.app.Updates;
@@ -17,20 +20,42 @@ public final class PeekActivity extends PeachActivity {
     static PeekActivity creating;
     PeachAppNativeSources bridge;
     private String[] pendingRoute;
+    private final Configuration own = new Configuration();
+
+    /** The page measures its text in the same units as all the rest, so Android's font size sets the size
+     *  of everything, as far as the layout has room: it needs 320 of them across. */
+    @Override protected void attachBaseContext(Context base) {
+        Configuration now = base.getResources().getConfiguration();
+        float room = Math.max(1f, now.smallestScreenWidthDp / 320f);
+        own.fontScale = 1f;
+        own.densityDpi = Math.round(now.densityDpi * Math.min(now.fontScale, room));
+        super.attachBaseContext(base);
+        applyOverrideConfiguration(own);
+    }
+
+    /** One makes a context of its own for dark mode from this, which would leave the above out. */
+    @Override public Context createConfigurationContext(Configuration more) {
+        Configuration all = new Configuration(own);
+        all.updateFrom(more);
+        return super.createConfigurationContext(all);
+    }
 
     @Override protected void onCreate(Bundle state) {
+        Intent start = getIntent();
+        // One would take a shared text for itself, and Android would hand us the link again another time.
+        setIntent(new Intent(Intent.ACTION_MAIN));
         creating = this;
         try {
             super.onCreate(state);
         } finally {
             creating = null;
         }
-        handleIntent(getIntent());
+        // Reopened from the list of recent apps, or started over: the link was already followed.
+        if (state == null && (start.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) handleIntent(start);
     }
 
     @Override protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
+        super.onNewIntent(new Intent(Intent.ACTION_MAIN));
         handleIntent(intent);
     }
 
@@ -40,8 +65,6 @@ public final class PeekActivity extends PeachActivity {
         boolean isLink = Intent.ACTION_VIEW.equals(action) || Intent.ACTION_SEND.equals(action);
         String[] parsed = Routes.parseIntent(intent);
         if (parsed != null) {
-            // Keep one-time pairing codes out of task recreation.
-            if (isLink) setIntent(new Intent(Intent.ACTION_MAIN));
             if (bridge != null) emitRoute(parsed);
             else pendingRoute = parsed;
         } else if (isLink) {
@@ -80,10 +103,12 @@ public final class PeekActivity extends PeachActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (bridge != null) bridge.onVisible(true);
         emit("visible", true);
     }
 
     @Override protected void onPause() {
+        if (bridge != null) bridge.onVisible(false);
         emit("visible", false);
         super.onPause();
     }
@@ -94,6 +119,14 @@ public final class PeekActivity extends PeachActivity {
             bridge.onCameraPermission(grantResults);
         } else if (requestCode == Updates.NOTIFY_REQUEST && bridge != null) {
             bridge.onNotificationPermission();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == PluginWebView.FILE_REQUEST) {
+            if (bridge != null) bridge.onFiles(resultCode, data);
+        } else {
+            super.onActivityResult(requestCode, resultCode, data);
         }
     }
 

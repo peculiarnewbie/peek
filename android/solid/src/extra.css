@@ -6,7 +6,7 @@ html, body { background: transparent; }
 .pk-root.screen-live #stage { background: transparent; }
 .pk-root.screen-live #screen { background: transparent; }
 /* Browsers centre a button's content and dim a placeholder by themselves. */
-.btn { display: flex; align-items: center; justify-content: center; }
+.btn, .pbtn, .ptag, .modchip, .seg button { display: flex; align-items: center; justify-content: center; }
 input::placeholder, textarea::placeholder { color: #757575; }
 
 /* App updates. The banner takes its height from the list of machines. */
@@ -22,3 +22,20 @@ input::placeholder, textarea::placeholder { color: #757575; }
 .au-track { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
 .au-bar { height: 6px; border-radius: 3px; background: var(--s1); }
 .au-open { margin: 6px 0 0 -11px; }
+details:not([open]) > :not(summary) { display: none; }
+.failed { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; height: 100%; color: var(--ink); background: var(--page); }
+/* One moves what is in a scrolling box by its translate twice. */
+#keys-menu { transform: none; margin-left: -135px; }
+/* Text that is no longer displayed stays painted unless it is hidden as well. */
+#sleep:not(.show), #msg:not(.show), #note:not(.show), .pk-body.touch #bar:not(.open) .more, .pk-body.touch #bar:not(.open) #status-text { visibility: hidden; }
+/* Filters do not reach the desktop, which Android draws behind the page. */
+.pk-root.screen-live .pk-body.stale #screen { background: rgba(0, 0, 0, .55); }
+.pk-root.screen-live .pk-body.sleeping #screen { background: rgba(0, 0, 0, .65); }
+.prows, .rules, .host-actions, .dviews, .fleet-updates { grid-template-columns: minmax(0, 1fr); }
+/* 100vw and 100vh are the whole screen, with Android's bars. */
+@media (min-width: 641px) { #settings { width: min(1100px, calc(100% - 48px)); height: min(860px, calc(100% - 48px)); } }
+/* Without the blur a browser puts behind panels, what is under them shows through. */
+#settings, #keys-menu { background: #1a1a19; }
+.modchip { column-gap: 4px; }
+/* All of the page: the plugin that asked is aside meanwhile. */
+.machine-picker { position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 20; width: auto; max-height: none; border: 0; border-radius: 0; background: var(--page); }

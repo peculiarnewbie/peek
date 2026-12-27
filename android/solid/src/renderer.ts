@@ -327,7 +327,7 @@ export function setProp<T>(view: View, name: string, value: T, _previous?: T): T
 
 const renderer = createRenderer<View>({
   createElement(tag, props) {
-    const view = new View(tag === "use" ? "g" : tag, isTextOnly(tag) ? TEXT_ONLY : 0);
+    const view = new View(tag === "use" ? "g" : tag === "bdi" ? "span" : tag, isTextOnly(tag) ? TEXT_ONLY : 0);
     if (tag === "use") uses.add(view);
     let own: Record<string, unknown> | undefined;
     if (props) {

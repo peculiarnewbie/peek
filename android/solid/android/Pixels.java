@@ -9,7 +9,9 @@ import android.graphics.RectF;
 import android.util.Log;
 import android.view.View;
 import java.net.URI;
+import java.util.List;
 import java.util.function.BiConsumer;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -17,6 +19,7 @@ import org.json.JSONObject;
 public final class Pixels extends View implements StreamTransport.Listener {
     private final BiConsumer<String, Object> emit;
     private final Paint filter = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint exact = new Paint();
     private final Rect tile = new Rect();
     private final RectF position = new RectF();
     private final RectF clip = new RectF();
@@ -24,6 +27,15 @@ public final class Pixels extends View implements StreamTransport.Listener {
     private Canvas buffer;
     private StreamTransport.Stream stream;
     private boolean first;
+    /** Which of transport.ts's connections `stream` is. */
+    private int id;
+    private Bitmap moved;
+    private JSONArray frames = new JSONArray();
+    /** How many times this connection's frames were told of. */
+    private int told;
+    private final Runnable tellFrames = this::tellFrames;
+    private static final String[] OPTIONS = {"q", "scale", "auto", "fps", "mon", "soft", "lossless", "vis",
+        "copy", "strip", "pal", "cache", "webp", "stat"};
 
     public Pixels(Context context, BiConsumer<String, Object> emit) {
         super(context);
@@ -32,29 +44,29 @@ public final class Pixels extends View implements StreamTransport.Listener {
     }
 
     public void open(JSONObject args) throws JSONException {
-        stop();
+        if (stream != null) stream.stop();
+        stream = null;
+        // Reconnecting keeps the last picture until the first new frame; "close" lets go of it.
+        id = args.getInt("n");
+        forgetFrames();
         String raw = args.getString("base");
         URI uri;
         try { uri = URI.create(raw); }
-        catch (IllegalArgumentException e) { throw new JSONException("host"); }
-        if (!Routes.machine(uri)) throw new JSONException("host");
+        catch (IllegalArgumentException e) { uri = null; }
+        if (!Routes.machine(uri)) {
+            onClosed(0, "address");
+            return;
+        }
         String base = Routes.rewriteUrl(raw);
         String token = args.getString("token");
+        StringBuilder query = new StringBuilder();
+        for (String key : OPTIONS) {
+            Object value = args.get(key);
+            query.append('&').append(key).append('=').append(value instanceof Boolean on ? (on ? "1" : "0") : value);
+        }
+        if (!query.toString().matches("[\\w&=.-]+")) throw new JSONException("options");
         stream = new StreamTransport.Stream(this);
-        stream.open(
-                base,
-                token,
-                args.optInt("scale", 2),
-                args.optBoolean("auto", true),
-                args.optString("q", "balanced"),
-                args.optInt("fps", 30),
-                args.optBoolean("soft", false),
-                args.optBoolean("lossless", true),
-                args.optInt("mon", 0),
-                args.optBoolean("copy", true),
-                args.optBoolean("stat", false)
-        );
-        setVisibility(VISIBLE);
+        stream.open(base, token, query.toString());
         first = true;
         Log.i("Peek", "open");
     }
@@ -63,11 +75,17 @@ public final class Pixels extends View implements StreamTransport.Listener {
         if (stream != null) stream.send(data);
     }
 
+    public void sendImage(byte[] png) {
+        if (stream != null) stream.sendImage(png);
+    }
+
     public void stop() {
         if (stream != null) stream.stop();
         stream = null;
+        forgetFrames();
         buffer = null;
         pixels = null;
+        moved = null;
         position.setEmpty();
         clip.setEmpty();
         invalidate();
@@ -89,38 +107,77 @@ public final class Pixels extends View implements StreamTransport.Listener {
         invalidate();
     }
 
-    @Override public void onMessage(String type, JSONObject message) {
-        switch (type) {
-            case "hello", "clip", "cursor", "blocked", "sas" -> emit.accept(type, message);
+    private void tell(String type, Object... pairs) {
+        try {
+            JSONObject data = new JSONObject().put("n", id).put("t", type);
+            for (int i = 0; i < pairs.length; i += 2) data.put((String) pairs[i], pairs[i + 1]);
+            emit.accept("screen", data);
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
         }
     }
 
-    @Override public void onDisconnected(String reason) {
-        stop();
+    @Override public void onOpen() { tell("open"); }
+    @Override public void onMessage(JSONObject message, int bytes) {
+        tellFrames(); // In the order they came.
+        tell("message", "m", message, "bytes", bytes);
+    }
+    @Override public void onImage(byte[] png) {
         try {
-            emit.accept("error", new JSONObject().put("message", reason));
-        } catch (JSONException ignored) {}
+            ClipImages.copy(getContext(), png);
+        } catch (java.io.IOException e) {
+            Log.w("Peek", "clipboard image: " + e);
+        }
+    }
+    @Override public void onClosed(int code, String why) { tell("closed", "code", code, "why", why); }
+    @Override public void onBadFrame(String why) { tell("bad", "why", why); }
+
+    private void tellFrames() {
+        removeCallbacks(tellFrames);
+        if (frames.length() == 0 || pixels == null) return;
+        tell("frames", "w", pixels.getWidth(), "h", pixels.getHeight(), "list", frames);
+        frames = new JSONArray();
+        told++;
+    }
+
+    private void forgetFrames() {
+        removeCallbacks(tellFrames);
+        frames = new JSONArray();
+        told = 0;
+    }
+
+    /** Through a bitmap between: the two places may overlap. */
+    private void move(Frame.Copy c) {
+        if (c.w == 0 || c.h == 0 || (c.fromX == c.x && c.fromY == c.y)) return;
+        if (moved == null || moved.getWidth() < c.w || moved.getHeight() < c.h)
+            moved = Bitmap.createBitmap(pixels.getWidth(), pixels.getHeight(), Bitmap.Config.ARGB_8888);
+        Rect here = new Rect(0, 0, c.w, c.h);
+        new Canvas(moved).drawBitmap(pixels, new Rect(c.fromX, c.fromY, c.fromX + c.w, c.fromY + c.h), here, exact);
+        buffer.drawBitmap(moved, here, new Rect(c.x, c.y, c.x + c.w, c.y + c.h), exact);
     }
 
     @Override public void onFrame(Frame frame, Bitmap[] tiles, int bytes, double decodeMs) {
-        if (pixels == null || pixels.getWidth() != frame.width || pixels.getHeight() != frame.height) {
+        boolean resized = pixels == null || pixels.getWidth() != frame.width || pixels.getHeight() != frame.height;
+        if (resized) {
             pixels = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888);
             buffer = new Canvas(pixels);
+            moved = null;
         }
+        for (Frame.Copy copy : frame.copies) move(copy);
+        int stretch = 0;
         for (int i = 0; i < tiles.length; i++) {
             Frame.Part p = frame.parts[i];
             tile.set(p.x, p.y, p.x + p.w, p.y + p.h);
             buffer.drawBitmap(tiles[i], null, tile, filter);
+            stretch = Math.max(stretch, Math.round(p.w / (float) tiles[i].getWidth()));
             tiles[i].recycle();
         }
-        try {
-            emit.accept("frame", new JSONObject()
-                    .put("w", frame.width)
-                    .put("h", frame.height)
-                    .put("bytes", bytes)
-                    .put("tiles", tiles.length)
-                    .put("decodeMs", decodeMs));
-        } catch (JSONException ignored) {}
+        boolean news = resized || told == 0;
+        frames.put(new JSONArray(List.of(frame.sequence, bytes, tiles.length, frame.hostMicros, frame.quality,
+                frame.flags, frame.copies.length, stretch, Math.round(decodeMs * 1000))));
+        // What the page must act on goes at once, and figures for Stats a few times a second.
+        if (news) tellFrames.run();
+        else if (frames.length() == 1) postDelayed(tellFrames, 250);
         invalidate();
     }
 

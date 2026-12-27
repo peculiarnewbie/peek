@@ -6,6 +6,7 @@ import {
   ago, canOpen, canRestart, changing, columns, fetchTo, hasPage, health, layout, listFailed, offers, OWN,
   pluginError, pluginState, portable, restart, setLayout, turn, type Column,
 } from '../plugins';
+import { Icon } from './Icons';
 import { tabHidden } from '../state';
 
 const itemOf = (m: Machine, name: string) => m.plugins?.items.find(i => i.name === name);
@@ -34,7 +35,8 @@ export function AppLink(props: { m: Machine; name: string; tag?: boolean }) {
         showSettings(false);
         navigate(pagePath(props.m, props.name));
       }}>
-      {manage() ? 'Manage' : props.tag ? `${props.name} ↗` : 'Open'}
+      {manage() ? 'Manage' : props.tag ? props.name : 'Open'}
+      <Show when={props.tag && !manage()}><Icon name="out" /></Show>
     </a>
   );
 }

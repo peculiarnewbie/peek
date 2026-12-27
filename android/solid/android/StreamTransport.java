@@ -6,77 +6,97 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import java.io.IOException;
+import java.security.cert.CertificateException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.SSLException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
+import okio.Buffer;
 import okio.ByteString;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Desktop WebSocket and off-UI-thread tile decoder for Peek. */
+/** The desktop's WebSocket, and its tiles decoded off the UI thread. When to connect again, and what
+ *  to say meanwhile, is up to transport.ts. */
 public final class StreamTransport {
     private static final ExecutorService IO = Executors.newFixedThreadPool(2);
+    private static final ExecutorService DECODE = Executors.newFixedThreadPool(3);
     private static final Handler UI = new Handler(Looper.getMainLooper());
 
     private static final class Http {
         static final OkHttpClient CLIENT = new OkHttpClient.Builder()
                 .followRedirects(false)
                 .followSslRedirects(false)
-                .retryOnConnectionFailure(false)
+                // A name can have several addresses, and only some may answer.
+                .retryOnConnectionFailure(true)
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(7, TimeUnit.SECONDS)
                 .pingInterval(8, TimeUnit.SECONDS)
                 .build();
     }
 
+    /** An image copied on the host, which it holds for us once. Answered on another thread, if at all. */
+    static void clipImage(String base, String id, Consumer<byte[]> answer) {
+        if (!id.matches("[0-9a-f]{16,128}")) return;
+        IO.execute(() -> {
+            Request request = new Request.Builder().url(base + "/api/clip/" + id)
+                    .header("Origin", "https://peek.peculiarnewbie.com").build();
+            try (Response response = Http.CLIENT.newCall(request).execute()) {
+                if (response.code() != 200) throw new IOException("Status " + response.code());
+                answer.accept(response.body().byteStream().readNBytes(ClipImages.MAX + 1));
+            } catch (IOException e) {
+                Log.w("Peek", "clipboard image: " + e);
+            }
+        });
+    }
+
+    /** All on the UI thread, and nothing after stop() or the one onClosed or onBadFrame. */
     public interface Listener {
-        void onMessage(String type, JSONObject message);
+        void onOpen();
+        void onMessage(JSONObject message, int bytes);
+        /** An image copied on a host too old to be asked for it by clipImage(). */
+        void onImage(byte[] png);
         void onFrame(Frame frame, Bitmap[] tiles, int bytes, double decodeMs);
-        void onDisconnected(String reason);
+        /** `code` is the host's close code, or 0 when the connection was lost or never made. */
+        void onClosed(int code, String why);
+        /** Later frames build on this one, so the host has to start over. */
+        void onBadFrame(String why);
     }
 
     public static final class Stream extends WebSocketListener {
         private final Listener listener;
         private volatile WebSocket socket;
         private volatile boolean stopped;
-        private boolean first = true;
-        private final Runnable timeout = () -> fail("No desktop frames yet. Check the display on the host.");
 
         public Stream(Listener listener) { this.listener = listener; }
 
-        public void open(String base, String token, int scale, boolean auto, String quality,
-                         int fps, boolean soft, boolean lossless, int mon, boolean copy, boolean stat) {
-            UI.postDelayed(timeout, 10000);
+        /** `query` has the stream's settings, as the `cfg` message names them. */
+        public void open(String base, String token, String query) {
             IO.execute(() -> {
                 try {
-                    if (token == null || !token.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
+                    if (token == null || !token.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("token");
                     if (stopped) return;
-                    String query = "/ws?v=" + Wire.PROTOCOL
-                            + "&token=" + token
-                            + "&q=" + quality
-                            + "&scale=" + scale
-                            + "&auto=" + (auto ? 1 : 0)
-                            + "&fps=" + fps
-                            + "&soft=" + (soft ? 1 : 0)
-                            + "&mon=" + mon
-                            + "&lossless=" + (lossless ? 1 : 0)
-                            + "&vis=1&copy=" + (copy ? 1 : 0)
-                            + "&strip=0&pal=0&cache=0&webp=1&stat=" + (stat ? 1 : 0);
                     Request request = new Request.Builder()
-                            .url(base + query)
+                            .url(base + "/ws?v=" + Wire.PROTOCOL + "&token=" + token + "&clipurl=1" + query)
                             .header("Origin", "https://peek.peculiarnewbie.com")
                             .build();
                     WebSocket ws = Http.CLIENT.newWebSocket(request, this);
                     socket = ws;
                     if (stopped) ws.cancel();
-                } catch (Exception e) {
-                    fail("Couldn't open this connection. Pair the machine again.");
+                } catch (RuntimeException e) {
+                    end(() -> listener.onClosed(Wire.CLOSE_BAD_TOKEN, "Invalid address or token"));
                 }
             });
         }
@@ -86,9 +106,14 @@ public final class StreamTransport {
             if (!stopped && ws != null) ws.send(message.toString());
         }
 
+        /** An image for the host's clipboard. */
+        public void sendImage(byte[] png) {
+            WebSocket ws = socket;
+            if (!stopped && ws != null) ws.send(new Buffer().writeByte(1).write(png).readByteString());
+        }
+
         public void stop() {
             stopped = true;
-            UI.removeCallbacks(timeout);
             WebSocket ws = socket;
             if (ws != null) {
                 ws.send("{\"t\":\"rel\"}");
@@ -96,81 +121,98 @@ public final class StreamTransport {
             }
         }
 
-        private void fail(String message) {
+        private void end(Runnable report) {
             UI.post(() -> {
                 if (stopped) return;
-                stop();
+                stopped = true;
                 if (socket != null) socket.cancel();
-                listener.onDisconnected(message);
+                report.run();
             });
         }
 
         @Override public void onOpen(WebSocket ws, Response response) {
-            if (stopped) ws.cancel();
-            else Log.i("Peek", "socket open");
+            UI.post(() -> { if (!stopped) listener.onOpen(); });
         }
 
         @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
-            if (error instanceof SSLException) fail("Couldn't verify this machine's HTTPS certificate.");
-            else fail("Connection lost. Check the network and that Peek is running.");
+            Log.w("Peek", "socket: " + error);
+            end(() -> listener.onClosed(0, certificate(error) ? "certificate" : ""));
+        }
+
+        /** Not every SSLException: a connection cut during the handshake is one too. */
+        private static boolean certificate(Throwable error) {
+            if (error instanceof SSLPeerUnverifiedException) return true;
+            for (Throwable t = error; t != null; t = t.getCause()) if (t instanceof CertificateException) return true;
+            return false;
         }
 
         @Override public void onClosing(WebSocket ws, int code, String reason) {
             ws.close(1000, null);
-            switch (code) {
-                case Wire.CLOSE_BAD_TOKEN -> fail("This machine revoked access. Pair it again.");
-                case Wire.CLOSE_BAD_ORIGIN -> fail("This host doesn't accept this address.");
-                case Wire.CLOSE_OUTDATED -> fail("The app and host need matching Peek versions.");
-                default -> fail("The machine closed the connection.");
-            }
+            end(() -> listener.onClosed(code, reason));
         }
 
         @Override public void onMessage(WebSocket ws, String text) {
             if (stopped) return;
             try {
                 JSONObject m = new JSONObject(text);
-                String type = m.getString("t");
-                UI.post(() -> {
-                    if (!stopped) listener.onMessage(type, m);
-                });
+                UI.post(() -> { if (!stopped) listener.onMessage(m, text.length()); });
             } catch (JSONException e) {
-                fail("Invalid response from the host.");
+                Log.w("Peek", "message: " + e);
             }
         }
 
         @Override public void onMessage(WebSocket ws, ByteString bytes) {
-            if (stopped || bytes.size() == 0 || bytes.getByte(0) != 1) return;
+            if (stopped || bytes.size() == 0) return;
+            if (bytes.getByte(0) == 2) {
+                byte[] png = bytes.substring(1).toByteArray();
+                UI.post(() -> { if (!stopped) listener.onImage(png); });
+            }
+            if (bytes.getByte(0) != 1) return;
             long t0 = SystemClock.elapsedRealtimeNanos();
             try {
                 byte[] data = bytes.toByteArray();
                 Frame frame = new Frame(data);
-                Bitmap[] tiles = new Bitmap[frame.parts.length];
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                for (int i = 0; i < tiles.length; i++) {
-                    Frame.Part part = frame.parts[i];
-                    opts.inJustDecodeBounds = true;
-                    BitmapFactory.decodeByteArray(data, part.offset, part.length, opts);
-                    if (opts.outWidth <= 0 || opts.outHeight <= 0 || opts.outWidth > part.w || opts.outHeight > part.h) {
-                        throw new IllegalArgumentException();
-                    }
-                    opts.inJustDecodeBounds = false;
-                    tiles[i] = BitmapFactory.decodeByteArray(data, part.offset, part.length, opts);
-                    if (tiles[i] == null) throw new IllegalArgumentException();
-                }
+                Bitmap[] tiles = decode(data, frame.parts);
                 double decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0;
-                int size = data.length;
                 UI.post(() -> {
                     if (stopped) return;
-                    if (first) {
-                        UI.removeCallbacks(timeout);
-                        first = false;
+                    try {
+                        listener.onFrame(frame, tiles, data.length, decodeMs);
+                    } catch (RuntimeException | OutOfMemoryError e) {
+                        bad(e);
+                        return;
                     }
-                    listener.onFrame(frame, tiles, size, decodeMs);
                     ws.send("{\"t\":\"ack\",\"s\":" + frame.sequence + "}");
                 });
-            } catch (RuntimeException e) {
-                fail("Couldn't decode the desktop. Try another quality setting.");
+            } catch (RuntimeException | OutOfMemoryError e) {
+                bad(e);
             }
+        }
+
+        private void bad(Throwable e) {
+            Log.w("Peek", "frame", e);
+            end(() -> listener.onBadFrame(String.valueOf(e.getMessage())));
+        }
+
+        /** This thread and up to three others each take the next tile that is left. */
+        private static Bitmap[] decode(byte[] data, Frame.Part[] parts) {
+            Bitmap[] tiles = new Bitmap[parts.length];
+            AtomicInteger next = new AtomicInteger();
+            Runnable work = () -> {
+                for (int i; (i = next.getAndIncrement()) < parts.length; ) {
+                    tiles[i] = BitmapFactory.decodeByteArray(data, parts[i].offset, parts[i].length);
+                    if (tiles[i] == null) throw new IllegalArgumentException("Tile format " + parts[i].format);
+                }
+            };
+            List<Future<?>> others = new ArrayList<>();
+            for (int i = 1; i < Math.min(parts.length, 4); i++) others.add(DECODE.submit(work));
+            work.run();
+            try {
+                for (Future<?> other : others) other.get();
+            } catch (ExecutionException | InterruptedException e) {
+                throw new IllegalArgumentException(e.getCause() == null ? e : e.getCause());
+            }
+            return tiles;
         }
     }
 }

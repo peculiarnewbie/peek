@@ -1,7 +1,7 @@
 // Mounts Peek's own Solid tree on One, with the browser & native services it expects.
 import { createViewport } from "../fork/src/viewport";
 import { assets, createElement, effect, insertNode, NativeStyles, setProp } from "solid-one/renderer";
-import { computedStyle, dispatchFrameEvent, makeDocument, Observer, syncAllFrames } from "./dom";
+import { cancelModal, computedStyle, dispatchFrameEvent, makeDocument, modalOpen, Observer, PageFile, reopenFrames, syncAllFrames } from "./dom";
 import { start } from "../generated/app.js";
 import { icon, reach } from "../generated/icon.js";
 import "../generated/peek.css";
@@ -29,15 +29,25 @@ export default function Peek({ storage, addBackHandler }) {
     }
   };
 
+  // The keyboard covers Android's bar at the bottom, so there is nothing to keep clear of then.
+  const tallest = new Map();
+  const typing = (v) => {
+    const full = Math.max(v.height, tallest.get(v.width) ?? 0);
+    tallest.set(v.width, full);
+    return v.height < full - 150;
+  };
+  const safeBottom = (v) => (typing(v) ? 0 : v.safeBottom ?? 0);
+
   effect(() => viewport(), (v) => {
     setProp(root, "style", {
       paddingTop: v.safeTop,
       paddingRight: v.safeRight,
-      paddingBottom: v.safeBottom,
+      paddingBottom: safeBottom(v),
       paddingLeft: v.safeLeft,
     });
     emitWindow("resize", { type: "resize" });
     syncAllFrames();
+    if (typing(v)) queueMicrotask(() => document.activeElement?.scrollIntoView?.({ block: "center" }));
   });
 
   const origin = "https://peek.peculiarnewbie.com";
@@ -52,7 +62,14 @@ export default function Peek({ storage, addBackHandler }) {
   };
 
   let release;
-  const go = (_state, _title, to) => {
+  // The pages Back goes through. From the list of machines it leaves the app.
+  const pages = [];
+  const visit = (replace) => (_state, _title, to) => {
+    if (location.pathname === "/") pages.length = 0;
+    else if (!replace) pages.push(location.pathname);
+    go(to);
+  };
+  const go = (to) => {
     const raw = String(to || "/");
     try {
       const u = new URL(raw, origin);
@@ -124,7 +141,12 @@ export default function Peek({ storage, addBackHandler }) {
       applyRootClass();
     },
     dispatchMessage(event) { emitWindow("message", event); },
-    history: { pushState: go, replaceState: go },
+    history: { pushState: visit(false), replaceState: visit(true) },
+    /** The page before this one. */
+    previousPage: () => pages.pop(),
+    peekSave: async (name, file) => {
+      native("save", { name, data: Buffer.from(await file.arrayBuffer()).toString("base64") });
+    },
     navigator: {
       userAgent: "Mozilla/5.0 (Linux; Android 16) Peek",
       platform: "Linux aarch64",
@@ -146,8 +168,23 @@ export default function Peek({ storage, addBackHandler }) {
     insetTop: () => size().safeTop ?? 0,
     insetLeft: () => size().safeLeft ?? 0,
     get innerWidth() { const v = size(); return globalThis.innerWidth - (v.safeLeft ?? 0) - (v.safeRight ?? 0); },
-    get innerHeight() { const v = size(); return globalThis.innerHeight - (v.safeTop ?? 0) - (v.safeBottom ?? 0); },
-    fetch: (url, init) => fetch(reach(String(url)), init),
+    get innerHeight() { const v = size(); return globalThis.innerHeight - (v.safeTop ?? 0) - safeBottom({ ...v, width: globalThis.innerWidth, height: globalThis.innerHeight }); },
+    modalOpen,
+    cancelModal,
+    File: PageFile,
+    // A browser adds the Origin by itself, and machines look at it.
+    fetch: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set("origin", origin);
+      let body = init?.body;
+      if (body instanceof PageFile) {
+        const { signal } = init;
+        const stopped = new Promise((done) => signal?.addEventListener("abort", () => done(false), { once: true }));
+        if (!await Promise.race([body.whole, stopped])) throw new Error("The file did not arrive.");
+        body = Bun.file(body.path);
+      }
+      return fetch(reach(String(url)), { ...init, headers, body });
+    },
     visualViewport: undefined,
     confirm: () => false,
     ResizeObserver: Observer,
@@ -184,6 +221,7 @@ export default function Peek({ storage, addBackHandler }) {
       const v = globalThis[key];
       return typeof v === "function" ? v.bind(globalThis) : v;
     },
+    has: (_, key) => key in host || key in globalThis,
     deleteProperty: () => true,
     set(_, key, value) { globalThis[key] = value; return true; },
   });
@@ -197,25 +235,35 @@ export default function Peek({ storage, addBackHandler }) {
   }
   effect(() => app.canGoBack(), () => queueMicrotask(back));
 
+  function receive(m) {
+    if (m.kind === "recreated") {
+      // Android made another Activity: what it showed for this page is gone.
+      for (const resolve of pendingConfirms.values()) resolve(false);
+      pendingConfirms.clear();
+      app.event(m.kind);
+      reopenFrames();
+    } else if (m.kind === "confirmResult") {
+      const resolve = pendingConfirms.get(m.data?.id);
+      if (resolve) {
+        pendingConfirms.delete(m.data.id);
+        resolve(!!m.data.ok);
+      }
+    } else if (m.kind === "qr") {
+      for (const fn of qrListeners) fn(m.data);
+    } else if (m.kind === "frameLoad" || m.kind === "frameMessage" || m.kind === "frameFile") {
+      dispatchFrameEvent(m.kind, m.data);
+    } else {
+      app.event(m.kind, m.data);
+    }
+  }
+
   const forward = globalThis.peachAndroidNativeSourceReply;
   globalThis.peachAndroidNativeSourceReply = (id, data, error) => {
     if (id >= 0) return forward?.(id, data, error);
     if (id !== -1) return;
-    if (data) {
-      const m = JSON.parse(data);
-      if (m.kind === "confirmResult") {
-        const resolve = pendingConfirms.get(m.data?.id);
-        if (resolve) {
-          pendingConfirms.delete(m.data.id);
-          resolve(!!m.data.ok);
-        }
-      } else if (m.kind === "qr") {
-        for (const fn of qrListeners) fn(m.data);
-      } else if (m.kind === "frameLoad" || m.kind === "frameMessage") {
-        dispatchFrameEvent(m.kind, m.data);
-      } else {
-        app.event(m.kind, m.data);
-      }
+    for (const m of data ? [].concat(JSON.parse(data)) : []) {
+      // One that fails must not take the rest with it.
+      try { receive(m); } catch (e) { console.error("peek: " + m.kind, e); }
     }
     native("listen", {});
   };

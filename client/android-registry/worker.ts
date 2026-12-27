@@ -103,11 +103,11 @@ async function serve(request: Request, env: Env) {
   const path = new URL(request.url).pathname;
   if (path === '/.well-known/assetlinks.json') {
     if (!['GET', 'HEAD'].includes(request.method)) return problem(405, 'Method not allowed');
-    const links = [{
+    const links = ['dev.peek.app', 'dev.peek.hosted'].map(package_name => ({
       relation: ['delegate_permission/common.handle_all_urls'],
-      target: { namespace: 'android_app', package_name: 'dev.peek.hosted',
+      target: { namespace: 'android_app', package_name,
         sha256_cert_fingerprints: [certificate.toUpperCase().match(/../g)!.join(':')] },
-    }];
+    }));
     return new Response(request.method === 'HEAD' ? null : JSON.stringify(links), {
       headers: { ...headers, 'Content-Type': 'application/json' },
     });

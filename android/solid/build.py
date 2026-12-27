@@ -31,8 +31,8 @@ sys.path.insert(0, str(ROOT / "android"))
 from release_keys import CERTIFICATE, REGISTRY
 
 # Raise both for every release.
-VERSION = "0.4.1"
-NUMBER = 5
+VERSION = "0.4.2"
+NUMBER = 6
 PACKAGE = "dev.peek.app"
 # The public half of ~/.config/peek-android/manifest.pem, as in android/hosted/release.py.
 KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERVvAD5yAcXemjTxlhMexlWpbFe7rjicKBfFaVAV8OEbJ1KlsZwQ3/aRD1tZ1DmVJZDDGFKcmcNneaIblke7abg=="
@@ -43,17 +43,24 @@ FORK_COMMIT = "e5fa9e8a2b76375ff59a07da6491cd867871e991"
 STRIP_REL = "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 ORIGIN = "peek.peculiarnewbie.com"
 
-OKHTTP_LIBS = {
+LIBS = {
     "com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0": "b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0",
     "com/squareup/okio/okio-jvm/3.6.0/okio-jvm-3.6.0": "67543f0736fc422ae927ed0e504b98bc5e269fda0d3500579337cb713da28412",
+    # Reads QR codes. It needs no Play Services, network or manifest entries, which ML Kit does.
+    "com/google/zxing/core/3.5.3/core-3.5.3": "8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82",
 }
 
-# Drop unused One runtime AARs (CameraX, bundled ML models, Media3, Compose, Fresco, etc.)
-# while keeping lightweight Play Services MLKit barcode scanning (~1.8 MB before R8) for native QR.
+# Gives the pages of apps (PluginWebView.java) their bridge before their first script runs.
+WEBKIT = ("https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar",
+          "265604786ea1c9679e3f860f7f13072375c141f46db9092ed8ef5ecd599a516d")
+
+# Drop unused One runtime AARs (CameraX, ML Kit, Play Services, Media3, Compose, Fresco, etc.).
 DROPPED_ARCHIVES = (
-    "barcode-scanning-17.",
-    "play-services-location-",
-    "play-services-places-",
+    "barcode-scanning-",
+    "play-services-",
+    "vision-",
+    "firebase-",
+    "transport-",
     "camera-",
     "exifinterface-",
     "featurecombinationquery-",
@@ -130,11 +137,75 @@ CLASSES_ONLY_ARCHIVES = (
     "swiperefreshlayout-1.1.0",
 )
 
+# What the dropped archives leave behind. Anything else missing would only show as a crash on a phone, so it
+# stops the build.
+MISSING = (
+    "androidx.appcompat.",  # One's Material dialogs and switches; PeachDOMSelect.java here has none.
+    "androidx.credentials.",  # Passkeys
+    "androidx.emoji2.",
+    "androidx.media3.",  # Video
+    "androidx.swiperefreshlayout.R$",
+    "androidx.transition.",  # Native stacks
+    "androidx.viewpager2.",
+    "androidx.window.extensions.",  # On the phones that have them
+    "com.google.android.gms.",
+    "com.google.android.material.",  # Native sheets, tabs, swipe rows
+    "com.google.mlkit.",
+    "dev.onejs.onenative.",
+    "dev.peach.core.OneKotlinSourceHostView",
+    "dev.peach.core.PeachCompose",
+    "dev.peach.core.PeachNavigationBar",
+)
+# The parts of One that lean on those, and why Peek is safe from it. A new one stops the build as well.
+LEANING = {
+    "PeachActivity": "Material colours, for system colours in CSS and the parts below",
+    "PeachBottomSheet": "native sheets",
+    "PeachMaterialDialog": "native dialogs",
+    "PeachMount": "TooltipCompat, which is Android's own tooltip since 8.0",
+    "PeachPager": "native pagers",
+    "PeachPasskeys": "passkeys",
+    "PeachPredictiveBack": "native stacks",
+    "PeachSwipeRow": "native lists",
+    "PeachSwitch": "native switches",
+    "PeachTabs": "native tabs",
+    "PeachVideoPlayer": "video",
+}
+# Parts of One replaced by a class of the same name in android/.
+REPLACED = ("dev/peach/core/PeachDOMSelect",)
+
+# Repair of One 3.19.0's core. A line of text keeps a list of what is in it, and that list can be out of
+# date: when it leads back to what the text is in, reading the page for an accessibility service never
+# ends, and the app crashes (open Settings, turn the phone, close them). With this, that reading follows
+# an entry only if it really is somewhere in the text. The room comes from a part of the same function
+# that is for Apple's systems only, whose branch goes away.
+CORE_ADDRESS = 0x4000  # what the code's addresses are ahead of its place in the file
+CORE_REPAIR = {
+    0x825680: ("54000141", "d503201f"),  # b.ne (not Android) -> nop
+    0x82576C: ("b84046a2", "17ffffcf"),  # the loop over the entries -> 0x8256a8
+    0x8256A8: ("""52806408 721b013f 52803309 9b282ac8 5280020a 5280340b 5280030c 2f00e400
+                  2f00e401 9a890149 9a8b018a f94016b9 fc696902 fc6a6903 910023e8 2a1703e0""", """
+        b84046a2  ldr w2, [x21], #4        // the entry
+        f9400668  ldr x8, [x19, #8]
+        f9400108  ldr x8, [x8]
+        f944bd08  ldr x8, [x8, #0x978]
+        f940d908  ldr x8, [x8, #0x1b0]     // every element, 40 bytes each, its parent first
+        2a0203e9  mov w9, w2
+        5280050a  mov w10, #40
+        5280200b  mov w11, #256
+        9b2a2129  smaddl x9, w9, w10, x8
+        b9400129  ldr w9, [x9]
+        6b17013f  cmp w9, w23
+        540004e0  b.eq 0x825770            // in this text: read it
+        37f80069  tbnz w9, #31, 0x8256e4
+        7100056b  subs w11, w11, #1
+        54ffff41  b.ne 0x8256c8
+        14000020  b 0x825764               // the next entry"""),
+}
+
 PROGUARD_RULES = """\
 -ignorewarnings
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
 -keep class dev.peach.core.** { *; }
--keep class dev.peek.app.PluginWebView$* { @android.webkit.JavascriptInterface <methods>; }
 -keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
 """
 
@@ -166,6 +237,56 @@ def link_fork(check_pin=True) -> Path:
         head = subprocess.check_output(["git", "-C", fork, "rev-parse", "HEAD"], text=True).strip()
         require(head == FORK_COMMIT, f"Expected solid-one at {FORK_COMMIT}, found {head}")
     return fork
+
+
+def fetch_webkit() -> Path:
+    url, digest = WEBKIT
+    aar = OUT / "libs" / url.rsplit("/", 1)[1]
+    aar.parent.mkdir(parents=True, exist_ok=True)
+    if not aar.exists():
+        with urlopen(url, timeout=40) as r:
+            aar.write_bytes(r.read())
+    require(sha256_file(aar) == digest, f"Checksum mismatch for {aar.name}")
+    return aar
+
+
+def without_replaced(jar: Path, out: Path) -> Path:
+    found = 0
+    with ZipFile(jar) as old, ZipFile(out, "w") as new:
+        for name in old.namelist():
+            if re.sub(r"(\$[\w$]*)?\.class$", "", name) in REPLACED:
+                found += 1
+            else:
+                new.writestr(name, old.read(name))
+    require(found >= len(REPLACED), f"{REPLACED} not found in {jar.name}")
+    return out
+
+
+def repair_core(library: Path):
+    code = bytearray(library.read_bytes())
+    words = lambda text: b"".join(int(w, 16).to_bytes(4, "little") for w in re.findall(r"\b[0-9a-f]{8}\b", text))
+    for address, (old, new) in CORE_REPAIR.items():
+        at, old, new = address - CORE_ADDRESS, words(old), words(new)
+        require(len(old) == len(new) and code[at : at + len(old)] == old, f"One's core is not the one repair_core knows ({address:#x})")
+        code[at : at + len(new)] = new
+    library.write_bytes(code)
+
+
+def check_leaning(host: Path):
+    uses = subprocess.check_output(["jdeps", "-verbose:class", "--multi-release", "17", host], text=True)
+    found = {
+        name.split("$")[0].removeprefix("dev.peach.core.")
+        for name, used in re.findall(r"^\s+(\S+)\s+-> (\S+)", uses, re.M)
+        if used.startswith(MISSING) and used.split("$")[0] != name.split("$")[0]
+    }
+    unknown = sorted(found - LEANING.keys())
+    require(not unknown, f"Parts of One need what this app leaves out: {unknown}")
+
+
+def check_missing(log: str):
+    missing = sorted(set(re.findall(r"Missing class ([\w.$]+)", log)))
+    unknown = [name for name in missing if not name.startswith(MISSING)]
+    require(not unknown, f"Used by the app, but not in it: {unknown}")
 
 
 def fetch_jar(rel_path: str, digest: str) -> Path:
@@ -340,35 +461,24 @@ def select_archives(archives):
     return selected
 
 
-def bun_boundaries(library: Path):
-    """Where Bun's own runtime starts and ends in libbun.so: after the build id, and before our program."""
-    text = subprocess.check_output(["readelf", "-WS", library], text=True, env={**os.environ, "LC_ALL": "C"})
-    sections = {
-        name: (int(offset, 16), int(size, 16))
-        for name, offset, size in re.findall(r"\]\s+(\S+)\s+\S+\s+[0-9a-f]+\s+([0-9a-f]+)\s+([0-9a-f]+)\b", text)
-    }
-    require(".bun" in sections, f"No program in {library}")
-    ids = [sum(sections[name]) for name in (".note.bun.build-id", ".note.gnu.build-id") if name in sections]
-    head = max([0x2000, *((end + 0xFFF) & ~0xFFF for end in ids)])
-    require(head < sections[".bun"][0], f"Unexpected layout of {library}")
-    return head, sections[".bun"][0]
-
-
-def add(z: ZipFile, path: Path, name: str, boundaries=()):
-    """Compress a file the same way every time. A full flush at each boundary makes what follows it
-    compress on its own, so that an unchanged stretch keeps its bytes and patch.py can reuse them."""
+def add(z: ZipFile, path: Path, name: str):
+    """Compress a file in pieces that don't depend on each other, so that an unchanged stretch keeps its
+    bytes and patch.py can reuse them. Bun leaves out the 64 KB blocks of its runtime that a program has
+    no use for, which moves all that follows; so the blocks themselves say where a piece starts."""
     info = ZipInfo(name)
     info.compress_type = ZIP_DEFLATED
     info.compress_level = 9
     info.external_attr = 0o644 << 16
     with path.open("rb") as source, z.open(info, "w") as out:
-        for stop in (*boundaries, path.stat().st_size):
-            while (left := stop - source.tell()) > 0:
-                out.write(source.read(min(left, 4 << 20)))
-            if stop in boundaries:
-                flushed = out._compressor.flush(zlib.Z_FULL_FLUSH)
-                out._compress_size += len(flushed)
-                out._fileobj.write(flushed)
+        first = True
+        while block := source.read(1 << 16):
+            if not first and zlib.crc32(block) % 4 == 0:
+                end = out._compressor.flush(zlib.Z_FULL_FLUSH)
+                out._compress_size += len(end)
+                out._fileobj.write(end)
+                out._compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+            out.write(block)
+            first = False
 
 
 def build_host_apk(fork: Path, sdk: Path, work: Path, prefetch: bool, test_host: bool, version, destination: Path):
@@ -378,6 +488,7 @@ def build_host_apk(fork: Path, sdk: Path, work: Path, prefetch: bool, test_host:
 
     libs = {"libpeach.so": work / "libpeach.so"}
     run("llvm-strip", "--strip-all", "-o", libs["libpeach.so"], host_so)
+    repair_core(libs["libpeach.so"])
 
     rules = [work / "host.pro"]
     rules[0].write_text(PROGUARD_RULES)
@@ -397,8 +508,11 @@ def build_host_apk(fork: Path, sdk: Path, work: Path, prefetch: bool, test_host:
         run(tools / "aapt2", "compile", "--dir", d, "-o", o)
         overlays.extend(["-R", o])
 
-    for path, classes_only in select_archives(archives):
+    for path, classes_only in [*select_archives(archives), (fetch_webkit(), False)]:
         if path.suffix == ".jar":
+            if re.fullmatch(r"\d+-host\.jar", path.name):
+                path = without_replaced(path, work / path.name)
+                check_leaning(path)
             jars.append(path)
             continue
         if not prefetch and "solid-one-startup" in path.name:
@@ -447,7 +561,7 @@ def build_host_apk(fork: Path, sdk: Path, work: Path, prefetch: bool, test_host:
         "-o", work / "app.apk", *assets, "--auto-add-overlay", *overlays,
     )
 
-    jars += [fetch_jar(k, v) for k, v in OKHTTP_LIBS.items()]
+    jars += [fetch_jar(k, v) for k, v in LIBS.items()]
     sources = [
         *(work / "symbols").rglob("R.java"),
         *sorted((APP / "android").glob("*.java")),
@@ -463,14 +577,15 @@ def build_host_apk(fork: Path, sdk: Path, work: Path, prefetch: bool, test_host:
         *sources,
     )
     run("jar", "--create", "--file", work / "classes.jar", "-C", classes, ".")
-    run(
+    shrunk = subprocess.run([
         "java", "-XX:ActiveProcessorCount=4", "-Xmx2000m",
         "-cp", tools / "lib/d8.jar", "com.android.tools.r8.R8",
         "--release", "--lib", android_jar, "--min-api", "33", "--output", work,
         *[arg for r in rules for arg in ("--pg-conf", r)],
         work / "classes.jar", *jars,
-        stdout=subprocess.DEVNULL,
-    )
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    require(shrunk.returncode == 0, shrunk.stderr[-4000:])
+    check_missing(shrunk.stderr)
     with ZipFile(work / "app.apk", "a") as z:
         for dex in sorted(work.glob("classes*.dex")):
             add(z, dex, dex.name)
@@ -498,7 +613,7 @@ def package_apk(fork: Path, sdk: Path, prefetch: bool, test_host: bool, library:
         shutil.copyfile(cached_host, work / "full.apk")
         run("llvm-strip", "--strip-all", "-o", work / "libbun.so", library)
         with ZipFile(work / "full.apk", "a") as z:
-            add(z, work / "libbun.so", "lib/arm64-v8a/libbun.so", bun_boundaries(work / "libbun.so"))
+            add(z, work / "libbun.so", "lib/arm64-v8a/libbun.so")
 
         if signing is None:
             key = OUT / "local.jks"

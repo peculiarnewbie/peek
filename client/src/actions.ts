@@ -61,7 +61,7 @@ export function setAutoSleep(v: boolean) {
 export function pickMonitor(mon: number) {
   setCfg(s => { s.mon = mon; });
   store.set('mon', mon);
-  sendCfg(cfg);
+  sendCfg({ ...cfg, mon });   // cfg itself still has the one before
 }
 
 export function showSettings(open: boolean) {

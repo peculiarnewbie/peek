@@ -7,7 +7,7 @@ import { current, HOSTED } from '../hosted';
 import { active, cfg, isTouch, keepRecord, live, sentScale, sleeping, statsMode, statsPinned, tabHidden } from '../state';
 import { first, L, opened, RATE_SECONDS, rate, S, shown } from '../stats';
 import { downloadStats, hostSince, lastMovingFrame, lastQualityStep, latestHost, type HostRec } from '../statlog';
-import { askConfirm, bytes, duration, ms, perSec, store } from '../util';
+import { askConfirm, bytes, duration, ms, NATIVE, perSec, store } from '../util';
 import { dropPages, own, pageProviders, pages, refreshOwn } from '../views';
 import { Icon } from './Icons';
 import { Figure, Items } from './View';
@@ -108,8 +108,7 @@ export function Stats() {
   let drag: { id: number; dx: number; dy: number } | null = null;
   function startDrag(e: PointerEvent) {
     if (e.button !== 0 || (e.target as Element).closest('button')) return;
-    const r = box.getBoundingClientRect();
-    drag = { id: e.pointerId, dx: e.clientX - r.left, dy: e.clientY - r.top };
+    drag = { id: e.pointerId, dx: e.clientX - box.offsetLeft, dy: e.clientY - box.offsetTop };
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch {}
     setDragging(true);
     e.preventDefault();
@@ -125,8 +124,7 @@ export function Stats() {
     e.stopPropagation();
     drag = null;
     setDragging(false);
-    const r = box.getBoundingClientRect();
-    pos = { x: Math.round(r.left), y: Math.round(r.top) };
+    pos = { x: box.offsetLeft, y: box.offsetTop };
     store.set('stats-pos', JSON.stringify(pos));
     focusScreen();
   };
@@ -335,7 +333,7 @@ export function Stats() {
         </div>
 
         <div class="section">
-          <div class="section-title"><span>This session</span><span class="aside">resets on reload</span></div>
+          <div class="section-title"><span>This session</span><span class="aside">{NATIVE ? 'resets when Peek is closed' : 'resets on reload'}</span></div>
           <div class="session">
             <div><div class="k">Received</div><div class="v">{(shown(), bytes(S.totalIn))}</div></div>
             <div><div class="k">Sent</div><div class="v">{(shown(), bytes(S.totalOut))}</div></div>

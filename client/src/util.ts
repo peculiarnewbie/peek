@@ -25,8 +25,27 @@ export const duration = (t: number) => {
   return h ? `${h}h ${m % 60}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 };
 
+/** What the Android app (android/solid) offers in place of the browser's own. */
+interface NativeHost { peekConfirm?: (message: string) => Promise<boolean>; peekSave?: (name: string, file: Blob) => Promise<void> }
+const native = (): NativeHost => (typeof window === 'undefined' ? {} : window as NativeHost);
+/** This is the Android app, not a browser. */
+export const NATIVE = !!native().peekConfirm;
+
+/** Save a file the way downloads are. */
+export async function saveFile(name: string, file: Blob) {
+  const custom = native().peekSave;
+  if (custom) return custom(name, file);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+}
+
 /** Confirm an action: synchronous `confirm()` on the web, overridable by native hosts. */
 export function askConfirm(message: string): Promise<boolean> {
-  const custom = (window as { peekConfirm?: (m: string) => Promise<boolean> }).peekConfirm;
+  const custom = native().peekConfirm;
   return custom ? custom(message) : Promise.resolve(confirm(message));
 }

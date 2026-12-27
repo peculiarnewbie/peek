@@ -51,7 +51,7 @@ def check_release():
         require(z.testzip() is None, "Damaged APK")
         dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
         program = z.read("lib/arm64-v8a/libbun.so")
-    for wrong in (b"peek.test", b"127.0.0.1:19321", TEST_FEED.encode()):
+    for wrong in (b"peek.test", b"127.0.0.1:1932", TEST_FEED.encode()):
         require(wrong not in dex and wrong not in program, f"A test build: contains {wrong.decode()}")
     require(KEY.encode() in dex and REGISTRY.encode() in dex, "Unexpected update key or feed")
 
@@ -86,6 +86,10 @@ def patches():
     for number, file in [o for o in older if o[0] < NUMBER][-PATCHES:]:
         require(identity(file)[0] == number, f"{file} has another version")
         data = create(file, APK)
+        if len(data) > APK.stat().st_size * 0.9:
+            (RELEASES / f"peek-app-{number}-{NUMBER}.patch").unlink(missing_ok=True)
+            print(f"No patch from {number}: it would be {len(data):,} bytes")
+            continue
         (RELEASES / f"peek-app-{number}-{NUMBER}.patch").write_bytes(data)
         print(f"Patch from {number}: {len(data):,} bytes")
         made.append({"from": number, "fromSha256": sha256(file.read_bytes()).hexdigest(),

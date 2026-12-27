@@ -10,7 +10,7 @@ const out = resolve(here, "generated");
 const testHost = process.argv.includes("--test-host");
 // Where a request really goes. Only a test build knows the test host at all: release.py checks that.
 const reach = testHost
-  ? 'export const reach = url => url.replace("https://peek.test:19321/", "http://127.0.0.1:19321/");\n'
+  ? 'export const reach = url => url.replace(/^https:\\/\\/peek\\.test:1932([12])\\//, "http://127.0.0.1:1932$1/");\n'
   : "export const reach = url => url;\n";
 mkdirSync(out, { recursive: true });
 
@@ -29,6 +29,7 @@ const globals = [
   "getComputedStyle",
   "visualViewport",
   "fetch",
+  "File",
   "addEventListener",
   "removeEventListener",
 ];
@@ -91,15 +92,20 @@ let css =
   readFileSync(resolve(client, "src/styles.css"), "utf8") +
   readFileSync(resolve(client, "src/components/MachinePicker.css"), "utf8");
 css = css
-  .replace(/\bbody\.(\w)/g, ".pk-body.$1")
+  .replace(/\bbody(?=[.:]\w)/g, ".pk-body")
   .replace(/\biframe\b/g, ".pk-iframe")
   .replace(/position: fixed/g, "position: absolute")
   .replace(/env\(safe-area-inset-\w+\)/g, "0px");
 css += readFileSync(resolve(here, "src/extra.css"), "utf8");
 writeFileSync(resolve(out, "peek.css"), css);
+// What plugin pages are told of the colours, and getComputedStyle answers.
+const theme = Object.fromEntries(
+  [...css.match(/:root \{([^}]*)\}/)![1].matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]),
+);
+if (!theme["--page"] || !theme["--ink"]) throw Error("No colours in styles.css");
 writeFileSync(
   resolve(out, "icon.js"),
-  `export const icon = "data:image/png;base64,${readFileSync(resolve(client, "public/icon-192.png")).toString("base64")}";\n${reach}`,
+  `export const theme = ${JSON.stringify(theme)};\nexport const icon = "data:image/png;base64,${readFileSync(resolve(client, "public/icon-192.png")).toString("base64")}";\n${reach}`,
 );
 writeFileSync(resolve(out, "modules.json"), JSON.stringify(modules.sort(), null, 2));
 console.log(`${modules.length} Peek modules, ${body.length} bytes${testHost ? " (test host enabled)" : ""}`);

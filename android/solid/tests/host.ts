@@ -1,6 +1,7 @@
 // Loopback-only Peek protocol test host for Peek Test (frame, input recorder, clipboard and a mock
 // plugin page), and its update feed: the files in .one/test-feed, which tests/feed.py makes.
-//   bun tests/host.ts & adb reverse tcp:19321 tcp:19321
+// CLIP=image.png copies that image when a client connects, instead of a text.
+//   [PORT=19322] bun tests/host.ts & adb reverse tcp:19321 tcp:19321
 // Then pair with peek.test:19321 and ABCD-EFGH-2345.
 import { resolve } from 'node:path';
 import { PROTOCOL, FMT_JPEG } from '../../../client/src/screen-protocol';
@@ -15,6 +16,7 @@ const about = {
   providers: [{ name: 'files', frame: true }],
 };
 const token = '0'.repeat(64);
+const clipId = 'c'.repeat(32);
 const image = Bun.spawnSync([
   'magick', '-size', '960x540', 'gradient:#294057-#135043',
   '-font', 'DejaVu-Sans', '-gravity', 'center', '-pointsize', '36', '-fill', 'white',
@@ -63,7 +65,7 @@ function slowly(file: Blob) {
 
 Bun.serve({
   hostname: '127.0.0.1',
-  port: 19321,
+  port: Number(process.env.PORT ?? 19321),
   async fetch(req, server) {
     const url = new URL(req.url);
     const update = url.pathname.match(/^\/android\/((?:app\.json|peek-app-[\d-]+\.(?:apk|patch)))$/);
@@ -74,6 +76,7 @@ Bun.serve({
       if (!there) return new Response('No such file', { status: 404 });
       return process.argv.includes('--slow') ? slowly(file) : new Response(file);
     }
+    if (process.env.CLIP && url.pathname === `/api/clip/${clipId}`) return new Response(Bun.file(process.env.CLIP));
     if (url.pathname === '/.well-known/peek') return Response.json(about);
     if (url.pathname === '/api/pair' && req.method === 'POST'
         && String((await req.json()).code || '').replace(/-/g, '').toUpperCase() === 'ABCDEFGH2345') {
@@ -96,10 +99,15 @@ Bun.serve({
       console.log(JSON.stringify({ t: 'ws-open' }));
       ws.send(JSON.stringify({ t: 'hello', monitors: [{ w: 960, h: 540 }], mon: 0, viewOnly: false, clipboard: true }));
       ws.sendBinary(packet);
-      setTimeout(() => { try { ws.send(JSON.stringify({ t: 'clip', text: 'copied-from-host' })); } catch {} }, 200);
+      setTimeout(() => { try { ws.send(JSON.stringify(process.env.CLIP ? { t: 'clipimg', id: clipId } : { t: 'clip', s: 'copied-from-host' })); } catch {} }, 200);
     },
     message(ws, data) {
-      const m = JSON.parse(String(data));
+      if (typeof data !== 'string') {
+        console.log(JSON.stringify({ t: 'binary', kind: data[0], bytes: data.length, png: data.subarray(1, 9).toString('hex') === '89504e470d0a1a0a',
+          sha256: new Bun.CryptoHasher('sha256').update(data.subarray(1)).digest('hex') }));
+        return;
+      }
+      const m = JSON.parse(data);
       if (['b', 'k', 'type', 'rel', 'w', 'm', 'ack', 'cfg'].includes(m.t)) console.log(JSON.stringify(m));
     },
   },

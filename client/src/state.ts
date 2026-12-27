@@ -3,7 +3,7 @@
 import { createMemo, createRoot, createSignal, createStore, flush } from 'solid-js';
 import { current, HOSTED, shownPage } from './hosted';
 import { resolve, type Settings } from './settings';
-import { store } from './util';
+import { NATIVE, store } from './util';
 
 export { FPS_STEPS, QUALITY, type Quality, type Scale } from './settings';
 
@@ -18,8 +18,8 @@ export const [cfg, setCfg] = createStore<Cfg>({
 
 /** The largest image sent either way, as PNG (MAX_CLIPBOARD_IMAGE in server.rs). */
 export const MAX_CLIP_IMAGE = 8 << 20;
-/** This page may put an image on the clipboard: only an HTTPS page may. */
-export const COPY_IMAGES = window.isSecureContext && typeof ClipboardItem !== 'undefined' && !!navigator.clipboard?.write;
+/** This page may put an image on the clipboard: only an HTTPS page may, or the Android app. */
+export const COPY_IMAGES = NATIVE || window.isSecureContext && typeof ClipboardItem !== 'undefined' && !!navigator.clipboard?.write;
 /** Whether the host should send images copied there. */
 export const wantImages = () => cfg.clipImages && COPY_IMAGES;
 

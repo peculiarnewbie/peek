@@ -24,6 +24,7 @@ import { PluginsSection } from './SettingsPlugins';
 import { ToolbarSection } from './SettingsToolbar';
 import { Choice, Group, ON_OFF, Row, scope, Segmented, setScope } from './SettingsRow';
 import { hasPlugins } from './Frame';
+import { NATIVE } from '../util';
 
 type Section = 'stream' | 'keyboard' | 'general' | 'toolbar' | 'plugins' | 'machines';
 interface SectionInfo { id: Section; label: string; icon: IconName; scoped?: boolean }
@@ -59,7 +60,7 @@ function PresetRow() {
     setNaming(false);
   };
   return (
-    <Row title="Preset" desc="Quality, resolution, motion and frame rate together. Yours are kept in this browser.">
+    <Row title="Preset" desc={`Quality, resolution, motion and frame rate together. Yours are kept in this ${NATIVE ? 'app' : 'browser'}.`}>
       <Show when={!naming()} fallback={
         <form class="preset-save" onSubmit={e => { e.preventDefault(); save(); }}>
           <input ref={field} class="sinput" placeholder="Name" maxlength={40} value={name()} onInput={e => setName(e.currentTarget.value)}
@@ -110,7 +111,7 @@ function StreamSection() {
       <Choice key="soft" title="Motion" options={[[false, 'Sharp'], [true, 'Soft']]} desc="Soft: changing parts at half resolution." />
       <Choice key="lossless" title="Lossless text" options={ON_OFF} desc="Text and flat UI exact; photos stay lossy." />
       <Show when={monitors().length > 1 && (!HOSTED || scope() === shownId())}>
-        <Row title="Monitor" desc={`This browser's choice, kept for each machine. ${(() => { const m = monitors()[cfg.mon]; return m ? `${m.w} × ${m.h}.` : ''; })()}`}>
+        <Row title="Monitor" desc={`This ${NATIVE ? 'app' : 'browser'}'s choice, kept for each machine. ${(() => { const m = monitors()[cfg.mon]; return m ? `${m.w} × ${m.h}.` : ''; })()}`}>
           <Segmented options={monitors().map((_, i) => [i, String(i + 1)])} selected={v => cfg.mon === v} pick={pickMonitor} />
         </Row>
       </Show>
@@ -125,11 +126,14 @@ function GeneralSection() {
     <>
       <Choice key="clipImages" title="Clipboard images" options={ON_OFF}
         // Over plain HTTP the browser lets no page put an image on its clipboard.
-        desc={`Images copied on either side, up to ${MAX_CLIP_IMAGE >> 20} MB${COPY_IMAGES ? '' : '. Pasting only: this page is not HTTPS'}.${clipboardOn() || !current() && HOSTED ? '' : ' The machine shown has the clipboard turned off.'}`} />
-      <Group title="This browser" note="the same for every machine" />
-      <Row title="Pause when unfocused" desc="Stop the picture while this window is in the background.">
-        <Segmented options={ON_OFF} selected={v => cfg.autoSleep === v} pick={setAutoSleep} />
-      </Row>
+        desc={`Images copied on either side, up to ${MAX_CLIP_IMAGE >> 20} MB${COPY_IMAGES ? '' : '. Pasting only: this page is not HTTPS'}.${NATIVE ? ' Paste one into Send text.' : ''}${clipboardOn() || !current() && HOSTED ? '' : ' The machine shown has the clipboard turned off.'}`} />
+      <Group title={NATIVE ? 'This app' : 'This browser'} note="the same for every machine" />
+      {/* The app is only ever in front or in the background, where the picture stops anyway. */}
+      <Show when={!NATIVE}>
+        <Row title="Pause when unfocused" desc="Stop the picture while this window is in the background.">
+          <Segmented options={ON_OFF} selected={v => cfg.autoSleep === v} pick={setAutoSleep} />
+        </Row>
+      </Show>
       <Row title="Pin the toolbar" desc="Keep it open instead of a dot until hovered.">
         <Segmented options={ON_OFF} selected={v => pinned() === v} pick={v => { if (v !== pinned()) togglePin(); }} />
       </Row>

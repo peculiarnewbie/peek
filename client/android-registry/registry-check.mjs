@@ -161,16 +161,18 @@ test('separate hosted channel becomes primary only after a valid signed upload',
   assert.equal((await get('native')).status, 200);
 });
 
-test('Android links bind to the hosted package and release cert, leaving other routes alone', async () => {
+test('Android links bind to both apps and the release cert, leaving other routes alone', async () => {
   const endpoint = new URL('/.well-known/assetlinks.json', url).href;
   const res = await mf.dispatchFetch(endpoint);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'application/json');
-  const [link] = await res.json();
-  assert.equal(link.target.package_name, 'dev.peek.hosted');
-  assert.deepEqual(link.relation, ['delegate_permission/common.handle_all_urls']);
-  assert.equal(link.target.sha256_cert_fingerprints[0].toLowerCase().replaceAll(':', ''),
-    'fc89805e98dfdbfc77db09616a3868b48aee646cc3488f3cf052cd16b7c6dfa8');
+  const links = await res.json();
+  assert.deepEqual(links.map(link => link.target.package_name), ['dev.peek.app', 'dev.peek.hosted']);
+  for (const link of links) {
+    assert.deepEqual(link.relation, ['delegate_permission/common.handle_all_urls']);
+    assert.equal(link.target.sha256_cert_fingerprints[0].toLowerCase().replaceAll(':', ''),
+      'fc89805e98dfdbfc77db09616a3868b48aee646cc3488f3cf052cd16b7c6dfa8');
+  }
   assert.equal((await mf.dispatchFetch(endpoint + 'x')).status, 404);
   assert.equal((await mf.dispatchFetch(endpoint, { method: 'PUT' })).status, 405);
 });

@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.provider.Settings;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -19,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ProtocolException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
@@ -28,6 +30,7 @@ import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
+import javax.net.ssl.SSLException;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -113,11 +116,14 @@ public final class Updates {
 
     private static boolean offline(Exception failure) {
         return failure instanceof SocketTimeoutException || failure instanceof SocketException
-                || failure instanceof UnknownHostException;
+                || failure instanceof UnknownHostException || failure instanceof SSLException
+                || failure instanceof ProtocolException || failure instanceof EOFException
+                || String.valueOf(failure.getMessage()).startsWith("unexpected end of stream");
     }
 
     private static String explain(Exception failure) {
         if (offline(failure)) return "Could not reach the update server. Check your connection and try again.";
+        if (String.valueOf(failure.getMessage()).contains("ENOSPC")) return "There is not enough room for the update.";
         // Ours are written to be read. Anything else (JSON, a key factory) is not.
         return failure.getClass() == IOException.class && failure.getMessage() != null
                 ? failure.getMessage() : "Could not verify the release. Try again later.";
@@ -227,17 +233,20 @@ public final class Updates {
         Release.Patch patch = release.patchFrom((int) self.getLongVersionCode());
         if (patch == null) return false;
         File base = new File(self.applicationInfo.sourceDir), file = new File(folder(), "partial.patch");
+        boolean fetched = false;
         try {
             if (!patch.fromSha256.equals(Delta.sha256(base))) return false;
             try (OutputStream out = new FileOutputStream(file)) {
                 fetch(release.file(patch), out, patch.size, true, 15_000);
             }
+            fetched = true;
             Delta.verify(file, patch.size, patch.sha256);
             Delta.apply(base, file, output, release.sha256, release.size, this::step);
             Log.i(TAG, "Patched " + patch.from + " to " + release.version + " with " + patch.size + " bytes");
             return true;
         } catch (Exception failure) {
             step();
+            if (!fetched && offline(failure)) throw failure; // The whole file is many times larger, over the same connection.
             Log.w(TAG, "Patch not used: " + failure);
             return false;
         }

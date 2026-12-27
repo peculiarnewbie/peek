@@ -12,7 +12,7 @@ import { Toolbar } from './components/Toolbar';
 import { stage } from './screen';
 import { isTouch, live, sleeping, statsMode } from './state';
 import { own } from './views';
-import { Show } from 'solid-js';
+import { Errored, Show } from 'solid-js';
 
 export function App() {
   // Greyed-out screen behind the pause card.
@@ -30,7 +30,8 @@ export function App() {
       {stage}
       <SleepCard />
       <Message />
-      <Show when={statsMode() !== 'off'}><Stats /></Show>
+      {/* An error in it must not stop the rest of the page. */}
+      <Errored fallback={() => null}><Show when={statsMode() !== 'off'}><Stats /></Show></Errored>
       <ScrollStrip />
       <Show when={!SCREEN_PLUGIN}><Frame /><ProviderPage /></Show>
       <Toolbar />

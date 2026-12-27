@@ -6,6 +6,8 @@
 // problem is noticed after it happened; a frame costs one array write.
 // Settings can turn it off (General, Keep a stats record): then nothing is
 // kept but the host's figures Stats shows while it is open.
+import { saveFile } from './util';
+
 /** The latest `max` entries, oldest first. */
 class Ring<T> {
   private items: T[] = [];
@@ -192,11 +194,5 @@ export async function downloadStats(context: Context) {
   const d = new Date(), pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   const name = context.machine.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `peek-stats-${name}-${stamp}.${ext}`;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+  await saveFile(`peek-stats-${name}-${stamp}.${ext}`, blob);
 }

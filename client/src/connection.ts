@@ -10,6 +10,7 @@ import { countIn, countOut, recordFirst, ping, resetTick, S, tick } from './stat
 import { logEvent, recordFrame, recordHost, setHostInfo, setRecording, type HostStat } from './statlog';
 import { areaH, areaW, cv, ctx, effectiveScale, onViewChange, resizeScreen, shownRect, stage, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
+import { resolve } from './settings';
 import { store } from './util';
 import { clearTiles, closeTiles, PersistentTiles } from './opfs-cache';
 import { dropPages, fromProvider } from './views';
@@ -321,11 +322,13 @@ export function connect() {
     return;
   }
   rememberedMon = remembered(t.url);
-  const scale = wireScale();
+  // Opening a machine sets cfg to its own settings just before this, when cfg still reads as it was.
+  const c = { ...cfg, ...resolve(HOSTED ? current()?.id ?? null : null) };
+  const scale = wireScale(c);
   scaleSent(scale);
-  askedMon = cfg.mon;
+  askedMon = c.mon;
   statAsked = wantStats();
-  const url = socketUrl(t.url, t.token, cfg, scale, active(), statAsked, extras, SCREEN_PLUGIN);
+  const url = socketUrl(t.url, t.token, c, scale, active(), statAsked, extras, SCREEN_PLUGIN);
   const cacheRequest = /&pcache=([12])(?:&|$)/.exec(url)?.[1] ?? null;
   const pending = !HOSTED && !SCREEN_PLUGIN ? window.peekBoot : undefined;
   if (pending) {
@@ -352,7 +355,7 @@ export function connect() {
   firstFrameFrom = active() ? early?.started ?? performance.now() : null;
   fromPageLoad = startup || !!early;
   connState = { kind: 'connecting', url: t.url };
-  logEvent('connect', { to: t.name, q: cfg.quality, scale, auto: cfg.scale === 'auto', fps: cfg.fps, soft: cfg.soft, lossless: cfg.lossless });
+  logEvent('connect', { to: t.name, q: c.quality, scale, auto: c.scale === 'auto', fps: c.fps, soft: c.soft, lossless: c.lossless });
   const sock = ws = early?.socket ?? new WebSocket(url);
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();

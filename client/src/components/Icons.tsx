@@ -1,7 +1,7 @@
 // Line icons, drawn once in a sprite and referenced by id.
 export type IconName =
   | 'pause' | 'play' | 'sliders' | 'chart' | 'expand' | 'shrink' | 'pin' | 'x' | 'chev' | 'shield'
-  | 'trackpad' | 'hand' | 'keyboard' | 'backspace' | 'enter' | 'monitor' | 'back' | 'plus' | 'qr' | 'copy' | 'check' | 'star' | 'undo' | 'picture' | 'gear' | 'puzzle' | 'keys' | 'download' | 'grid' | 'list';
+  | 'trackpad' | 'hand' | 'keyboard' | 'backspace' | 'enter' | 'monitor' | 'back' | 'plus' | 'qr' | 'copy' | 'check' | 'star' | 'undo' | 'picture' | 'gear' | 'puzzle' | 'keys' | 'download' | 'out' | 'grid' | 'list';
 
 export function IconSprite() {
   return (
@@ -36,6 +36,7 @@ export function IconSprite() {
       <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="4.5" width="6" height="6" rx="1.5" /><rect x="4.5" y="13.5" width="6" height="6" rx="1.5" /><rect x="13.5" y="13.5" width="6" height="6" rx="1.5" /></symbol>
       <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 7h11M9 12h11M9 17h11M4.5 7h.01M4.5 12h.01M4.5 17h.01" /></symbol>
       <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.5v10.5M7.5 10.5l4.5 4.5 4.5-4.5M5 19.5h14" /></symbol>
+      <symbol id="i-out" viewBox="0 0 24 24"><path d="M7 17L17 7M9 7h8v8" /></symbol>
     </svg>
   );
 }

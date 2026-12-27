@@ -68,11 +68,14 @@ function Key(props: { def: KeyDef; fn: boolean; toggleFn: () => void }) {
   const d = props.def;
   const [down, setDown] = createSignal(false);
   let lockTimer: ReturnType<typeof setTimeout> | undefined, locked = false;
+  // `down` is for its looks: in a quick tap it still reads false when the finger lifts.
+  let pressed = false;
 
   const press = (e: PointerEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();   // keep focus (and the phone's keyboard) where it is
     (e.currentTarget as Element).releasePointerCapture?.(e.pointerId);
+    pressed = true;
     setDown(true);
     if (d.kind === 'key') keyDown(d.code);
     else if (d.kind === 'mod') {
@@ -81,7 +84,8 @@ function Key(props: { def: KeyDef; fn: boolean; toggleFn: () => void }) {
     }
   };
   const release = (e: PointerEvent) => {
-    if (!down()) return;
+    if (!pressed) return;
+    pressed = false;
     setDown(false);
     if (d.kind === 'key') keyUp();
     else if (d.kind === 'mod') { clearTimeout(lockTimer); if (!locked && e.type === 'pointerup') tapModifier(d.code); }

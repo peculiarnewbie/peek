@@ -7,25 +7,24 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
-/** Strict validator for incoming deep links, share intents, and machine hosts. */
+/** What may come in as a link or a shared text, and which addresses can be a machine. */
 public final class Routes {
     private static final Pattern SCREEN = Pattern.compile("/screen/[A-Za-z0-9_-]{1,96}(?:/[a-z0-9-]{1,32}(?:/[A-Za-z0-9_-]{1,96})?)?/?");
-    private static final Pattern TAIL = Pattern.compile("(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+ts\\.net");
+    /** A full name, as pairing asks for (hosted.ts): *.ts.net, or a name of one's own. Not an IP address. */
+    private static final Pattern NAME = Pattern.compile("(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?");
 
     public static boolean machine(URI uri) {
         if (uri == null || !"https".equals(uri.getScheme()) || uri.getRawUserInfo() != null || uri.getHost() == null) {
             return false;
         }
-        boolean allowed = TAIL.matcher(uri.getHost()).matches()
-                || (BuildConfig.TEST_HOST && "peek.test".equalsIgnoreCase(uri.getHost()) && uri.getPort() == 19321);
+        boolean allowed = NAME.matcher(uri.getHost()).matches()
+                || (BuildConfig.TEST_HOST && "peek.test".equalsIgnoreCase(uri.getHost()) && (uri.getPort() == 19321 || uri.getPort() == 19322));
         return allowed && uri.getPort() != 0 && uri.getPort() <= 65535;
     }
 
     public static String rewriteUrl(String url) {
-        if (BuildConfig.TEST_HOST && url != null && url.startsWith("https://peek.test:19321")) {
-            return "http://127.0.0.1:19321" + url.substring("https://peek.test:19321".length());
-        }
-        return url;
+        if (!BuildConfig.TEST_HOST || url == null) return url;
+        return url.replaceFirst("^https://peek\\.test:1932([12])(?=/|$)", "http://127.0.0.1:1932$1");
     }
 
     private static String value(String query, String name) {
