@@ -3,13 +3,18 @@ package dev.peek.android;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/** Protocol 4 without optional stripped JPEG, palette or tile cache extensions. */
+/** Protocol 4 frame parser including scroll/drag copies, tile cache deltas,
+ *  stripped JPEGs, palette batches and hybrid video regions. */
 final class Frame {
     private static final long MAX_PIXELS = 25_000_000; // Android draws no bitmap over 100 MB.
+    private static final int MAX_CACHE_OPS = 8192;
+    private static final int ATLAS_SLOTS = 1024;
     final int width, height, quality, flags;
     final long sequence, hostMicros;
-    /** Moves within the picture, done one after another before the parts are drawn. */
+    /** Moves within the picture, done one after another before cache hits and parts are drawn. */
     final Copy[] copies;
+    /** Optional tile-cache delta (null when FLAG_CACHE is unset). */
+    final Cache cache;
     final Part[] parts;
 
     static final class Copy {
@@ -24,6 +29,47 @@ final class Frame {
         }
     }
 
+    static final class CacheOp {
+        final int tile, slot;
+        final long hash;
+        CacheOp(int tile, int slot, long hash) {
+            this.tile = tile;
+            this.slot = slot;
+            this.hash = hash;
+        }
+    }
+
+    static final class Cache {
+        final boolean reset, halfTile, persistent;
+        final CacheOp[] hits, puts;
+        Cache(ByteBuffer in) {
+            int hdr = in.get() & 255;
+            if ((hdr & ~7) != 0) throw new IllegalArgumentException("Bad cache header");
+            reset = (hdr & 1) != 0;
+            halfTile = (hdr & 2) != 0;
+            persistent = (hdr & 4) != 0;
+            if (persistent && (reset || halfTile))
+                throw new IllegalArgumentException("Invalid persistent cache header");
+            int hitCount = u16(in);
+            if (hitCount > MAX_CACHE_OPS) throw new IllegalArgumentException("Too many cache hits");
+            hits = new CacheOp[hitCount];
+            for (int i = 0; i < hitCount; i++) {
+                int tile = u16(in), slot = u16(in);
+                if (!persistent && slot >= ATLAS_SLOTS) throw new IllegalArgumentException("Bad cache slot");
+                hits[i] = new CacheOp(tile, slot, 0L);
+            }
+            int putCount = u16(in);
+            if (putCount > MAX_CACHE_OPS) throw new IllegalArgumentException("Too many cache puts");
+            puts = new CacheOp[putCount];
+            for (int i = 0; i < putCount; i++) {
+                int tile = u16(in), slot = u16(in);
+                long hash = persistent ? in.getLong() : 0L;
+                if (!persistent && slot >= ATLAS_SLOTS) throw new IllegalArgumentException("Bad cache slot");
+                puts[i] = new CacheOp(tile, slot, hash);
+            }
+        }
+    }
+
     static final class Part {
         final int x, y, w, h, offset, length, format;
         Part(ByteBuffer buffer, boolean formats) {
@@ -34,9 +80,13 @@ final class Frame {
             format = formats ? buffer.get() & 255 : Wire.FMT_JPEG;
             length = buffer.getInt();
             offset = buffer.position();
-            if (length <= 0 || length > buffer.remaining()
-                    || (format != Wire.FMT_JPEG && format != Wire.FMT_WEBP))
+            boolean known = format == Wire.FMT_JPEG || format == Wire.FMT_WEBP
+                    || format == Wire.FMT_JPEG_STRIPPED || format == Wire.FMT_PALETTE
+                    || format == Wire.FMT_VIDEO;
+            if (length <= 0 || length > buffer.remaining() || !known)
                 throw new IllegalArgumentException("Bad tile encoding");
+            if (format == Wire.FMT_VIDEO && length < 11)
+                throw new IllegalArgumentException("Short video header");
             buffer.position(offset + length);
         }
     }
@@ -53,8 +103,8 @@ final class Frame {
         hostMicros = in.getInt() & 0xffffffffL;
         quality = in.get() & 255;
         flags = in.get() & 255;
-        if ((flags & Wire.FLAG_CACHE) != 0 || width == 0 || height == 0
-                || width > 8192 || height > 8192 || (long) width * height > MAX_PIXELS || count > 4096)
+        if (width == 0 || height == 0 || width > 8192 || height > 8192
+                || (long) width * height > MAX_PIXELS || count > 4096)
             throw new IllegalArgumentException("Unsupported frame");
         copies = new Copy[(flags & Wire.FLAG_COPY) != 0 ? u16(in) : 0];
         for (int i = 0; i < copies.length; i++) {
@@ -62,11 +112,12 @@ final class Frame {
             if (c.fromX + c.w > width || c.fromY + c.h > height || c.x + c.w > width || c.y + c.h > height)
                 throw new IllegalArgumentException("Bad copy bounds");
         }
+        cache = (flags & Wire.FLAG_CACHE) != 0 ? new Cache(in) : null;
         parts = new Part[count];
         long pixels = 0;
         for (int i = 0; i < count; i++) {
             Part p = parts[i] = new Part(in, (flags & 8) != 0);
-            pixels += (long) p.w * p.h;
+            if (p.format != Wire.FMT_PALETTE) pixels += (long) p.w * p.h;
             if (p.w == 0 || p.h == 0 || p.x + p.w > width || p.y + p.h > height || pixels > MAX_PIXELS * 2)
                 throw new IllegalArgumentException("Bad tile bounds");
         }

@@ -68,7 +68,7 @@ public final class StreamTransport {
         void onMessage(JSONObject message, int bytes);
         /** An image copied on a host too old to be asked for it by clipImage(). */
         void onImage(byte[] png);
-        void onFrame(Frame frame, Bitmap[] tiles, int bytes, double decodeMs);
+        void onFrame(Frame frame, Bitmap[] tiles, byte[][] palettes, int bytes, double decodeMs);
         /** `code` is the host's close code, or 0 when the connection was lost or never made. */
         void onClosed(int code, String why);
         /** Later frames build on this one, so the host has to start over. */
@@ -77,6 +77,8 @@ public final class StreamTransport {
 
     public static final class Stream extends WebSocketListener {
         private final Listener listener;
+        private final JpegTemplates jpegTemplates = new JpegTemplates();
+        private final VideoRegionDecoder videoDecoder = new VideoRegionDecoder();
         private volatile WebSocket socket;
         private volatile boolean stopped;
 
@@ -119,9 +121,17 @@ public final class StreamTransport {
                 ws.send("{\"t\":\"rel\"}");
                 ws.close(1000, "Leaving desktop");
             }
+            IO.execute(() -> {
+                videoDecoder.close();
+                jpegTemplates.clear();
+            });
         }
 
         private void end(Runnable report) {
+            IO.execute(() -> {
+                videoDecoder.close();
+                jpegTemplates.clear();
+            });
             UI.post(() -> {
                 if (stopped) return;
                 stopped = true;
@@ -172,18 +182,42 @@ public final class StreamTransport {
             try {
                 byte[] data = bytes.toByteArray();
                 Frame frame = new Frame(data);
-                Bitmap[] tiles = decode(data, frame.parts);
+                int tplKey = JpegTemplates.key(frame.quality, frame.flags);
+                Bitmap[] tiles = new Bitmap[frame.parts.length];
+                byte[][] palettes = new byte[frame.parts.length][];
+                // Prime JPEG templates before parallel decoding, and run stateful video decode sequentially.
+                boolean hasParallel = false;
+                for (int i = 0; i < frame.parts.length; i++) {
+                    Frame.Part p = frame.parts[i];
+                    if (p.format == Wire.FMT_JPEG) {
+                        jpegTemplates.prime(tplKey, data, p.offset, p.length);
+                        hasParallel = true;
+                    } else if (p.format == Wire.FMT_VIDEO) {
+                        tiles[i] = videoDecoder.decode(data, p.offset, p.length);
+                    } else {
+                        hasParallel = true;
+                    }
+                }
+                if (hasParallel) {
+                    decode(data, frame.parts, tplKey, jpegTemplates, tiles, palettes);
+                }
                 double decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0;
                 UI.post(() -> {
-                    if (stopped) return;
+                    if (stopped) {
+                        for (Bitmap b : tiles) if (b != null) b.recycle();
+                        return;
+                    }
                     try {
-                        listener.onFrame(frame, tiles, data.length, decodeMs);
+                        listener.onFrame(frame, tiles, palettes, data.length, decodeMs);
                     } catch (RuntimeException | OutOfMemoryError e) {
                         bad(e);
                         return;
                     }
                     ws.send("{\"t\":\"ack\",\"s\":" + frame.sequence + "}");
                 });
+            } catch (VideoRegionDecoder.VideoException e) {
+                Log.w("Peek", "video frame", e);
+                end(() -> listener.onBadFrame("video: " + e.getMessage()));
             } catch (RuntimeException | OutOfMemoryError e) {
                 bad(e);
             }
@@ -194,14 +228,25 @@ public final class StreamTransport {
             end(() -> listener.onBadFrame(String.valueOf(e.getMessage())));
         }
 
-        /** This thread and up to three others each take the next tile that is left. */
-        private static Bitmap[] decode(byte[] data, Frame.Part[] parts) {
-            Bitmap[] tiles = new Bitmap[parts.length];
+        /** This thread and up to three others each take the next non-video tile that is left. */
+        private static void decode(
+                byte[] data, Frame.Part[] parts, int tplKey, JpegTemplates templates,
+                Bitmap[] tiles, byte[][] palettes) {
             AtomicInteger next = new AtomicInteger();
             Runnable work = () -> {
                 for (int i; (i = next.getAndIncrement()) < parts.length; ) {
-                    tiles[i] = BitmapFactory.decodeByteArray(data, parts[i].offset, parts[i].length);
-                    if (tiles[i] == null) throw new IllegalArgumentException("Tile format " + parts[i].format);
+                    Frame.Part p = parts[i];
+                    if (p.format == Wire.FMT_VIDEO) continue;
+                    if (p.format == Wire.FMT_PALETTE) {
+                        palettes[i] = PaletteDecoder.inflate(data, p.offset, p.length);
+                    } else if (p.format == Wire.FMT_JPEG_STRIPPED) {
+                        byte[] full = templates.splice(tplKey, data, p.offset, p.length);
+                        tiles[i] = BitmapFactory.decodeByteArray(full, 0, full.length);
+                        if (tiles[i] == null) throw new IllegalArgumentException("Tile format " + p.format);
+                    } else {
+                        tiles[i] = BitmapFactory.decodeByteArray(data, p.offset, p.length);
+                        if (tiles[i] == null) throw new IllegalArgumentException("Tile format " + p.format);
+                    }
                 }
             };
             List<Future<?>> others = new ArrayList<>();
@@ -212,7 +257,6 @@ public final class StreamTransport {
             } catch (ExecutionException | InterruptedException e) {
                 throw new IllegalArgumentException(e.getCause() == null ? e : e.getCause());
             }
-            return tiles;
         }
     }
 }

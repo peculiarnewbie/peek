@@ -4,10 +4,12 @@ import com.google.zxing.BarcodeFormat;
 import com.google.zxing.EncodeHintType;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.Random;
+import java.util.zip.Deflater;
 
 /** Frame.java and QrDecoder.java on the JVM. Run by tests/updates.py. */
 final class DecodeTest {
@@ -58,8 +60,102 @@ final class DecodeTest {
         ok(new Frame(frame(16, new int[][]{{0, 40, 0, 0, 960, 500}}, new int[][]{})).copies.length == 1, "only a copy");
         refused(frame(16, new int[][]{{0, 41, 0, 0, 960, 500}}, new int[][]{}), "a copy from outside");
         refused(frame(16, new int[][]{{0, 0, 1, 0, 960, 500}}, new int[][]{}), "a copy to outside");
-        refused(frame(32, null, new int[][]{}), "cached tiles were not asked for");
         refused(frame(8, null, new int[][]{{0, 501, 960, 40}}), "a tile outside");
+
+        // FLAG_CACHE delta parsing (reset, hits, puts)
+        ByteBuffer cb = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN);
+        cb.put((byte) 1).putInt(10).putShort((short) 960).putShort((short) 540).putShort((short) 0)
+                .putInt(500).put((byte) 70).put((byte) (8 | Wire.FLAG_CACHE));
+        cb.put((byte) 1); // reset=true, halfTile=false, persistent=false
+        cb.putShort((short) 1).putShort((short) 3).putShort((short) 42); // 1 hit
+        cb.putShort((short) 1).putShort((short) 5).putShort((short) 43); // 1 put
+        byte[] cbytes = new byte[cb.position()];
+        cb.flip().get(cbytes);
+        Frame cf = new Frame(cbytes);
+        ok(cf.cache != null && cf.cache.reset && !cf.cache.halfTile && !cf.cache.persistent, "cache header");
+        ok(cf.cache.hits.length == 1 && cf.cache.hits[0].tile == 3 && cf.cache.hits[0].slot == 42, "cache hit");
+        ok(cf.cache.puts.length == 1 && cf.cache.puts[0].tile == 5 && cf.cache.puts[0].slot == 43, "cache put");
+        // Invalid cache slot >= 1024 rejected
+        ByteBuffer badSlot = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+        badSlot.put((byte) 1).putInt(11).putShort((short) 960).putShort((short) 540).putShort((short) 0)
+                .putInt(500).put((byte) 70).put((byte) Wire.FLAG_CACHE)
+                .put((byte) 0).putShort((short) 1).putShort((short) 0).putShort((short) 1024).putShort((short) 0);
+        byte[] bs = new byte[badSlot.position()];
+        badSlot.flip().get(bs);
+        refused(bs, "cache slot out of range");
+
+        // FMT_VIDEO parsing and short-header rejection
+        ByteBuffer vb = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN);
+        vb.put((byte) 1).putInt(12).putShort((short) 960).putShort((short) 540).putShort((short) 1)
+                .putInt(500).put((byte) 70).put((byte) 8);
+        vb.putShort((short) 0).putShort((short) 0).putShort((short) 320).putShort((short) 240)
+                .put((byte) Wire.FMT_VIDEO).putInt(15)
+                .put((byte) 3).putShort((short) 1).putShort((short) 320).putShort((short) 240).putInt(0)
+                .put(new byte[]{0, 0, 0, 1});
+        byte[] vbytes = new byte[vb.position()];
+        vb.flip().get(vbytes);
+        Frame vf = new Frame(vbytes);
+        ok(vf.parts.length == 1 && vf.parts[0].format == Wire.FMT_VIDEO && vf.parts[0].length == 15, "video part");
+        ByteBuffer shortVid = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+        shortVid.put((byte) 1).putInt(13).putShort((short) 960).putShort((short) 540).putShort((short) 1)
+                .putInt(500).put((byte) 70).put((byte) 8)
+                .putShort((short) 0).putShort((short) 0).putShort((short) 320).putShort((short) 240)
+                .put((byte) Wire.FMT_VIDEO).putInt(4).put(new byte[]{1, 2, 3, 4});
+        byte[] sv = new byte[shortVid.position()];
+        shortVid.flip().get(sv);
+        refused(sv, "short video header");
+    }
+
+    static void codecs() {
+        // Stripped JPEG template priming & splicing
+        byte[] full = new byte[JpegTemplates.HDR_LEN + 6];
+        full[0] = (byte) 0xFF; full[1] = (byte) 0xD8;
+        full[20] = (byte) 0xFF; full[21] = (byte) 0xC0;
+        full[39] = (byte) 0xFF; full[40] = (byte) 0xDB;
+        full[609] = (byte) 0xFF; full[610] = (byte) 0xDA;
+        full[611] = 0x00; full[612] = 0x0C;
+        full[full.length - 2] = (byte) 0xFF; full[full.length - 1] = (byte) 0xD9;
+        JpegTemplates tpl = new JpegTemplates();
+        int key = JpegTemplates.key(70, 1);
+        tpl.prime(key, full, 0, full.length);
+        byte[] stripped = new byte[]{0x00, 0x40, 0x00, (byte) 0x80, 0x11, 0x22, 0x33};
+        byte[] spliced = tpl.splice(key, stripped, 0, stripped.length);
+        ok(spliced.length == JpegTemplates.HDR_LEN + 3 + 2, "spliced jpeg length");
+        ok((spliced[25] & 255) == 0 && (spliced[26] & 255) == 0x40 && (spliced[28] & 255) == 0x80, "spliced dims");
+        ok(spliced[JpegTemplates.HDR_LEN] == 0x11 && spliced[JpegTemplates.HDR_LEN + 2] == 0x33, "spliced scan");
+        ok((spliced[spliced.length - 2] & 255) == 0xFF && (spliced[spliced.length - 1] & 255) == 0xD9, "spliced EOI");
+
+        // Raw-deflate palette batch: one 4x2 solid tile + one 2x2 2-color tile
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        // Solid tile at (8, 16), 4x2, n=1, RGB=(0x12, 0x34, 0x56)
+        raw.write(8); raw.write(0); raw.write(16); raw.write(0); raw.write(4); raw.write(2); raw.write(1);
+        raw.write(0x12); raw.write(0x34); raw.write(0x56);
+        // 2-color tile at (0, 0), 2x2, n=2, color0=(255,0,0), color1=(0,0,255), bits=0b1010 -> [c0, c1, c0, c1]
+        raw.write(0); raw.write(0); raw.write(0); raw.write(0); raw.write(2); raw.write(2); raw.write(2);
+        raw.write(255); raw.write(0); raw.write(0);
+        raw.write(0); raw.write(0); raw.write(255);
+        raw.write(0b1010);
+        byte[] plain = raw.toByteArray();
+        Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+        def.setInput(plain);
+        def.finish();
+        byte[] compressed = new byte[256];
+        int clen = def.deflate(compressed);
+        def.end();
+        byte[] inflated = PaletteDecoder.inflate(compressed, 0, clen);
+        int[] solidHit = new int[5];
+        int[] tileHit = new int[4];
+        PaletteDecoder.decode(inflated, 64, 64, new int[64 * 64], new int[128], new PaletteDecoder.TileSink() {
+            @Override public void fillSolid(int x, int y, int w, int h, int argb) {
+                solidHit[0] = x; solidHit[1] = y; solidHit[2] = w; solidHit[3] = h; solidHit[4] = argb;
+            }
+            @Override public void drawTile(int x, int y, int w, int h, int[] argb) {
+                System.arraycopy(argb, 0, tileHit, 0, 4);
+            }
+        });
+        ok(solidHit[0] == 8 && solidHit[1] == 16 && solidHit[4] == 0xFF123456, "palette solid ARGB");
+        ok(tileHit[0] == 0xFFFF0000 && tileHit[1] == 0xFF0000FF && tileHit[2] == 0xFFFF0000 && tileHit[3] == 0xFF0000FF,
+                "palette 1-bit ARGB order");
     }
 
     /** What a camera sees: the code turned, small in the picture, uneven light, noise, padded rows. */
@@ -96,6 +192,7 @@ final class DecodeTest {
     public static void main(String[] args) throws Exception {
         names();
         frames();
+        codecs();
         codes();
         System.out.println("PASS " + checks);
     }

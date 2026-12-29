@@ -46,6 +46,7 @@ def main():
         work = Path(tmp)
         zxing = fetch_jar(*next(lib for lib in LIBS.items() if "zxing" in lib[0]))
         run("javac", "--release", "17", "-d", work, "-cp", zxing, generate_wire(work), generate_frame(work),
+            APP / "android/JpegTemplates.java", APP / "android/PaletteDecoder.java",
             APP / "android/QrDecoder.java", APP / "android/FileName.java", APP / "tests/DecodeTest.java")
         run("java", "-ea", "-cp", f"{work}:{zxing}", "dev.peek.app.DecodeTest")
         jar = fetch_jar(*JSON)

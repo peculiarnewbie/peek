@@ -113,7 +113,7 @@ const say = (m) => screen("message", { m, bytes: 50 });
 const status = () => doc.getElementById("msg")?.textContent ?? "";
 const oneFrame = () => screen("frames", { w: 960, h: 540, list: [[1, 12000, 1, 6000, 70, 2, 0, 1, 4000]] });
 const hello = () => say({ t: "hello", monitors: [{ w: 1920, h: 1080 }], mon: 0, viewOnly: false, clipboard: true });
-check(opens()[0].vis === true && opens()[0].copy === true && opens()[0].pal === false, "asks only for what Frame.java reads");
+check(opens()[0].vis === true && opens()[0].copy === true && opens()[0].pal === true && opens()[0].strip === true && opens()[0].cache === true && opens()[0].vid === 2, "asks for all decoders Frame.java reads");
 screen("open");
 hello();
 oneFrame();

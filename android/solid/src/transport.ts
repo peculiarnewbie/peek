@@ -32,6 +32,7 @@ let n = 0;
 let connected = false;
 let open = false;
 let extras = true;
+let videoOk = true;
 let retry = 250;
 let failures = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -74,11 +75,11 @@ function scaleSent(scale: 1 | 2) {
   setSentScale(scale);
 }
 
-/** The stream's settings, for the socket's address and for `cfg`. Palettes, stripped JPEGs and cached
- *  tiles are not something Frame.java reads. */
+/** The stream's settings, for the socket's address and for `cfg`. */
 const values = (c: Cfg, scale: 1 | 2) => ({
   q: c.quality, scale, auto: c.scale === "auto", mon: c.mon, fps: c.fps,
-  soft: c.soft, lossless: c.lossless, copy: extras, strip: false, pal: false, cache: false, webp: extras,
+  soft: c.soft, lossless: c.lossless, copy: extras, strip: extras, pal: extras, cache: extras,
+  webp: extras, vid: extras && videoOk ? 2 : 0,
 });
 
 export function sendCfg(c: Cfg) {
@@ -170,6 +171,7 @@ export function disconnect() {
   failures = 0;
   recoveredAt = -Infinity;
   extras = true;
+  videoOk = true;
   firstFrameFrom = null;
   firstFrameDrawn = undefined;
   setLive(false);
@@ -194,8 +196,13 @@ function again(delay: number, run: () => void) {
 /** A frame could not be read, and later ones build on it: start over. */
 function recover(why: string) {
   const now = performance.now();
-  recoverDelay = now - recoveredAt > 10000 ? 0 : Math.min(Math.max(recoverDelay * 2, 250), 3000);
-  if (recoverDelay) extras = false;
+  if (why.startsWith("video:") && videoOk) {
+    videoOk = false;
+    recoverDelay = 0;
+  } else {
+    recoverDelay = now - recoveredAt > 10000 ? 0 : Math.min(Math.max(recoverDelay * 2, 250), 3000);
+    if (recoverDelay) extras = false;
+  }
   recoveredAt = now;
   recoverAgain = firstFrameFrom != null;
   console.error(`peek could not keep the picture up to date (${why}). Reconnecting…`);

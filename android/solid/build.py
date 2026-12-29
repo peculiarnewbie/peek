@@ -31,8 +31,8 @@ sys.path.insert(0, str(ROOT / "android"))
 from release_keys import CERTIFICATE, REGISTRY
 
 # Raise both for every release.
-VERSION = "0.4.2"
-NUMBER = 6
+VERSION = "0.4.3"
+NUMBER = 7
 PACKAGE = "dev.peek.app"
 # The public half of ~/.config/peek-android/manifest.pem, as in android/hosted/release.py.
 KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERVvAD5yAcXemjTxlhMexlWpbFe7rjicKBfFaVAV8OEbJ1KlsZwQ3/aRD1tZ1DmVJZDDGFKcmcNneaIblke7abg=="
