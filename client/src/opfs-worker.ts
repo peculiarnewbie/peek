@@ -71,12 +71,15 @@ export function tileWorker(scope: Scope) {
   }
   function restore() {
     const length = index.getSize(), size = pixels.getSize();
-    if (!length && !size) return new Uint8Array(0);
+    // Pixels are written as they come, the index up to 120 ms later. A page
+    // left in between has pixels the index does not name: harmless, as the
+    // next saves write over them.
+    if (!length) return new Uint8Array(0);
     check(length >= 12 && length <= 12 + RECORD * SLOTS && size <= SIZE * SLOTS);
     const data = new Uint8Array(length), view = new DataView(data.buffer);
     check(index.read(data, { at: 0 }) === length && view.getUint32(0) === MAGIC);
     const count = view.getUint32(4, true);
-    check(count > 0 && length === 12 + count * RECORD && size === count * SIZE &&
+    check(count > 0 && length === 12 + count * RECORD && size >= count * SIZE &&
       view.getUint32(length - 4, true) === crc32(data.subarray(0, -4)));
     const offer = new Uint8Array(count * 10), seen = new Set<bigint>();
     for (let i = 0, off = 8; i < count; i++, off += RECORD) {

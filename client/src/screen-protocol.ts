@@ -7,6 +7,7 @@ export const FMT_JPEG = 0;
 export const FMT_WEBP = 1;
 export const FMT_JPEG_STRIPPED = 2;
 export const FMT_PALETTE = 3;
+export const FMT_VIDEO = 4;
 export const FLAG_COPY = 16;
 export const FLAG_CACHE = 32;
 

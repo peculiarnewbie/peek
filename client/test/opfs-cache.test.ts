@@ -279,6 +279,30 @@ for (const damage of ['crc', 'index truncation', 'pixel truncation']) {
   });
 }
 
+for (const indexed of [true, false]) {
+  test(`a page left between a pixel write and its index keeps the store, ${indexed ? 'with' : 'without'} an older index`, async () => {
+    await seed();
+    if (!indexed) files().get('index')!.truncate(0);
+    const left = session(true);
+    left.hello(1);
+    await until(() => !left.waiting);
+    left.afterAck(canvas, [{ tile: 1, slot: indexed ? 1 : 0, hash: 2n }]);
+    await until(() => !!workers[1].flush);
+    workers[1].terminate();
+    logs.length = 0;
+    const c = session(true);
+    c.hello(1);
+    await until(() => !c.waiting);
+    expect(logs).toContain(indexed ? 'inventory:16,50,84,118,152,186,220,254,0,0' : 'inventory:');
+    expect(cacheMode(url)).toBe(2);
+    if (indexed) await c.recall([{ tile: 0, slot: 0 }], 64, 64);
+    // The slot the index never named is free to be written again.
+    c.afterAck(canvas, [{ tile: 1, slot: indexed ? 1 : 0, hash: 3n }]);
+    await c.recall([{ tile: 1, slot: indexed ? 1 : 0 }], 128, 64);
+    expect(logs).not.toContain('recover');
+  });
+}
+
 for (const damage of ['wrong pixel', 'short read', 'missing slot', 'interrupted overwrite']) {
   test(damage + ' discards the whole recall, wipes and recovers once', async () => {
     await seed();
