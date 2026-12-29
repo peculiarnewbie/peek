@@ -1,0 +1,198 @@
+# peek's host in Blood
+
+An experiment: feature-complete Linux and Windows parity with peek's Rust host
+(`src/`), written in [Blood](https://github.com/anomalyco/blood) 0.0.23. It
+serves the ordinary browser client from `client/dist` (with Brotli and gzip
+pre-compression) and speaks protocol 4 on Linux (Wayland `wlr-screencopy`:
+niri, sway, …) and Windows (DXGI Desktop Duplication + GDI fallback, `SendInput`,
+Win32 clipboard, native vitals/power/files/processes, logon task + firewall
+install, self-update).
+
+```
+cd client && bun run build                 # once, for client/dist
+cd ../experiments/blood-host
+bun scripts/embed.ts                       # embed client/dist, plugins.html & page_sdk.js
+blood build peek.main -o ./peek-blood --lto=thin
+./peek-blood --view-only                   # runs standalone from any directory
+
+# Cross-emit Windows MSVC LLVM IR + turnkey bootstrap.ps1 (builds peek-blood.exe with clang.exe):
+blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win-ir
+```
+
+It embeds the browser client, `plugins.html`, `files.html`, `processes.html`,
+and `page_sdk.js` into a single 2.7 MB binary (`--client DIR` still overrides
+the client for development) that links only `libc.so.6` (`ldd ./peek-blood`)
+and loads optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
+for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`, `libwebp`,
+`libbrotlienc`) — zero hard codec `.so` dependencies and zero GPL code. It
+listens on `127.0.0.1:9320` (or IPv6 such as `--bind ::1` / `--bind ::`),
+handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
+all providers), and stores its token in `~/.config/peek-blood` or
+`PEEK_CONFIG_DIR`.
+
+`--web ORIGIN` lets a page from elsewhere pair and connect (`--web none`
+refuses them all), `--no-clipboard` leaves the clipboard alone, `--version`
+prints the version. `./peek-blood pair [--serve-port 443|8443|10000]` sets up
+Tailscale Serve when Tailscale is up and prints a code and link for a new
+browser (starting the host in place if none is running yet), `clients` lists
+the paired ones, `unpair ID` removes one.
+`install [--defaults] [FLAGS...]` copies the binary to
+`$XDG_DATA_HOME/peek-blood/peek-blood` and installs a `peek-blood.service`
+systemd user unit (keeping prior flags unless new ones or `--defaults` are
+given), `uninstall` removes both and reminds if Tailscale Serve still forwards
+to its port. `update [--channel stable|next] [--check] [--no-restart]
+[--rollback]` checks, downloads and verifies releases (`version.json` +
+`SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
+a running installed host to update and `execve`-restart in place; `restart`
+restarts a running host in place.
+`plugin list|on|off|add|update|link|remove|remote-install` and
+`provider add NAME -- COMMAND…|remove` manage the programs beside it, as
+`peek`'s own commands do.
+
+## What it does
+
+- Picture: capture with damage, 64-pixel tiles, rotated/flipped monitors
+  (`wl_output::transform` 0..=7 + `y_invert`), JPEG and lossy VP8 WebP
+  (`webp=1` via `libwebp`) for motion, exact palettes (deflate level 4) and
+  lossless WebP for text and flat areas, a sharp pass once a tile is still,
+  and warm pre-encoded single-rect previews (`seq=1`, compatible with the
+  client's speculative instant boot) kept ready when idle.
+- Little traffic: 1D vertical scrolls and 2D window drags / pans sent as
+  canvas copies (`FLAG_COPY`), tiles seen before recalled from the viewer's
+  cache, the JPEG header sent once, viewport hints (`viewport: 2`) sharpening
+  the visible zoomed area first on slower links, and hybrid hot-region
+  inter-frame video (`FMT_VIDEO = 4`: hardware VA-API `h264_vaapi` first with
+  automatic BSD `libopenh264` fallback for H.264 Constrained Baseline `vid=2`,
+  or `libvpx` VP8 `vid=1` + browser WebCodecs / Android `MediaCodec`) with
+  live `link.bps` bitrate capping and hot-box resize hysteresis while static
+  UI stays lossless/cached.
+- Return visits: a browser set to keep tiles on disk gets back what it has of
+  the first picture, sharp, for four bytes a tile, and only the rest is sent.
+  Unlike the Rust host this includes photos, once sharpened, and a picture
+  only partly known.
+- Slow links: paces frames by what the viewer has received, measures the link
+  and lowers the quality of motion (and video bitrate ceiling) until it fits,
+  as `src/engine.rs` does.
+- Networking & assets: IPv4 and IPv6 (`::1`, `::`, ULA/Tailscale `fc00::/7`,
+  link-local `fe80::/10`, IPv4-mapped `::ffff:...`), plus Brotli (`br`, via
+  `libbrotlienc`) and gzip pre-compression for static client assets.
+- Several monitors and viewers, with quality, scale and frame limit each.
+- Mouse, wheel and keys, let go of when a viewer leaves. Typing text (phone
+  keyboards) whatever the layout here.
+- Clipboard both ways, text and images.
+- Providers, plugins, and cross-machine operations (`docs/providers.md`,
+  `docs/frames.md`): started with the host, restarted when they end, with
+  their cards, pages, sockets, downloads, settings, plugin fetching from local
+  folders / HTTPS git / npm (`plugin add`, `plugin update`,
+  `plugin remote-install on|off`, browser `inspect`/`install`/`update`), and
+  cross-machine browser-mediated operations (`POST /api/operations/{name}` and
+  streamed disk-backed `POST /api/operations/{name}/file` up to 1 GiB with
+  one-use grants, concurrency cap, and temp-file cleanup). Four built-in apps
+  come with it: `vitals` (on by default), `power`, `files`, and `processes`
+  (off until turned on, with embedded HTML pages at `/p/files/` and
+  `/p/processes/`), matching Rust's on Linux.
+- Pairing codes and one token per browser, beside the `Origin` and
+  private-address rules of `src/server.rs`, plus Tailscale Serve discovery,
+  automatic `tailscale serve --bg` setup (`--serve-port`), hosted/own/LAN
+  pairing links, and `X-Forwarded-For` client IP logging behind Serve.
+- Autostart install/uninstall (`peek-blood install` / `uninstall`) via a
+  `peek-blood.service` systemd user unit, preserving flags across reinstalls.
+- Self-update, rollback and in-place `execve` restart (`peek-blood update`,
+  `peek-blood restart`, `POST /api/update`, `POST /api/restart`), verifying
+  `SHA256SUMS` and `--version` before swapping.
+- Full Windows parity (`win.blood` + `c/win_platform.c`, wired under
+  `Ffi.windows` in `package.blood` and across `server`, `film`, `pipe`,
+  `provider`, `plugins`, `vitals`, `power`, `files`, `processes`, `install`,
+  `update`, and `tailscale`): DXGI Desktop Duplication + GDI first-frame
+  fallback, input-desktop following (lock screen / UAC), elevation detection
+  (`blocked`) and `sas.dll` Ctrl+Alt+Del, `SendInput` mouse/scancode/VK/Unicode
+  typing, cursor shape sync, Win32 clipboard, JobObject-supervised child
+  providers, native vitals (`GetSystemTimes`/`GlobalMemoryStatusEx`), power
+  (S3/Modern standby, wake timers, `GetAdaptersAddresses`, UDP WoL), processes
+  (`NtQuerySystemInformation`/`TerminateProcess`), `schtasks`/`netsh` install
+  and uninstall, detached self-update restart, and Tailscale discovery. Cross-target
+  LLVM IR emission (`--target x86_64-pc-windows-msvc --emit ir`) compiles cleanly
+  into 73 shards + `bootstrap.ps1` with zero reachable Linux-only symbols;
+  not yet built/run on a Windows host.
+- Lets go of the capture 5 s after the last viewer, and finds the compositor
+  again after it restarts.
+
+## The files
+
+`main` (flags, commands, token) → `server` (the loop: one thread on epoll,
+warm preview cache, Brotli/gzip assets) → `client` (what one viewer is owed,
+viewport hints, smoothed hot-region video tracker), `link` (pacing and
+quality), `cache` (tiles the viewer has, in memory and on disk), `film` (the
+capture buffers, mapped once and read in place), `screen` (changed tiles,
+rotated monitor orientation, 1D scrolls and 2D window-drag copies), `frame`
+(encoding on a thread pool, single-rect warm previews), `jpeg` (the encoder
+for motion), `webp` (lossy VP8 WebP via `c/codecs.c` + `libwebp`), `video` (stateful H.264 VA-API / OpenH264 and VP8 `libvpx` inter-frame streams
+loaded via `dlopen` with live `link.bps` capping), `wayland` + `wire` (the compositor, with no libwayland),
+`seat` (its clipboard and virtual keyboard), `clipboard`, `keys` (uinput),
+`win` + `c/win_platform.c` (Windows DXGI/SendInput/clipboard/install layer),
+`pairing`, `tailscale` (Tailscale Serve and LAN discovery), `install` (systemd
+user unit and binary copy), `update` (channel downloads, SHA-256 verification,
+atomic swap/rollback and `execve` restart), `http` (IPv4/IPv6 rules, Brotli,
+CORS), `ws`, `plugins` (catalogue, fetching, staging, settings), `operations`
+(cross-machine grants and validation), `provider` (one running provider),
+`pipe` (framed IPC), `pages` (provider/operation HTTP & WebSocket routing),
+`vitals`, `power`, `files`, and `processes` (built-in providers), and `sys` (C syscalls).
+
+## Tests
+
+```
+blood test $(ls *.blood | grep -v package) --engine native   # 95 unit tests
+bun tests/e2e.ts [PART...]    # half a minute; parts are named at its end
+bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
+bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin fetching
+bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
+bun tests/compare.ts          # beside target/release/peek, a minute
+python3 tests/twins.py        # vitals and power, beside Rust's
+```
+
+`e2e.ts` uses the real client in headless Chromium and a socket of its own,
+against a fake compositor. Both scripts hide `/dev/uinput` with bwrap, so
+nothing reaches the desktop. `ops.ts` runs against fake `systemctl` and
+`tailscale` scripts on `PATH`, temporary `HOME`/`XDG_*`/`PEEK_CONFIG_DIR`
+folders, and a local mock release server. `twins.py` has a network of its own,
+for the wake packets. Keys are therefore not tested end to end.
+
+## Measured
+
+2026-12-28, Blood 0.0.23, Ryzen 5 5600U (Radeon Renoir VCN), over loopback, `tests/compare.ts`:
+1920×1080, with what the client asks for (`auto=1`). CPU and bytes are for
+each frame sent.
+
+| | Rust | Blood |
+|---|---|---|
+| first frame, cold | 21.1–21.2 ms, 64 KB | **12.9–14.4 ms**, 62 KB |
+| first frame, warm | 0.8 ms (max 1.2 ms) | **0.5 ms** (max 0.8 ms) |
+| still picture | 0 % CPU | 0 % CPU |
+| photo moving, 60 Hz | 17.1 ms CPU, 162.6 KB | **8.2 ms CPU, 49.1 KB** |
+| text scrolling, 60 Hz | 7.8 ms CPU, 6.2 KB | **2.9 ms CPU, 6.1 KB** |
+| typing | 1.0 ms CPU, 0.4 KB | **0.5 ms CPU, 0.4 KB** |
+| photo moving, 4 Mbit/s | 57 frames/s, 8.9 KB | **60 frames/s, 6.4 KB** |
+| memory, most | **34 MB** | 41 MB |
+
+On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
+- **JPEG (`webp=0, vid=0`)**: 520.0 KB/frame (11.2 ms CPU)
+- **Lossy WebP (`webp=1`)**: 278.5 KB/frame (64.0 ms CPU)
+- **Hybrid VP8 (`vid=1`, `libvpx`)**: 53.1 KB/frame (31.2 ms CPU) — 9.8× smaller than JPEG
+- **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
+- **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors
+
+A return visit in Chromium with tiles kept on disk, a page of text with a photo
+on it. The times are from opening the page, over loopback, where bytes are free:
+
+| | Rust | Blood |
+|---|---|---|
+| nothing changed | 283 KB: blurry at 147 ms, sharp at 206 ms | 2 KB: sharp at 177 ms |
+| one small change | 286 KB: blurry at 147 ms, sharp at 212 ms | 6 KB: first picture at 176 ms, complete at 181 ms |
+
+## Speed that comes and goes
+
+The compiler does not always inline what says `@inline(always)`, and which
+functions it leaves out changes with unrelated edits. One helper of `jpeg` that
+took its lane numbers as arguments made a moving photo cost 16 ms instead of 3
+in some builds. So such helpers have their lanes written out, and `--lto=thin`
+is worth its few seconds. Measure (`tests/compare.ts`) what you built.

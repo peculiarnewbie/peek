@@ -1,0 +1,446 @@
+/// Tailscale Serve discovery, setup and pairing links, matching the Tailscale
+/// halves of src/pairing.rs and src/main.rs.
+namespace peek.tailscale
+
+/// The HTTPS ports Tailscale Serve offers, the default first.
+pub const SERVE_PORTS: [u16; 3] = [443, 8443, 10000]
+const PROBE_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// What Tailscale Serve does with one HTTPS port on this machine.
+@derive(Eq, Show)
+pub enum Serve {
+    /// It forwards to peek.
+    Peek
+    /// It forwards somewhere else, which we leave alone.
+    Other { what: str }
+    Unset
+}
+
+fn println(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// Validate `--serve-port`: 443, 8443 or 10000 only.
+pub fn serve_port(arg: str) -> Option<u16> {
+    let n = std.num.parse_u64(arg) ?? return .None
+    if n == 443 || n == 8443 || n == 10000 { .Some(n.to_u16()) } else { .None }
+}
+
+/// What Tailscale Serve should pass to a peek listening on `ip:port`.
+pub fn serve_target(ip: std.sys.IpAddr, port: u16) -> str {
+    let host = match ip {
+        .V4(v4) => if v4.bits() == 0 { "127.0.0.1" } else { v4.text() },
+        .V6(v6) => if peek.http.is_unspecified(.V6(v6)) { "[::1]" } else { "[${v6.text()}]" },
+    }
+    "http://$host:$port"
+}
+
+/// Where the hosted client reaches peek: the Tailscale name, with the port
+/// when Serve passes peek on one other than 443.
+pub fn serve_host(name: str, port: u16) -> str {
+    if port == 443 { name.clone() } else { "$name:$port" }
+}
+
+/// The `tailscale serve` arguments that pass HTTPS `port` to `target`; the
+/// bare form for 443, as peek has always run it.
+pub fn serve_args(port: u16, target: str) -> Vec<str> {
+    let out: Vec<str> = ["serve", "--bg"]
+    if port != 443 { out.push("--https=$port") }
+    out.push(target.clone())
+    out
+}
+
+fn hex_digit(n: u8) -> u32 {
+    if n < 10 { (48 + n).to_u32() } else { (55 + n).to_u32() }
+}
+
+/// Percent-encode a query value (RFC 3986 unreserved characters stay literal).
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 && ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 46 || b == 95 || b == 126) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37) // '%'
+            out.push_scalar(hex_digit(b >> 4))
+            out.push_scalar(hex_digit(b & 15))
+        }
+    }
+    out
+}
+
+/// The link that pairs a browser through the hosted client. `code` is the raw
+/// 12-character pairing code.
+pub fn pair_link(web: str, host: str, name: str, code: str) -> str {
+    "$web/pair?host=${url_encode(host)}&name=${url_encode(name)}#code=${peek.pairing.shown(code)}"
+}
+
+/// The link that pairs a browser with the client this machine serves itself.
+pub fn own_link(host: str, code: str) -> str {
+    "https://$host/#code=${peek.pairing.shown(code)}"
+}
+
+fn trim_trailing_char(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ch { end -= 1 }
+    s[..end].clone()
+}
+
+fn join_words(words: Vec<str>, sep: str) -> str {
+    let out = ""
+    for w in words {
+        if out.len() > 0 { out.push(sep) }
+        out.push(w)
+    }
+    out
+}
+
+/// The tailscale command, if Tailscale is installed.
+pub fn tailscale_cmd() -> Option<str> needs { std.sys.Process } {
+    let candidates: Vec<str> = ["tailscale"]
+    if std.os.target() is .Windows {
+        candidates.push("C:\\Program Files\\Tailscale\\tailscale.exe")
+    }
+    for prog in candidates {
+        let cmd = std.sys.Command {
+            program: prog.clone(),
+            args: ["version"],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: PROBE_TIMEOUT_NS,
+        }
+        match (try std.sys.Process.run_status(cmd)).ok() {
+            .Some(out) => if out.status is .Code { code: 0 } { return .Some(prog.clone()) },
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// This machine's Tailscale DNS name (machine.tailnet.ts.net), or None when
+/// Tailscale is not installed or not up.
+pub fn tailscale_name() -> Option<str> needs { std.sys.Process } {
+    let ts = tailscale_cmd() ?? return .None
+    let cmd = std.sys.Command {
+        program: ts,
+        args: ["status", "--json", "--peers=false"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: PROBE_TIMEOUT_NS,
+    }
+    let out = (try std.sys.Process.run_status(cmd)).ok() ?? return .None
+    if !(out.status is .Code { code: 0 }) { return .None }
+    parse_dns_name(out.stdout)
+}
+
+/// Extract Self.DNSName from `tailscale status --json`.
+fn parse_dns_name(json: str) -> Option<str> {
+    let raw = (try {
+        let c = std.json.Cursor.new(json)
+        let self_obj = c.opt_field("Self")? ?? return .None
+        let dns = self_obj.str_or("DNSName", "")?
+        dns
+    }).ok() ?? return .None
+    let name = trim_trailing_char(raw.trim().clone(), 46) // '.'
+    if name.len() > 0 { .Some(name) } else { .None }
+}
+
+/// `tailscale serve status --json`.
+pub fn serve_status(tailscale: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: tailscale.clone(),
+        args: ["serve", "status", "--json"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: PROBE_TIMEOUT_NS,
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return .Err("could not run tailscale"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("`tailscale serve status` failed: ${out.stderr.trim()}")
+    }
+    .Ok(if out.stdout.trim().len() == 0 { "{}" } else { out.stdout.clone() })
+}
+
+/// What Serve does with HTTPS port `port` of `host`, per `serve_status` JSON.
+pub fn serve_on(status_json: str, host: str, port: u16, target: str) -> Serve {
+    let checked = try check_serve_on(status_json, host, port, target)
+    checked.ok() ?? .Unset
+}
+
+fn is_null(c: std.json.Cursor) -> bool { (try c.as_null()) is .Ok(_) }
+
+fn check_serve_on(status_json: str, host: str, port: u16, target: str) -> Serve fails { std.json.Bad } {
+    let c = std.json.Cursor.new(status_json)
+    if is_null(c) { return .Unset }
+    let key = "$host:$port"
+    if c.opt_field("Web")? is .Some(web) && !is_null(web) {
+        if web.opt_field(key)? is .Some(site) && !is_null(site) {
+            if site.opt_field("Handlers")? is .Some(handlers) && !is_null(handlers) {
+                let cur = handlers
+                let count: u64 = 0
+                let has_root = false
+                let root_proxy = ""
+                while cur.next_field()? is .Some(f) {
+                    count += 1
+                    if f.key_eq("/") {
+                        has_root = true
+                        root_proxy = trim_trailing_char(f.value.str_or("Proxy", "")?, 47) // '/'
+                    }
+                }
+                if has_root {
+                    let alt_v4 = std.text.replace(target, "127.0.0.1", "localhost")
+                    let alt_v6 = std.text.replace(target, "[::1]", "localhost")
+                    if root_proxy == target || root_proxy == alt_v4 || root_proxy == alt_v6 {
+                        return .Peek
+                    }
+                    if root_proxy.len() > 0 {
+                        return .Other { what: root_proxy }
+                    }
+                }
+                return .Other { what: "$count path(s)" }
+            }
+        }
+    }
+    if c.opt_field("TCP")? is .Some(tcp) && !is_null(tcp) {
+        if tcp.opt_field("$port")? is .Some(entry) && !is_null(entry) {
+            return .Other { what: "a TCP forward" }
+        }
+    }
+    .Unset
+}
+
+/// The HTTPS port Serve passes to peek on, 443 if it does on several.
+pub fn peek_port(status_json: str, host: str, target: str) -> Option<u16> {
+    for p in SERVE_PORTS {
+        if serve_on(status_json, host, p, target) == .Peek { return .Some(p) }
+    }
+    .None
+}
+
+/// Make Tailscale Serve pass `https://<this machine>.ts.net` to peek, which
+/// is how the hosted client reaches it: on HTTPS port `want`, or with none
+/// given, wherever it already does, else 443.
+pub fn ensure_serve(ip: std.sys.IpAddr, port: u16, tailscale: str, host: str, want: Option<u16>) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let target = serve_target(ip, port)
+    let status = match serve_status(tailscale) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let chosen: u16 = match want {
+        .Some(p) => p,
+        .None => {
+            if peek_port(status, host, target) is .Some(_) { return .Ok(()) }
+            443
+        },
+    }
+    match serve_on(status, host, chosen, target) {
+        .Peek => return .Ok(()),
+        .Other { what } => {
+            let free: Vec<str> = []
+            for p in SERVE_PORTS {
+                if p != chosen && serve_on(status, host, p, target) == .Unset { free.push("$p") }
+            }
+            let why = "Tailscale Serve already uses HTTPS port $chosen on this machine (for $what), so peek leaves it alone."
+            if free.len() > 0 {
+                let sep = if free.len() == 2 { " or " } else { ", " }
+                why = "$why\nTo use port ${join_words(free, sep)} instead: peek-blood pair --serve-port ${free[0]}"
+            }
+            why = "$why\nTo give port $chosen to peek: tailscale ${join_words(serve_args(chosen, target), " ")}"
+            return .Err(why)
+        },
+        .Unset => {},
+    }
+    let shown_host = serve_host(host, chosen)
+    println("Setting up Tailscale Serve, so browsers can reach peek at https://$shown_host …")
+    let cmd = std.sys.Command {
+        program: tailscale.clone(),
+        args: serve_args(chosen, target),
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let ok = match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => out.status is .Code { code: 0 },
+        .Err(_) => return .Err("could not run tailscale"),
+    }
+    if !ok {
+        let why = if std.os.target() is .Windows {
+            "`tailscale serve` failed (see above).\nMake sure Tailscale is running and this user can configure Tailscale Serve, then run `peek-blood pair` again."
+        } else {
+            "`tailscale serve` failed (see above).\nIf it was refused, allow this user to change Tailscale once, then run `peek-blood pair` again:\n  sudo tailscale set --operator=$$USER"
+        }
+        return .Err(why)
+    }
+    println("Tailscale Serve now passes https://$shown_host to peek. To undo it: tailscale serve --https=$chosen off\n")
+    .Ok(())
+}
+
+/// After `peek-blood uninstall`: remind the user if Tailscale Serve still
+/// forwards HTTPS to this peek's port.
+pub fn serve_left(ip: std.sys.IpAddr, port: u16) needs { std.sys.Process, std.sys.Stdio } {
+    let ts = tailscale_cmd() ?? return
+    let host = tailscale_name() ?? return
+    let .Ok(status) = serve_status(ts) else { return }
+    if peek_port(status, host, serve_target(ip, port)) is .Some(p) {
+        println("Tailscale Serve still passes https://${serve_host(host, p)} to peek's port. To remove that too: tailscale serve --https=$p off")
+    }
+}
+
+/// A bridge to containers or virtual machines on this machine, matching
+/// src/server.rs::virtual_bridge.
+pub fn virtual_bridge(name: str) -> bool {
+    let prefixes: [str; 13] = [
+        "docker", "br-", "veth", "virbr", "vnet", "vmnet", "vboxnet",
+        "cni", "flannel", "podman", "lxcbr", "lxdbr", "incusbr",
+    ]
+    for p in prefixes { if name.starts_with(p) { return true } }
+    false
+}
+
+fn is_lan_ip(ip: u32) -> bool {
+    ip != 0 && ip >> 24 != 127 && ip >> 16 != 0xa9fe && ip >> 22 != 0x191 && peek.http.allowed(ip)
+}
+
+fn read_lan_addrs(b: [u8], mut out: Vec<u32>) -> bool {
+    let at: u64 = 0
+    while at + 16 <= b.len() {
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        let kind = std.bytes.load_u16_le(b, at + 4)
+        if kind == 3 || kind == 2 || len < 16 || at + len > b.len() { return true }
+        if kind == 20 && len >= 24 && b[at + 16] == 2 {
+            let ip: u32 = 0
+            let label = ""
+            let a = at + 24
+            while a + 4 <= at + len {
+                let size = std.bytes.load_u16_le(b, a).to_u64()
+                if size < 4 || a + size > at + len { break }
+                let rta_type = std.bytes.load_u16_le(b, a + 2)
+                if rta_type == 2 && size == 8 {
+                    ip = std.bytes.load_u32_be(b, a + 4)
+                } else if rta_type == 3 && size > 4 {
+                    let end = a + size
+                    while end > a + 4 && b[end - 1] == 0 { end -= 1 }
+                    label = std.text.from_utf8_lossy(b[a + 4..end])
+                }
+                a += (size + 3) / 4 * 4
+            }
+            if is_lan_ip(ip) && !virtual_bridge(label) && !out.contains(ip) { out.push(ip) }
+        }
+        at += (len + 3) / 4 * 4
+    }
+    false
+}
+
+fn parse_ipv4_bits(s: str) -> Option<u32> {
+    let acc: u32 = 0
+    let parts: u64 = 0
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == 46 {
+            let n = std.num.parse_u64(s[start..i]) ?? return .None
+            if n > 255 { return .None }
+            acc = (acc << 8) | n.to_u32()
+            parts += 1
+            start = i + 1
+        }
+    }
+    if parts == 4 { .Some(acc) } else { .None }
+}
+
+/// This machine's private non-loopback, non-tailnet IPv4 addresses that a peek
+/// listening on `bind_ip` answers on.
+pub fn lan_addresses(bind_ip: std.sys.IpAddr) -> Vec<u32> needs { std.os.Libc, peek.win.Win } {
+    match bind_ip {
+        .V4(v4) => if v4.bits() != 0 {
+            return if is_lan_ip(v4.bits()) { [v4.bits()] } else { [] }
+        },
+        .V6(v6) => if !peek.http.is_unspecified(.V6(v6)) { return [] },
+    }
+    let out: Vec<u32> = []
+    if std.os.target() is .Windows {
+        let buf: Vec<u8> = Vec.zeroed_u8(16384)
+        let n = peek.win.Win.adapters(mut buf)
+        if n > 0 {
+            let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+            for line in text.lines() {
+                let p1 = (try line.split_once("\t")).ok() ?? continue
+                let ip_part = match (try p1.after.split_once("/")).ok() {
+                    .Some(p) => p.before,
+                    .None => p1.after,
+                }
+                let ip = parse_ipv4_bits(ip_part) ?? continue
+                if is_lan_ip(ip) && !out.contains(ip) {
+                    out.push(ip)
+                }
+            }
+        }
+        return out
+    }
+    if std.os.target() is .Linux {
+        let fd = std.os.Libc.socket(16, 3 | 0x80000, 0) ?? return out
+        let ask = std.bytes.Bytes.new()
+        ask.push_u32_le(24)
+        ask.push_u16_le(22)
+        ask.push_u16_le(0x301)
+        ask.push_u32_le(1)
+        ask.push_u32_le(0)
+        ask.push_u32_le(2)
+        ask.push_u32_le(0)
+        if (try std.os.Libc.write(fd, ask)) is .Ok(_) {
+            let buf: Vec<u8> = Vec.zeroed_u8(65536)
+            while true {
+                let n = (std.os.Libc.read(fd, mut buf) ?? 0).to_u64()
+                if n == 0 || read_lan_addrs(buf.view_of()[..n], mut out) { break }
+            }
+        }
+        std.os.close(std.os.from_raw(fd)) ?? ()
+    }
+    out
+}
+
+test "links carry the code in the fragment and encode host/name" {
+    let link = pair_link("https://peek.example.com", "hp-book.tail1.ts.net", "hp book", "ABCDEFGHJKLM")
+    assert link == "https://peek.example.com/pair?host=hp-book.tail1.ts.net&name=hp%20book#code=ABCD-EFGH-JKLM"
+    assert url_encode("café") == "caf%C3%A9"
+    assert own_link("hp-book.tail1.ts.net:8443", "ABCDEFGHJKLM") == "https://hp-book.tail1.ts.net:8443/#code=ABCD-EFGH-JKLM"
+    assert serve_host("hp-book.tail1.ts.net", 443) == "hp-book.tail1.ts.net"
+    let host8443 = serve_host("hp-book.tail1.ts.net", 8443)
+    assert host8443 == "hp-book.tail1.ts.net:8443"
+    assert pair_link("https://peek.example.com", host8443, "hp", "ABCDEFGHJKLM")
+        == "https://peek.example.com/pair?host=hp-book.tail1.ts.net%3A8443&name=hp#code=ABCD-EFGH-JKLM"
+}
+
+test "serve status per port matches Rust rules" {
+    let host = "hp-book.tail1.ts.net"
+    let target = serve_target(.V4(std.sys.Ipv4Addr.UNSPECIFIED), 9182)
+    assert target == "http://127.0.0.1:9182"
+    assert serve_target(.V4(std.sys.Ipv4Addr.LOCALHOST), 9320) == "http://127.0.0.1:9320"
+    assert serve_target(.V6(std.sys.Ipv6Addr.UNSPECIFIED), 9320) == "http://[::1]:9320"
+    assert serve_target(.V6(std.sys.Ipv6Addr.LOCALHOST), 9320) == "http://[::1]:9320"
+    let status = "{\"TCP\":{\"443\":{\"HTTPS\":true},\"8443\":{\"HTTPS\":true}},\"Web\":{\"hp-book.tail1.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}},\"hp-book.tail1.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:9182/\"}}}}}"
+    assert serve_on(status, host, 443, target) == .Other { what: "http://127.0.0.1:3773" }
+    assert serve_on(status, host, 8443, target) == .Peek
+    assert serve_on(status, host, 10000, target) == .Unset
+    assert peek_port(status, host, target) == .Some(8443u16)
+    assert peek_port(status, host, "http://127.0.0.1:9183") is .None
+    let tcp = "{\"TCP\":{\"10000\":{\"TCPForward\":\"127.0.0.1:22\"}}}"
+    assert serve_on(tcp, host, 10000, target) == .Other { what: "a TCP forward" }
+    assert peek_port("null", host, target) is .None
+    assert serve_on(status, host, 8443, "http://[::1]:9182") == .Peek
+    assert serve_args(443, target) == ["serve", "--bg", "http://127.0.0.1:9182"]
+    assert serve_args(8443, target) == ["serve", "--bg", "--https=8443", "http://127.0.0.1:9182"]
+    assert serve_port("443") == .Some(443u16) && serve_port("8443") == .Some(8443u16) && serve_port("10000") == .Some(10000u16) && serve_port("8080") is .None
+    assert parse_dns_name("{\"Self\":{\"DNSName\":\"box.tail1.ts.net.\"}}") == .Some("box.tail1.ts.net")
+    assert parse_dns_name("{\"Self\":{\"DNSName\":\"\"}}") is .None
+    assert parse_ipv4_bits("192.168.1.20") == .Some(0xc0a80114u32)
+    assert parse_ipv4_bits("10.0.0.1") == .Some(0x0a000001u32)
+    assert parse_ipv4_bits("999.0.0.1") is .None
+    assert parse_ipv4_bits("1.2.3") is .None
+}

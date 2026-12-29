@@ -1,0 +1,626 @@
+/// JPEG at 4:2:0 for what moves, straight from the screen's own pixels and two
+/// blocks at a time. The image package's encoder is exact to the last bit but
+/// wants a copy in another order; this one rounds a little more freely, which
+/// pictures shown for a sixtieth of a second can bear, up to quality 90 or so. The tables, and so what
+/// a decoder needs to know, are taken from a JPEG of the package's.
+namespace peek.jpeg
+
+/// Bytes before the scan, in the order peek's client looks for: its size is
+/// ahead of the tables, at `SIZE_AT`.
+pub const HEAD: u64 = 623
+pub const SIZE_AT: u64 = 25
+
+const MCU: u64 = 16
+/// Room for raw scan bytes before zeros are put after each 0xff, and 8 more so
+/// that a store at any place below it fits.
+const STAGE: u64 = 16384
+/// The most one MCU takes: 384 coefficients of 27 bits.
+const MCU_MOST: u64 = 1400
+
+/// Where the k-th coefficient of the scan is in a block, by columns.
+const ORDER: [u8; 64] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63,
+]
+
+/// The same, where the rows of two blocks are side by side.
+const PLACE: [u8; 64] = side_by_side(ORDER)
+
+fn side_by_side(order: [u8; 64]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for k in 0..64u64 { out[k] = (order[k] & 56) * 2 + (order[k] & 7) }
+    out
+}
+
+/// What the transform (Arai, Agui and Nakajima's) leaves each coefficient
+/// multiplied by, along one side.
+const AAN: [f64; 8] = [1.0, 1.387039845, 1.306562965, 1.175875602, 1.0, 0.785694958, 0.541196100, 0.275899379]
+
+/// Dividing by a quantizer, for two blocks side by side: add `bias`, then keep
+/// the high half of the product. Off by a quarter of a step at the very most.
+struct Quant {
+    bias: [i16; 128]
+    factor: [i16; 128]
+}
+
+/// Huffman codes with room for the value's own bits: `code << size` above five
+/// bits of the length of both.
+struct Codes {
+    dc: [u32; 16]
+    ac: [u32; 256]
+    /// By run and small value (-64..64), with the value's bits filled in.
+    fast: [u32; 2048]
+}
+
+/// What each byte of a pixel counts for. Kept as data: told that the fourth
+/// counts for nothing, the compiler finds a slower way to leave it out.
+struct Colours {
+    luma: [i16; 32]
+    blue: [i16; 32]
+    red: [i16; 32]
+}
+
+pub struct Tables {
+    quality: u32
+    /// For pixels that start with blue, and with red.
+    colours: [Colours; 2]
+    head: Vec<u8>
+    luma: Quant
+    chroma: Quant
+    luma_codes: Codes
+    chroma_codes: Codes
+    /// By column and which of its eight coefficients are not zero: their
+    /// places in the scan.
+    places: [u64; 2048]
+}
+
+/// Move a JPEG's size ahead of its tables. False when the package's encoder
+/// lays them out otherwise than expected.
+pub fn arrange(mut jpg: Vec<u8>) -> bool {
+    if jpg.len() < HEAD + 2 { return false }
+    for (at, marker) in [(0u64, 0xffd8u16), (20, 0xffdb), (158, 0xffc0), (609, 0xffda)] {
+        if std.bytes.load_u16_be(jpg, at) != marker { return false }
+    }
+    let size = jpg.view_of()[158..177].to_vec()
+    let tables = jpg.view_of()[20..158].to_vec()
+    let a = jpg.slice_mut(20, 39)
+    a.copy_from(size)
+    let b = jpg.slice_mut(39, 177)
+    b.copy_from(tables)
+    true
+}
+
+/// Everything about one quality, or nothing when `arrange` fails.
+pub fn Tables.new(quality: u32) -> Option<Tables> {
+    let any = image.jpeg_encode_420(image.Image { w: 16, h: 16, pixels: Vec.zeroed_u8(1024) }, quality) ?? return .None
+    if !arrange(mut any) { return .None }
+    let head = any.view_of()[..HEAD].to_vec()
+    // Codes for luma, then for the differences: first values, then the rest.
+    if [head[181], head[214], head[397], head[430]] != [0, 16, 1, 17] { return .None }
+    let places: [u64; 2048] = [0; 2048]
+    for k in 1..64u64 {
+        let at = ORDER[k].to_u64()
+        for some in 0..256u64 { if some >> (at % 8) & 1 == 1 { places[at / 8 * 256 + some] |= 1u64 << k } }
+    }
+    .Some(Tables {
+        quality,
+        colours: [Colours.new(false), Colours.new(true)],
+        luma: quant(head.view_of()[44..108]),
+        chroma: quant(head.view_of()[113..177]),
+        luma_codes: Codes.read(head.view_of()[181..210], head.view_of()[214..393]),
+        chroma_codes: Codes.read(head.view_of()[397..426], head.view_of()[430..609]),
+        head: move head,
+        places,
+    })
+}
+
+fn Colours.new(red_first: bool) -> Colours {
+    let c = Colours { luma: [0; 32], blue: [0; 32], red: [0; 32] }
+    let r: u64 = if red_first { 0 } else { 1 }
+    for i in 0..8u64 {
+        // The first and third byte come together, then the second and fourth.
+        c.luma[i * 2 + r] = 9798
+        c.luma[i * 2 + 1 - r] = 3735
+        c.luma[16 + i * 2] = 19235
+        c.blue[i * 2 + r] = -5529
+        c.blue[i * 2 + 1 - r] = 16384
+        c.blue[16 + i * 2] = -10855
+        c.red[i * 2 + r] = 16384
+        c.red[i * 2 + 1 - r] = -2664
+        c.red[16 + i * 2] = -13720
+    }
+    c
+}
+
+/// From a table in the order of the scan.
+fn quant(table: [u8]) -> Quant {
+    let q = Quant { bias: [0; 128], factor: [0; 128] }
+    for k in 0..64u64 {
+        let at = ORDER[k].to_u64()
+        // The transform sees twice each sample, and gives eight times the sum.
+        let by = std.num.max(table[k].to_f64() * AAN[at / 8] * AAN[at % 8] * 16.0, 2.0)
+        for block in 0..2u64 {
+            let to = at / 8 * 16 + block * 8 + at % 8
+            q.bias[to] = (by / 2.0).to_i16()
+            q.factor[to] = std.num.min((65536.0 / by + 0.5).to_u64(), 32767).to_i16()
+        }
+    }
+    q
+}
+
+/// From the two segments of a table's codes: a class and number, 16 counts, the symbols.
+fn Codes.read(dc: [u8], ac: [u8]) -> Codes {
+    let c = Codes { dc: [0; 16], ac: [0; 256], fast: [0; 2048] }
+    for (from, all) in [(dc, false), (ac, true)] {
+        let code: u32 = 0
+        let next: u64 = 17
+        for len in 1..17u32 {
+            for _ in 0..from[len.to_u64()] {
+                let symbol = from[next].to_u64()
+                let size = (symbol & 15).to_u32()
+                let entry = code << size << 5 | (len + size)
+                if all { c.ac[symbol] = entry } else { c.dc[symbol] = entry }
+                code += 1
+                next += 1
+            }
+            code <<= 1
+        }
+    }
+    for i in 0..128u64 {
+        if i == 64 { continue }
+        let (size, bits) = magnitude(i.to_i32() - 64)
+        for run in 0..16u64 { c.fast[run << 7 | i] = c.ac[run << 4 | size.to_u64()] | bits << 5 }
+    }
+    c
+}
+
+/// How many bits a value takes, and which.
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: i32) -> (u32, u32) {
+    let sign = v >> 31
+    let size = 32 - ((v ^ sign) - sign).to_u32().leading_zeros()
+    (size, (v + sign).to_u32() & ((1u32 << size) - 1))
+}
+
+// ------------------------------------------------------------------ transform
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The high halves of the products.
+@inline(always) @overflow(wrap)
+priv fn high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let out: [i16; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = (x[i].to_i32() * y[i].to_i32() >> 16).to_i16() }
+    std.simd.i16x16.from_array(out)
+}
+
+/// `a` times `by / 65536`.
+@inline(always)
+priv fn times(a: simd<i16, 16>, by: i16) -> simd<i16, 16> { high(a, all(by)) }
+
+@inline(always) @overflow(wrap)
+priv fn narrow(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    // Shifted down by 16, so always in range, which makes this one instruction.
+    let x = (a >> std.simd.i32x8.splat(16)).to_array()
+    let y = (b >> std.simd.i32x8.splat(16)).to_array()
+    std.simd.i16x16.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(),
+        y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
+    ])
+}
+
+// Lanes of `a` and `b` in turn, one, two or four at a time, from the low or the
+// high half of each block's row. The places are written out so that each is one
+// instruction even where the compiler does not inline it, which varies.
+
+@inline(always)
+priv fn low_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
+}
+
+@inline(always)
+priv fn high_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+
+@inline(always)
+priv fn low_twos(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], y[0], y[1], x[2], x[3], y[2], y[3], x[8], x[9], y[8], y[9], x[10], x[11], y[10], y[11]])
+}
+
+@inline(always)
+priv fn high_twos(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], x[5], y[4], y[5], x[6], x[7], y[6], y[7], x[12], x[13], y[12], y[13], x[14], x[15], y[14], y[15]])
+}
+
+@inline(always)
+priv fn low_fours(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[8], x[9], x[10], x[11], y[8], y[9], y[10], y[11]])
+}
+
+@inline(always)
+priv fn high_fours(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7], x[12], x[13], x[14], x[15], y[12], y[13], y[14], y[15]])
+}
+
+@inline(always)
+priv fn transpose(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let a0 = low_ones(v[0], v[1])
+    let a1 = high_ones(v[0], v[1])
+    let a2 = low_ones(v[2], v[3])
+    let a3 = high_ones(v[2], v[3])
+    let a4 = low_ones(v[4], v[5])
+    let a5 = high_ones(v[4], v[5])
+    let a6 = low_ones(v[6], v[7])
+    let a7 = high_ones(v[6], v[7])
+    let b0 = low_twos(a0, a2)
+    let b1 = high_twos(a0, a2)
+    let b2 = low_twos(a1, a3)
+    let b3 = high_twos(a1, a3)
+    let b4 = low_twos(a4, a6)
+    let b5 = high_twos(a4, a6)
+    let b6 = low_twos(a5, a7)
+    let b7 = high_twos(a5, a7)
+    [low_fours(b0, b4), high_fours(b0, b4), low_fours(b1, b5), high_fours(b1, b5),
+        low_fours(b2, b6), high_fours(b2, b6), low_fours(b3, b7), high_fours(b3, b7)]
+}
+
+/// Eight points down each of the 16 columns.
+@inline(always) @overflow(wrap)
+priv fn down(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let t0 = v[0] + v[7]
+    let t7 = v[0] - v[7]
+    let t1 = v[1] + v[6]
+    let t6 = v[1] - v[6]
+    let t2 = v[2] + v[5]
+    let t5 = v[2] - v[5]
+    let t3 = v[3] + v[4]
+    let t4 = v[3] - v[4]
+    let e0 = t0 + t3
+    let e3 = t0 - t3
+    let e1 = t1 + t2
+    let e2 = t1 - t2
+    let z1 = e2 + e3 + times(e2 + e3, -19195)
+    let o0 = t4 + t5
+    let o1 = t5 + t6
+    let o2 = t6 + t7
+    let z5 = times(o0 - o2, 25080)
+    let z2 = o0 + times(o0, -30068) + z5
+    let z4 = o2 + times(o2, 20091) + z5
+    let z3 = o1 + times(o1, -19195)
+    let p = t7 + z3
+    let q = t7 - z3
+    [e0 + e1, p + z4, e3 + z1, q - z2, e0 - e1, q + z2, e3 - z1, p - z4]
+}
+
+/// Transform and quantize two blocks side by side into `out`, by columns.
+/// Returns which coefficients of the scan are not zero, for each.
+@inline(always) @overflow(wrap)
+priv fn quantized(v: [simd<i16, 16>; 8], q: Quant, places: [u64; 2048], mut out: [i16; 128]) -> (u64, u64) {
+    let c = down(transpose(down(v)))
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..8u64 {
+        let sign = c[i] >> all(15)
+        let size = (c[i] ^ sign) - sign + std.simd.i16x16.load_slice(q.bias, i * 16)
+        let n = high(size, std.simd.i16x16.load_slice(q.factor, i * 16))
+        let value = (n ^ sign) - sign
+        std.simd.i16x16.store_slice(value, mut out, i * 16)
+        let some = std.simd.boolx16.bitmask(std.simd.i16x16.sat_sub(all(0), n) < all(0)).to_u64()
+        a |= places[i * 256 + (some & 255)]
+        b |= places[i * 256 + (some >> 8 & 255)]
+    }
+    (a, b)
+}
+
+// --------------------------------------------------------------------- colour
+
+/// Twice the luma, less 256, of 16 pixels.
+@inline(always) @overflow(wrap)
+priv fn luma(px: [u8], at: u64, c: Colours) -> simd<i16, 16> {
+    let a = std.simd.i16x16.load(px, at)
+    let b = std.simd.i16x16.load(px, at + 32)
+    let outer = std.simd.i16x16.load_slice(c.luma, 0)
+    let inner = std.simd.i16x16.load_slice(c.luma, 16)
+    narrow(light(a, outer, inner), light(b, outer, inner))
+}
+
+@inline(always) @overflow(wrap)
+priv fn light(v: simd<i16, 16>, outer: simd<i16, 16>, inner: simd<i16, 16>) -> simd<i32, 8> {
+    // Four times each sample, to end up in the upper half.
+    let four = all(1020)
+    std.simd.i16x16.madd((v << all(2)) & four, outer) + std.simd.i16x16.madd((v >> all(6)) & four, inner) + std.simd.i32x8.splat(32768 - (256 << 16))
+}
+
+/// Neighbouring pixels of 16 added up, each as two lanes.
+@inline(always) @overflow(wrap)
+pub fn joined(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[4], x[5], x[8], x[9], x[12], x[13], y[0], y[1], y[4], y[5], y[8], y[9], y[12], y[13]])
+        + std.simd.i16x16.from_array([x[2], x[3], x[6], x[7], x[10], x[11], x[14], x[15], y[2], y[3], y[6], y[7], y[10], y[11], y[14], y[15]])
+}
+
+/// Twice the blue and red difference of the 8 squares of 4 pixels at `at`.
+@inline(always) @overflow(wrap)
+priv fn differences(px: [u8], at: u64, stride: u64, colours: Colours) -> simd<i16, 16> {
+    let a = std.simd.i16x16.load(px, at)
+    let b = std.simd.i16x16.load(px, at + 32)
+    let c = std.simd.i16x16.load(px, at + stride)
+    let d = std.simd.i16x16.load(px, at + stride + 32)
+    let low = all(255)
+    let outer = joined((a & low) + (c & low), (b & low) + (d & low))
+    let green = joined(((a >> all(8)) & low) + ((c >> all(8)) & low), ((b >> all(8)) & low) + ((d >> all(8)) & low))
+    let half = std.simd.i32x8.splat(32768)
+    let blue = std.simd.i16x16.madd(outer, std.simd.i16x16.load_slice(colours.blue, 0)) + std.simd.i16x16.madd(green, std.simd.i16x16.load_slice(colours.blue, 16))
+    let red = std.simd.i16x16.madd(outer, std.simd.i16x16.load_slice(colours.red, 0)) + std.simd.i16x16.madd(green, std.simd.i16x16.load_slice(colours.red, 16))
+    narrow(blue + half, red + half)
+}
+
+// ----------------------------------------------------------------------- bits
+
+struct Bits {
+    out: Vec<u8>
+    stage: [u8; 16392]
+    end: End = End {}
+}
+
+/// Where the scan so far ends: up to 7 bits that do not fill a byte, and how
+/// many bytes are staged before them.
+@derive(Copy)
+struct End {
+    held: u64 = 0
+    count: u32 = 0
+    at: u64 = 0
+}
+
+/// Append the low `count` bits of `value`, 56 at most.
+@inline(always) @overflow(wrap)
+priv fn put(mut stage: [u8; 16392], end: End, value: u64, count: u32) -> End {
+    let n = end.count + count
+    let all = end.held | value << (64 - n).to_u64()
+    std.bytes.store_u64_le_slice(mut stage, end.at & (STAGE - 1), all.swap_bytes())
+    End { held: all << (n & 56).to_u64(), count: n & 7, at: end.at + (n >> 3).to_u64() }
+}
+
+/// Move what is staged to `out`, with a zero after each 0xff.
+@overflow(wrap)
+fn Bits.flush(mut b: Bits) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.end.at {
+        if i + 32 <= b.end.at {
+            let found = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(b.stage, i) == std.simd.u8x32.splat(255))
+            if found == 0 {
+                i += 32
+                continue
+            }
+            i += found.trailing_zeros().to_u64()
+        }
+        if b.stage[i] == 255 {
+            b.out.push_bytes(b.stage[from..i + 1])
+            b.out.push(0)
+            from = i + 1
+        }
+        i += 1
+    }
+    b.out.push_bytes(b.stage[from..b.end.at])
+    b.end.at = 0
+}
+
+/// Write one block, whose coefficients are 8 in every 16 of `c` from `from`.
+/// Returns its first one, which the next is told apart from.
+@overflow(wrap)
+fn Bits.block(mut b: Bits, c: [i16; 128], from: u64, some: u64, before: i32, codes: Codes) -> i32 {
+    let first = c[from].to_i32()
+    let (size, bits) = magnitude(first - before)
+    let entry = codes.dc[size.to_u64() & 15]
+    let rest = codes.ac[0] // that no more follow
+    if some == 0 {
+        b.end = put(mut b.stage, b.end, (entry >> 5 | bits).to_u64() << (rest & 31).to_u64() | (rest >> 5).to_u64(), (entry & 31) + (rest & 31))
+        return first
+    }
+    let end = put(mut b.stage, b.end, (entry >> 5 | bits).to_u64(), entry & 31)
+    let left = some
+    let next: u64 = 1
+    // Two at a time, since each addition has to wait for the one before.
+    loop {
+        let more = left & (left - 1)
+        if more == 0 { break }
+        let k = left.trailing_zeros()
+        let k2 = more.trailing_zeros()
+        left = more & (more - 1)
+        let run = k - next
+        let run2 = k2 - k - 1
+        next = k2 + 1
+        let v = c[(PLACE[k & 63].to_u64() + from) & 127].to_i32()
+        let v2 = c[(PLACE[k2 & 63].to_u64() + from) & 127].to_i32()
+        let small = (v + 64).to_u32().to_u64()
+        let small2 = (v2 + 64).to_u32().to_u64()
+        if (small | small2) < 128 && (run | run2) < 16 {
+            let e = codes.fast[run << 7 | small]
+            let e2 = codes.fast[run2 << 7 | small2]
+            end = put(mut b.stage, end, (e >> 5).to_u64() << (e2 & 31).to_u64() | (e2 >> 5).to_u64(), (e & 31) + (e2 & 31))
+        } else {
+            end = rare(mut b.stage, rare(mut b.stage, end, run, v, codes), run2, v2, codes)
+        }
+    }
+    if left != 0 {
+        let k = left.trailing_zeros()
+        end = rare(mut b.stage, end, k - next, c[(PLACE[k & 63].to_u64() + from) & 127].to_i32(), codes)
+        next = k + 1
+    }
+    if next < 64 { end = put(mut b.stage, end, (rest >> 5).to_u64(), rest & 31) }
+    b.end = end
+    first
+}
+
+/// Any one value, after any number of zeros.
+@overflow(wrap)
+fn rare(mut stage: [u8; 16392], from: End, zeros: u64, v: i32, codes: Codes) -> End {
+    let run = zeros
+    let end = from
+    while run >= 16 {
+        end = put(mut stage, end, (codes.ac[0xf0] >> 5).to_u64(), codes.ac[0xf0] & 31)
+        run -= 16
+    }
+    let (size, bits) = magnitude(v)
+    let e = codes.ac[(run << 4 | size.to_u64()) & 255]
+    put(mut stage, end, (e >> 5 | bits).to_u64(), e & 31)
+}
+
+/// The JPEG of `w` by `h` pixels from `px[base]` on, 4 bytes each. Unless it
+/// is to be `whole`, only what differs from others of its quality: the height
+/// and width, then the scan without the marker at its end.
+@overflow(wrap)
+pub fn encode(t: Tables, px: [u8], base: u64, stride: u64, w: u64, h: u64, red_first: bool, whole: bool) -> Vec<u8> {
+    let b = Bits { out: Vec.with_capacity(w * h / 4 + 4096), stage: [0; 16392] }
+    if whole { b.out.push_bytes(t.head) } else { b.out.push_bytes(t.head.view_of()[SIZE_AT..SIZE_AT + 4]) }
+    let size_at = if whole { SIZE_AT } else { 0 }
+    b.out[size_at] = (h >> 8).to_u8()
+    b.out[size_at + 1] = (h & 255).to_u8()
+    b.out[size_at + 2] = (w >> 8).to_u8()
+    b.out[size_at + 3] = (w & 255).to_u8()
+
+    let last: [i32; 3] = [0; 3]
+    let corner: [u8; 1024] = [0; 1024]
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            if b.end.at + MCU_MOST > STAGE { b.flush() }
+            if x + MCU <= w && y + MCU <= h {
+                let at = base + y * stride + x * 4
+                mcu(t, px[at..at + 15 * stride + 64], stride, red_first, MCU, MCU, mut b, mut last)
+            } else {
+                // Past the edge, its last pixels go on.
+                for row in 0..MCU {
+                    let line = base + std.num.min(y + row, h - 1) * stride
+                    for col in 0..MCU {
+                        let from = line + std.num.min(x + col, w - 1) * 4
+                        for c in 0..4u64 { corner[(row * MCU + col) * 4 + c] = px[from + c] }
+                    }
+                }
+                mcu(t, corner, MCU * 4, red_first, w - x, h - y, mut b, mut last)
+            }
+            x += MCU
+        }
+        y += MCU
+    }
+    // Ones up to a whole byte.
+    let odd = b.end.count
+    if odd > 0 { b.end = put(mut b.stage, b.end, (1u64 << (8 - odd).to_u64()) - 1, 8 - odd) }
+    b.flush()
+    if whole { b.out.push_bytes(b"\xff\xd9") }
+    b.out
+}
+
+/// One square of 16 by 16 pixels: four blocks of luma, one of each difference.
+/// `w` by `h` of them are in the picture; the rest may show anything.
+@overflow(wrap)
+fn mcu(t: Tables, px: [u8], stride: u64, red_first: bool, w: u64, h: u64, mut b: Bits, mut last: [i32; 3]) {
+    let c: [i16; 128] = [0; 128]
+    let colours = t.colours[if red_first { 1u64 } else { 0 }]
+    for half in 0..2u64 {
+        if half == 1 && h <= 8 {
+            for _ in 0..2 { let _ = b.block(c, 0, 0, c[0].to_i32(), t.luma_codes) }
+            break
+        }
+        let at = half * 8 * stride
+        let rows = [
+            luma(px, at, colours), luma(px, at + stride, colours), luma(px, at + 2 * stride, colours), luma(px, at + 3 * stride, colours),
+            luma(px, at + 4 * stride, colours), luma(px, at + 5 * stride, colours), luma(px, at + 6 * stride, colours), luma(px, at + 7 * stride, colours),
+        ]
+        let (l, r) = quantized(rows, t.luma, t.places, mut c)
+        last[0] = b.block(c, 0, l, last[0], t.luma_codes)
+        if w > 8 { last[0] = b.block(c, 8, r, last[0], t.luma_codes) } else { let _ = b.block(c, 8, 0, c[8].to_i32(), t.luma_codes) }
+    }
+    let two = 2 * stride
+    let rows = [
+        differences(px, 0, stride, colours), differences(px, two, stride, colours),
+        differences(px, 2 * two, stride, colours), differences(px, 3 * two, stride, colours),
+        differences(px, 4 * two, stride, colours), differences(px, 5 * two, stride, colours),
+        differences(px, 6 * two, stride, colours), differences(px, 7 * two, stride, colours),
+    ]
+    let (l, r) = quantized(rows, t.chroma, t.places, mut c)
+    last[1] = b.block(c, 0, l, last[1], t.chroma_codes)
+    last[2] = b.block(c, 8, r, last[2], t.chroma_codes)
+}
+
+/// Smooth colour with fine detail over it, blue first.
+priv fn sample(w: u64, h: u64, stride: u64) -> Vec<u8> {
+    let px = Vec.zeroed_u8(stride * h)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * stride + x * 4
+            let fine = (x * 7919 + y * 104_729) % 97 % 24
+            px[at] = (x * 200 / w + fine).to_u8()
+            px[at + 1] = (y * 200 / h + (if x / 9 % 5 == 0 { 50u64 } else { fine })).to_u8()
+            px[at + 2] = ((x + y) * 200 / (w + h) + fine).to_u8()
+        }
+    }
+    px
+}
+
+/// The mean square of what a JPEG is off by.
+priv fn off(jpg: Vec<u8>, px: Vec<u8>, w: u64, h: u64, stride: u64) -> f64 fails { image.Error } {
+    let back = image.jpeg_decode(jpg, image.Caps {}, 8)?
+    assert back.w.to_u64() == w && back.h.to_u64() == h
+    let sum: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3u64 {
+                let a = back.pixels[(y * w + x) * 4 + c].to_i64()
+                let b = px[y * stride + x * 4 + 2 - c].to_i64()
+                sum += ((a - b) * (a - b)).to_u64()
+            }
+        }
+    }
+    sum.to_f64() / (w * h * 3).to_f64()
+}
+
+test "as good and as small as the package's, at every quality and size" {
+    for (w, h) in [(320u64, 256u64), (1u64, 1u64), (17, 33), (130, 70), (16, 15)] {
+        let stride = w * 4 + 64
+        let px = sample(w, h, stride)
+        let rgba = Vec.zeroed_u8(w * h * 4)
+        for y in 0..h { for x in 0..w { for c in 0..3u64 { rgba[(y * w + x) * 4 + c] = px[y * stride + x * 4 + 2 - c] } } }
+        for quality in [20u32, 30, 45, 70, 90] {
+            let t = Tables.new(quality) ?? { assert false; return }
+            let ours = encode(t, px, 0, stride, w, h, false, true)
+            let theirs = image.jpeg_encode_420(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: rgba.clone() }, quality)?
+            let (a, b) = (off(ours, px, w, h, stride)?, off(theirs, px, w, h, stride)?)
+            assert a <= b * 1.03 + 1.0
+            assert ours.len() * 100 <= theirs.len() * 102 + 3000
+            assert encode(t, rgba, 0, w * 4, w, h, true, true) == ours
+        }
+    }
+}
+
+test "white, black and hard edges stay in range" {
+    let px: Vec<u8> = []
+    for i in 0..64 * 64u64 { for _ in 0..4 { px.push(if (i / 64 / 3 + i % 64 / 5) % 2 == 0 { 255u8 } else { 0 }) } }
+    let same = image.Image { w: 64, h: 64, pixels: px.clone() }
+    for quality in [45u32, 70, 90] {
+        let t = Tables.new(quality) ?? { assert false; return }
+        let theirs = off(image.jpeg_encode_420(same, quality)?, px, 64, 64, 256)?
+        assert off(encode(t, px, 0, 256, 64, 64, false, true), px, 64, 64, 256)? <= theirs * 1.05 + 1.0
+    }
+}

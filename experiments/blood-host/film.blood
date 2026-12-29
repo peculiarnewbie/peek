@@ -1,0 +1,89 @@
+/// The compositor's images where it writes them: two buffers a monitor, so the
+/// last picture stays in place, to be shown and compared, while the next
+/// comes. Each is mapped once. The compositor writes only to the one it was
+/// last asked to fill, which nobody reads until it says that it is done.
+namespace peek.film
+
+pub linear struct Film {
+    /// By place: monitor `i` has `2 * i` and the one after.
+    maps: Vec<std.ReadMap>
+    /// Owned pixel buffers used on Windows (DXGI / GDI capture).
+    bufs: Vec<Vec<u8>>
+    /// `peek.wayland.Buffer.serial` of what is mapped there, or 0.
+    serials: Vec<u64>
+}
+
+pub fn Film.new() -> Film { Film { maps: Vec.new_linear(), bufs: [], serials: [] } }
+
+priv fn unmap(move map: std.ReadMap) needs { std.os.Libc } {
+    std.ReadMap.close(move map) ?? ()
+}
+
+/// Ensure owned buffer `place` has `len` bytes (Windows capture path).
+pub fn Film.ensure_buf(mut f: Film, place: u64, len: u64) {
+    while f.bufs.len() <= place { f.bufs.push([]) }
+    if f.bufs[place].len() != len { f.bufs[place] = Vec.zeroed_u8(len) }
+}
+
+/// Have `len` bytes of `fd` at `place`, unless buffer `serial` is there already.
+pub fn Film.hold(mut f: Film, place: u64, fd: i32, len: u64, serial: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return }
+    while f.serials.len() <= place {
+        f.maps.push_linear(std.ReadMap.empty())
+        f.serials.push(0)
+    }
+    if f.serials[place] == serial { return }
+    f.drop(place)
+    let file = std.os.from_raw(fd)
+    let mapped = try std.os.mmap_ro_fd_at(file.borrow(), 0, len)
+    let _ = std.os.into_raw(move file)
+    unmap(std.mem.replace(mut f.maps[place], mapped?))
+    f.serials[place] = serial
+}
+
+/// What `place` shows, or nothing.
+pub fn Film.view(f: Film, place: u64) -> [u8] {
+    if std.os.target() is .Windows {
+        if place < f.bufs.len() { f.bufs[place].view_of() } else { [] }
+    } else {
+        if place < f.serials.len() { f.maps[place].view_of() } else { [] }
+    }
+}
+
+pub fn Film.drop(mut f: Film, place: u64) needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        if place < f.bufs.len() { f.bufs[place].clear() }
+        return
+    }
+    if place >= f.serials.len() || f.serials[place] == 0 { return }
+    unmap(std.mem.replace(mut f.maps[place], std.ReadMap.empty()))
+    f.serials[place] = 0
+}
+
+pub fn Film.clear(mut f: Film) needs { std.os.Libc } {
+    for place in 0..f.serials.len() { f.drop(place) }
+    for place in 0..f.bufs.len() { f.bufs[place].clear() }
+}
+
+pub fn Film.close(move f: Film) needs { std.os.Libc } {
+    let Film { maps, .. } = move f
+    maps.drain_with { move m => unmap(move m) }
+}
+
+test "a buffer is mapped once, shows what is written later, and can be replaced" {
+    provide { std.os.Libc, peek.sys.C } {
+        let a = peek.sys.memfd_with(b"one")?
+        let b = peek.sys.memfd_with(b"second")?
+        let f = Film.new()
+        assert (try f.hold(1, a, 3, 1)) is .Ok(_)
+        assert f.view(0).len() == 0 && f.view(1) == b"one" && f.view(9).len() == 0
+        assert (try f.hold(1, b, 6, 1)) is .Ok(_)
+        assert f.view(1) == b"one"
+        assert (try f.hold(1, b, 6, 2)) is .Ok(_)
+        assert f.view(1) == b"second"
+        f.clear()
+        assert f.view(1).len() == 0
+        f.close()
+        for fd in [a, b] { std.os.close(std.os.from_raw(fd))? }
+    }
+}

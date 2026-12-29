@@ -1,0 +1,68 @@
+/// Fast lossy WebP (VP8, method = 0, WEBP_PRESET_TEXT) via libwebp, matching
+/// src/webp_lossy.rs: roughly half the wire size of moving JPEG at equal or
+/// higher visual quality, encoded straight from captured pixels.
+namespace peek.webp
+
+pub shareable extern service Codec {
+    fn encode_lossy(
+        px: [u8],
+        base: u64,
+        w: u32,
+        h: u32,
+        stride: u32,
+        swap_rb: u32,
+        quality: f32,
+        mut out: [u8],
+    ) -> i64 = "peek_webp_encode";
+}
+
+/// Map peek's moving JPEG quality (20..=85) to calibrated VP8 lossy WebP
+/// quality, matching src/webp_lossy.rs::quality_for_moving.
+pub fn quality_for_moving(jpeg_q: u32) -> f32 {
+    if jpeg_q <= 20 { 20.0 }
+    else if jpeg_q <= 30 { 25.0 }
+    else if jpeg_q <= 45 { 30.0 }
+    else if jpeg_q <= 70 { 35.0 }
+    else { 55.0 }
+}
+
+/// Encode a `w x h` rectangle at `px[base..]` (row stride `stride`, BGRX when
+/// `!red_first`, RGBX when `red_first`) as lossy VP8 WebP.
+pub fn encode_moving(px: [u8], base: u64, stride: u64, w: u64, h: u64, red_first: bool, jpeg_q: u32) -> Option<Vec<u8>> needs { Codec } {
+    if w == 0 || h == 0 || stride < w * 4 { return .None }
+    let cap = w * h * 2 + 4096
+    let buf: Vec<u8> = Vec.zeroed_u8(cap)
+    let n = Codec.encode_lossy(
+        px,
+        base,
+        w.to_u32(),
+        h.to_u32(),
+        stride.to_u32(),
+        if red_first { 1u32 } else { 0u32 },
+        quality_for_moving(jpeg_q),
+        mut buf,
+    )
+    if n <= 0 { return .None }
+    .Some(buf.view_of()[..n.to_u64()].to_vec())
+}
+
+test "lossy WebP encodes a moving rectangle and decodes cleanly" {
+    provide { Codec } {
+        let (w, h) = (128u64, 128u64)
+        let px: Vec<u8> = Vec.zeroed_u8(w * h * 4)
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4
+                px[off] = ((x * 3) & 255).to_u8()
+                px[off + 1] = ((y * 5) & 255).to_u8()
+                px[off + 2] = (((x + y) * 2) & 255).to_u8()
+                px[off + 3] = 255
+            }
+        }
+        let got = encode_moving(px, 0, w * 4, w, h, false, 70) ?? { assert false; return }
+        assert got.len() > 20 && got[0] == 82 && got[1] == 73 && got[2] == 70 && got[3] == 70 // "RIFF"
+        assert got[8] == 87 && got[9] == 69 && got[10] == 66 && got[11] == 80 // "WEBP"
+        let decoded = image.decode(got, image.Caps {})?
+        assert decoded.w == 128 && decoded.h == 128
+    }
+}

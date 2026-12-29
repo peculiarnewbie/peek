@@ -1,0 +1,292 @@
+/// The host's copy of a viewer's tile cache: which sharp tiles the viewer
+/// still has, so that sending one again takes four bytes. As src/cache.rs, and
+/// for the one a browser keeps on disk, src/engine/opfs_cache.rs.
+namespace peek.cache
+
+/// Slots of the atlas in a page's memory, and of the browser's file.
+pub const ATLAS: u64 = 1024
+pub const KEPT: u64 = 8192
+const RECORD: u64 = 10
+const BUCKET_BITS: u32 = 12
+const NONE: u16 = 0xffff
+
+/// The atlas must be emptied first; its tiles are half as big; or it is the
+/// browser's file that is meant.
+pub const EMPTY: u8 = 1
+pub const HALF: u8 = 2
+pub const FILE: u8 = 4
+
+/// Copy between a tile of the canvas and a slot of the cache.
+@derive(Copy, Eq, Show)
+pub struct Op {
+    tile: u64
+    slot: u64
+    /// What the slot is found by, where it is being filled.
+    key: u64 = 0
+}
+
+pub struct Cache {
+    most: u64
+    /// An odd number that decides the buckets, since a browser says what it holds.
+    salt: u64
+    keys: Vec<u64>
+    /// The slots by last use, each naming its neighbours.
+    older: Vec<u16>
+    newer: Vec<u16>
+    oldest: u16 = NONE
+    newest: u16 = NONE
+    /// The first slot of each bucket, and the next in the same one.
+    buckets: Vec<u16>
+    chain: Vec<u16>
+    /// The viewer must empty its atlas before the next change to it.
+    stale: bool = false
+}
+
+pub fn Cache.new(most: u64, salt: u64) -> Cache {
+    Cache { most, salt: salt | 1, keys: [], older: [], newer: [], buckets: [], chain: [] }
+}
+
+/// What a browser says its file holds: key and slot of each tile, the one
+/// unused longest first. Its slots have no gaps, or the file is not one of ours.
+pub fn Cache.read(offer: [u8], salt: u64) -> Option<Cache> {
+    let n = offer.len() / RECORD
+    if n > KEPT || offer.len() % RECORD != 0 { return .None }
+    let c = Cache.new(KEPT, salt)
+    c.keys = Vec.filled(n, 0u64)
+    c.older = Vec.filled(n, NONE)
+    c.newer = Vec.filled(n, NONE)
+    c.chain = Vec.filled(n, NONE)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let key = std.bytes.load_u64_le(offer, i * RECORD)
+        let slot = std.bytes.load_u16_le(offer, i * RECORD + 8).to_u64()
+        if slot >= n || seen[slot] || c.find(key) is .Some(_) { return .None }
+        seen[slot] = true
+        c.enter(slot, key)
+        c.append(slot)
+    }
+    .Some(move c)
+}
+
+/// Start again, as after a change of size.
+pub fn Cache.reset(mut c: Cache) {
+    c.stale = c.stale || c.keys.len() > 0
+    c.keys.clear()
+    c.older.clear()
+    c.newer.clear()
+    c.buckets.clear()
+    c.chain.clear()
+    c.oldest = NONE
+    c.newest = NONE
+}
+
+@inline @overflow(wrap)
+fn Cache.bucket(c: Cache, key: u64) -> u64 { key * c.salt >> (64 - BUCKET_BITS) }
+
+fn Cache.find(c: Cache, key: u64) -> Option<u64> {
+    if c.buckets.len() == 0 { return .None }
+    let slot = c.buckets[c.bucket(key)]
+    while slot != NONE {
+        if c.keys[slot.to_u64()] == key { return .Some(slot.to_u64()) }
+        slot = c.chain[slot.to_u64()]
+    }
+    .None
+}
+
+/// Name `slot` by `key`.
+fn Cache.enter(mut c: Cache, slot: u64, key: u64) {
+    if c.buckets.len() == 0 { c.buckets = Vec.filled(1 << BUCKET_BITS.to_u64(), NONE) }
+    let b = c.bucket(key)
+    c.keys[slot] = key
+    c.chain[slot] = c.buckets[b]
+    c.buckets[b] = slot.to_u16()
+}
+
+/// Take `slot` out of its bucket.
+fn Cache.evict(mut c: Cache, slot: u64) {
+    let b = c.bucket(c.keys[slot])
+    let at = c.buckets[b].to_u64()
+    if at == slot {
+        c.buckets[b] = c.chain[slot]
+        return
+    }
+    while c.chain[at].to_u64() != slot { at = c.chain[at].to_u64() }
+    c.chain[at] = c.chain[slot]
+}
+
+/// Put `slot`, which is not in the order, at its newest end.
+fn Cache.append(mut c: Cache, slot: u64) {
+    c.older[slot] = c.newest
+    c.newer[slot] = NONE
+    if c.newest == NONE { c.oldest = slot.to_u16() } else { c.newer[c.newest.to_u64()] = slot.to_u16() }
+    c.newest = slot.to_u16()
+}
+
+fn Cache.touch(mut c: Cache, slot: u64) {
+    if c.newest.to_u64() == slot { return }
+    let (older, newer) = (c.older[slot], c.newer[slot])
+    if older == NONE { c.oldest = newer } else { c.newer[older.to_u64()] = newer }
+    c.older[newer.to_u64()] = older
+    c.append(slot)
+}
+
+/// The slot that holds a tile.
+pub fn Cache.get(mut c: Cache, key: u64) -> Option<u64> {
+    let slot = c.find(key) ?? return .None
+    c.touch(slot)
+    .Some(slot)
+}
+
+/// Where to put a tile it does not hold yet: a new slot, or the one unused longest.
+pub fn Cache.put(mut c: Cache, key: u64) -> Option<u64> {
+    if c.get(key) is .Some(_) { return .None }
+    let slot = c.keys.len()
+    if slot < c.most {
+        c.keys.push(0)
+        c.older.push(NONE)
+        c.newer.push(NONE)
+        c.chain.push(NONE)
+        c.append(slot)
+    } else {
+        slot = c.oldest.to_u64()
+        c.evict(slot)
+        c.touch(slot)
+    }
+    c.enter(slot, key)
+    .Some(slot)
+}
+
+/// The key of a tile drawn as a sharp JPEG, not without loss: a viewer that
+/// asks for better must not get this one back.
+@overflow(wrap)
+pub fn as_jpeg(hash: u64, quality: u32, full_chroma: bool) -> u64 {
+    hash ^ (quality.to_u64() * 2 + (if full_chroma { 2u64 } else { 1 })) * P1
+}
+
+const P1: u64 = 0x9e37_79b1_85eb_ca87
+const P2: u64 = 0xc2b2_ae3d_27d4_eb4f
+/// The fourth byte of a pixel is not a colour.
+const COLOURS: u64 = 0x00ff_ffff_00ff_ffff
+
+@inline @overflow(wrap)
+priv fn stir(acc: u64, v: u64) -> u64 { (acc + (v & COLOURS) * P2).rotate_left(31) * P1 }
+
+/// A tile's content as a number, never 0: XXH64's four lanes along the rows.
+/// The size counts, so a cut-off edge tile never passes for a whole one.
+@overflow(wrap)
+pub fn hash(s: peek.screen.Screen, px: [u8], t: u64) -> u64 {
+    let (x, y, w, h) = s.tile(t)
+    let a = P1 + P2
+    let b = P2
+    let c: u64 = w << 32 | h
+    let d = 0 - P1
+    for row in y..y + h {
+        let line = px[row * s.stride + x * 4..row * s.stride + (x + w) * 4]
+        let at: u64 = 0
+        while at + 32 <= w * 4 {
+            a = stir(a, std.bytes.load_u64_le(line, at))
+            b = stir(b, std.bytes.load_u64_le(line, at + 8))
+            c = stir(c, std.bytes.load_u64_le(line, at + 16))
+            d = stir(d, std.bytes.load_u64_le(line, at + 24))
+            at += 32
+        }
+        while at < w * 4 {
+            a = stir(a, std.bytes.load_u32_le(line, at).to_u64())
+            at += 4
+        }
+    }
+    let acc = a.rotate_left(1) + b.rotate_left(7) + c.rotate_left(12) + d.rotate_left(18)
+    for lane in [a, b, c, d] { acc = (acc ^ stir(0, lane) ^ lane >> 56) * P1 + P2 }
+    acc = (acc ^ acc >> 33) * P2
+    acc = (acc ^ acc >> 29) * P1
+    (acc ^ acc >> 32) | 1
+}
+
+/// The frame's part about the cache: recalls, then what to keep.
+pub fn write(mut out: std.bytes.Bytes, how: u8, hits: Vec<Op>, puts: Vec<Op>) {
+    out.push_byte(how)
+    out.push_u16_le(hits.len().to_u16())
+    for op in hits {
+        out.push_u16_le(op.tile.to_u16())
+        out.push_u16_le(op.slot.to_u16())
+    }
+    out.push_u16_le(puts.len().to_u16())
+    for op in puts {
+        out.push_u16_le(op.tile.to_u16())
+        out.push_u16_le(op.slot.to_u16())
+        if how & FILE != 0 { out.push_u64_le(op.key) }
+    }
+}
+
+test "a tile is kept once, and the one unused longest makes room" {
+    let c = Cache.new(ATLAS, 7)
+    assert (c.put(100) ?? 9) == 0 && c.put(100) is .None && (c.put(200) ?? 9) == 1
+    for i in 2..ATLAS { let _ = c.put(1000 + i) }
+    assert (c.get(100) ?? 9) == 0
+    assert (c.put(300) ?? 9) == 1 && c.get(200) is .None && (c.get(300) ?? 9) == 1
+    c.reset()
+    assert c.stale && c.get(300) is .None && (c.put(300) ?? 9) == 0
+}
+
+test "it agrees with a plain list, whatever the keys" {
+    // As if every key fell in a few buckets, and then as usual.
+    for salt in [1u64, 0x9e37_79b1_85eb_ca87] {
+        let c = Cache.new(16, salt)
+        let list: Vec<(u64, u64)> = [] // key and slot, oldest first
+        for i in 0..4000u64 {
+            let key = i * i * 31 % 41
+            let had: Option<u64> = .None
+            for (k, slot) in list { if k == key { had = .Some(slot) } }
+            if i % 3 == 0 {
+                assert c.get(key) == had
+                if had is .None { continue }
+            } else if had is .Some(_) {
+                assert c.put(key) is .None
+            } else {
+                let slot = if list.len() < 16 { list.len() } else { list[0].1 }
+                if list.len() == 16 { let _ = list.remove(0)? }
+                assert (c.put(key) ?? 99) == slot
+                had = .Some(slot)
+            }
+            list.retain({ e => e.0 != key })
+            list.push((key, had ?? 0))
+        }
+    }
+}
+
+test "a browser's own list is taken whole or not at all" {
+    let offer: Vec<u8> = []
+    for (key, slot) in [(50u64, 2u16), (0, 0), (70, 1)] {
+        offer.push_u64_le(key)
+        offer.push_u16_le(slot)
+    }
+    let c = Cache.read(offer, 5) ?? { assert false; return }
+    assert (c.get(50) ?? 9) == 2 && (c.get(0) ?? 9) == 0 && (c.put(80) ?? 9) == 3 && c.put(70) is .None
+    assert (Cache.read([], 5) ?? { assert false; return }).keys.len() == 0
+    assert Cache.read(offer.view_of()[..29], 5) is .None
+    // A gap, a slot twice, a key twice, too many.
+    offer[8] = 3
+    assert Cache.read(offer, 5) is .None
+    offer[8] = 1
+    assert Cache.read(offer, 5) is .None
+    offer[8] = 2
+    offer[0] = 70
+    assert Cache.read(offer, 5) is .None
+    let many: Vec<u8> = []
+    for i in 0..KEPT + 1 {
+        many.push_u64_le(i)
+        many.push_u16_le(i.to_u16())
+    }
+    assert Cache.read(many, 5) is .None && Cache.read(many.view_of()[..KEPT * 10], 5) is .Some(_)
+}
+
+test "a tile's hash follows its pixels and size" {
+    let s = peek.screen.Screen.blank(200, 64)
+    assert hash(s, s.own, 0) == hash(s, s.own, 1) && hash(s, s.own, 0) != hash(s, s.own, 3)
+    s.own[70 * 4] = 1
+    assert hash(s, s.own, 0) != hash(s, s.own, 1)
+    // The fourth byte is not a colour.
+    s.own[70 * 4] = 0
+    s.own[70 * 4 + 3] = 9
+    assert hash(s, s.own, 0) == hash(s, s.own, 1)
+}

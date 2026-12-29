@@ -1,0 +1,819 @@
+/// One monitor's picture as last captured, and which 64-pixel tiles changed.
+/// The pixels are the compositor's own (`peek.film`), 4 bytes each.
+namespace peek.screen
+
+pub const TILE: u64 = 64
+
+/// Part of the picture that moved: `w` by `h` pixels from `(sx, sy)` to
+/// `(x, y)`, which is on tile boundaries.
+@derive(Copy, Eq, Show)
+pub struct Move {
+    sx: u64
+    sy: u64
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+/// What looking for a scroll came to.
+@derive(Copy, Eq, Show)
+pub enum Probe {
+    /// Nothing big enough changed.
+    None
+    /// A large block changed that no distance explains.
+    NoMatch
+    /// One does, but a copy would save too little.
+    TooLittle
+    Found
+}
+
+/// Pre-encoded single-rectangle preview frame cached per monitor while still.
+pub struct Preview {
+    generation: u64 = 0
+    factor: u64 = 0
+    quality: u32 = 0
+    bytes: Vec<u8>
+}
+
+pub struct Screen {
+    w: u64 = 0
+    h: u64 = 0
+    /// Red and blue are swapped from the usual B, G, R, X.
+    swap_rb: bool = false
+    /// Bytes from one row to the next.
+    stride: u64 = 0
+    /// Where in the film the picture is, unless it is in `own`: one that came
+    /// rotated/flipped, or a test's.
+    place: u64 = 0
+    own: Vec<u8>
+    cols: u64 = 0
+    rows: u64 = 0
+    /// Tiles the last `update` changed.
+    changed: Vec<bool>
+    /// What the last `update` scrolled, and the tiles to draw after it.
+    moves: Vec<Move>
+    residual: Vec<bool>
+    probe: Probe = .None
+    /// Fingerprints of the rows of each strip looked at in the last picture,
+    /// which the next search compares with.
+    signs: Vec<Signs>
+    /// Goes up with every update that changes something.
+    generation: u64 = 0
+    /// When the last image was taken in.
+    captured_at: u64 = 0
+    /// Cached warm preview frames (quarter-size for reload, half-size for fresh).
+    previews: Vec<Preview>
+}
+
+/// Rows `top` on, `w` pixels from `x`, of picture `generation`.
+struct Signs {
+    x: u64
+    w: u64
+    top: u64
+    generation: u64
+    rows: Vec<u64>
+}
+
+pub fn Screen.new() -> Screen { Screen { own: [], changed: [], moves: [], residual: [], signs: [], previews: [] } }
+
+/// Look up a warm pre-encoded preview matching this screen's current generation.
+pub fn Screen.preview_for(s: Screen, factor: u64, quality: u32) -> Option<Vec<u8>> {
+    for p in s.previews {
+        if p.generation == s.generation && p.factor == factor && p.quality == quality && p.bytes.len() > 0 {
+            return .Some(p.bytes.clone())
+        }
+    }
+    .None
+}
+
+/// Store a warm pre-encoded preview for the current generation.
+pub fn Screen.store_preview(mut s: Screen, factor: u64, quality: u32, move bytes: Vec<u8>) {
+    for p in mut s.previews {
+        if p.factor == factor && p.quality == quality {
+            p.generation = s.generation
+            p.bytes = move bytes
+            return
+        }
+    }
+    s.previews.push(Preview { generation: s.generation, factor, quality, bytes: move bytes })
+}
+
+/// A screen of `w` by `h` black pixels.
+pub fn Screen.blank(w: u64, h: u64) -> Screen {
+    let s = Screen.new()
+    s.size(w, h, w * 4)
+    s.own = Vec.zeroed_u8(w * h * 4)
+    s
+}
+
+fn Screen.size(mut s: Screen, w: u64, h: u64, stride: u64) {
+    s.w = w
+    s.h = h
+    s.stride = stride
+    s.cols = (w + TILE - 1) / TILE
+    s.rows = (h + TILE - 1) / TILE
+    s.changed = Vec.filled(s.cols * s.rows, true)
+}
+
+/// Its pixels.
+pub fn Screen.pixels(s: Screen, film: peek.film.Film) -> [u8] { if s.own.len() > 0 { s.own } else { film.view(s.place) } }
+
+/// Tile `t` in pixels: x, y, width, height.
+pub fn Screen.tile(s: Screen, t: u64) -> (u64, u64, u64, u64) {
+    let x = t % s.cols * TILE
+    let y = t / s.cols * TILE
+    (x, y, std.num.min(TILE, s.w - x), std.num.min(TILE, s.h - y))
+}
+
+/// Take in the image at `place`. With damage, only those rows and tiles are
+/// compared with the picture before; without, all are. With `scrolls`, look
+/// for what merely moved. `transform` is the Wayland `wl_output::transform`
+/// (0..=7) to apply when the buffer is still in physical panel orientation.
+/// Returns whether any tile really changed.
+pub fn Screen.update(mut s: Screen, film: peek.film.Film, place: u64, shape: peek.wayland.Shape, damage: Vec<peek.wayland.Rect>, transform: i32, y_invert: bool, scrolls: bool, now: u64) -> bool {
+    let raw_w = shape.w.to_u64()
+    let raw_h = shape.h.to_u64()
+    let raw_stride = shape.stride.to_u64()
+    let tr = if transform >= 0 && transform <= 7 { transform } else { 0 }
+    let needs_copy = tr != 0 || y_invert
+    let w = if tr % 2 == 1 { raw_h } else { raw_w }
+    let h = if tr % 2 == 1 { raw_w } else { raw_h }
+    let stride = if needs_copy { w * 4 } else { raw_stride }
+    let fresh = s.w != w || s.h != h || s.stride != stride || s.swap_rb != shape.swap_rb() || needs_copy != (s.own.len() > 0)
+    if fresh {
+        s.swap_rb = shape.swap_rb()
+        s.size(w, h, stride)
+    }
+    s.captured_at = now
+    let area = if fresh || needs_copy || damage.len() == 0 { (0u64, 0u64, w, h) } else { bounds(damage, w, h) }
+    let before = s.place
+    s.place = place
+    if !needs_copy {
+        s.own = []
+        return s.take(film.view(before), film.view(place), fresh, area, scrolls)
+    }
+    let next = orient(film.view(place), raw_w, raw_h, raw_stride, tr, y_invert)
+    let last = std.mem.take(mut s.own)
+    let any = s.take(last, next, fresh, area, scrolls)
+    s.own = move next
+    any
+}
+
+/// Apply `y_invert` and Wayland `wl_output::transform` (0=Normal, 1=90° CCW,
+/// 2=180°, 3=270° CCW, 4=Flipped, 5=Flipped90, 6=Flipped180, 7=Flipped270)
+/// so the output buffer is always upright, tight-packed `out_w * 4` stride.
+pub fn orient(px: [u8], w: u64, h: u64, stride: u64, transform: i32, y_invert: bool) -> Vec<u8> {
+    if transform == 0 && y_invert && stride == w * 4 {
+        let out: Vec<u8> = Vec.with_capacity(h * stride)
+        for y in 0..h { out.push_bytes(px[(h - 1 - y) * stride..(h - y) * stride]) }
+        return out
+    }
+    let swap = transform % 2 == 1
+    let out_w = if swap { h } else { w }
+    let out_h = if swap { w } else { h }
+    let out: Vec<u8> = Vec.zeroed_u8(out_w * out_h * 4)
+    for dy in 0..out_h {
+        for dx in 0..out_w {
+            let (sx, sy): (u64, u64) = match transform {
+                1 => (w - 1 - dy, dx),
+                2 => (w - 1 - dx, h - 1 - dy),
+                3 => (dy, h - 1 - dx),
+                4 => (w - 1 - dx, dy),
+                5 => (w - 1 - dy, h - 1 - dx),
+                6 => (dx, h - 1 - dy),
+                7 => (dy, dx),
+                _ => (dx, dy),
+            }
+            let src_y = if y_invert { h - 1 - sy } else { sy }
+            let src_off = src_y * stride + sx * 4
+            let dst_off = (dy * out_w + dx) * 4
+            let px32 = std.bytes.load_u32_le(px, src_off)
+            out[dst_off] = (px32 & 0xff).to_u8()
+            out[dst_off + 1] = ((px32 >> 8) & 0xff).to_u8()
+            out[dst_off + 2] = ((px32 >> 16) & 0xff).to_u8()
+            out[dst_off + 3] = ((px32 >> 24) & 0xff).to_u8()
+        }
+    }
+    out
+}
+
+/// Compare the part `area` (two corners) of the new picture with the old.
+fn Screen.take(mut s: Screen, old: [u8], px: [u8], fresh: bool, area: (u64, u64, u64, u64), scrolls: bool) -> bool {
+    s.moves.clear()
+    s.probe = .None
+    if fresh {
+        s.generation += 1
+        return true
+    }
+    let (x0, y0, x1, y1) = area
+    for c in mut s.changed { c = false }
+    if x0 >= x1 || y0 >= y1 { return false }
+    let count: u64 = 0
+    let first = x0 / TILE
+    let last = (x1 + TILE - 1) / TILE
+    let a = first * TILE * 4
+    let b = std.num.min(last * TILE, s.w) * 4
+    // The changed tiles' bounds, in tiles.
+    let box = Area { c0: s.cols, r0: s.rows, c1: 0, r1: 0 }
+    for ty in y0 / TILE..(y1 + TILE - 1) / TILE {
+        let left = last - first
+        for y in std.num.max(ty * TILE, y0)..std.num.min((ty + 1) * TILE, y1) {
+            if left == 0 { break }
+            let row = y * s.stride
+            if same(px, row + a, old, row + a, b - a) { continue }
+            for tx in first..last {
+                if s.changed[ty * s.cols + tx] { continue }
+                let l = tx * TILE * 4
+                let r = std.num.min((tx + 1) * TILE, s.w) * 4
+                if !same(px, row + l, old, row + l, r - l) {
+                    s.changed[ty * s.cols + tx] = true
+                    count += 1
+                    left -= 1
+                    box = Area { c0: std.num.min(box.c0, tx), r0: std.num.min(box.r0, ty), c1: std.num.max(box.c1, tx + 1), r1: ty + 1 }
+                }
+            }
+        }
+    }
+    if count == 0 { return false }
+    s.generation += 1
+    if scrolls && count >= SCROLL_MIN_TILES && box.r1 - box.r0 >= SCROLL_MIN_ROWS {
+        s.find_scroll(old, px, box)
+        // Skip 2D drag search on full-screen motion (>75% of screen changed):
+        // dragged windows move over a mostly stationary desktop.
+        if s.probe == .NoMatch && box.c1 - box.c0 >= 4 && count * 4 <= s.changed.len() * 3 { s.find_move_2d(old, px, box) }
+    }
+    true
+}
+
+// -------------------------------------------------------------------- scrolls
+
+/// Fewer changed tiles than this, or rows of them, are not worth a look.
+const SCROLL_MIN_TILES: u64 = 16
+const SCROLL_MIN_ROWS: u64 = 4
+/// Rows that must agree on a distance.
+const SCROLL_MIN_VOTES: u32 = 4
+/// A copy must save this many tiles, and this percentage of what changed.
+const SCROLL_MIN_COPIED: u64 = 12
+const SCROLL_MIN_SHARE: u64 = 35
+
+@derive(Copy)
+struct Area {
+    c0: u64
+    r0: u64
+    c1: u64
+    r1: u64
+}
+
+/// Whether the rows are uniform or repeated, `sign` gives them no say.
+const NO_SIGN: u64 = 0
+
+/// A row's fingerprint, from eight places spread over it, four pixels each:
+/// few of them, since each is a wait for memory.
+@overflow(wrap)
+priv fn sign(px: [u8], at: u64, w: u64) -> u64 {
+    let colours: u64 = 0x00ff_ffff_00ff_ffff
+    let first = std.bytes.load_u32_le(px, at).to_u64() & 0xff_ffff
+    let pair = first << 32 | first
+    let unlike: u64 = 0
+    let a: u64 = 0xcbf2_9ce4_8422_2325
+    let b = a
+    for i in 0..8u64 {
+        let from = at + i * (w - 4) / 7 * 4
+        let l = std.bytes.load_u64_le(px, from) & colours
+        let r = std.bytes.load_u64_le(px, from + 8) & colours
+        unlike |= (l ^ pair) | (r ^ pair)
+        a = (a.rotate_left(23) ^ l) * 0x9e37_79b9_7f4a_7c15
+        b = (b.rotate_left(29) ^ r) * 0xbf58_476d_1ce4_e5b9
+    }
+    if unlike == 0 { return NO_SIGN }
+    let h = a ^ b.rotate_left(32)
+    (h ^ h >> 29) | 1
+}
+
+/// Look for one or two blocks of the old picture elsewhere in the new, moved
+/// up or down.
+fn Screen.find_scroll(mut s: Screen, old: [u8], px: [u8], box: Area) {
+    s.probe = .NoMatch
+    let x = box.c0 * TILE
+    let w = std.num.min(box.c1 * TILE, s.w) - x
+    // Strips vote apart, so a still sidebar or another pane has no say in a
+    // scrolling one.
+    let strips = if w >= 512 { std.num.clamp(w / 280, 2, 6) } else { 1 }
+    let totals: Vec<u32> = Vec.filled(s.h * 2 + 1, 0u32)
+    for i in 0..strips {
+        let from = x + i * w / strips
+        let wide = x + (i + 1) * w / strips - from
+        // A lone strip leaves its edges out: scrollbars and borders.
+        if strips == 1 && wide >= 4 * TILE {
+            from += wide / 8
+            wide -= wide / 4
+        }
+        let (at, votes) = s.vote(old, px, from, wide, box)
+        if votes >= SCROLL_MIN_VOTES { totals[at] += votes }
+    }
+    s.residual = s.changed.clone()
+    let used: Option<Area> = .None
+    for _ in 0..2 {
+        let best: u64 = 0
+        for i in 0..totals.len() { if totals[i] > totals[best] { best = i } }
+        if totals[best] == 0 { break }
+        totals[best] = 0
+        s.try_move(old, px, best.to_i64() - s.h.to_i64(), box, mut used)
+        // What is left could not make a second one worth it.
+        let left: u64 = 0
+        for t in s.residual { if t { left += 1 } }
+        if left < SCROLL_MIN_COPIED { break }
+    }
+}
+
+fn signs_of(px: [u8], stride: u64, x: u64, w: u64, top: u64, bottom: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(bottom - top)
+    for y in top..bottom { out.push(sign(px, y * stride + x * 4, w)) }
+    out
+}
+
+/// The distance most rows of a strip agree on, as an index `h` above it, and
+/// how many do.
+fn Screen.vote(mut s: Screen, old: [u8], px: [u8], x: u64, w: u64, box: Area) -> (u64, u32) {
+    if w < 16 { return (0, 0) }
+    let top = box.r0 * TILE
+    let bottom = std.num.min(box.r1 * TILE, s.h)
+    let before: Vec<u64> = []
+    for g in s.signs {
+        if g.x == x && g.w == w && g.generation + 1 == s.generation && g.top <= top && g.top + g.rows.len() >= bottom { before = g.rows.view_of()[top - g.top..bottom - g.top].to_vec() }
+    }
+    if before.len() == 0 { before = signs_of(old, s.stride, x, w, top, bottom) }
+    let now = signs_of(px, s.stride, x, w, top, bottom)
+    // Old rows by fingerprint, open addressing: twice as many places as rows.
+    let size: u64 = 1024
+    while size < s.h * 2 { size *= 2 }
+    let keys: Vec<u64> = Vec.filled(size, NO_SIGN)
+    let where: Vec<u32> = Vec.filled(size, 0u32)
+    for y in top..bottom {
+        let k = before[y - top]
+        if k == NO_SIGN { continue }
+        let i = (k >> 20) & (size - 1)
+        while keys[i] != NO_SIGN && keys[i] != k { i = (i + 1) & (size - 1) }
+        // A row seen twice says nothing about where it went.
+        where[i] = if keys[i] == k { 0xffff_ffff } else { y.to_u32() }
+        keys[i] = k
+    }
+    let votes: Vec<u32> = Vec.filled(s.h * 2 + 1, 0u32)
+    let best: u64 = 0
+    for y in top..bottom {
+        let k = now[y - top]
+        if k == NO_SIGN { continue }
+        let i = (k >> 20) & (size - 1)
+        while keys[i] != NO_SIGN && keys[i] != k { i = (i + 1) & (size - 1) }
+        if keys[i] != k || where[i] == 0xffff_ffff || where[i].to_u64() == y { continue }
+        let at = y + s.h - where[i].to_u64()
+        votes[at] += 1
+        if votes[at] > votes[best] { best = at }
+    }
+    let seen = s.generation
+    s.signs.retain({ g => g.generation + 1 >= seen && !(g.x == x && g.w == w) })
+    s.signs.push(Signs { x, w, top, generation: seen, rows: move now })
+    (best, votes[best])
+}
+
+/// Check a distance tile by tile, and note the move if it saves enough.
+fn Screen.try_move(mut s: Screen, old: [u8], px: [u8], dy: i64, box: Area, mut used: Option<Area>) {
+    let matched: Vec<bool> = Vec.filled(s.changed.len(), false)
+    let hit = Area { c0: s.cols, r0: s.rows, c1: 0, r1: 0 }
+    let changed: u64 = 0
+    let saved: u64 = 0
+    for ty in box.r0..box.r1 {
+        s.moved(old, px, ty, box, dy, mut matched)
+        for tx in box.c0..box.c1 {
+            let t = ty * s.cols + tx
+            if s.changed[t] { changed += 1 }
+            if matched[t] && s.changed[t] {
+                saved += 1
+                hit = Area { c0: std.num.min(hit.c0, tx), r0: std.num.min(hit.r0, ty), c1: std.num.max(hit.c1, tx + 1), r1: ty + 1 }
+            }
+        }
+    }
+    if saved == 0 { return }
+    if used is .Some(u) && hit.c0 < u.c1 && u.c0 < hit.c1 { return }
+    // Still tiles inside that the copy would spoil have to be drawn again.
+    let spoiled: u64 = 0
+    for ty in hit.r0..hit.r1 {
+        for tx in hit.c0..hit.c1 {
+            if !matched[ty * s.cols + tx] && !s.changed[ty * s.cols + tx] { spoiled += 1 }
+        }
+    }
+    let y = hit.r0 * TILE
+    let h = std.num.min(hit.r1 * TILE, s.h) - y
+    let from = y.to_i64() - dy
+    if from < 0 || from.to_u64() + h > s.h || saved < spoiled + SCROLL_MIN_COPIED || (saved - spoiled) * 100 < changed * SCROLL_MIN_SHARE {
+        if s.probe != .Found { s.probe = .TooLittle }
+        return
+    }
+    let x = hit.c0 * TILE
+    s.moves.push(Move { sx: x, sy: from.to_u64(), x, y, w: std.num.min(hit.c1 * TILE, s.w) - x, h })
+    for ty in hit.r0..hit.r1 {
+        for tx in hit.c0..hit.c1 { s.residual[ty * s.cols + tx] = !matched[ty * s.cols + tx] }
+    }
+    used = .Some(hit)
+    s.probe = .Found
+}
+
+/// Note which tiles of row `ty` show what was `dy` pixels above them. Goes
+/// along whole rows of pixels, which memory gives up fastest.
+fn Screen.moved(s: Screen, old: [u8], px: [u8], ty: u64, box: Area, dy: i64, mut matched: Vec<bool>) {
+    let top = ty * TILE
+    let h = std.num.min(TILE, s.h - top)
+    let from = top.to_i64() - dy
+    if from < 0 || from.to_u64() + h > s.h { return }
+    let at = ty * s.cols
+    for tx in box.c0..box.c1 { matched[at + tx] = true }
+    let left = box.c1 - box.c0
+    for row in 0..h {
+        let new_row = (top + row) * s.stride
+        let old_row = (from.to_u64() + row) * s.stride
+        for tx in box.c0..box.c1 {
+            if !matched[at + tx] { continue }
+            let l = tx * TILE * 4
+            if !same(px, new_row + l, old, old_row + l, std.num.min(TILE, s.w - tx * TILE) * 4) {
+                matched[at + tx] = false
+                left -= 1
+            }
+        }
+        if left == 0 { return }
+    }
+}
+
+// ---- 2D moved-region detection (window drags, 2D canvas pans) ----
+
+/// Fingerprint of a 4×4 pixel block starting at `(x, y)`, or `NO_SIGN` if
+/// uniform. Translation-invariant for any integer `(dx, dy)`.
+@overflow(wrap)
+priv fn patch_hash(px: [u8], stride: u64, x: u64, y: u64) -> u64 {
+    let colours: u64 = 0x00ff_ffff_00ff_ffff
+    let base = y * stride + x * 4
+    let first = std.bytes.load_u32_le(px, base).to_u64() & 0xff_ffff
+    let pair = first << 32 | first
+    let unlike: u64 = 0
+    let a: u64 = 0xcbf2_9ce4_8422_2325
+    let b = a
+    for r in 0..4u64 {
+        let at = base + r * stride
+        let l = std.bytes.load_u64_le(px, at) & colours
+        let m = std.bytes.load_u64_le(px, at + 8) & colours
+        unlike |= (l ^ pair) | (m ^ pair)
+        a = (a.rotate_left(21) ^ l) * 0x9e37_79b9_7f4a_7c15
+        b = (b.rotate_left(27) ^ m) * 0xbf58_476d_1ce4_e5b9
+    }
+    if unlike == 0 { return NO_SIGN }
+    let h = a ^ b.rotate_left(32)
+    (h ^ h >> 29) | 1
+}
+
+/// Look for a region moved by an arbitrary 2D offset `(dx, dy)` (window drag
+/// or horizontal/diagonal scroll), using content-defined corner anchors.
+@overflow(wrap)
+fn Screen.find_move_2d(mut s: Screen, old: [u8], px: [u8], box: Area) {
+    let x0 = box.c0 * TILE
+    let y0 = box.r0 * TILE
+    let x1 = std.num.min(box.c1 * TILE, s.w)
+    let y1 = std.num.min(box.r1 * TILE, s.h)
+    if x1 < x0 + 64 || y1 < y0 + 64 { return }
+
+    // Adaptive content-hash subsampling mask: denser on smaller regions,
+    // sparser on full-screen areas so the 4096-slot table stays under ~50% load.
+    let pixels = (x1 - x0) * (y1 - y0)
+    let mask: u64 = if pixels > 800_000 { 0x0f } else { 0x03 }
+    let size: u64 = 4096
+    let keys: Vec<u64> = Vec.filled(size, NO_SIGN)
+    let coords: Vec<u32> = Vec.filled(size, 0u32)
+    let entered: u64 = 0
+    let hashed: u64 = 0
+    let y = y0 + 1
+    while y + 4 <= y1 && entered < 1536 && hashed < 12000 {
+        let row = y * s.stride
+        let up_row = row - s.stride
+        let x = x0 + 1
+        while x + 4 <= x1 && hashed < 12000 {
+            // Skip uniform horizontal runs 8 pixels at a time via SIMD.
+            if x + 12 <= x1 {
+                let cur = std.simd.u8x32.load_slice(old, row + x * 4)
+                let prv = std.simd.u8x32.load_slice(old, row + x * 4 - 4)
+                if std.simd.boolx32.bitmask(cur == prv) == 0xffff_ffff {
+                    x += 8
+                    continue
+                }
+            }
+            let at = row + x * 4
+            let c = std.bytes.load_u32_le(old, at) & 0xff_ffff
+            let left = std.bytes.load_u32_le(old, at - 4) & 0xff_ffff
+            let up = std.bytes.load_u32_le(old, up_row + x * 4) & 0xff_ffff
+            if c != left && c != up {
+                let upleft = std.bytes.load_u32_le(old, up_row + x * 4 - 4) & 0xff_ffff
+                if left == upleft || up == upleft {
+                    hashed += 1
+                    let h = patch_hash(old, s.stride, x, y)
+                    if h != NO_SIGN && ((h >> 1) & mask) == 0 {
+                        let slot = (h >> 16) & (size - 1)
+                        while keys[slot] != NO_SIGN && keys[slot] != h { slot = (slot + 1) & (size - 1) }
+                        if keys[slot] == NO_SIGN {
+                            keys[slot] = h
+                            coords[slot] = (y << 16 | x).to_u32()
+                            entered += 1
+                        } else {
+                            coords[slot] = 0xffff_ffff
+                        }
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if entered < 4 { return }
+
+    // Vote for `(dx, dy)` offsets from matching content corners in `px`.
+    let v_keys: Vec<u32> = Vec.filled(256, 0u32)
+    let v_cnt: Vec<u32> = Vec.filled(256, 0u32)
+    let best_key: u32 = 0
+    let best_votes: u32 = 0
+    let ny = y0 + 1
+    let checked: u64 = 0
+    while ny + 4 <= y1 && checked < 16000 {
+        let row = ny * s.stride
+        let up_row = row - s.stride
+        let nx = x0 + 1
+        while nx + 4 <= x1 && checked < 16000 {
+            if nx + 12 <= x1 {
+                let cur = std.simd.u8x32.load_slice(px, row + nx * 4)
+                let prv = std.simd.u8x32.load_slice(px, row + nx * 4 - 4)
+                if std.simd.boolx32.bitmask(cur == prv) == 0xffff_ffff {
+                    nx += 8
+                    continue
+                }
+            }
+            let at = row + nx * 4
+            let c = std.bytes.load_u32_le(px, at) & 0xff_ffff
+            let left = std.bytes.load_u32_le(px, at - 4) & 0xff_ffff
+            let up = std.bytes.load_u32_le(px, up_row + nx * 4) & 0xff_ffff
+            if c != left && c != up {
+                let upleft = std.bytes.load_u32_le(px, up_row + nx * 4 - 4) & 0xff_ffff
+                if left == upleft || up == upleft {
+                    checked += 1
+                    let h = patch_hash(px, s.stride, nx, ny)
+                    if h != NO_SIGN && ((h >> 1) & mask) == 0 {
+                        let slot = (h >> 16) & (size - 1)
+                        while keys[slot] != NO_SIGN && keys[slot] != h { slot = (slot + 1) & (size - 1) }
+                        if keys[slot] == h && coords[slot] != 0xffff_ffff {
+                            let ox = (coords[slot] & 0xffff).to_i64()
+                            let oy = (coords[slot] >> 16).to_i64()
+                            let dx = nx.to_i64() - ox
+                            let dy = ny.to_i64() - oy
+                            if dx != 0 || dy != 0 {
+                                let dkey = (((dx + 32768) & 0xffff) << 16 | ((dy + 32768) & 0xffff)).to_u32()
+                                let vi = ((dkey.to_u64() * 0x9e37_79b1) >> 24) & 255
+                                while v_keys[vi] != 0 && v_keys[vi] != dkey { vi = (vi + 1) & 255 }
+                                v_keys[vi] = dkey
+                                v_cnt[vi] += 1
+                                if v_cnt[vi] > best_votes {
+                                    best_votes = v_cnt[vi]
+                                    best_key = dkey
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            nx += 1
+        }
+        ny += 1
+    }
+    if best_votes < SCROLL_MIN_VOTES { return }
+    let dx = ((best_key >> 16).to_i64()) - 32768
+    let dy = ((best_key & 0xffff).to_i64()) - 32768
+    s.try_move_2d(old, px, dx, dy, box)
+}
+
+/// Verify a 2D displacement `(dx, dy)` tile by tile and record the copy if it
+/// saves enough tiles.
+fn Screen.try_move_2d(mut s: Screen, old: [u8], px: [u8], dx: i64, dy: i64, box: Area) {
+    let matched: Vec<bool> = Vec.filled(s.changed.len(), false)
+    let hit = Area { c0: s.cols, r0: s.rows, c1: 0, r1: 0 }
+    let changed: u64 = 0
+    let saved: u64 = 0
+    for ty in box.r0..box.r1 {
+        let top = ty * TILE
+        let th = std.num.min(TILE, s.h - top)
+        let sy0 = top.to_i64() - dy
+        let y_ok = sy0 >= 0 && sy0.to_u64() + th <= s.h
+        for tx in box.c0..box.c1 {
+            let t = ty * s.cols + tx
+            if s.changed[t] { changed += 1 }
+            if !y_ok { continue }
+            let left = tx * TILE
+            let tw = std.num.min(TILE, s.w - left)
+            let sx0 = left.to_i64() - dx
+            if sx0 < 0 || sx0.to_u64() + tw > s.w { continue }
+            let ok = true
+            for r in 0..th {
+                if !same(px, (top + r) * s.stride + left * 4, old, (sy0.to_u64() + r) * s.stride + sx0.to_u64() * 4, tw * 4) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                matched[t] = true
+                if s.changed[t] {
+                    saved += 1
+                    hit = Area { c0: std.num.min(hit.c0, tx), r0: std.num.min(hit.r0, ty), c1: std.num.max(hit.c1, tx + 1), r1: ty + 1 }
+                }
+            }
+        }
+    }
+    if saved == 0 { return }
+    let spoiled: u64 = 0
+    for ty in hit.r0..hit.r1 {
+        for tx in hit.c0..hit.c1 {
+            if !matched[ty * s.cols + tx] && !s.changed[ty * s.cols + tx] { spoiled += 1 }
+        }
+    }
+    let x = hit.c0 * TILE
+    let y = hit.r0 * TILE
+    let w = std.num.min(hit.c1 * TILE, s.w) - x
+    let h = std.num.min(hit.r1 * TILE, s.h) - y
+    let sx = x.to_i64() - dx
+    let sy = y.to_i64() - dy
+    if sx < 0 || sy < 0 || sx.to_u64() + w > s.w || sy.to_u64() + h > s.h
+        || saved < spoiled + 8
+        || saved < spoiled * 2
+        || (saved - spoiled) * 100 < changed * 15 {
+        s.probe = .TooLittle
+        return
+    }
+    s.moves.push(Move { sx: sx.to_u64(), sy: sy.to_u64(), x, y, w, h })
+    s.residual = s.changed.clone()
+    for ty in hit.r0..hit.r1 {
+        for tx in hit.c0..hit.c1 { s.residual[ty * s.cols + tx] = !matched[ty * s.cols + tx] }
+    }
+    s.probe = .Found
+}
+
+priv fn bounds(damage: Vec<peek.wayland.Rect>, w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let x0 = w
+    let y0 = h
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for r in damage {
+        x0 = std.num.min(x0, r.x)
+        y0 = std.num.min(y0, r.y)
+        x1 = std.num.max(x1, std.num.min(r.x + r.w, w))
+        y1 = std.num.max(y1, std.num.min(r.y + r.h, h))
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Whether `n` bytes of `a` from `i` equal those of `b` from `j`.
+@overflow(wrap)
+priv fn same(a: [u8], i: u64, b: [u8], j: u64, n: u64) -> bool {
+    let at: u64 = 0
+    while at + 128 <= n {
+        let unlike = (std.simd.u8x32.load_slice(a, i + at) ^ std.simd.u8x32.load_slice(b, j + at))
+            | (std.simd.u8x32.load_slice(a, i + at + 32) ^ std.simd.u8x32.load_slice(b, j + at + 32))
+            | (std.simd.u8x32.load_slice(a, i + at + 64) ^ std.simd.u8x32.load_slice(b, j + at + 64))
+            | (std.simd.u8x32.load_slice(a, i + at + 96) ^ std.simd.u8x32.load_slice(b, j + at + 96))
+        if std.simd.boolx32.bitmask(unlike == std.simd.u8x32.splat(0)) != 0xffff_ffff { return false }
+        at += 128
+    }
+    while at + 32 <= n {
+        let eq = std.simd.u8x32.load_slice(a, i + at) == std.simd.u8x32.load_slice(b, j + at)
+        if std.simd.boolx32.bitmask(eq) != 0xffff_ffff { return false }
+        at += 32
+    }
+    while at < n {
+        if a[i + at] != b[j + at] { return false }
+        at += 1
+    }
+    true
+}
+
+/// Take `next`, a picture the size of the screen, as if captured whole.
+priv fn show(mut s: Screen, move next: Vec<u8>, scrolls: bool) -> bool {
+    let old = std.mem.take(mut s.own)
+    let any = s.take(old, next, false, (0, 0, s.w, s.h), scrolls)
+    s.own = move next
+    any
+}
+
+/// Lines of made-up text, scrolled down by `at`, right of a still sidebar.
+priv fn page(w: u64, h: u64, at: u64) -> Vec<u8> {
+    let px = Vec.zeroed_u8(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let ink = if x < 128 { x * y } else { let line = y + at; if line % 20 < 12 { (line * 7919 + x / 3 * 104_729) % 251 } else { 250 } }
+            px[(y * w + x) * 4] = (ink & 255).to_u8()
+            px[(y * w + x) * 4 + 1] = (ink >> 1 & 255).to_u8()
+        }
+    }
+    px
+}
+
+/// Do what a viewer does with a scroll: the copies, then the residual tiles.
+priv fn replay(old: Vec<u8>, s: Screen) -> Vec<u8> {
+    let px = old.clone()
+    for m in s.moves {
+        let before = px.clone()
+        for row in 0..m.h {
+            let to = px.slice_mut(((m.y + row) * s.w + m.x) * 4, ((m.y + row) * s.w + m.x + m.w) * 4)
+            to.copy_from(before.view_of()[((m.sy + row) * s.w + m.sx) * 4..((m.sy + row) * s.w + m.sx + m.w) * 4])
+        }
+    }
+    for t in 0..s.residual.len() {
+        if !s.residual[t] { continue }
+        let (x, y, w, h) = s.tile(t)
+        for row in y..y + h {
+            let to = px.slice_mut((row * s.w + x) * 4, (row * s.w + x + w) * 4)
+            to.copy_from(s.own.view_of()[(row * s.w + x) * 4..(row * s.w + x + w) * 4])
+        }
+    }
+    px
+}
+
+test "a scroll either way is a copy, and drawing it gives the new picture" {
+    for step in [(100u64, 137u64), (137, 100), (100, 101)] {
+        let s = Screen.blank(640, 500)
+        let _ = show(mut s, page(640, 500, step.0), false)
+        let old = s.own.clone()
+        assert show(mut s, page(640, 500, step.1), true)
+        assert s.probe == .Found && s.moves.len() == 1 && s.moves[0].x == 128
+        assert s.own == page(640, 500, step.1)
+        assert replay(old, s) == s.own
+        let left: u64 = 0
+        for r in s.residual { if r { left += 1 } }
+        assert left <= 16
+    }
+}
+
+priv fn window_at(wx: u64, wy: u64) -> Vec<u8> {
+    let px = Vec.filled(800 * 600 * 4, 30u8)
+    for dy in 0..256u64 {
+        for dx in 0..320u64 {
+            let at = ((wy + dy) * 800 + (wx + dx)) * 4
+            let ink = if dy % 16 < 10 && dx % 12 < 8 { (dx * 37 + dy * 91) % 240 + 10 } else { 235 }
+            px[at] = (ink & 255).to_u8()
+            px[at + 1] = ((ink * 3) & 255).to_u8()
+            px[at + 2] = ((ink * 7) & 255).to_u8()
+        }
+    }
+    px
+}
+
+test "a dragged window moves in 2D as a single copy" {
+    let s = Screen.blank(800, 600)
+    let _ = show(mut s, window_at(80, 60), false)
+    let old = s.own.clone()
+    // Drag diagonally by (+137, +73) — non-tile-aligned arbitrary offset!
+    assert show(mut s, window_at(217, 133), true)
+    assert s.probe == .Found && s.moves.len() == 1
+    let m = s.moves[0]
+    assert m.x.to_i64() - m.sx.to_i64() == 137 && m.y.to_i64() - m.sy.to_i64() == 73
+    assert replay(old, s) == s.own
+}
+
+test "orient rotates and flips buffers across all Wayland transforms" {
+    // 3x2 buffer with distinct pixel ids 1..=6:
+    //   [1, 2, 3]
+    //   [4, 5, 6]
+    let src = Vec.zeroed_u8(3 * 2 * 4)
+    for i in 0..6u64 { src[i * 4] = (i + 1).to_u8() }
+    // Transform 1 (90 CCW): 2x3 -> top row [3, 6], middle [2, 5], bottom [1, 4]
+    let r90 = orient(src, 3, 2, 12, 1, false)
+    assert r90.len() == 2 * 3 * 4 && r90[0] == 3 && r90[4] == 6 && r90[8] == 2 && r90[20] == 4
+    // Transform 2 (180): 3x2 -> [6, 5, 4] / [3, 2, 1]
+    let r180 = orient(src, 3, 2, 12, 2, false)
+    assert r180[0] == 6 && r180[8] == 4 && r180[20] == 1
+    // Transform 3 (270 CCW): 2x3 -> [4, 1], [5, 2], [6, 3]
+    let r270 = orient(src, 3, 2, 12, 3, false)
+    assert r270[0] == 4 && r270[4] == 1 && r270[20] == 3
+    // Transform 4 (Flipped horizontally): [3, 2, 1] / [6, 5, 4]
+    let flip = orient(src, 3, 2, 12, 4, false)
+    assert flip[0] == 3 && flip[8] == 1 && flip[12] == 6
+    // y_invert alone flips vertically: [4, 5, 6] / [1, 2, 3]
+    let yinv = orient(src, 3, 2, 12, 0, true)
+    assert yinv[0] == 4 && yinv[12] == 1
+}
+
+test "what did not scroll is not taken for a scroll" {
+    let s = Screen.blank(640, 500)
+    let _ = show(mut s, page(640, 500, 0), false)
+    let other = Vec.zeroed_u8(640 * 500 * 4)
+    for i in 0..640 * 500u64 { other[i * 4] = (i * i % 253).to_u8() }
+    assert show(mut s, other.clone(), true) && s.probe == .NoMatch && s.moves.len() == 0
+    // A caret: one tile, not even looked at.
+    let caret = other.clone()
+    caret[(70 * 640 + 70) * 4] = 9
+    assert show(mut s, caret.clone(), true) && s.probe == .None
+    let n: u64 = 0
+    for c in s.changed { if c { n += 1 } }
+    assert n == 1 && s.changed[s.cols + 1]
+    assert !show(mut s, caret, true)
+}

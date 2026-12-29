@@ -1,0 +1,736 @@
+/// What the link to one viewer can carry: when the next frame may go, and
+/// how good a moving one may be. The rules, and the reasons for each number,
+/// are those of `Session` in src/engine.rs.
+namespace peek.link
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+const KB: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum Pass {
+    /// The whole picture, on connect or a change of view.
+    Fresh
+    /// What changed, at moving quality.
+    Moving
+    /// What went out blurry and has been still since, sharp.
+    Refine
+}
+
+/// How a viewer wants to be sent the screen.
+@derive(Copy)
+pub struct View {
+    mon: u64 = 0
+    /// 0 lowest to 3 high.
+    quality: u64 = 2
+    /// 1, or 2 for half resolution.
+    scale: u64 = 1
+    /// It chose Auto resolution: motion may go at a quarter.
+    auto_scale: bool = false
+    /// Frames a second at most, or 0.
+    fps: u64 = 0
+    soft: bool = false
+    lossless: bool = false
+    /// What it can read: canvas copies, stripped JPEGs, palettes, tile recalls, lossy WebP, video (0=off, 1=VP8, 2=H.264).
+    copy: bool = false
+    strip: bool = false
+    palette: bool = false
+    cache: bool = false
+    webp: bool = false
+    video: u8 = 0
+    stat: bool = false
+}
+
+const MAX_INFLIGHT: u32 = 2
+const MAX_INFLIGHT_SMALL: u32 = 4
+const SMALL_INFLIGHT_BYTES: u64 = 32 * KB
+const PACED_MAX_INFLIGHT: u32 = 12
+const PACE_LEAD: u64 = 20 * MS
+const CONGESTED_EXCESS: u64 = 100 * MS
+const CLEAR_EXCESS: u64 = 50 * MS
+const SEVERE_EXCESS: u64 = 250 * MS
+const CONGESTED_STREAK: u32 = 2
+const MODERATE_STREAK: u32 = 4
+const BACKOFF_RECOVER: u64 = 1500 * MS
+const BACKOFF_RECOVER_MAX: u64 = 16 * SECOND
+const BACKOFF_FLAP_WINDOW: u64 = 10 * SECOND
+const LARGE_FRAME_BYTES: u64 = 12 * KB
+const TINY_FRAME_BYTES: u64 = 8 * KB
+const CLEAN_HOLD: u64 = 400 * MS
+const SLOW_WIRE: f64 = 0.05
+const BW_MIN_WIRE: u64 = 5 * MS
+const EWMA_GAIN: f64 = 0.25
+const MIN_RTT_BUCKET: u64 = 10 * SECOND
+const SENT_RING: u32 = 16
+const MOTION_FPS: f64 = 30.0
+const MOVING_WIRE: u64 = 33 * MS
+const HALVING_SHRINK: f64 = 3.0
+const MOTION_SAMPLE_TILES: u64 = 16
+const REFINE_AFTER: u64 = 50 * MS
+const FAST_LINK_BPS: f64 = 10_000_000.0
+const REFINE_WIRE_SECS: f64 = 0.05
+const REFINE_MIN_BYTES: f64 = 24_000.0
+const REFINE_MAX_BYTES: f64 = 200_000.0
+const DEFAULT_TILE_BYTES: f64 = 1800.0
+const MIN_REFINE_TILES: u64 = 16
+const LARGE_MOTION_REFINE_HOLD: u64 = 80 * MS
+pub const STALL: u64 = 8 * SECOND
+const STAT_EVERY: u64 = SECOND
+
+const MOVING: [u32; 4] = [30, 45, 70, 85]
+const STILL: [u32; 4] = [65, 75, 90, 95]
+const NAMES: [str; 4] = ["lowest", "low", "med", "high"]
+
+/// The level a quality's name stands for.
+pub fn quality(name: str) -> Option<u64> {
+    for i in 0..4u64 { if NAMES[i] == name { return .Some(i) } }
+    .None
+}
+
+@derive(Copy)
+struct Sent {
+    seq: u32
+    at: u64
+    bytes: u64
+    pass: Pass
+    /// Queued behind a fresh picture still on its way.
+    behind_fresh: bool
+}
+
+/// What the next `stat` message reports.
+pub struct Diag {
+    acks: [u32; 4]
+    max_excess: u64 = 0
+    /// By pass: moving, refine, fresh.
+    frames: [u32; 3]
+    bytes: [u64; 3]
+    missed: u32 = 0
+    too_little: u32 = 0
+    found: u32 = 0
+    copied: u32 = 0
+    dropped: u32 = 0
+    /// Scrolls sent as tiles: copies off, canvas behind, changes pending, odd at half scale.
+    refused: [u32; 4]
+    /// Why moving quality last stepped.
+    why: str = ""
+}
+
+fn Diag.new() -> Diag { Diag { acks: [0; 4], frames: [0; 3], bytes: [0; 3], refused: [0; 4] } }
+
+pub struct Link {
+    view: View
+    seq: u32 = 0
+    acked: u32 = 0
+    inflight_bytes: u64 = 0
+    congested: bool = false
+    /// The lowest round trip in this bucket of time and the last.
+    rtt_now: Option<u64> = .None
+    rtt_before: Option<u64> = .None
+    rtt_since: Option<u64> = .None
+    slow_acks: u32 = 0
+    moderate_acks: u32 = 0
+    /// Steps of moving quality given up.
+    backoff: u64 = 0
+    clear_since: Option<u64> = .None
+    recover_hold: u64 = BACKOFF_RECOVER
+    last_recover_at: Option<u64> = .None
+    healthy_since: Option<u64> = .None
+    last_congested_ack: Option<u64> = .None
+    last_ack_at: Option<u64> = .None
+    /// Bytes a second, once measured.
+    bps: Option<f64> = .None
+    /// When everything sent will have been delivered.
+    link_free: Option<u64> = .None
+    /// Smoothed bytes per tile: sharp, and moving at full, half and quarter size.
+    tile_bytes: Option<f64> = .None
+    motion_bytes: [Option<f64>; 3]
+    sent_at: [Option<Sent>; 16]
+    last_send: u64 = 0
+    last_moving: Option<u64> = .None
+    last_large_motion: Option<u64> = .None
+    last_stat: Option<u64> = .None
+    diag: Diag
+}
+
+pub fn Link.new(view: View, now: u64) -> Link {
+    Link { view, motion_bytes: [.None; 3], sent_at: [.None; 16], last_send: now, diag: Diag.new() }
+}
+
+fn ewma(old: Option<f64>, sample: f64) -> Option<f64> {
+    match old {
+        .Some(o) => .Some(o + EWMA_GAIN * (sample - o)),
+        .None => .Some(sample),
+    }
+}
+
+/// How long since `then`, and 0 if it is yet to come.
+fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+fn within(at: Option<u64>, now: u64, span: u64) -> bool {
+    match at {
+        .Some(t) => since(now, t) < span,
+        .None => false,
+    }
+}
+
+pub fn Link.rtt0(l: Link) -> Option<u64> {
+    match l.rtt_now {
+        .None => l.rtt_before,
+        .Some(a) => match l.rtt_before {
+            .None => .Some(a),
+            .Some(b) => .Some(std.num.min(a, b)),
+        },
+    }
+}
+
+fn Link.note_rtt(mut l: Link, rtt: u64, now: u64) {
+    let age = since(now, l.rtt_since ?? now)
+    if l.rtt_since is .None { l.rtt_since = .Some(now) }
+    if age >= MIN_RTT_BUCKET * 2 {
+        l.rtt_now = .None
+        l.rtt_before = .None
+        l.rtt_since = .Some(now)
+    } else if age >= MIN_RTT_BUCKET {
+        l.rtt_before = l.rtt_now
+        l.rtt_now = .None
+        l.rtt_since = .Some(now)
+    }
+    l.rtt_now = .Some(std.num.min(l.rtt_now ?? rtt, rtt))
+}
+
+pub fn Link.in_flight(l: Link) -> u32 { l.seq.wrapping_sub(l.acked) }
+
+fn Link.max_inflight(l: Link) -> u32 {
+    if l.congested || l.backoff > 0 { 1 } else if l.inflight_bytes < SMALL_INFLIGHT_BYTES { MAX_INFLIGHT_SMALL } else { MAX_INFLIGHT }
+}
+
+/// At least two steps, so every setting can reach soft motion.
+fn Link.max_backoff(l: Link) -> u64 { std.num.max(l.view.quality + 1, 2) }
+
+/// When pacing lets a frame go beyond `max_inflight`: shortly before the link
+/// is done with what it has.
+fn Link.paced_at(l: Link, now: u64) -> Option<u64> {
+    if l.congested || l.in_flight() >= PACED_MAX_INFLIGHT || l.bps is .None { return .None }
+    match l.link_free {
+        .Some(at) if at > now + PACE_LEAD => .Some(at - PACE_LEAD),
+        _ => .Some(now),
+    }
+}
+
+/// When a frame may next go: `now`, or later.
+pub fn Link.ready_at(l: Link, now: u64) -> u64 {
+    if l.in_flight() < l.max_inflight() { return now }
+    let stall = l.last_send + STALL
+    match l.paced_at(now) {
+        .Some(at) => std.num.min(at, std.num.max(stall, now)),
+        .None => std.num.max(stall, now),
+    }
+}
+
+/// When a sharp frame may go, unless only an answer can make room for it.
+pub fn Link.refine_room_at(l: Link, now: u64) -> Option<u64> {
+    if l.in_flight() == 0 { .Some(now) } else { l.paced_at(now) }
+}
+
+fn Link.wire_time(l: Link, bytes: u64) -> u64 {
+    match l.bps {
+        .Some(bw) => (bytes.to_f64() / bw * 1e9).to_u64(),
+        .None => 0,
+    }
+}
+
+fn Link.moving_interval(l: Link) -> u64 { if l.view.fps > 0 { SECOND / l.view.fps } else { 0 } }
+
+/// When the viewer's own frame limit lets another moving frame go.
+pub fn Link.moving_ready_at(l: Link) -> u64 {
+    match l.last_moving {
+        .Some(at) if l.view.fps > 0 => at + l.moving_interval(),
+        _ => 0,
+    }
+}
+
+/// Keep to the steady slots of the limit, anchored at the capture.
+pub fn Link.note_moving(mut l: Link, now: u64, captured: u64) {
+    let every = l.moving_interval()
+    if every == 0 {
+        l.last_moving = .Some(now)
+        return
+    }
+    if l.last_moving is .Some(last) {
+        let slot = last + every
+        if slot <= now && now - slot < every {
+            l.last_moving = .Some(slot)
+            return
+        }
+    }
+    l.last_moving = .Some(if since(now, captured) < every { captured } else { now })
+}
+
+/// Stillness before sharpening: two frames' worth when frames are few.
+pub fn Link.refine_after(l: Link) -> u64 {
+    if l.view.fps == 0 { REFINE_AFTER } else { std.num.max(REFINE_AFTER, 2 * SECOND / l.view.fps) }
+}
+
+/// Sharpening waits while the whole screen moves.
+pub fn Link.refine_hold(l: Link) -> u64 {
+    match l.last_large_motion {
+        .Some(at) => at + std.num.max(LARGE_MOTION_REFINE_HOLD, l.refine_after()),
+        .None => 0,
+    }
+}
+
+/// Most tiles in one sharp frame, so it never holds up motion for long.
+pub fn Link.refine_budget(l: Link) -> u64 {
+    if !l.congested && l.backoff == 0 && (l.bps ?? FAST_LINK_BPS) >= FAST_LINK_BPS { return 0xffff_ffff }
+    let target = match l.bps {
+        .Some(bw) => std.num.clamp(bw * REFINE_WIRE_SECS, REFINE_MIN_BYTES, REFINE_MAX_BYTES),
+        .None => REFINE_MIN_BYTES,
+    }
+    let each = std.num.max(l.tile_bytes ?? DEFAULT_TILE_BYTES, 1.0)
+    std.num.max((target / each).to_u64(), MIN_REFINE_TILES)
+}
+
+fn power(halvings: u64) -> f64 {
+    let p = 1.0
+    for _ in 0..halvings { p *= HALVING_SHRINK }
+    p
+}
+
+/// Bytes a moving tile takes at a size, from the nearest size measured.
+fn Link.motion_tile_bytes(l: Link, halvings: u64) -> Option<f64> {
+    let best: Option<(u64, f64)> = .None
+    let far: u64 = 9
+    for h in 0..3u64 {
+        let away = if h > halvings { h - halvings } else { halvings - h }
+        if l.motion_bytes[h] is .Some(b) && away < far {
+            best = .Some((h, b))
+            far = away
+        }
+    }
+    let (h, b) = best ?? (0, l.tile_bytes ?? return .None)
+    .Some(if h >= halvings { b * power(h - halvings) } else { b / power(halvings - h) })
+}
+
+/// How many times to halve a moving frame of `dirty` tiles for the link to
+/// carry `MOTION_FPS` of them: 0, 1, or 2 in Auto resolution.
+fn Link.fit_halvings(l: Link, dirty: u64) -> u64 {
+    let bw = l.bps ?? return 0
+    let base = l.view.scale - 1
+    let budget = bw / MOTION_FPS
+    let full = l.motion_tile_bytes(std.num.min(base, 2)) ?? return 0
+    if full * dirty.to_f64() <= budget { return 0 }
+    let half = l.motion_tile_bytes(std.num.min(base + 1, 2)) ?? return 1
+    if half * dirty.to_f64() <= budget || !l.view.auto_scale { 1 } else { 2 }
+}
+
+/// How to encode a frame.
+@derive(Copy, Eq, Show)
+pub struct Params {
+    quality: u32
+    full_chroma: bool
+    refine: bool
+    /// Encoded smaller than the canvas, and stretched.
+    soft: bool
+    /// Text may go losslessly.
+    lossless: bool
+    /// Moving rectangles may use lossy VP8 WebP.
+    webp_lossy: bool = false
+    /// How many times smaller than the screen.
+    factor: u64
+}
+
+pub fn Link.params(l: Link, pass: Pass, dirty: u64, total: u64) -> Params {
+    let v = l.view
+    if pass != .Moving {
+        return Params { quality: STILL[v.quality], full_chroma: v.quality >= 2, refine: true, soft: false, lossless: v.lossless, webp_lossy: false, factor: v.scale }
+    }
+    // Typing and menus stay crisp; big motion is JPEG until it stops.
+    let small = dirty <= 16 && dirty * 20 <= total
+    let large = dirty * 4 > total
+    let level = if v.quality > l.backoff { v.quality - l.backoff } else { 0 }
+    let auto_soft = l.backoff >= 2 || (level == 0 && l.backoff >= 1)
+    let fit = l.fit_halvings(dirty)
+    let soft = (v.soft || auto_soft || fit >= 1) && !small
+    let extra_low = v.auto_scale && soft && l.backoff >= l.max_backoff() && (v.scale >= 2 || (v.quality == 0 && v.soft))
+    let factor = if soft { v.scale * 2 } else { v.scale }
+    if v.auto_scale && soft && (l.backoff >= l.max_backoff() || (v.quality == 0 && v.soft && l.backoff >= 1) || fit >= 2) {
+        factor = std.num.min(factor * 2, 4)
+    }
+    Params {
+        quality: if extra_low { 20 } else { MOVING[level] },
+        full_chroma: false,
+        refine: false,
+        soft,
+        lossless: v.lossless && !soft && !large && (l.backoff == 0 || small),
+        webp_lossy: v.webp,
+        factor,
+    }
+}
+
+/// Note a frame of `tiles` tiles handed to the socket.
+pub fn Link.sent(mut l: Link, now: u64, bytes: u64, pass: Pass, tiles: u64, total: u64, factor: u64, copied: bool) {
+    let behind_fresh = false
+    for k in 1..l.in_flight() {
+        let seq = l.acked.wrapping_add(k)
+        if l.sent_at[(seq % SENT_RING).to_u64()] is .Some(s) && s.seq == seq && s.pass == .Fresh { behind_fresh = true }
+    }
+    l.sent_at[(l.seq % SENT_RING).to_u64()] = .Some(Sent { seq: l.seq, at: now, bytes, pass, behind_fresh })
+    l.last_send = now
+    l.inflight_bytes += bytes
+    if l.bps is .Some(_) { l.link_free = .Some(std.num.max(l.link_free ?? now, now) + l.wire_time(bytes)) }
+    if pass == .Moving {
+        if tiles >= MOTION_SAMPLE_TILES {
+            let h: u64 = if factor >= 4 { 2 } else { factor - 1 }
+            l.motion_bytes[h] = ewma(l.motion_bytes[h], bytes.to_f64() / tiles.to_f64())
+        }
+        if tiles * 2 > total { l.last_large_motion = .Some(now) }
+    } else if tiles > 0 && factor == l.view.scale {
+        l.tile_bytes = ewma(l.tile_bytes, bytes.to_f64() / tiles.to_f64())
+    }
+    let i: u64 = match pass { .Moving => 0, .Refine => 1, .Fresh => 2 }
+    l.diag.frames[i] += 1
+    l.diag.bytes[i] += bytes
+    if copied { l.diag.copied += 1 }
+}
+
+/// The viewer drew everything up to `seq`. Answers only move forward, and
+/// never past what was sent.
+pub fn Link.ack(mut l: Link, seq: u32, now: u64) {
+    let covered = seq.wrapping_sub(l.acked)
+    if covered == 0 || covered > l.in_flight() { return }
+    for k in 0..std.num.min(covered, SENT_RING) {
+        let s = seq.wrapping_sub(k)
+        if l.sent_at[(s % SENT_RING).to_u64()] is .Some(sent) && sent.seq == s {
+            l.inflight_bytes = if l.inflight_bytes > sent.bytes { l.inflight_bytes - sent.bytes } else { 0 }
+        }
+    }
+    l.acked = seq
+    if l.in_flight() == 0 {
+        l.inflight_bytes = 0
+        l.link_free = .None
+    }
+    if l.sent_at[(seq % SENT_RING).to_u64()] is .Some(sent) && sent.seq == seq { l.learn(sent, now) }
+}
+
+/// Measure the link by one answered frame, and step quality to suit.
+fn Link.learn(mut l: Link, sent: Sent, now: u64) {
+    let rtt = since(now, sent.at)
+    // A fresh picture's round trip is mostly its size, and so is that of a
+    // frame that waited behind one.
+    if sent.pass != .Fresh && !sent.behind_fresh { l.note_rtt(rtt, now) }
+    let baseline = l.rtt0()
+    let wire = l.wire_time(sent.bytes)
+    let start = std.num.max(sent.at + (baseline ?? 0), l.last_ack_at ?? sent.at)
+    l.last_ack_at = .Some(now)
+    if sent.bytes >= LARGE_FRAME_BYTES && (baseline ?? 0) < rtt {
+        let took = since(now, start)
+        let sample = sent.bytes.to_f64() / (std.num.max(took, BW_MIN_WIRE).to_f64() / 1e9)
+        // Too short to time: it shows the link is at least this fast.
+        if took >= BW_MIN_WIRE || (l.bps ?? 0.0) < sample { l.bps = ewma(l.bps, sample) }
+    }
+    let base = baseline ?? return
+    let excess = since(rtt, base)
+    let band: u64 = if excess <= CLEAR_EXCESS { 0 } else if excess < CONGESTED_EXCESS { 1 } else if excess < SEVERE_EXCESS { 2 } else { 3 }
+    l.diag.acks[band] += 1
+    l.diag.max_excess = std.num.max(l.diag.max_excess, excess)
+    // Its own time on the wire is expected, up to a frame's worth of motion.
+    excess = since(excess, if sent.pass == .Moving { std.num.min(wire, MOVING_WIRE) } else { wire })
+    let slow = match l.bps {
+        .Some(bw) => sent.bytes.to_f64() / bw > SLOW_WIRE,
+        .None => false,
+    }
+    let burst = sent.pass == .Moving && (sent.bytes >= LARGE_FRAME_BYTES || slow)
+    if excess >= CONGESTED_EXCESS {
+        l.clear_since = .None
+        l.healthy_since = .None
+        l.moderate_acks = 0
+        l.last_congested_ack = .Some(now)
+        let severe = excess >= SEVERE_EXCESS
+        l.slow_acks += if severe { CONGESTED_STREAK } else { 1 }
+        if l.slow_acks >= CONGESTED_STREAK {
+            l.congested = true
+            if burst && l.backoff < l.max_backoff() {
+                l.step_down(now, if severe { "severe" } else { "congested" })
+                l.slow_acks = 0
+            }
+        }
+        return
+    }
+    // A tiny frame can slip past a queue of large ones.
+    if sent.bytes < TINY_FRAME_BYTES && within(l.last_congested_ack, now, CLEAN_HOLD) { return }
+    l.slow_acks = 0
+    if excess > CLEAR_EXCESS {
+        l.clear_since = .None
+        l.healthy_since = .None
+        if burst && l.backoff < l.max_backoff() {
+            l.moderate_acks += 1
+            if l.moderate_acks >= MODERATE_STREAK {
+                l.moderate_acks = 0
+                l.step_down(now, "moderate")
+            }
+        }
+        return
+    }
+    l.moderate_acks = 0
+    l.congested = false
+    if l.backoff > 0 {
+        l.healthy_since = .None
+        let from = l.clear_since ?? now
+        l.clear_since = .Some(from)
+        if since(now, from) >= l.recover_hold {
+            l.backoff -= 1
+            l.last_recover_at = .Some(now)
+            l.diag.why = "recover"
+            l.clear_since = if l.backoff > 0 { .Some(now) } else { .None }
+        }
+    } else {
+        let from = l.healthy_since ?? now
+        l.healthy_since = .Some(from)
+        if since(now, from) >= BACKOFF_FLAP_WINDOW { l.recover_hold = BACKOFF_RECOVER }
+    }
+}
+
+/// Recovering only to choke again: wait longer before the next try.
+fn Link.note_flap(mut l: Link, now: u64) {
+    if within(l.last_recover_at, now, BACKOFF_FLAP_WINDOW) {
+        l.recover_hold = std.num.min(l.recover_hold * 2, BACKOFF_RECOVER_MAX)
+        l.last_recover_at = .None
+    }
+    l.healthy_since = .None
+}
+
+fn Link.step_down(mut l: Link, now: u64, why: str) {
+    l.note_flap(now)
+    if l.backoff < l.max_backoff() {
+        l.backoff += 1
+        l.diag.why = why.clone()
+    }
+}
+
+/// A new view makes frames of another size: judge the link afresh.
+pub fn Link.start_over(mut l: Link) {
+    l.backoff = 0
+    l.slow_acks = 0
+    l.moderate_acks = 0
+    l.clear_since = .None
+    l.recover_hold = BACKOFF_RECOVER
+    l.last_recover_at = .None
+    l.healthy_since = .None
+}
+
+/// Nothing answered for `STALL`: forget what is in flight and back off fully.
+pub fn Link.check_stall(mut l: Link, now: u64) {
+    if l.in_flight() == 0 || now < l.last_send + STALL { return }
+    l.acked = l.seq
+    l.inflight_bytes = 0
+    l.link_free = .None
+    l.congested = true
+    l.note_flap(now)
+    l.backoff = l.max_backoff()
+    l.slow_acks = 0
+    l.moderate_acks = 0
+    l.clear_since = .None
+    l.last_congested_ack = .Some(now)
+    l.diag.why = "stall"
+}
+
+/// Count from now on, when `stat` was just asked for.
+pub fn Link.count_afresh(mut l: Link) { l.diag = Diag.new() }
+
+/// When the next `stat` is due, if one is wanted and there is news.
+pub fn Link.stat_at(l: Link, now: u64) -> Option<u64> {
+    if !l.view.stat { return .None }
+    let d = l.diag
+    if d.why.len() > 0 { return .Some(now) }
+    let news = false
+    for n in d.frames { if n > 0 { news = true } }
+    for n in d.acks { if n > 0 { news = true } }
+    if !news { return .None }
+    .Some(match l.last_stat { .Some(at) => at + STAT_EVERY, .None => now })
+}
+
+fn ms(ns: u64) -> str { "${ns / MS}.${ns % MS / 100_000}" }
+
+fn rounded(x: Option<f64>) -> str {
+    match x { .Some(v) => "${(v + 0.5).to_u64()}", .None => "null" }
+}
+
+/// The `stat` message, and a fresh count for the next.
+pub fn Link.stat(mut l: Link, now: u64) -> str {
+    l.last_stat = .Some(now)
+    let d = l.diag
+    let v = l.view
+    let why = if d.why.len() > 0 { "\"${d.why}\"" } else { "null" }
+    let rtt0 = match l.rtt0() { .Some(t) => ms(t), .None => "null" }
+    let budget = l.refine_budget()
+    let limit = if budget == 0xffff_ffff { "null" } else { "$budget" }
+    let scroll = "{\"missed\":${d.missed},\"small\":${d.too_little},\"found\":${d.found},\"copied\":${d.copied},\"dropped\":${d.dropped},\"off\":${d.refused[0]},\"behind\":${d.refused[1]},\"pending\":${d.refused[2]},\"scale\":${d.refused[3]},\"superseded\":0}"
+    let shown = "{\"q\":\"${NAMES[v.quality]}\",\"scale\":${v.scale},\"auto\":${v.auto_scale},\"fps\":${v.fps},\"soft\":${v.soft},\"lossless\":${v.lossless},\"copy\":${v.copy}}"
+    let message = "{\"t\":\"stat\",\"bo\":${l.backoff},\"max\":${l.max_backoff()},\"why\":$why,\"cong\":${l.congested},\"bw\":${rounded(l.bps)},\"rtt0\":$rtt0,\"hold\":${ms(l.recover_hold)},\"inflight\":${l.max_inflight()},\"budget\":$limit,\"tile\":${rounded(l.tile_bytes)},\"acks\":[${d.acks[0]},${d.acks[1]},${d.acks[2]},${d.acks[3]}],\"xmax\":${ms(d.max_excess)},\"frames\":[${d.frames[0]},${d.frames[1]},${d.frames[2]}],\"bytes\":[${d.bytes[0]},${d.bytes[1]},${d.bytes[2]}],\"scroll\":$scroll,\"view\":$shown}"
+    l.diag = Diag.new()
+    message
+}
+
+// The cases below are the ones src/engine.rs tests its Session by.
+
+fn test_link(quality: u64) -> Link { Link.new(View { quality, fps: 60, lossless: true }, 0) }
+
+fn send(mut l: Link, at: u64, bytes: u64, pass: Pass) {
+    l.seq = l.seq.wrapping_add(1)
+    l.sent(at * MS, bytes, pass, 1, 510, l.view.scale, false)
+}
+
+fn round_trip(mut l: Link, at: u64, rtt: u64, bytes: u64, pass: Pass) {
+    send(mut l, at, bytes, pass)
+    l.ack(l.seq, (at + rtt) * MS)
+}
+
+test "late answers shrink the pipeline and quality, and clean ones restore them" {
+    let l = test_link(2)
+    let big = 40 * KB
+    round_trip(mut l, 0, 20, 2000, .Moving)
+    assert (l.rtt0() ?? 0) == 20 * MS && l.max_inflight() == 4
+    l.bps = .Some(300_000.0)
+    round_trip(mut l, 100, 170, big, .Moving)
+    assert !l.congested && l.backoff == 0
+    round_trip(mut l, 300, 170, big, .Moving)
+    assert l.congested && l.max_inflight() == 1 && l.backoff == 1
+    round_trip(mut l, 500, 170, big, .Moving)
+    round_trip(mut l, 700, 170, big, .Moving)
+    assert l.backoff == 2
+    // Between the thresholds it holds.
+    round_trip(mut l, 900, 135, big, .Moving)
+    assert l.congested && l.backoff == 2
+    round_trip(mut l, 1000, 40, big, .Moving)
+    assert !l.congested && l.backoff == 2 && l.max_inflight() == 1
+    round_trip(mut l, 2600, 40, big, .Moving)
+    assert l.backoff == 1
+    round_trip(mut l, 4200, 40, big, .Moving)
+    assert l.backoff == 0 && l.max_inflight() == 4
+}
+
+test "a long but steady link is not congested" {
+    let far = test_link(3)
+    round_trip(mut far, 0, 180, 2000, .Moving)
+    for n in 1..6u64 { round_trip(mut far, n * 250, 200, 40 * KB, .Moving) }
+    assert !far.congested && far.backoff == 0
+}
+
+test "tiny frames slipping through do not clear congestion" {
+    let l = test_link(2)
+    round_trip(mut l, 0, 20, 2000, .Moving)
+    l.bps = .Some(400_000.0)
+    round_trip(mut l, 100, 190, 64 * KB, .Moving)
+    round_trip(mut l, 300, 25, 1500, .Moving)
+    assert l.slow_acks == 1
+    round_trip(mut l, 340, 190, 64 * KB, .Moving)
+    assert l.congested && l.backoff == 1
+    l.backoff = 0
+    round_trip(mut l, 780, 22, 1500, .Moving)
+    assert l.congested
+    round_trip(mut l, 940, 22, 1500, .Moving)
+    assert !l.congested
+}
+
+test "the baseline follows a viewer who roams to a slower path" {
+    let l = test_link(2)
+    round_trip(mut l, 0, 2, 2000, .Moving)
+    let at: u64 = 1000
+    while at < 5000 {
+        round_trip(mut l, at, 160, 20 * KB, .Moving)
+        at += 500
+    }
+    assert l.congested && l.backoff == l.max_backoff()
+    while at < 30_000 {
+        round_trip(mut l, at, 160, 20 * KB, .Moving)
+        at += 500
+    }
+    assert (l.rtt0() ?? 0) == 160 * MS && !l.congested && l.backoff == 0
+}
+
+test "a big first picture measures the link and nothing else" {
+    let l = test_link(3)
+    round_trip(mut l, 0, 1300, 500_000, .Fresh)
+    assert l.rtt0() is .None && !l.congested
+    assert (l.bps ?? 0.0) > 350_000.0 && (l.bps ?? 0.0) < 400_000.0
+    // Nor does a small frame that waited behind it.
+    let m = test_link(3)
+    send(mut m, 0, 500_000, .Fresh)
+    send(mut m, 600, 600, .Moving)
+    m.ack(1, 1300 * MS)
+    m.ack(2, 1310 * MS)
+    assert m.rtt0() is .None
+    round_trip(mut m, 1400, 30, 600, .Moving)
+    assert (m.rtt0() ?? 0) == 30 * MS
+}
+
+test "frames follow each other at link speed" {
+    let l = test_link(2)
+    round_trip(mut l, 0, 30, 2000, .Moving)
+    l.backoff = 1
+    send(mut l, 100, 25_000, .Moving)
+    assert l.ready_at(150 * MS) == 100 * MS + STALL
+    l.ack(l.seq, 180 * MS)
+    l.bps = .Some(500_000.0)
+    send(mut l, 200, 25_000, .Moving)
+    assert l.ready_at(210 * MS) == 230 * MS && l.ready_at(230 * MS) == 230 * MS
+    send(mut l, 230, 25_000, .Refine)
+    assert l.ready_at(231 * MS) == 280 * MS && (l.refine_room_at(231 * MS) ?? 0) == 280 * MS
+    l.ack(l.seq, 340 * MS)
+    assert l.in_flight() == 0 && l.link_free is .None
+    l.congested = true
+    send(mut l, 400, 1000, .Moving)
+    assert l.ready_at(500 * MS) == 400 * MS + STALL && l.refine_room_at(500 * MS) is .None
+}
+
+test "answers only move forward, and silence backs off fully" {
+    let l = test_link(2)
+    for n in 0..5u64 { send(mut l, n, 60_000, .Moving) }
+    l.ack(3, 20 * MS)
+    l.ack(2, 21 * MS)
+    l.ack(9, 22 * MS)
+    assert l.acked == 3 && l.inflight_bytes == 120_000
+    l.check_stall(7000 * MS)
+    assert l.in_flight() == 2
+    l.check_stall(4 * MS + STALL)
+    assert l.in_flight() == 0 && l.congested && l.backoff == l.max_backoff()
+}
+
+test "motion is sized to the link, and typing stays crisp" {
+    let l = test_link(2)
+    let healthy = l.params(.Moving, 100, 510)
+    assert healthy == Params { quality: 70, full_chroma: false, refine: false, soft: false, lossless: true, factor: 1 }
+    assert !l.params(.Moving, 200, 510).lossless
+    l.backoff = 1
+    assert l.params(.Moving, 100, 510).quality == 45 && !l.params(.Moving, 100, 510).lossless && l.params(.Moving, 5, 510).lossless
+    l.backoff = 2
+    assert l.params(.Moving, 100, 510).soft && !l.params(.Moving, 5, 510).soft
+    l.backoff = 0
+    // 500 KB/s is 16 KB a frame; 100 tiles at 1 KB need halving twice.
+    l.bps = .Some(500_000.0)
+    l.motion_bytes[0] = .Some(1000.0)
+    assert l.params(.Moving, 100, 510).factor == 2
+    l.view.auto_scale = true
+    assert l.params(.Moving, 100, 510).factor == 4 && l.params(.Moving, 16, 510).factor == 1
+    assert l.params(.Refine, 100, 510).quality == 90 && l.params(.Refine, 100, 510).factor == 1
+}
+
+test "sharp passes are one frame on a fast link, and pieces on a slow one" {
+    let l = test_link(2)
+    assert l.refine_budget() == 0xffff_ffff
+    l.bps = .Some(1_000_000.0)
+    l.tile_bytes = .Some(1000.0)
+    assert l.refine_budget() == 50
+    l.tile_bytes = .Some(9000.0)
+    assert l.refine_budget() == MIN_REFINE_TILES
+}
+
+test "a stat is JSON, and starts the count again" {
+    let l = test_link(2)
+    l.view.stat = true
+    round_trip(mut l, 0, 20, 2000, .Moving)
+    assert (l.stat_at(MS) ?? 0) == MS
+    let c = std.json.Cursor.new(l.stat(30 * MS))
+    assert (c.str_or("t", "") ?? "") == "stat" && (c.f64_or("rtt0", 0.0) ?? 0.0) == 20.0
+    assert l.stat_at(40 * MS) is .None
+}

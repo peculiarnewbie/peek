@@ -1,0 +1,128 @@
+/// WebSocket framing (RFC 6455), the server's half: frames in are masked,
+/// frames out are not.
+namespace peek.ws
+
+/// The next piece of a message.
+pub const MORE: u8 = 0
+pub const TEXT: u8 = 1
+pub const BINARY: u8 = 2
+pub const CLOSE: u8 = 8
+pub const PING: u8 = 9
+pub const PONG: u8 = 10
+
+/// `Sec-WebSocket-Accept` for a client's key.
+pub fn accept(key: str) -> str {
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let out: [u8; 28] = [0; 28]
+    let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Append the head of an unfragmented message of `len` bytes.
+pub fn push_head(mut out: std.bytes.Bytes, opcode: u8, len: u64) {
+    out.push_byte(0x80 | opcode)
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+}
+
+pub fn push_message(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    push_head(mut out, opcode, payload.len())
+    out.push_bytes(payload)
+}
+
+pub fn push_close(mut out: std.bytes.Bytes, code: u16, why: str) {
+    push_head(mut out, CLOSE, why.len() + 2)
+    out.push_u16_be(code)
+    out.push_str(why)
+}
+
+pub struct Frame {
+    fin: bool
+    opcode: u8
+    payload: Vec<u8>
+    /// Bytes of the buffer it took.
+    size: u64
+}
+
+pub enum Next {
+    Frame(Frame)
+    Partial
+    /// Not a frame a client may send: close the connection.
+    Bad
+}
+
+/// The frame at the start of `buf`, with its mask taken off.
+pub fn next(buf: [u8], max: u64) -> Next {
+    if buf.len() < 2 { return .Partial }
+    let opcode = buf[0] & 15
+    let fin = buf[0] & 0x80 != 0
+    let known = opcode <= BINARY || (opcode >= CLOSE && opcode <= PONG)
+    if buf[0] & 0x70 != 0 || !known || buf[1] & 0x80 == 0 { return .Bad }
+    let at: u64 = 2
+    let len = (buf[1] & 0x7f).to_u64()
+    if opcode >= CLOSE && (!fin || len > 125) { return .Bad }
+    if len == 126 {
+        if buf.len() < 4 { return .Partial }
+        len = std.bytes.load_u16_be(buf, 2).to_u64()
+        at = 4
+    } else if len == 127 {
+        if buf.len() < 10 { return .Partial }
+        len = std.bytes.load_u64_be(buf, 2)
+        at = 10
+    }
+    if len > max { return .Bad }
+    if buf.len() < at + 4 + len { return .Partial }
+    let mask = [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    at += 4
+    let payload: Vec<u8> = Vec.with_capacity(len)
+    let word = std.bytes.load_u32_le(mask, 0).to_u64()
+    let wide = word << 32 | word
+    let i: u64 = 0
+    let out: [u8; 8] = [0; 8]
+    while i + 8 <= len {
+        std.bytes.store_u64_le_slice(mut out, 0, std.bytes.load_u64_le(buf, at + i) ^ wide)
+        payload.push_bytes(out)
+        i += 8
+    }
+    while i < len {
+        payload.push(buf[at + i] ^ mask[i % 4])
+        i += 1
+    }
+    .Frame(Frame { fin, opcode, payload: move payload, size: at + len })
+}
+
+test "the accept key matches the RFC's example" {
+    assert accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "a masked frame is read, and an unmasked one refused" {
+    // RFC 6455 5.7: a single-frame masked text message, "Hello".
+    let hello: Vec<u8> = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"
+    match next(hello, 100) {
+        .Frame(f) => {
+            assert f.fin && f.opcode == TEXT && f.size == 11
+            assert std.text.from_utf8_lossy(f.payload) == "Hello"
+        },
+        _ => assert false,
+    }
+    assert next(hello.view_of()[..10], 100) is .Partial
+    assert next(hello, 4) is .Bad
+    let plain: Vec<u8> = b"\x81\x05Hello"
+    assert next(plain, 100) is .Bad
+}
+
+test "heads use the shortest length" {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, BINARY, 125)
+    push_head(mut out, BINARY, 126)
+    push_head(mut out, BINARY, 65536)
+    assert out.len() == 2 + 4 + 10
+    assert out.byte(1) == 125 && out.byte(3) == 126 && out.byte(7) == 127
+}

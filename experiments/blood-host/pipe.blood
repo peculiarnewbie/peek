@@ -1,0 +1,119 @@
+/// Messages between the host and a provider, as docs/providers.md has them:
+/// u32 length, u8 kind, u64 channel, then the payload. Both ends are here,
+/// since `vitals` and `power` are this program too.
+namespace peek.pipe
+
+pub const OPEN: u8 = 1
+pub const CLOSE: u8 = 2
+pub const TEXT: u8 = 3
+pub const BINARY: u8 = 4
+pub const STATE: u8 = 5
+pub const LOG: u8 = 6
+pub const ABOUT: u8 = 7
+pub const OFFER: u8 = 8
+
+const HEADER: u64 = 13
+/// A length above it means the stream is out of step.
+const MAX_PAYLOAD: u64 = 64 << 20
+
+pub struct Message {
+    kind: u8
+    channel: u64
+    payload: Vec<u8>
+}
+
+pub enum Next {
+    Message(Message)
+    Partial
+    /// Not a message: something else was written there.
+    Bad
+}
+
+pub fn push(mut out: std.bytes.Bytes, kind: u8, channel: u64, payload: [u8]) {
+    out.push_u32_le(payload.len().to_u32())
+    out.push_byte(kind)
+    out.push_u64_le(channel)
+    out.push_bytes(payload)
+}
+
+/// The next whole message in `buf` from `at`, which moves past it.
+pub fn next(buf: [u8], mut at: u64) -> Next {
+    if buf.len() - at < HEADER { return .Partial }
+    let len = std.bytes.load_u32_le(buf, at).to_u64()
+    if len > MAX_PAYLOAD { return .Bad }
+    if buf.len() - at - HEADER < len { return .Partial }
+    let from = at + HEADER
+    let m = Message { kind: buf[at + 4], channel: std.bytes.load_u64_le(buf, at + 5), payload: buf[from..from + len].to_vec() }
+    at = from + len
+    .Message(move m)
+}
+
+// ------------------------------------------------------------ a provider's end
+
+/// Standard input and output, as a provider has them.
+pub struct Host {
+    priv inbox: std.bytes.Bytes
+    priv at: u64 = 0
+}
+
+pub fn Host.new() -> Host { Host { inbox: std.bytes.Bytes.new() } }
+
+pub fn say(kind: u8, channel: u64, payload: str) needs { std.os.Libc, peek.win.Win } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    push(mut out, kind, channel, payload)
+    if std.os.target() is .Windows {
+        if peek.win.Win.stdio_write(out) < 0 { fail std.os.Errno { code: 32 } }
+        return
+    }
+    let at: u64 = 0
+    while at < out.len() { at += std.os.Libc.write(1, out.view_range(at, out.len()))?.to_u64() }
+}
+
+/// The host's next message, waiting at most `ms` milliseconds: -1 for ever.
+/// Fails when the host is gone.
+pub fn Host.hear(mut h: Host, ms: i32) -> Option<Message> needs { std.os.Libc, peek.win.Win } fails { std.os.Errno } {
+    loop {
+        match next(h.inbox, mut h.at) {
+            .Message(m) => return .Some(move m),
+            .Bad => fail std.os.Errno { code: 71 },
+            .Partial => {},
+        }
+        h.inbox.consume(h.at)
+        h.at = 0
+        if std.os.target() is .Windows {
+            let old = h.inbox.len()
+            h.inbox.resize(old + 65536, 0)
+            let got = peek.win.Win.stdio_read_wait(ms, mut h.inbox.slice_mut(old, old + 65536))
+            if got == 0 {
+                h.inbox.truncate(old)
+                return .None
+            }
+            if got < 0 {
+                h.inbox.truncate(old)
+                fail std.os.Errno { code: 32 }
+            }
+            h.inbox.truncate(old + got.to_u64())
+        } else {
+            let batch = std.os.poll_batch(0, std.os.POLLIN)
+            if std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)? == 0 { return .None }
+            let old = h.inbox.len()
+            h.inbox.resize(old + 65536, 0)
+            let n = std.os.Libc.read(0, mut h.inbox.slice_mut(old, old + 65536))?.to_u64()
+            h.inbox.truncate(old + n)
+            if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        }
+    }
+}
+
+test "messages come out as they went in, however they are cut" {
+    let b = std.bytes.Bytes.new()
+    push(mut b, TEXT, 7, "{}")
+    push(mut b, CLOSE, 1u64 << 40, "")
+    let at: u64 = 0
+    for n in 0..15u64 { assert next(b.view_range(0, n), mut at) is .Partial && at == 0 }
+    assert next(b, mut at) is .Message(m) && m.kind == TEXT && m.channel == 7 && m.payload == b"{}"
+    assert next(b, mut at) is .Message(m) && m.kind == CLOSE && m.channel == 1u64 << 40 && m.payload.len() == 0
+    assert next(b, mut at) is .Partial && at == b.len()
+    at = 0
+    assert next(b"Server started on port 80", mut at) is .Bad
+}

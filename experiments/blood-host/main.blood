@@ -1,0 +1,711 @@
+/// `peek-blood`: peek's host, as an experiment in Blood. See README.md.
+namespace peek
+
+const DEFAULT_WEB: str = "https://peek.peculiarnewbie.com"
+
+const HELP: str = "peek-blood: serve this machine's screen to a browser
+
+  peek-blood                            serve
+  peek-blood pair [--serve-port PORT]   make a one-time code for another browser
+  peek-blood clients                    list the paired browsers
+  peek-blood unpair ID                  disconnect one for good
+  peek-blood install [--defaults] [FLAGS...]
+                                        start peek-blood in the background at logon
+  peek-blood uninstall                  undo `peek-blood install`
+  peek-blood update [--channel stable|next] [--check] [--no-restart] [--rollback]
+                                        update the installed peek-blood
+  peek-blood restart                    restart the running peek-blood
+  peek-blood plugin list                what runs beside the screen, on and off
+  peek-blood plugin on|off NAME         start or stop one
+  peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
+  peek-blood plugin update NAME         update an installed plugin from its source
+  peek-blood plugin link FOLDER         run a plugin from its folder
+  peek-blood plugin remove NAME         its data stays
+  peek-blood plugin remote-install on|off
+                                        allow or forbid browser plugin installs
+  peek-blood provider add NAME -- COMMAND...
+                                        run a program as a provider
+  peek-blood provider remove NAME
+
+  --bind ADDRESS   where to listen (127.0.0.1)
+  --port PORT      (9320)
+  --client DIR     override the embedded browser client
+  --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
+  --view-only      show the screen, take no input
+  --no-token       accept Tailscale/loopback connections without a token
+  --no-clipboard   leave the clipboard alone
+  --version, -V    print the version
+  --help
+
+Commands reach the running peek-blood by --bind and --port."
+
+enum Error {
+    Usage { why: str }
+}
+
+struct Flags {
+    ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+    port: u16 = 9320
+    bind_set: bool = false
+    port_set: bool = false
+    client: str = ""
+    client_set: bool = false
+    view_only: bool = false
+    no_token: bool = false
+    clipboard: bool = true
+    help: bool = false
+    version: bool = false
+    web: Vec<str>
+    /// What to do instead of serving, and with which browser.
+    command: str = ""
+    id: str = ""
+    /// The words of `plugin` and `provider`, and a program after `--`.
+    words: Vec<str>
+    program: Vec<str>
+    /// `pair --serve-port PORT`.
+    serve_port: Option<u16> = .None
+    /// `install [--defaults] [FLAGS...]`.
+    defaults: bool = false
+    install_args: Vec<str>
+    /// `update [--channel ...] [--check] [--no-restart] [--rollback]`.
+    channel: Option<str> = .None
+    check: bool = false
+    no_restart: bool = false
+    rollback: bool = false
+}
+
+fn wrong<T>(why: str) -> T fails { Error } { fail Error.Usage { why: why.clone() } }
+
+fn web_origin(arg: str) -> Option<str> fails { Error } {
+    let s = arg.trim().clone()
+    while s.ends_with("/") { s = s[..s.len() - 1].clone() }
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "none" || lower.len() == 0 { return .None }
+    let rest = if lower.starts_with("https://") {
+        lower[8..].clone()
+    } else if lower.starts_with("http://localhost") || lower.starts_with("http://127.0.0.1") {
+        lower[7..].clone()
+    } else {
+        return wrong("--web must be an https:// origin (or http://localhost for development)")?
+    }
+    if rest.len() == 0 || rest.contains("/") {
+        return wrong("--web takes an origin only, like https://peek.example.com")?
+    }
+    .Some(lower)
+}
+
+fn flag_given(list: Vec<str>, name: str) -> bool {
+    for a in list {
+        if a == name || a.starts_with("$name=") { return true }
+    }
+    false
+}
+
+/// Read the arguments, which come without the program's name.
+fn flags(args: Vec<str>) -> Flags fails { Error } {
+    let f = Flags { web: [], words: [], program: [], install_args: [] }
+    let web_set = false
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--view-only" {
+            f.view_only = true
+            continue
+        }
+        if name == "--no-token" {
+            f.no_token = true
+            continue
+        }
+        if name == "--help" || name == "-h" {
+            f.help = true
+            continue
+        }
+        if name == "--version" || name == "-V" {
+            f.version = true
+            continue
+        }
+        if name == "--no-clipboard" {
+            f.clipboard = false
+            continue
+        }
+        if name == "--" {
+            while i < args.len() {
+                f.program.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if f.command == "" && name == "install" {
+            f.command = "install"
+            while i < args.len() {
+                let a = args[i].clone()
+                i += 1
+                if a == "--defaults" {
+                    f.defaults = true
+                } else {
+                    f.install_args.push(a)
+                }
+            }
+            break
+        }
+        if f.command == "" && (name == "plugin" || name == "provider" || name == "--provider") {
+            f.command = name.clone()
+            while i < args.len() && !args[i].starts_with("--") {
+                f.words.push(args[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if f.command == "" && (name == "pair" || name == "clients" || name == "unpair" || name == "uninstall" || name == "update" || name == "restart") {
+            f.command = name.clone()
+            if name == "unpair" {
+                if i >= args.len() { return wrong("unpair needs the id of a browser")? }
+                f.id = args[i].clone()
+                i += 1
+            }
+            continue
+        }
+        if f.command == "pair" && (name == "--serve-port" || name.starts_with("--serve-port=")) {
+            let val = if name == "--serve-port" {
+                if i >= args.len() { return wrong("--serve-port needs a port")? }
+                let v = args[i].clone()
+                i += 1
+                v
+            } else {
+                name[13..].clone()
+            }
+            let p = peek.tailscale.serve_port(val) ?? return wrong("Tailscale Serve offers HTTPS on 443, 8443 and 10000 only")?
+            f.serve_port = .Some(p)
+            continue
+        }
+        if f.command == "update" {
+            if name == "--check" {
+                f.check = true
+                continue
+            }
+            if name == "--no-restart" {
+                f.no_restart = true
+                continue
+            }
+            if name == "--rollback" {
+                f.rollback = true
+                continue
+            }
+            if name == "--channel" || name.starts_with("--channel=") {
+                let val = if name == "--channel" {
+                    if i >= args.len() { return wrong("--channel needs stable or next")? }
+                    let v = args[i].clone()
+                    i += 1
+                    v
+                } else {
+                    name[10..].clone()
+                }
+                if val != "stable" && val != "next" { return wrong("--channel takes stable or next")? }
+                f.channel = .Some(val)
+                continue
+            }
+        }
+        let opt = name.clone()
+        let inline: Option<str> = .None
+        if (try name.split_once("=")).ok() is .Some(p) && (p.before == "--web" || p.before == "--bind" || p.before == "--port" || p.before == "--client") {
+            opt = p.before.clone()
+            inline = .Some(p.after.clone())
+        }
+        if opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" { return wrong("unknown flag $name")? }
+        let value = match inline {
+            .Some(v) => v,
+            .None => {
+                if i >= args.len() { return wrong("$opt needs a value")? }
+                let v = args[i].clone()
+                i += 1
+                v
+            },
+        }
+        if opt == "--bind" {
+            f.ip = std.sys.IpAddr.parse(value) ?? return wrong("$value is not an IP address")?
+            f.bind_set = true
+        } else if opt == "--web" {
+            web_set = true
+            match web_origin(value)? {
+                .None => f.web.clear(),
+                .Some(o) => if !f.web.contains(o) { f.web.push(o) },
+            }
+        } else if opt == "--port" {
+            let n = std.num.parse_u64(value) ?? 0
+            if n == 0 || n > 65535 { return wrong("$value is not a port")? }
+            f.port = n.to_u16()
+            f.port_set = true
+        } else {
+            f.client = value
+            f.client_set = true
+        }
+    }
+    if !web_set { f.web.push(DEFAULT_WEB.clone()) }
+    if f.command == "update" && f.rollback && (f.channel is .Some(_) || f.check) {
+        return wrong("--rollback cannot be combined with --channel or --check")?
+    }
+    f
+}
+
+/// Validate flags meant for a background installed peek-blood.
+fn check_service_args(args: Vec<str>) -> Result<(), str> {
+    match try flags(args) {
+        .Err(Error.Usage { why }) => .Err("not a valid flag for peek-blood: $why"),
+        .Ok(parsed) => {
+            if parsed.command != "" { return .Err("`peek-blood install` takes flags for peek-blood, not another command") }
+            if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
+            .Ok(())
+        },
+    }
+}
+
+fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn socket_path() -> str needs { std.sys.Env } {
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    if display.starts_with("/") { return display }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    "$dir/$display"
+}
+
+/// Where the token and the paired browsers are kept, readable only by this user.
+fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
+    if std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(d) && d.len() > 0 { return d }
+    if std.os.target() is .Windows {
+        if peek.win.Win.is_system() != 0 {
+            let pd = std.sys.Env.var("PROGRAMDATA") ?? "C:\\ProgramData"
+            return "$pd\\peek-blood"
+        }
+        let ad = std.sys.Env.var("APPDATA") ?? "."
+        return "$ad\\peek-blood"
+    }
+    "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
+}
+
+fn load_asset(dir: str, from_disk: bool, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, peek.sys.C } {
+    if from_disk {
+        let body = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_into("$dir/$name", mut body)) is .Ok(_) { return .Some(move body) }
+        return .None
+    }
+    peek.sys.embedded_asset(name)
+}
+
+fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C, peek.server.Brotli } fails { Error } {
+    let files: [(str, str, str); 6] = [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
+        ("/sw.js", "sw.js", "text/javascript"),
+        ("/icon.svg", "icon.svg", "image/svg+xml"),
+        ("/icon-192.png", "icon-192.png", "image/png"),
+        ("/icon-512.png", "icon-512.png", "image/png"),
+    ]
+    let found: Vec<peek.server.Asset> = []
+    for f in files {
+        let body = load_asset(dir, from_disk, f.1) ?? return wrong("$dir/${f.1} is missing: build the client, or omit --client to use the embedded bundle")?
+        let gzip = peek.server.gzip(body)
+        let br = peek.server.brotli(body)
+        found.push(peek.server.Asset { path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
+    }
+    let sdk: Option<std.bytes.Bytes> = .None
+    if from_disk {
+        let disk = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_into("$dir/../../src/page_sdk.js", mut disk)) is .Ok(_) { sdk = .Some(move disk) }
+    }
+    if sdk is .None { sdk = peek.sys.embedded_asset("page_sdk.js") }
+    if sdk is .Some(body) {
+        let gzip = peek.server.gzip(body)
+        let br = peek.server.brotli(body)
+        found.push(peek.server.Asset { path: "/p/_sdk.js", content_type: "text/javascript; charset=utf-8", body: move body, gzip: move gzip, br: move br })
+    }
+    found
+}
+
+fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    // Writing to a program that no longer reads must fail, not end this one.
+    if std.os.target() is .Windows {
+        peek.win.Win.init()
+    } else {
+        std.sys.Process.ignore_sigpipe()
+    }
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
+        return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
+    }
+    let secret = if f.no_token { "" } else { peek.pairing.kept("$dir/token", 24)? }
+    let pairing = peek.pairing.Pairing.load(dir)?
+    let instance = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let name = std.sys.Env.hostname() ?? "peek"
+    let os_name = if std.os.target() is .Windows { "windows" } else { "linux" }
+    let about = "\"id\":${std.json.encode(pairing.host_id)},\"name\":${std.json.encode(name)},\"os\":\"$os_name\",\"protocol\":4,\"version\":\"${peek.server.VERSION}\",\"instance\":\"$instance\""
+    let now = std.sys.Clock.now()
+    let updater = peek.update.Updater.init(raw_args, pair_here, instance, now)
+    // The plugins manager page: prefer --client's repo tree when given, else embedded.
+    let manager = std.bytes.Bytes.new()
+    if !f.client_set || (try std.sys.Fs.read_into("${f.client}/../../src/plugins.html", mut manager)) is .Err(_) {
+        manager = peek.sys.embedded_asset("plugins.html") ?? std.bytes.Bytes.new()
+    }
+    let plugs = peek.plugins.Plugins.new(dir, f.view_only, name)
+    if std.os.target() is .Windows {
+        plugs.self_exe = peek.win.self_exe_path() ?? "peek-blood.exe"
+    }
+    let s = peek.server.Server {
+        config: peek.server.Config {
+            ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
+            about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
+        },
+        poll: std.sys.Poll.open()?,
+        clients: [],
+        screens: [],
+        captured_at: [],
+        watched_at: [],
+        asked_at: [],
+        pairing: move pairing,
+        clipboard: peek.clipboard.Clipboard.new(f.clipboard),
+        plugins: move plugs,
+        operations: peek.operations.Grants.new(),
+        updater: move updater,
+        preview_tables: [],
+        win_mons: [],
+        win_back: [],
+    }
+    if !f.view_only && std.os.target() is .Linux {
+        let opened = try peek.keys.open()
+        match opened {
+            .Ok(fd) => { s.keyboard = fd },
+            .Err(e) => std.sys.Stdio.eprintln("peek: no keyboard: cannot open /dev/uinput (errno ${e.code})"),
+        }
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(f.ip, f.port), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let raw_listener = std.os.into_raw(move listener)
+    errdefer { std.os.close(std.os.from_raw(raw_listener)) ?? () }
+    s.find_screens(std.sys.Clock.now())
+    s.plugins.apply(mut s.poll, "")
+    if f.no_token {
+        print("http://${peek.http.host_url(f.ip)}:${f.port}/  (--no-token: Tailscale and loopback only)")
+    } else {
+        print("http://${peek.http.host_url(f.ip)}:${f.port}/#$secret")
+    }
+    if pair_here {
+        let offer = s.offer(std.sys.Clock.now(), "")
+        print_offer(offer, f.ip, f.port)?
+    }
+    s.run(raw_listener)?
+}
+
+fn local_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(v4) => if v4.bits() == 0 { .V4(std.sys.Ipv4Addr.LOCALHOST) } else { .V4(v4) },
+        .V6(v6) => if peek.http.is_unspecified(.V6(v6)) { .V6(std.sys.Ipv6Addr.LOCALHOST) } else { .V6(v6) },
+    }
+}
+
+fn host_running(f: Flags) -> bool needs { std.sys.Net } {
+    let ip = local_ip(f.ip)
+    match (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, f.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))).ok() {
+        .Some(sock) => {
+            std.sys.Net.close_quiet(move sock)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Ask the peek-blood running here, which shares the config folder.
+fn ask(f: Flags, method: str, path: str, body: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, peek.win.Win } fails { Error, std.sys.IoError, std.Malformed } {
+    let secret = std.sys.Fs.read_text("${config_dir()}/local-secret")?.trim().clone()
+    let ip = local_ip(f.ip)
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, f.port), .None) ?? return wrong("no peek-blood answers at ${peek.http.host_url(ip)}:${f.port}")?
+    let answer = try exchange(sock, "$method $path HTTP/1.1\r\nHost: peek\r\nAuthorization: Bearer $secret\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    std.sys.Net.close_quiet(move sock)
+    let got = answer.ok() ?? return wrong("peek-blood closed the connection")?
+    got.clone()
+}
+
+/// Send a request and read the answer: its status and its body.
+fn exchange(sock: std.os.Fd, request: str) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(sock, request)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(sock, mut got, 65536)? > 0 {
+        let end = std.bytes.find(got, 0, got.len(), b"\r\n\r\n")
+        if end == got.len() { continue }
+        let head = std.text.from_utf8_lossy(got.view_range(0, end))
+        let len: u64 = 0
+        for line in head.split("\r\n") {
+            if line.starts_with("Content-Length: ") { len = std.num.parse_u64(line[16..]) ?? 0 }
+        }
+        if got.len() >= end + 4 + len { return (head[9..12].clone(), std.text.from_utf8_lossy(got.view_range(end + 4, end + 4 + len))) }
+    }
+    fail std.sys.IoError { kind: .UnexpectedEof, path: "" }
+}
+
+/// Print a pairing offer from `/api/pair-code` (or an in-process `peek-blood pair`).
+fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio } fails { Error, std.json.Bad } {
+    let m = std.json.Cursor.new(body)
+    let err = m.str_or("error", "")?
+    if err.len() > 0 { return wrong(err)? }
+    let code = m.str_or("code", "")?
+    if code.len() == 0 { return wrong("no code")? }
+    let name = m.str_or("name", "this machine")?
+    let host = m.str_or("host", "")?
+    let web = m.str_or("web", "")?
+    let link = m.str_or("link", "")?
+    let own = m.str_or("own", "")?
+    let serve_unset = m.bool_or("serve_unset", false)?
+    let lan: Vec<str> = []
+    if m.opt_field("lan")? is .Some(links) {
+        let cur = links
+        while cur.next_elem()? is .Some(item) { lan.push(item.as_str()?) }
+    }
+    let primary = if link.len() > 0 { link.clone() } else if own.len() > 0 { own.clone() } else if lan.len() > 0 { lan[0].clone() } else { "" }
+    if own.len() == 0 {
+        if serve_unset {
+            print("Tailscale Serve is not forwarding to this peek-blood yet, so this pairs a browser on this network with $name's own page.")
+            print("Run `peek-blood pair` with the same --bind/--port flags as peek-blood to set up Tailscale Serve for the hosted client.\n")
+        }
+    }
+    if primary.len() > 0 {
+        print("Pair a browser with $name:\n\n  $primary\n")
+        print("The code is $code. Open the link on that device. It works once, within 5 minutes.")
+        if own.len() == 0 && lan.len() > 1 {
+            print("If it does not open, try another of $name's addresses:")
+            for idx in 1..lan.len() { print("  ${lan[idx]}") }
+        }
+        if web.len() > 0 && link.len() > 0 {
+            print("Or on $web, choose Add a machine: $host with code $code.")
+            if own.len() > 0 { print("Or open $name's own page instead: $own") }
+        }
+    } else {
+        print("The code is $code. It works once, within 5 minutes.")
+        if peek.http.is_loopback(ip) {
+            print("This peek-blood listens on ${ip.text()} only: open http://${peek.http.host_url(ip)}:$port/#code=$code in a browser here.")
+        }
+    }
+}
+
+/// `plugin` and `provider`: they change the files, and have a running host look again.
+fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let p = peek.plugins.Plugins.new(dir, false, "")
+    let what = if f.words.len() > 0 { f.words[0].clone() } else { "" }
+    if what == "list" || what == "" {
+        for line in p.lines() { print(line) }
+        return
+    }
+    let name = if f.words.len() > 1 { f.words[1].clone() } else { return wrong("${f.command} $what needs a ${if what == "link" { "folder" } else if what == "add" { "source" } else { "name" }}")? }
+    let now = std.sys.Clock.now()
+    let why = if f.command == "provider" && what == "add" { p.add_command(name, f.program) }
+        else if what == "remove" { p.remove(name, false) }
+        else if f.command == "plugin" && what == "link" { p.link(name) }
+        else if f.command == "plugin" && what == "add" {
+            match p.add(name, now) {
+                .Ok(installed) => { print("Installed $installed."); "" },
+                .Err(e) => e,
+            }
+        }
+        else if f.command == "plugin" && what == "update" {
+            match p.update_plugin(name, now) {
+                .Ok(updated) => { print("Updated $updated."); "" },
+                .Err(e) => e,
+            }
+        }
+        else if f.command == "plugin" && what == "remote-install" {
+            if name == "on" || name == "off" { p.set_remote_install(name == "on") }
+            else { "plugin remote-install takes on or off" }
+        }
+        else if f.command == "plugin" && (what == "on" || what == "off") { p.set_on(name, what == "on") }
+        else { "there is no command ${f.command} $what" }
+    if why.len() > 0 { return wrong(why)? }
+    let told: Option<(str, str)> = try ask(f, "POST", "/api/plugins/reload", "")
+    print(if told is .Some(t) && t.0 == "204" { "The running peek-blood has it now." } else { "peek-blood reads this when it starts." })
+}
+
+/// Be one of our own providers, for the host that started this.
+fn provide_one(name: str) -> u8 needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.os.Errno } {
+    if std.os.target() is .Linux { std.sys.Process.ignore_sigpipe() }
+    let view_only = (std.sys.Env.var("PEEK_VIEW_ONLY") ?? "") == "1"
+    if name == "vitals" { peek.vitals.run()? }
+    else if name == "power" { peek.power.run(std.sys.Env.hostname() ?? "peek", view_only)? }
+    else if name == "files" { peek.files.run()? }
+    else if name == "processes" { peek.processes.run(view_only)? }
+    else {
+        std.sys.Stdio.eprintln("peek: there is no provider $name here")
+        return 2
+    }
+    0
+}
+
+fn install_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error } {
+    let service_flags = f.install_args.clone()
+    if f.bind_set && !flag_given(service_flags, "--bind") {
+        service_flags.push("--bind")
+        service_flags.push(f.ip.text())
+    }
+    if f.port_set && !flag_given(service_flags, "--port") {
+        service_flags.push("--port")
+        service_flags.push("${f.port}")
+    }
+    if f.defaults && service_flags.len() > 0 {
+        return wrong("--defaults starts peek-blood with no flags, so it takes no others")?
+    }
+    if service_flags.len() == 0 && !f.defaults {
+        if peek.install.install(.None, { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
+        return
+    }
+    if check_service_args(service_flags) is .Err(e) { return wrong(e)? }
+    if peek.install.install(.Some(service_flags), { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
+}
+
+fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError, std.Malformed } {
+    if f.check {
+        if peek.update.check_cli(f.channel) is .Err(e) { return wrong(e)? }
+        return
+    }
+    let has_override = (std.sys.Env.var("PEEK_UPDATE_TARGET") ?? "").len() > 0
+    if f.no_restart || has_override || !host_running(f) {
+        if peek.update.run_here(f.channel, f.rollback) is .Err(e) { return wrong(e)? }
+        return
+    }
+    print("asking the running peek-blood to ${if f.rollback { "go back to its previous version" } else { "update itself" }}")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match f.channel {
+        .Some(ch) => w.field_str("channel", ch),
+        .None => w.field_null("channel"),
+    }
+    w.field_bool("rollback", f.rollback)
+    w.end_object()
+    let (status, reply) = ask(f, "POST", "/api/update", w.finish())?
+    if status == "404" {
+        print("the running peek-blood cannot update itself; replacing the installed file instead")
+        if peek.update.run_here(f.channel, f.rollback) is .Err(e) { return wrong(e)? }
+        return
+    }
+    let c = std.json.Cursor.new(reply)
+    let t = (try c.str_or("t", "")).ok() ?? ""
+    if status == "200" && t == "current" {
+        let ver = (try c.str_or("version", "?")).ok() ?? "?"
+        print("peek-blood $ver is already the latest")
+    } else if status == "200" && t == "updated" {
+        let from = (try c.str_or("from", "?")).ok() ?? "?"
+        let to = (try c.str_or("to", "?")).ok() ?? "?"
+        print("updated from $from to $to; peek-blood is restarting on it. peek-blood update --rollback goes back")
+    } else {
+        let why = (try c.str_or("why", "")).ok() ?? ""
+        return wrong(if why.len() > 0 { why } else { "the running peek-blood answered $status" })?
+    }
+}
+
+/// `pair`, `clients`, `unpair`, `install`, `uninstall`, `update`, `restart`.
+fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    if f.command == "pair" {
+        let ts = peek.tailscale.tailscale_cmd()
+        let host = peek.tailscale.tailscale_name()
+        if ts is .Some(cmd) && host is .Some(name) {
+            if peek.tailscale.ensure_serve(f.ip, f.port, cmd, name, f.serve_port) is .Err(e) { return wrong(e)? }
+        } else if f.serve_port is .Some(_) {
+            return wrong("--serve-port sets up Tailscale Serve, and Tailscale is not running here")?
+        }
+        if !host_running(f) {
+            start(f, raw_args, true)?
+            return
+        }
+        let (_, body) = ask(f, "POST", "/api/pair-code", "")?
+        print_offer(body, f.ip, f.port)?
+    } else if f.command == "clients" {
+        let (_, body) = ask(f, "GET", "/api/clients", "")?
+        let all = std.json.Cursor.new(body)
+        let any = false
+        while all.next_elem()? is .Some(c) {
+            any = true
+            print("${c.str_or("id", "")?}  ${c.str_or("label", "")?}")
+        }
+        if !any { print("No browsers are paired. `peek-blood pair` pairs one.") }
+    } else if f.command == "unpair" {
+        let (status, _) = ask(f, "POST", "/api/clients/revoke", f.id)?
+        if status != "204" { return wrong("no paired browser has the id ${f.id} (see `peek-blood clients`)")? }
+        print("Unpaired ${f.id}.")
+    } else if f.command == "install" {
+        install_command(f)?
+    } else if f.command == "uninstall" {
+        match peek.install.uninstall() {
+            .Err(e) => return wrong(e)?,
+            .Ok(removed) => if !removed { print("peek-blood was not installed here, so there was nothing to remove.") },
+        }
+        peek.tailscale.serve_left(f.ip, f.port)
+    } else if f.command == "update" {
+        update_command(f)?
+    } else if f.command == "restart" {
+        if !host_running(f) { return wrong("peek-blood is not running on port ${f.port}. Start it first.")? }
+        let (status, body) = ask(f, "POST", "/api/restart", "{}")?
+        if status == "404" { return wrong("the running peek-blood does not support restart")? }
+        let c = std.json.Cursor.new(body)
+        let t = (try c.str_or("t", "")).ok() ?? ""
+        if status == "200" && t == "restarting" {
+            print("peek-blood is restarting.")
+        } else {
+            let why = (try c.str_or("why", "")).ok() ?? ""
+            return wrong(if why.len() > 0 { why } else { "the running peek-blood answered $status" })?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
+        try {
+            let raw_args = std.os.args()
+            let f = flags(raw_args)?
+            if f.command == "--provider" {
+                // Ends when the host does.
+                return (try provide_one(if f.words.len() > 0 { f.words[0] } else { "" })).ok() ?? 0
+            }
+            if f.version { print("peek-blood ${peek.update.VERSION}") }
+            else if f.help { print(HELP) }
+            else if f.command == "plugin" || f.command == "provider" { plugin_command(f)? }
+            else if f.command != "" { command(f, raw_args)? }
+            else { start(f, raw_args, false)? }
+            0
+        } catch {
+            Error.Usage { why } => { std.sys.Stdio.eprintln("peek: $why"); 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("peek: cannot listen, or read or write $path"); 1 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("peek: errno $code"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("peek: a secret in ${config_dir()} is damaged; delete it to make a new one"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("peek: clients.json, or an answer, is not JSON"); 1 },
+        }
+    }
+}
+
+test "flags are read, and wrong ones refused" {
+    let f = flags(["--view-only", "--port", "9321", "--bind", "10.0.0.2"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert f.port == 9321 && f.ip == .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0002)) && f.port_set && f.bind_set && f.web == [DEFAULT_WEB]
+    let fnone = flags(["--web", "none"]) ?? Flags { web: ["x"], words: [], program: [], install_args: [] }
+    assert fnone.web.len() == 0
+    let f6 = flags(["--bind", "::1", "--port", "9322"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert f6.port == 9322 && f6.ip == .V6(std.sys.Ipv6Addr.LOCALHOST) && f6.bind_set
+    assert f.view_only
+    assert !(flags([]) ?? Flags { web: [], words: [], program: [], install_args: [], view_only: true }).view_only
+    let g = flags(["unpair", "ab12", "--port", "9", "--web", "https://a.example", "--no-clipboard"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert g.command == "unpair" && g.id == "ab12" && g.port == 9 && g.web == ["https://a.example"] && !g.clipboard
+    let h = flags(["provider", "add", "jobs", "--port", "9", "--", "node", "--view-only"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert h.command == "provider" && h.words == ["add", "jobs"] && h.program == ["node", "--view-only"] && h.port == 9 && !h.view_only
+    let inst = flags(["install", "--view-only", "--port", "9330"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert inst.command == "install" && inst.install_args == ["--view-only", "--port", "9330"] && !inst.defaults
+    let def = flags(["install", "--defaults"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert def.command == "install" && def.defaults && def.install_args.len() == 0
+    let pr = flags(["pair", "--serve-port", "8443"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert pr.command == "pair" && pr.serve_port == .Some(8443u16)
+    let up = flags(["update", "--channel", "stable", "--check", "--no-restart"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
+    assert up.command == "update" && up.channel == .Some("stable") && up.check && up.no_restart && !up.rollback
+    assert check_service_args(["--view-only", "--port", "9321"]) is .Ok(())
+    assert check_service_args(["--no-tokn"]) is .Err(_) && check_service_args(["pair"]) is .Err(_)
+    assert (try flags(["unpair"])) is .Err(_)
+    assert (try flags(["--port"])) is .Err(_) && (try flags(["--port", "70000"])) is .Err(_) && (try flags(["--veiw-only"])) is .Err(_)
+    assert (try flags(["pair", "--serve-port", "8080"])) is .Err(_)
+    assert (try flags(["update", "--channel", "beta"])) is .Err(_)
+    assert (try flags(["update", "--rollback", "--channel", "next"])) is .Err(_)
+    assert (try flags(["--web", "http://evil.example"])) is .Err(_)
+}

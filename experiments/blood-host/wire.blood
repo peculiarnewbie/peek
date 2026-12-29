@@ -1,0 +1,111 @@
+/// Wayland's wire format: messages of 32-bit words, native-endian, headed by
+/// the object's id, then the size and opcode in one word.
+namespace peek.wire
+
+/// A request being written into `out`; `end` fills in its size.
+pub fn begin(mut out: std.bytes.Bytes, object: u32, opcode: u32) -> u64 {
+    let at = out.len()
+    out.push_u32_le(object)
+    out.push_u32_le(opcode)
+    at
+}
+
+pub fn end(mut out: std.bytes.Bytes, at: u64) {
+    let opcode = std.bytes.load_u32_le(out, at + 4)
+    out.put_u32_le(at + 4, ((out.len() - at).to_u32() << 16) | opcode)
+}
+
+/// A whole request whose arguments are all 32-bit words.
+pub fn request(mut out: std.bytes.Bytes, object: u32, opcode: u32, args: [u32]) {
+    let at = begin(mut out, object, opcode)
+    for a in args { out.push_u32_le(a) }
+    end(mut out, at)
+}
+
+/// A string argument: its length with the NUL, the bytes, padded to a word.
+pub fn push_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le((s.len() + 1).to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// One event: its object, opcode, and arguments as `[from, to)` in the buffer.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    object: u32
+    opcode: u32
+    from: u64
+    to: u64
+}
+
+pub enum Next {
+    Event(Event)
+    /// More bytes are needed.
+    Partial
+    Malformed
+}
+
+/// The event at `at` in `buf`.
+pub fn next(buf: [u8], at: u64) -> Next {
+    if buf.len() - at < 8 { return .Partial }
+    let word = std.bytes.load_u32_le(buf, at + 4)
+    let size = (word >> 16).to_u64()
+    if size < 8 || size % 4 != 0 { return .Malformed }
+    if buf.len() - at < size { return .Partial }
+    .Event(Event { object: std.bytes.load_u32_le(buf, at), opcode: word & 0xffff, from: at + 8, to: at + size })
+}
+
+/// Reads an event's arguments in order. Past the end it gives zeros and
+/// empty strings, so a short event can do no harm.
+@derive(Copy)
+pub struct Args {
+    at: u64
+    to: u64
+}
+
+pub fn Event.args(e: Event) -> Args { Args { at: e.from, to: e.to } }
+
+pub fn Args.u32(mut a: Args, buf: [u8]) -> u32 {
+    if a.to - a.at < 4 { return 0 }
+    let v = std.bytes.load_u32_le(buf, a.at)
+    a.at += 4
+    v
+}
+
+pub fn Args.i32(mut a: Args, buf: [u8]) -> i32 { a.u32(buf).to_i32() }
+
+pub fn Args.string(mut a: Args, buf: [u8]) -> str {
+    let len = a.u32(buf).to_u64()
+    let padded = (len + 3) / 4 * 4
+    if len == 0 || padded > a.to - a.at {
+        a.at = a.to
+        return ""
+    }
+    let from = a.at
+    a.at += padded
+    std.text.from_utf8_lossy(buf[from..from + len - 1])
+}
+
+test "a request carries its size, and strings are padded" {
+    let out = std.bytes.Bytes.new()
+    let at = begin(mut out, 2, 0)
+    out.push_u32_le(7)
+    push_string(mut out, "wl_shm")
+    end(mut out, at)
+    assert out.len() == 8 + 4 + 4 + 8
+    assert next(out, 0) is .Event(e) && e == (Event { object: 2, opcode: 0, from: 8, to: 24 })
+    let a = Args { at: 8, to: 24 }
+    assert a.u32(out) == 7
+    assert a.string(out) == "wl_shm"
+    assert a.u32(out) == 0 && a.string(out) == ""
+}
+
+test "a partial event waits and a bad size is refused" {
+    let out = std.bytes.Bytes.new()
+    request(mut out, 5, 1, [1, 2])
+    assert next(out.view_range(0, 7), 0) is .Partial
+    assert next(out.view_range(0, 12), 0) is .Partial
+    out.put_u32_le(4, 6 << 16)
+    assert next(out, 0) is .Malformed
+}

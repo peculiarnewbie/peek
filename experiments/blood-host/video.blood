@@ -1,0 +1,230 @@
+/// Stateful real-time VP8 (libvpx) and H.264 Constrained Baseline (libx264)
+/// inter-frame encoders for sustained moving hot regions. Static UI/text stays
+/// on tile cache, palette and lossless WebP; hot regions stream as tiny
+/// inter-frame P-frames with live link-adaptive bitrate capping and sharpen
+/// once still.
+namespace peek.video
+
+/// 11-byte header ahead of raw bitstream inside a FMT_VIDEO rectangle:
+///   u8  flags      (bit 0: keyframe, bits 1..3: codec 0 = vp8, 1 = h264 annex-b)
+///   u16 stream_id  (LE, incremented on open/resize/reconfigure)
+///   u16 coded_w    (LE, encoded width, even)
+///   u16 coded_h    (LE, encoded height, even)
+///   u32 ts_us      (LE, monotonic microsecond timestamp)
+pub const HEADER: u64 = 11
+pub const CODEC_VP8: u8 = 0
+pub const CODEC_H264: u8 = 1
+
+pub shareable extern service Codec {
+    fn vp8_open(w: u32, h: u32, cq_level: u32, kbps: u32) -> u64 = "peek_vp8_open";
+    fn vp8_encode(
+        handle: u64,
+        px: [u8],
+        base: u64,
+        stride: u32,
+        swap_rb: u32,
+        cq_level: u32,
+        kbps: u32,
+        force_kf: u32,
+        mut out: [u8],
+    ) -> i64 = "peek_vp8_encode";
+    fn vp8_close(handle: u64) = "peek_vp8_close";
+
+    fn h264_open(w: u32, h: u32, crf: u32, kbps: u32) -> u64 = "peek_h264_open";
+    fn h264_encode(
+        handle: u64,
+        px: [u8],
+        base: u64,
+        stride: u32,
+        swap_rb: u32,
+        crf: u32,
+        kbps: u32,
+        force_kf: u32,
+        mut out: [u8],
+    ) -> i64 = "peek_h264_encode";
+    fn h264_close(handle: u64) = "peek_h264_close";
+}
+
+/// Map peek's moving JPEG quality (20..=85) to libvpx VP8 CQ level (lower = sharper).
+pub fn cq_for_quality(jpeg_q: u32) -> u32 {
+    if jpeg_q <= 20 { 44 }
+    else if jpeg_q <= 30 { 38 }
+    else if jpeg_q <= 45 { 32 }
+    else if jpeg_q <= 70 { 24 }
+    else { 16 }
+}
+
+/// Map peek's moving JPEG quality (20..=85) to libx264 CRF (lower = sharper).
+pub fn crf_for_quality(jpeg_q: u32) -> u32 {
+    if jpeg_q <= 20 { 36 }
+    else if jpeg_q <= 30 { 32 }
+    else if jpeg_q <= 45 { 28 }
+    else if jpeg_q <= 70 { 24 }
+    else { 20 }
+}
+
+/// Bitrate ceiling in kbps for a coded area at quality `jpeg_q`, capped by
+/// the measured link bandwidth (`link_bps` in bytes/sec) when available.
+pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
+    let mp = (w * h).to_f64() / 1_000_000.0
+    let base = if jpeg_q <= 20 { 600.0 }
+        else if jpeg_q <= 30 { 1000.0 }
+        else if jpeg_q <= 45 { 1800.0 }
+        else if jpeg_q <= 70 { 3000.0 }
+        else { 5000.0 }
+    let target = std.num.clamp((base * std.num.max(mp, 0.25)).to_u64(), 400, 12000)
+    if link_bps is .Some(bps) && bps > 0.0 {
+        // Reserve ~28% headroom for protocol framing, audio/UI tiles and acks.
+        let cap = std.num.clamp((bps * 8.0 * 0.72 / 1000.0).to_u64(), 180, 12000)
+        return std.num.min(target, cap).to_u32()
+    }
+    target.to_u32()
+}
+
+pub struct Stream {
+    handle: u64 = 0
+    codec: u8 = CODEC_VP8
+    stream_id: u16 = 0
+    /// Region in screen pixels.
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    /// Encoded frame dimensions (always even >= 16).
+    coded_w: u64 = 0
+    coded_h: u64 = 0
+    factor: u64 = 1
+    ts_us: u32 = 0
+    frames: u64 = 0
+}
+
+pub fn Stream.new() -> Stream { Stream {} }
+
+pub fn Stream.active(s: Stream) -> bool { s.handle != 0 }
+
+/// Release the underlying video encoder if open.
+pub fn Stream.stop(mut s: Stream) needs { Codec } {
+    if s.handle != 0 {
+        if s.codec == CODEC_H264 { Codec.h264_close(s.handle) } else { Codec.vp8_close(s.handle) }
+        s.handle = 0
+        s.frames = 0
+    }
+}
+
+/// Open or reuse an encoder matching region `(x, y, w, h)`, scale `factor`,
+/// and requested codec (`vid_pref`: 1 = VP8, 2 = H.264 with VP8 fallback).
+pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64, jpeg_q: u32, vid_pref: u8, link_bps: Option<f64>) -> bool needs { Codec } {
+    let cw = (w / factor) & ~1u64
+    let ch = (h / factor) & ~1u64
+    if cw < 16 || ch < 16 || vid_pref == 0 {
+        s.stop()
+        return false
+    }
+    let want_codec = if vid_pref >= 2 { CODEC_H264 } else { CODEC_VP8 }
+    if s.handle != 0 && s.codec == want_codec && s.x == x && s.y == y && s.w == w && s.h == h && s.coded_w == cw && s.coded_h == ch && s.factor == factor {
+        return true
+    }
+    s.stop()
+    let kbps = kbps_for(cw, ch, jpeg_q, link_bps)
+    let chosen = want_codec
+    let hdl: u64 = if want_codec == CODEC_H264 {
+        let h264 = Codec.h264_open(cw.to_u32(), ch.to_u32(), crf_for_quality(jpeg_q), kbps)
+        if h264 != 0 { h264 } else {
+            chosen = CODEC_VP8
+            Codec.vp8_open(cw.to_u32(), ch.to_u32(), cq_for_quality(jpeg_q), kbps)
+        }
+    } else {
+        Codec.vp8_open(cw.to_u32(), ch.to_u32(), cq_for_quality(jpeg_q), kbps)
+    }
+    if hdl == 0 { return false }
+    s.handle = hdl
+    s.codec = chosen
+    s.stream_id = s.stream_id.wrapping_add(1)
+    s.x = x
+    s.y = y
+    s.w = w
+    s.h = h
+    s.coded_w = cw
+    s.coded_h = ch
+    s.factor = factor
+    s.ts_us = 0
+    s.frames = 0
+    true
+}
+
+/// Encode one frame from `px[base..]` (stride `stride`, dimensions `coded_w x coded_h`).
+/// Returns the 11-byte FMT_VIDEO header followed by the encoded bitstream bytes.
+pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red_first: bool, jpeg_q: u32, link_bps: Option<f64>, force_kf: bool) -> Option<Vec<u8>> needs { Codec } {
+    if s.handle == 0 || stride < s.coded_w * 4 { return .None }
+    let cap = s.coded_w * s.coded_h + 65536
+    let raw: Vec<u8> = Vec.zeroed_u8(cap)
+    let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
+    let kf = if force_kf || s.frames == 0 { 1u32 } else { 0u32 }
+    let swap = if red_first { 1u32 } else { 0u32 }
+    let res = if s.codec == CODEC_H264 {
+        Codec.h264_encode(s.handle, px, base, stride.to_u32(), swap, crf_for_quality(jpeg_q), kbps, kf, mut raw)
+    } else {
+        Codec.vp8_encode(s.handle, px, base, stride.to_u32(), swap, cq_for_quality(jpeg_q), kbps, kf, mut raw)
+    }
+    if res <= 0 { return .None }
+    let n = (res >> 1).to_u64()
+    let is_kf = (res & 1) != 0
+    let out = std.bytes.Bytes.with_capacity(HEADER + n)
+    let flags = (if is_kf { 1u8 } else { 0u8 }) | ((s.codec & 7) << 1)
+    out.push_byte(flags)
+    out.push_u16_le(s.stream_id)
+    out.push_u16_le(s.coded_w.to_u16())
+    out.push_u16_le(s.coded_h.to_u16())
+    out.push_u32_le(s.ts_us)
+    out.push_bytes(raw.view_of()[..n])
+    s.ts_us = s.ts_us.wrapping_add(16667)
+    s.frames += 1
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+test "VP8 and H.264 streams emit keyframes then tiny delta frames, and cap bitrate on slow links" {
+    provide { Codec } {
+        assert kbps_for(1920, 1080, 70, .None) > 4000
+        assert kbps_for(1920, 1080, 70, .Some(500_000.0)) < 3000
+        assert kbps_for(1920, 1080, 70, .Some(125_000.0)) <= 800
+
+        let (w, h) = (320u64, 240u64)
+        for pref in [1u8, 2u8] {
+            let st = Stream.new()
+            assert st.ensure(0, 0, w, h, 1, 70, pref, .None) && st.active()
+            let want_codec = if pref == 2 { CODEC_H264 } else { CODEC_VP8 }
+            assert st.codec == want_codec
+            let frame = Vec.zeroed_u8(w * h * 4)
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 4
+                    frame[off] = ((x * 2 + y) & 255).to_u8()
+                    frame[off + 1] = ((x + y * 3) & 255).to_u8()
+                    frame[off + 2] = (((x * y) >> 4) & 255).to_u8()
+                    frame[off + 3] = 255
+                }
+            }
+            let kf = st.encode_pixels(frame, 0, w * 4, false, 70, .None, false) ?? { assert false; return }
+            assert kf.len() > HEADER && (kf[0] & 1) == 1 && ((kf[0] >> 1) & 7) == want_codec
+            if want_codec == CODEC_H264 {
+                // Annex B start code 00 00 00 01 ahead of SPS/PPS/IDR.
+                assert kf[HEADER] == 0 && kf[HEADER + 1] == 0 && kf[HEADER + 2] == 0 && kf[HEADER + 3] == 1
+            }
+            for step in 1..6u64 {
+                for y in 40..100u64 {
+                    for x in step * 12..step * 12 + 40 {
+                        let off = (y * w + x) * 4
+                        frame[off] = 240
+                        frame[off + 1] = 80
+                        frame[off + 2] = 40
+                    }
+                }
+                let delta = st.encode_pixels(frame, 0, w * 4, false, 70, .Some(500_000.0), false) ?? { assert false; return }
+                assert delta.len() > HEADER && (delta[0] & 1) == 0 && ((delta[0] >> 1) & 7) == want_codec
+                assert delta.len() < kf.len()
+            }
+            st.stop()
+            assert !st.active()
+        }
+    }
+}

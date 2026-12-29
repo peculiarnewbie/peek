@@ -1,0 +1,1006 @@
+/// One connection: an HTTP request at first, then usually a viewer's socket,
+/// with what that viewer has been sent of the screen.
+namespace peek.client
+
+pub struct Client {
+    fd: i32
+    ip: std.sys.IpAddr
+    heard_at: u64
+    pinged_at: u64 = 0
+    inbox: std.bytes.Bytes
+    out: std.bytes.Bytes
+    out_at: u64 = 0
+    /// The socket is open, and its token was right.
+    live: bool = false
+    /// Close once `out` is sent.
+    closing: bool = false
+    dead: bool = false
+    /// The poller watches for room to write.
+    wants_write: bool = false
+
+    /// Names its channel on every provider.
+    id: u64 = 0
+    /// The provider whose page this socket belongs to, and which installation.
+    page: str = ""
+    page_of: str = ""
+    /// Providers a viewer has a channel on, and their installations.
+    opened: Vec<(str, str)>
+    /// A request waiting for a provider's answer.
+    asking: Option<Asking> = .None
+    /// A file being streamed directly to disk for a cross-machine write operation.
+    upload: Option<Upload> = .None
+    /// A file being downloaded, or -1, and how much of it is left.
+    file: i32 = -1
+    file_left: u64 = 0
+
+    /// The paired browser it is, or empty with the host's own token.
+    browser: str = ""
+    /// A message sent in pieces, as far as it has come, and what it is.
+    pieces: std.bytes.Bytes
+    pieces_are: u8 = 0
+
+    visible: bool = true
+    /// Somebody watched this screen a moment ago: most likely the same page,
+    /// loaded again.
+    back: bool = false
+    /// It takes images copied on this machine.
+    images: bool = false
+    /// It fetches them over HTTP.
+    clip_url: bool = false
+    link: peek.link.Link
+    shared: peek.frame.Shared
+    /// Stateful video encoder (VP8 or H.264) for sustained moving hot regions.
+    video: peek.video.Stream
+    /// Consecutive moving frames per tile, for hot-region video detection.
+    hot_streak: Vec<u8>
+    /// Active smoothed hot-region bounding box and consecutive quiet-frame count.
+    hot_box: Option<peek.frame.Span> = .None
+    hot_miss: u8 = 0
+    /// The screen the lists below are about.
+    w: u64 = 0
+    h: u64 = 0
+    /// Tiles it lacks the current content of.
+    dirty: Vec<bool>
+    /// Tiles it has only with loss, and when each last moved.
+    lossy: Vec<bool>
+    moved_at: Vec<u64>
+    /// Tiles it has without any loss.
+    exact: Vec<bool>
+    /// It keeps tiles on disk, and has yet to say which.
+    offers: bool = false
+    /// It will watch as soon as it has.
+    arriving: bool = false
+    /// Its file is open, and can take what its canvas already shows.
+    files: bool = false
+    /// The generation its canvas shows once it has drawn everything sent.
+    canvas: Option<u64> = .None
+    /// A scroll to send as copies, and the tiles to send if that falls through.
+    moves: Vec<peek.screen.Move>
+    fallback: Vec<bool>
+    /// When the oldest change not sent yet was captured.
+    pending_since: Option<u64> = .None
+    /// Optional zoomed viewport hint (`{"t":"viewport", ...}`), matching
+    /// src/engine/viewport.rs.
+    viewport: Option<Viewport> = .None
+    /// When it last asked for a whole picture.
+    asked_at: u64
+    buttons: Vec<u64>
+    keys: Vec<u16>
+    win_keys: Vec<str>
+}
+
+const VP_GRID: u64 = 16
+const VP_MAX_PIXELS: u64 = 512 * 1024
+const VP_PULSE: u64 = 380 * MS
+const VP_MAX_WAIT: u64 = 650 * MS
+const VP_FAST_LINK_BPS: f64 = 10_000_000.0
+
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    until: Option<u64>
+}
+
+fn vp_intersects(v: Viewport, tile: u64, cols: u64) -> bool {
+    let tx = (tile % cols) * peek.screen.TILE
+    let ty = (tile / cols) * peek.screen.TILE
+    tx < v.x + v.w && ty < v.y + v.h && tx + peek.screen.TILE > v.x && ty + peek.screen.TILE > v.y
+}
+
+fn vp_region(w: u64, h: u64, cells: [u64; 4]) -> Option<Viewport> {
+    let (l, t, r, b) = (cells[0], cells[1], cells[2], cells[3])
+    if l >= r || t >= b || r > VP_GRID || b > VP_GRID || w == 0 || h == 0 { return .None }
+    let x = l * w / VP_GRID
+    let y = t * h / VP_GRID
+    let rw = (r * w + VP_GRID - 1) / VP_GRID - x
+    let rh = (b * h + VP_GRID - 1) / VP_GRID - y
+    let area = rw * rh
+    if rw <= 16384 && rh <= 16384 && area <= VP_MAX_PIXELS && area * 3 <= w * h {
+        .Some(Viewport { x, y, w: rw, h: rh, until: .None })
+    } else {
+        .None
+    }
+}
+
+pub struct Asking {
+    channel: u64
+    until: u64
+    /// Headers for the answer.
+    head: str
+    /// True when this request is a cross-machine operation whose reply must be validated.
+    operation: bool = false
+    /// Optional uploaded temp file to delete when the operation finishes or times out.
+    temp_file: str = ""
+}
+
+pub struct Upload {
+    fd: i32
+    path: str
+    left: u64
+    provider: str
+    client_id: str
+    bearer: str
+    spec: peek.operations.RemoteSpec
+    operation: str
+    effect: peek.operations.Effect
+    args_json: str
+    file_name: str
+    file_size: u64
+    head: str
+    close_after: bool
+}
+
+pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
+    Client {
+        fd, ip, heard_at: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        link: peek.link.Link.new(peek.link.View {}, now), shared: peek.frame.Shared.new(),
+        video: peek.video.Stream.new(), hot_streak: [],
+        dirty: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
+    }
+}
+
+/// Release any active video encoder owned by this viewer.
+pub fn Client.close_video(mut c: Client) needs { peek.video.Codec } {
+    c.video.stop()
+    c.hot_box = .None
+    c.hot_miss = 0
+}
+
+/// A socket is open: a viewer's, or that of a provider's page.
+pub fn Client.open(c: Client) -> bool { c.live || c.page != "" }
+
+/// It has no channel on this provider any more.
+pub fn Client.forget(mut c: Client, provider: str) { c.opened.retain({ o => o.0 != provider }) }
+
+pub fn Client.text(mut c: Client, message: str) {
+    peek.ws.push_message(mut c.out, peek.ws.TEXT, message)
+}
+
+pub fn Client.refuse(mut c: Client, code: u16, why: str) {
+    peek.ws.push_close(mut c.out, code, why)
+    c.closing = true
+}
+
+pub fn Client.watching(c: Client) -> bool { c.live && c.visible && !c.closing && !c.dead }
+
+/// It says which tiles it has on disk. A list that makes no sense is as none.
+pub fn Client.offer(mut c: Client, list: [u8], salt: u64) {
+    if !c.offers { return }
+    c.offers = false
+    let kept = peek.cache.Cache.read(list, salt) ?? return
+    c.shared.caches.push(move kept)
+    if c.link.view.scale == 1 { c.shared.caches[0].reset() }
+    c.files = true
+}
+
+/// When it could take what a new capture finds: `now`, later, or not before
+/// it answers or its socket drains.
+pub fn Client.takes_at(c: Client, now: u64) -> Option<u64> {
+    if c.out.len() > 0 || c.moves.len() > 0 { return .None }
+    .Some(std.num.max(c.link.ready_at(now), c.link.moving_ready_at()))
+}
+
+/// Note a key pressed or let go. False when it already was.
+pub fn Client.hold_key(mut c: Client, key: u16, down: bool) -> bool {
+    if down == c.keys.contains(key) { return false }
+    if down { c.keys.push(key) } else { c.keys.retain({ k => k != key }) }
+    true
+}
+
+/// Note a Windows key code pressed or let go. False when it already was.
+pub fn Client.hold_win_key(mut c: Client, code: str, down: bool) -> bool {
+    if down == c.win_keys.contains(code) { return false }
+    if down { c.win_keys.push(code.clone()) } else { c.win_keys.retain({ k => k != code }) }
+    true
+}
+
+pub fn Client.hold_button(mut c: Client, button: u64, down: bool) -> bool {
+    if down == c.buttons.contains(button) { return false }
+    if down { c.buttons.push(button) } else { c.buttons.retain({ b => b != button }) }
+    true
+}
+
+/// Send everything again.
+pub fn Client.reset(mut c: Client, now: u64) {
+    c.w = 0
+    c.h = 0
+    c.canvas = .None
+    c.viewport = .None
+    c.asked_at = now
+}
+
+/// Active viewport hint when the link has measured below 80 Mbit/s.
+fn Client.effective_viewport(c: Client) -> Option<Viewport> {
+    let v = c.viewport ?? return .None
+    let bw = c.link.bps ?? return .None
+    if bw < VP_FAST_LINK_BPS { .Some(v) } else { .None }
+}
+
+/// Update or clear the zoomed viewport hint sent by the viewer.
+pub fn Client.set_viewport(mut c: Client, mon: u64, w: u64, h: u64, cells: Option<[u64; 4]>, drag: bool, now: u64) {
+    if !c.visible || mon != c.link.view.mon || w != c.w || h != c.h { return }
+    match cells {
+        .None => { c.viewport = .None },
+        .Some(cs) => {
+            if c.link.view.scale != 1 || !c.link.view.lossless {
+                c.viewport = .None
+                return
+            }
+            match vp_region(w, h, cs) {
+                .None => { c.viewport = .None },
+                .Some(r) => {
+                    c.viewport = .Some(Viewport { x: r.x, y: r.y, w: r.w, h: r.h, until: if drag { .Some(now + VP_PULSE) } else { .None } })
+                },
+            }
+        },
+    }
+}
+
+/// Take in one setting, spelled as in the query. What it does not know, it leaves.
+pub fn Client.set(mut c: Client, name: str, value: str) {
+    let on = value == "1"
+    let n = (try std.num.parse_u64(value)).ok()
+    match name {
+        "mon" => { if n is .Some(mon) { c.link.view.mon = mon } },
+        "q" => { if peek.link.quality(value) is .Some(q) { c.link.view.quality = q } },
+        "scale" => { if n is .Some(by) && (by == 1 || by == 2) { c.link.view.scale = by } },
+        "fps" => { if n is .Some(fps) { c.link.view.fps = std.num.min(fps, 1000) } },
+        "auto" => { c.link.view.auto_scale = on },
+        "soft" => { c.link.view.soft = on },
+        "lossless" => { c.link.view.lossless = on },
+        "copy" => { c.link.view.copy = on },
+        "strip" => { c.link.view.strip = on },
+        "pal" => { c.link.view.palette = on },
+        "cache" => { c.link.view.cache = on },
+        "webp" => { c.link.view.webp = on },
+        "vid" => { c.link.view.video = if value == "2" { 2 } else if on { 1 } else { 0 } },
+        "stat" => { c.link.view.stat = on },
+        "img" => { c.images = on },
+        "clipurl" => { c.clip_url = on },
+        _ => {},
+    }
+}
+
+/// Act on settings changed since `before`. True when everything must go again.
+pub fn Client.settle(mut c: Client, before: peek.link.View, now: u64) -> bool needs { peek.video.Codec } {
+    let v = c.link.view
+    if !v.copy { c.drop_moves() }
+    if v.video == 0 { c.close_video() }
+    if v.stat && !before.stat { c.link.count_afresh() }
+    let again = v.mon != before.mon || v.quality != before.quality || v.scale != before.scale || v.lossless != before.lossless
+    if again || v.auto_scale != before.auto_scale { c.link.start_over() }
+    if again || v.cache != before.cache { c.shared.caches[0].reset() }
+    if again {
+        c.close_video()
+        c.reset(now)
+    }
+    again
+}
+
+fn add(mut a: Vec<bool>, b: Vec<bool>) { for t in 0..a.len() { if b[t] { a[t] = true } } }
+
+/// Give up on a scroll not sent yet: its tiles go instead.
+pub fn Client.drop_moves(mut c: Client) {
+    if c.moves.len() == 0 { return }
+    c.moves.clear()
+    add(mut c.dirty, c.fallback)
+    c.link.diag.dropped += 1
+}
+
+/// Note what the capture just taken in changed since generation `before`.
+pub fn Client.note(mut c: Client, s: peek.screen.Screen, before: u64) {
+    if c.w != s.w || c.h != s.h { return }
+    if c.pending_since is .None { c.pending_since = .Some(s.captured_at) }
+    match s.probe {
+        .None => {},
+        .NoMatch => { c.link.diag.missed += 1 },
+        .TooLittle => { c.link.diag.too_little += 1 },
+        .Found => { c.link.diag.found += 1 },
+    }
+    if c.moves.len() > 0 {
+        c.drop_moves()
+    } else if s.moves.len() > 0 {
+        let odd = false
+        for m in s.moves {
+            if (m.y + s.h - m.sy) % c.link.view.scale != s.h % c.link.view.scale
+                || m.h % c.link.view.scale != 0
+                || (m.x + s.w - m.sx) % c.link.view.scale != s.w % c.link.view.scale
+                || m.w % c.link.view.scale != 0 { odd = true }
+        }
+        let why: u64 = if !c.link.view.copy { 0 } else if (c.canvas ?? 0) != before { 1 } else if c.dirty.contains(true) { 2 } else if odd { 3 } else { 9 }
+        if why == 9 {
+            c.moves = s.moves.clone()
+            c.fallback = s.changed.clone()
+            c.dirty = s.residual.clone()
+            return
+        }
+        c.link.diag.refused[why] += 1
+    }
+    add(mut c.dirty, s.changed)
+}
+
+/// Per-tile refine deadline, respecting drag deferral for background tiles
+/// when a zoomed viewport hint is active on a slower link.
+fn Client.tile_refine_due(c: Client, t: u64, cols: u64, after: u64, vp: Option<Viewport>, defer_until: Option<u64>) -> u64 {
+    let due = c.moved_at[t] + after
+    if defer_until is .Some(end) && vp is .Some(v) && !vp_intersects(v, t, cols) {
+        let cap = c.moved_at[t] + VP_MAX_WAIT
+        return std.num.max(due, std.num.min(end, cap))
+    }
+    due
+}
+
+fn Client.drag_defer(c: Client, now: u64, vp: Option<Viewport>, budget: u64) -> Option<u64> {
+    let v = vp ?? return .None
+    let end = v.until ?? return .None
+    if end <= now || budget == 0xffff_ffff { return .None }
+    if c.link.in_flight() > 0 { return .Some(end) }
+    let pending: u64 = 0
+    for t in 0..c.lossy.len() {
+        if c.lossy[t] && !c.dirty[t] {
+            pending += 1
+            if pending > budget { return .Some(end) }
+        }
+    }
+    .None
+}
+
+/// Hold refine slightly longer while a hot-region VP8 video stream is active,
+/// so 15–30 fps videos do not reset keyframes on a 55 ms frame gap.
+const VIDEO_REFINE_AFTER: u64 = 250 * MS
+
+fn Client.refine_delay(c: Client) -> u64 {
+    let base = c.link.refine_after()
+    if c.video.active() { std.num.max(base, VIDEO_REFINE_AFTER) } else { base }
+}
+
+/// Tiles of a sharp frame: those still for long enough, whole rows from the
+/// top (or prioritized by expired -> visible viewport -> background when a
+/// viewport hint is active), about `most` of them.
+fn Client.settled(c: Client, cols: u64, now: u64, most: u64) -> (Vec<bool>, u64) {
+    let tiles: Vec<bool> = Vec.filled(c.lossy.len(), false)
+    let after = c.refine_delay()
+    let vp = c.effective_viewport()
+    if vp is .None {
+        let n: u64 = 0
+        let row: u64 = 0
+        while row < c.lossy.len() {
+            let here: u64 = 0
+            for t in row..row + cols { if c.lossy[t] && !c.dirty[t] && now >= c.moved_at[t] + after { here += 1 } }
+            if n > 0 && n + here > most { break }
+            for t in row..row + cols { if c.lossy[t] && !c.dirty[t] && now >= c.moved_at[t] + after { tiles[t] = true } }
+            n += here
+            row += cols
+        }
+        return (tiles, n)
+    }
+    let v = vp ?? Viewport { x: 0, y: 0, w: 0, h: 0, until: .None }
+    let defer_until = c.drag_defer(now, vp, most)
+    let expired: Vec<u64> = []
+    let visible: Vec<u64> = []
+    let background: Vec<u64> = []
+    for t in 0..c.lossy.len() {
+        if !c.lossy[t] || c.dirty[t] { continue }
+        let due = c.tile_refine_due(t, cols, after, vp, defer_until)
+        if due <= now {
+            if c.moved_at[t] + VP_MAX_WAIT <= now { expired.push(t) }
+            else if vp_intersects(v, t, cols) { visible.push(t) }
+            else { background.push(t) }
+        }
+    }
+    let n: u64 = 0
+    for group in [expired, visible, background] {
+        if n >= most { break }
+        for t in group {
+            if n >= most { break }
+            tiles[t] = true
+            n += 1
+        }
+    }
+    (tiles, n)
+}
+
+/// How much to shrink the first picture so that something shows at once: 0
+/// for a screen that is cheap to send sharp.
+fn preview(s: peek.screen.Screen, px: [u8], scale: u64) -> u64 {
+    let pixels = s.w * s.h
+    if pixels <= 1024 * 768 * scale * scale { return 0 }
+    // Pixels unlike both neighbours cost the most.
+    let needed = 80_000 * scale * scale / 257
+    let i = s.w
+    while i < pixels {
+        let at = i / s.w * s.stride + i % s.w * 4
+        let c = std.bytes.load_u32_le(px, at) & 0xff_ffff
+        if c != std.bytes.load_u32_le(px, at - 4) & 0xff_ffff && c != std.bytes.load_u32_le(px, at - s.stride) & 0xff_ffff {
+            needed -= 1
+            if needed == 0 { return if scale == 1 && pixels <= 2_097_152 { 2 } else { 4 } }
+        }
+        i += 257
+    }
+    0
+}
+
+/// Consecutive moving frames before a dense moving region switches to
+/// inter-frame VP8 video, and minimum tile count.
+const HOT_STREAK: u8 = 3
+const HOT_MIN_TILES: u64 = 12
+
+/// Detect a dense, non-flat sustained moving bounding box for hybrid VP8 video.
+fn detect_hot_region(s: peek.screen.Screen, px: [u8], streak: Vec<u8>) -> Option<peek.frame.Span> {
+    let c0 = s.cols
+    let r0 = s.rows
+    let c1: u64 = 0
+    let r1: u64 = 0
+    let hot_count: u64 = 0
+    let hot_list: Vec<u64> = []
+    for ty in 0..s.rows {
+        for tx in 0..s.cols {
+            let t = ty * s.cols + tx
+            if streak[t] >= HOT_STREAK {
+                hot_count += 1
+                hot_list.push(t)
+                c0 = std.num.min(c0, tx)
+                r0 = std.num.min(r0, ty)
+                c1 = std.num.max(c1, tx + 1)
+                r1 = ty + 1
+            }
+        }
+    }
+    if hot_count < HOT_MIN_TILES { return .None }
+    let box_area = (c1 - c0) * (r1 - r0)
+    if hot_count * 100 < box_area * 60 { return .None }
+    // Keep mostly flat/text UI on lossless palette/VP8L instead of lossy video.
+    let samples = std.num.min(hot_list.len(), 8)
+    let flat_hits: u64 = 0
+    for i in 0..samples {
+        let t = hot_list[i * hot_list.len() / samples]
+        if peek.frame.looks_flat(s, px, t) { flat_hits += 1 }
+    }
+    if flat_hits * 2 > samples { return .None }
+    .Some(peek.frame.Span { x: c0, y: r0, w: c1 - c0, h: r1 - r0 })
+}
+
+/// Smooth the hot-region box across frames so small 1-tile contractions or
+/// brief quiet frames inside a video player keep emitting cheap P-frames
+/// instead of reopening the encoder and sending a full IDR keyframe.
+fn smooth_hot_region(
+    s: peek.screen.Screen,
+    px: [u8],
+    dirty: Vec<bool>,
+    streak: Vec<u8>,
+    active: bool,
+    mut prev: Option<peek.frame.Span>,
+    mut miss: u8,
+) -> Option<peek.frame.Span> {
+    let raw = detect_hot_region(s, px, streak)
+    if !active || prev is .None {
+        miss = 0
+        prev = raw
+        return raw
+    }
+    let old = prev ?? return raw
+    match raw {
+        .Some(next) => {
+            miss = 0
+            let inside = next.x >= old.x && next.y >= old.y && next.x + next.w <= old.x + old.w && next.y + next.h <= old.y + old.h
+            if inside {
+                let hot_in: u64 = 0
+                for ty in old.y..old.y + old.h {
+                    for tx in old.x..old.x + old.w {
+                        if streak[ty * s.cols + tx] >= HOT_STREAK { hot_in += 1 }
+                    }
+                }
+                if hot_in * 100 >= old.w * old.h * 40 {
+                    return .Some(old)
+                }
+                prev = .Some(next)
+                return .Some(next)
+            }
+            // Grow to union if the new box overlaps the active one, preventing jitter.
+            let overlaps = next.x < old.x + old.w && old.x < next.x + next.w && next.y < old.y + old.h && old.y < next.y + next.h
+            if overlaps {
+                let x0 = std.num.min(old.x, next.x)
+                let y0 = std.num.min(old.y, next.y)
+                let x1 = std.num.max(old.x + old.w, next.x + next.w)
+                let y1 = std.num.max(old.y + old.h, next.y + next.h)
+                let grown = peek.frame.Span { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+                let hot_in: u64 = 0
+                for ty in grown.y..grown.y + grown.h {
+                    for tx in grown.x..grown.x + grown.w {
+                        if streak[ty * s.cols + tx] >= HOT_STREAK { hot_in += 1 }
+                    }
+                }
+                if hot_in * 100 >= grown.w * grown.h * 50 {
+                    prev = .Some(grown)
+                    return .Some(grown)
+                }
+            }
+            prev = .Some(next)
+            .Some(next)
+        },
+        .None => {
+            let dirty_in: u64 = 0
+            for ty in old.y..old.y + old.h {
+                for tx in old.x..old.x + old.w {
+                    if dirty[ty * s.cols + tx] { dirty_in += 1 }
+                }
+            }
+            if dirty_in >= 2 && miss < 2 {
+                miss += 1
+                return .Some(old)
+            }
+            prev = .None
+            miss = 0
+            .None
+        },
+    }
+}
+
+/// Build the next frame owed to this viewer, if one is due: what changed, or
+/// failing that a sharp pass over what has settled. `known_at` is when the
+/// picture, `px`, may be taken for what the screen still shows.
+pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_at: u64, now: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock, peek.webp.Codec, peek.video.Codec } {
+    if !c.watching() || s.w == 0 || c.out.len() > 0 { return false }
+    if c.files {
+        c.files = false
+        if c.keep(s, px) { return true }
+    }
+    if c.link.ready_at(now) > now { return false }
+    c.link.check_stall(now)
+    let total = s.cols * s.rows
+    let pass: peek.link.Pass = .Moving
+    let tiles: Vec<bool> = []
+    let count: u64 = 0
+    let before: Vec<bool> = []
+    if c.w != s.w || c.h != s.h {
+        c.w = s.w
+        c.h = s.h
+        c.dirty = Vec.filled(total, false)
+        c.lossy = Vec.filled(total, false)
+        c.moved_at = Vec.filled(total, 0u64)
+        c.exact = Vec.filled(total, false)
+        c.hot_streak = Vec.filled(total, 0u8)
+        c.moves.clear()
+        c.close_video()
+        c.shared.caches[0].reset()
+        c.pending_since = .Some(std.num.max(s.captured_at, c.asked_at))
+        tiles = Vec.filled(total, true)
+        count = total
+        pass = .Fresh
+    } else if c.moves.len() > 0 || c.dirty.contains(true) {
+        if c.link.moving_ready_at() > now { return false }
+        tiles = c.dirty.clone()
+        before = c.lossy.clone()
+        for t in 0..total { if tiles[t] { count += 1 } }
+    } else {
+        // Sharpening what has since moved on is a waste, and holds up the news.
+        if known_at > now { return false }
+        let room = c.link.refine_room_at(now) ?? return false
+        if room > now || c.link.refine_hold() > now { return false }
+        let (ready, n) = c.settled(s.cols, now, c.link.refine_budget())
+        if n == 0 { return false }
+        tiles = move ready
+        count = n
+        pass = .Refine
+        c.close_video()
+        for st in mut c.hot_streak { st = 0 }
+    }
+    let p = c.link.params(pass, count, total)
+    let work = peek.frame.Work { moves: std.mem.take(mut c.moves), hits: [], tiles: move tiles, hashes: Vec.filled(total, 0u64), video_bps: c.link.bps }
+    let view = c.link.view
+    if view.cache && (pass != .Fresh || c.shared.which(view) == 1) { c.recall(s, px, mut work) }
+    if pass == .Moving && view.video > 0 && work.moves.len() == 0 {
+        if c.hot_streak.len() != total { c.hot_streak = Vec.filled(total, 0u8) }
+        for t in 0..total {
+            if work.tiles[t] {
+                if c.hot_streak[t] < 255 { c.hot_streak[t] += 1 }
+            } else {
+                c.hot_streak[t] = 0
+            }
+        }
+        if smooth_hot_region(s, px, work.tiles, c.hot_streak, c.video.active(), mut c.hot_box, mut c.hot_miss) is .Some(vr) {
+            work.video_rect = .Some(vr)
+            for ty in vr.y..vr.y + vr.h {
+                for tx in vr.x..vr.x + vr.w { work.tiles[ty * s.cols + tx] = false }
+            }
+        } else {
+            c.close_video()
+        }
+    } else if pass == .Moving {
+        for st in mut c.hot_streak { st = 0 }
+        c.close_video()
+    }
+    // What its disk still has comes back at once, and sharp. The rest starts
+    // as a preview, unless there is little of it.
+    if pass == .Fresh && c.link.seq == 0 && (total - work.hits.len()) * 8 > total {
+        let factor = preview(s, px, view.scale)
+        // Who has just seen it needs less to go by, and a slow link shows
+        // this in a fifth of the time.
+        let brief = c.back && factor == 2
+        if brief { factor = 4 }
+        if factor > 0 {
+            let quality: u32 = if brief { 50 } else { 30 }
+            // Warm prepared preview fast path (also matches browser instant-boot previewPacket).
+            if work.hits.len() == 0 && view.scale == 1 {
+                let bytes = match s.preview_for(factor, quality) {
+                    .Some(cached) => move cached,
+                    .None => peek.frame.build_preview(s, px, factor, quality, mut c.shared.fast),
+                }
+                c.link.seq = 1
+                for t in 0..total {
+                    c.lossy[t] = true
+                    c.exact[t] = false
+                    c.dirty[t] = false
+                }
+                c.canvas = .Some(s.generation)
+                let done = std.sys.Clock.now()
+                c.pending_since = .None
+                let sz = bytes.len()
+                peek.ws.push_message(mut c.out, peek.ws.BINARY, bytes)
+                c.link.sent(done, sz, .Fresh, total, total, factor, false)
+                return true
+            }
+            p = peek.link.Params { quality, full_chroma: false, refine: false, soft: true, lossless: false, factor }
+        }
+    }
+    c.link.seq = c.link.seq.wrapping_add(1)
+    let built = peek.frame.build(s, px, work, p, view, mut c.shared, mut c.video, c.link.seq)
+
+    if pass == .Moving { c.carry(s, work, before, now) }
+    for t in 0..total {
+        let touched = work.tiles[t] || built.lossy[t] || (work.video_rect is .Some(vr) && t / s.cols >= vr.y && t / s.cols < vr.y + vr.h && t % s.cols >= vr.x && t % s.cols < vr.x + vr.w)
+        if touched {
+            c.lossy[t] = built.lossy[t] && !p.refine
+            c.exact[t] = !built.lossy[t]
+            if c.lossy[t] && pass == .Moving { c.moved_at[t] = now }
+        }
+    }
+    for op in work.hits { c.lossy[op.tile] = false }
+    if pass != .Refine {
+        for d in mut c.dirty { d = false }
+        c.canvas = .Some(s.generation)
+    }
+    let done = std.sys.Clock.now()
+    let from = if pass == .Refine { now } else { c.pending_since ?? now }
+    let captured = if from < now { from } else { now }
+    if pass != .Refine { c.pending_since = .None }
+    let elapsed = if done > captured { done - captured } else { 0 }
+    built.bytes.put_u32_le(peek.frame.TIME_AT, std.num.min(elapsed / 1000, 0xffff_ffff).to_u32())
+    peek.ws.push_message(mut c.out, peek.ws.BINARY, built.bytes)
+    c.link.sent(done, built.bytes.len(), pass, count, total, p.factor, work.moves.len() > 0)
+    if pass == .Moving { c.link.note_moving(now, captured) }
+    true
+}
+
+/// Have the browser file the sharp tiles its canvas shows. False when there are none.
+fn Client.keep(mut c: Client, s: peek.screen.Screen, px: [u8]) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    if !c.link.view.cache || c.shared.which(c.link.view) == 0 || c.w != s.w || c.h != s.h || c.moves.len() > 0 { return false }
+    let shown: Vec<u64> = []
+    for t in 0..c.lossy.len() { if !c.lossy[t] && !c.dirty[t] { shown.push(t) } }
+    let hashes = std.tasks.par_map_dynamic(shown, 32, { t => peek.cache.hash(s, px, t) })
+    let refined = c.link.params(.Refine, 0, 0)
+    let puts: Vec<peek.cache.Op> = []
+    for i in 0..shown.len() {
+        let key = if c.exact[shown[i]] { hashes[i] } else { peek.cache.as_jpeg(hashes[i], refined.quality, refined.full_chroma) }
+        if c.shared.caches[1].put(key) is .Some(slot) { puts.push(peek.cache.Op { tile: shown[i], slot, key }) }
+    }
+    if puts.len() == 0 { return false }
+    c.link.seq = c.link.seq.wrapping_add(1)
+    let message = peek.frame.keep(s, puts, c.link.seq)
+    peek.ws.push_message(mut c.out, peek.ws.BINARY, message)
+    c.link.sent(std.sys.Clock.now(), message.len(), .Refine, 0, c.lossy.len(), 1, false)
+    true
+}
+
+/// Where its cache has a tile without loss, or else as the sharp JPEG it would
+/// get now.
+fn Client.recalled(mut c: Client, hash: u64, sharp: peek.link.Params) -> Option<(u64, bool)> {
+    let which = c.shared.which(c.link.view)
+    if c.shared.caches[which].get(hash) is .Some(slot) { return .Some((slot, true)) }
+    if c.shared.caches[which].get(peek.cache.as_jpeg(hash, sharp.quality, sharp.full_chroma)) is .Some(slot) { return .Some((slot, false)) }
+    .None
+}
+
+/// Tiles tried first when many changed.
+const SAMPLE: u64 = 16
+
+/// Take out the tiles its cache still has.
+fn Client.recall(mut c: Client, s: peek.screen.Screen, px: [u8], mut work: peek.frame.Work) needs { std.tasks.Tasks } {
+    let wanted: Vec<u64> = []
+    for t in 0..work.tiles.len() { if work.tiles[t] { wanted.push(t) } }
+    let sharp = c.link.params(.Refine, 0, 0)
+    if wanted.len() > SAMPLE * 4 {
+        // Returning to what was shown before brings most of it back, so a few
+        // tiles tell. A video never does.
+        let any = false
+        for i in 0..SAMPLE {
+            let t = wanted[i * wanted.len() / SAMPLE]
+            if c.recalled(peek.cache.hash(s, px, t), sharp) is .Some(_) { any = true }
+        }
+        if !any { return }
+    }
+    let hashed = std.tasks.par_map_dynamic(wanted, 32, { t => peek.cache.hash(s, px, t) })
+    for i in 0..wanted.len() {
+        let t = wanted[i]
+        work.hashes[t] = hashed[i]
+        if c.recalled(hashed[i], sharp) is .Some((slot, exact)) {
+            c.exact[t] = exact
+            work.hits.push(peek.cache.Op { tile: t, slot })
+            work.tiles[t] = false
+        }
+    }
+}
+
+/// A copied tile is as sharp as the tiles it came from were.
+fn Client.carry(mut c: Client, s: peek.screen.Screen, work: peek.frame.Work, before: Vec<bool>, now: u64) {
+    for m in work.moves {
+        for t in 0..work.tiles.len() {
+            let (x, y, w, h) = s.tile(t)
+            if x < m.x || x >= m.x + m.w || y < m.y || y >= m.y + m.h { continue }
+            let from_row = (y - m.y + m.sy) / peek.screen.TILE
+            let to_row = (y - m.y + m.sy + h - 1) / peek.screen.TILE
+            let from_col = (x - m.x + m.sx) / peek.screen.TILE
+            let to_col = (x - m.x + m.sx + w - 1) / peek.screen.TILE
+            let blurry = false
+            for r in from_row..to_row + 1 {
+                for col in from_col..to_col + 1 {
+                    if before[r * s.cols + col] { blurry = true }
+                }
+            }
+            c.lossy[t] = blurry
+            c.exact[t] = false
+            if blurry { c.moved_at[t] = now }
+        }
+    }
+}
+
+/// When there is next something to send, if time alone brings it.
+pub fn Client.due_at(c: Client, s: peek.screen.Screen, known_at: u64, now: u64) -> Option<u64> {
+    if !c.watching() || s.w == 0 || c.out.len() > 0 { return .None }
+    let ready = c.link.ready_at(now)
+    if c.w != s.w || c.h != s.h { return .Some(ready) }
+    if c.moves.len() > 0 || c.dirty.contains(true) { return .Some(std.num.max(ready, c.link.moving_ready_at())) }
+    let first: Option<u64> = .None
+    let after = c.refine_delay()
+    let vp = c.effective_viewport()
+    let defer_until = c.drag_defer(now, vp, c.link.refine_budget())
+    for t in 0..c.lossy.len() {
+        if c.lossy[t] && !c.dirty[t] {
+            let due = c.tile_refine_due(t, s.cols, after, vp, defer_until)
+            if due < (first ?? std.u64.MAX) { first = .Some(due) }
+        }
+    }
+    let at = std.num.max(first ?? return .None, known_at)
+    if at == std.u64.MAX { return .None }
+    let room = c.link.refine_room_at(now) ?? return .Some(std.num.max(ready, at))
+    .Some(std.num.max(std.num.max(std.num.max(at, room), ready), c.link.refine_hold()))
+}
+
+/// Draw what is waiting, as the browser would, and answer it.
+fn drawn(mut c: Client, now: u64) {
+    c.out.clear()
+    c.link.ack(c.link.seq, now)
+}
+
+const MS: u64 = 1_000_000
+
+fn test_client() -> Client {
+    let c = Client.new(3, .V4(std.sys.Ipv4Addr.UNSPECIFIED), 0)
+    c.live = true
+    c.link.view = peek.link.View { copy: true, cache: true, palette: true, lossless: true, strip: true }
+    c
+}
+
+/// Noise that no palette or flat run fits.
+fn photo(mut s: peek.screen.Screen, t: u64, seed: u64) {
+    let (x, y, w, h) = s.tile(t)
+    for row in y..y + h { for col in x..x + w { s.own[(row * s.w + col) * 4] = ((row * 31 + col * 17 + seed) * (col + 3) % 251).to_u8() } }
+}
+
+test "what moved goes at once, then sharp when still" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        let s = peek.screen.Screen.blank(128, 64)
+        photo(mut s, 1, 1)
+        s.generation = 1
+        let c = test_client()
+        assert c.next_frame(s, s.own, 0, MS) && c.lossy == [false, false]
+        assert !c.next_frame(s, s.own, 0, 2 * MS)
+        drawn(mut c, 2 * MS)
+        photo(mut s, 1, 2)
+        s.changed = [false, true]
+        s.generation = 2
+        c.note(s, 1)
+        assert c.next_frame(s, s.own, 0, 100 * MS) && c.link.seq == 2 && c.lossy == [false, true]
+        drawn(mut c, 101 * MS)
+        assert !c.next_frame(s, s.own, 0, 120 * MS)
+        assert (c.due_at(s, 0, 120 * MS) ?? 0) >= 150 * MS
+        // Not while the picture may be out of date.
+        assert !c.next_frame(s, s.own, 301 * MS, 300 * MS) && (c.due_at(s, 301 * MS, 300 * MS) ?? 0) == 301 * MS
+        assert c.next_frame(s, s.own, 0, 300 * MS) && c.lossy == [false, false]
+        drawn(mut c, 301 * MS)
+        assert !c.next_frame(s, s.own, 0, 900 * MS) && c.due_at(s, 0, 900 * MS) is .None
+        // Back to what the sharp pass showed before: recalled, and sharp.
+        photo(mut s, 1, 1)
+        c.note(s, 2)
+        assert c.next_frame(s, s.own, 0, 1000 * MS) && c.lossy == [false, false] && c.out.len() < 60
+    }
+}
+
+test "a scroll goes as a copy when the canvas is known, else as tiles" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        let s = peek.screen.Screen.blank(128, 192)
+        s.generation = 1
+        let c = test_client()
+        assert c.next_frame(s, s.own, 0, MS)
+        drawn(mut c, 2 * MS)
+        s.moves = [peek.screen.Move { sx: 0, sy: 70, x: 0, y: 0, w: 128, h: 64 }]
+        s.changed = Vec.filled(6, true)
+        s.residual = [false, false, true, true, true, true]
+        s.generation = 2
+        c.lossy[2] = true
+        c.note(s, 1)
+        assert c.moves.len() == 1 && c.dirty == s.residual
+        // Nothing new is captured until the copy has gone.
+        assert c.takes_at(3 * MS) is .None
+        assert c.next_frame(s, s.own, 0, 100 * MS) && c.moves.len() == 0
+        // The first tile came from a blurry one, and the second did not.
+        assert c.lossy[0] && !c.lossy[1]
+        drawn(mut c, 101 * MS)
+        // A capture missed: the canvas is not what the scroll starts from.
+        s.generation = 9
+        c.note(s, 8)
+        assert c.moves.len() == 0 && c.dirty == s.changed && c.link.diag.refused[1] == 1
+        // A second capture before the copy went.
+        assert c.next_frame(s, s.own, 0, 200 * MS)
+        drawn(mut c, 201 * MS)
+        c.note(s, 9)
+        assert c.moves.len() == 1
+        c.note(s, 10)
+        assert c.moves.len() == 0 && c.dirty == s.changed
+    }
+}
+
+test "half resolution copies only what lands on whole pixels" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        let s = peek.screen.Screen.blank(128, 192)
+        let c = test_client()
+        c.link.view.scale = 2
+        assert c.next_frame(s, s.own, 0, MS)
+        drawn(mut c, 2 * MS)
+        s.changed = Vec.filled(6, true)
+        s.residual = Vec.filled(6, false)
+        for sy in [71u64, 70] {
+            s.moves = [peek.screen.Move { sx: 0, sy, x: 0, y: 0, w: 128, h: 64 }]
+            c.note(s, 0)
+            assert c.moves.len() == (if sy == 70 { 1u64 } else { 0 })
+            for d in mut c.dirty { d = false }
+        }
+    }
+}
+
+test "a dense first picture starts as a preview" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        let s = peek.screen.Screen.blank(1280, 1024)
+        let c = test_client()
+        assert preview(s, s.own, 1) == 0
+        for i in 0..1280 * 1024u64 { s.own[i * 4] = (i * i % 253).to_u8() }
+        assert preview(s, s.own, 1) == 2 && c.next_frame(s, s.own, 0, 100 * MS)
+        for l in c.lossy { assert l }
+        assert c.due_at(s, 0, 100 * MS) is .None
+        drawn(mut c, 101 * MS)
+        assert c.next_frame(s, s.own, 0, 102 * MS)
+        for l in c.lossy { assert !l }
+
+        // Loaded again, it starts with much less.
+        let (new, again) = (test_client(), test_client())
+        again.back = true
+        assert new.next_frame(s, s.own, 0, 200 * MS) && again.next_frame(s, s.own, 0, 200 * MS)
+        assert again.out.len() * 2 < new.out.len()
+        for l in again.lossy { assert l }
+    }
+}
+
+test "viewport hint sharpens visible tiles before off-screen ones on slow links" {
+    let c = test_client()
+    c.w = 1920
+    c.h = 1080
+    let cols = 30u64
+    let rows = 17u64
+    c.dirty = Vec.filled(cols * rows, false)
+    c.lossy = Vec.filled(cols * rows, true)
+    c.moved_at = Vec.filled(cols * rows, 100 * MS)
+    c.link.bps = .Some(500_000.0) // 4 Mbit/s -> below 80 Mbit/s threshold
+    // Zoomed into bottom-right quarter (cells [12, 12, 16, 16]).
+    c.set_viewport(0, 1920, 1080, .Some([12, 12, 16, 16]), true, 120 * MS)
+    assert c.viewport is .Some(_)
+    let (picked, n) = c.settled(cols, 200 * MS, 16)
+    assert n == 16
+    // Top-left tile (0,0) is off-screen and deferred; bottom-right tiles are prioritized!
+    assert !picked[0]
+    let vis_hits: u64 = 0
+    for ty in 12..rows { for tx in 22..cols { if picked[ty * cols + tx] { vis_hits += 1 } } }
+    assert vis_hits == 16
+}
+
+test "sustained moving photo region switches to VP8/H.264 video with hysteresis then sharpens" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        for pref in [1u8, 2u8] {
+            let t0 = std.sys.Clock.now() - 2_000 * MS
+            let s = peek.screen.Screen.blank(320, 256) // 5x4 = 20 tiles
+            for t in 0..20u64 { photo(mut s, t, 1) }
+            s.generation = 1
+            let c = test_client()
+            c.link.view.video = pref
+            c.link.view.webp = true
+            // First frame (Fresh): never uses video.
+            assert c.next_frame(s, s.own, 0, t0 + MS) && !c.video.active()
+            drawn(mut c, t0 + 2 * MS)
+            // Drive 5 consecutive moving frames over the 4x3 (12 tiles) photo box.
+            let kf_len: u64 = 0
+            let delta_len: u64 = 0
+            let stream_id_3: u16 = 0
+            for step in 1..7u64 {
+                for ch in mut s.changed { ch = false }
+                // On step 6, only 8 tiles inside the 4x3 box change -> hysteresis must keep stream_id unchanged!
+                let cols_hit = if step == 6 { 3u64 } else { 4u64 }
+                for ty in 0..3u64 {
+                    for tx in 0..cols_hit {
+                        let t = ty * 5 + tx
+                        photo(mut s, t, 1)
+                        let (px, py, _, _) = s.tile(t)
+                        for r in 0..12u64 {
+                            for k in 0..12u64 {
+                                let off = ((py + r + step * 3) * s.w + px + k + step * 2) * 4
+                                s.own[off] = (step * 40 & 255).to_u8()
+                            }
+                        }
+                        s.changed[t] = true
+                    }
+                }
+                s.generation = step + 1
+                c.note(s, step)
+                assert c.next_frame(s, s.own, 0, t0 + step * 20 * MS)
+                if step == 3 {
+                    assert c.video.active()
+                    kf_len = c.out.len()
+                    stream_id_3 = c.video.stream_id
+                } else if step == 5 {
+                    assert c.video.active() && c.video.stream_id == stream_id_3
+                    delta_len = c.out.len()
+                } else if step == 6 {
+                    // Hysteresis kept the stream alive without keyframe reopen!
+                    assert c.video.active() && c.video.stream_id == stream_id_3
+                }
+                drawn(mut c, t0 + step * 20 * MS + MS)
+            }
+            assert kf_len > 0 && delta_len > 0 && delta_len < kf_len
+            // Once still, refine stops the video stream and sharpens the tiles!
+            assert c.next_frame(s, s.own, 0, std.sys.Clock.now() + 500 * MS) && !c.video.active()
+            for t in 0..20u64 { assert !c.lossy[t] }
+            c.close_video()
+        }
+    }
+}

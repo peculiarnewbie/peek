@@ -1,0 +1,458 @@
+/// `peek-blood install` and `peek-blood uninstall`, matching the Linux half of
+/// src/install.rs: copy this executable to a fixed place and start it with the
+/// graphical session via a systemd user unit.
+namespace peek.install
+
+const SERVICE: str = "peek-blood"
+
+fn env_path(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? return .None
+    if v.len() > 0 { .Some(v) } else { .None }
+}
+
+fn home() -> Result<str, str> needs { std.sys.Env } {
+    match env_path("HOME") {
+        .Some(h) => .Ok(h),
+        .None => .Err("HOME is not set"),
+    }
+}
+
+/// Installed executable path:
+/// - Linux: $XDG_DATA_HOME/peek-blood/peek-blood, or ~/.local/share/peek-blood/peek-blood.
+/// - Windows: %LOCALAPPDATA%\Programs\peek-blood\peek-blood.exe.
+pub fn installed_exe() -> Result<str, str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let local = match env_path("LOCALAPPDATA") {
+            .Some(d) => d,
+            .None => match env_path("USERPROFILE") {
+                .Some(u) => "$u\\AppData\\Local",
+                .None => return .Err("LOCALAPPDATA is not set"),
+            },
+        }
+        return .Ok(peek.win.install_binary_path(local))
+    }
+    let data = match env_path("XDG_DATA_HOME") {
+        .Some(d) => d,
+        .None => match home() {
+            .Ok(h) => "$h/.local/share",
+            .Err(e) => return .Err(e),
+        },
+    }
+    .Ok("$data/$SERVICE/$SERVICE")
+}
+
+/// $XDG_CONFIG_HOME/systemd/user/peek-blood.service, or under ~/.config.
+pub fn unit_path() -> Result<str, str> needs { std.sys.Env } {
+    let cfg = match env_path("XDG_CONFIG_HOME") {
+        .Some(c) => c,
+        .None => match home() {
+            .Ok(h) => "$h/.config",
+            .Err(e) => return .Err(e),
+        },
+    }
+    .Ok("$cfg/systemd/user/$SERVICE.service")
+}
+
+fn println(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn join_words(words: Vec<str>, sep: str) -> str {
+    let out = ""
+    for w in words {
+        if out.len() > 0 { out.push(sep) }
+        out.push(w)
+    }
+    out
+}
+
+fn systemctl(args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let full: Vec<str> = ["--user"]
+    for a in args { full.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: full,
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return .Err("could not run systemctl"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("`systemctl --user ${join_words(args, " ")}` failed")
+    }
+    .Ok(())
+}
+
+fn is_plain_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 45 || b == 95 || b == 46 || b == 47 || b == 61 || b == 58
+        || b == 44 || b == 64 || b == 43
+}
+
+/// One argument on a systemd ExecStart line.
+pub fn quote(arg: str) -> str {
+    let plain = arg.len() > 0
+    if plain {
+        for i in 0..arg.len() { if !is_plain_byte(arg.byte(i)) { plain = false } }
+    }
+    if plain { return arg.clone() }
+    let out = "\""
+    for c in arg.chars() {
+        if c == 92 { out.push("\\\\") }
+        else if c == 34 { out.push("\\\"") }
+        else if c == 37 { out.push("%%") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The words of a systemd ExecStart value, undoing `quote`.
+pub fn unquote(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quoted = false
+    let any = false
+    let esc = false
+    let pct = false
+    for c in line.chars() {
+        if esc {
+            word.push_scalar(c)
+            esc = false
+            continue
+        }
+        if pct {
+            pct = false
+            if c == 37 { continue }
+        }
+        if c == 34 {
+            quoted = !quoted
+            any = true
+        } else if c == 92 && quoted {
+            esc = true
+        } else if c == 37 {
+            word.push_scalar(37)
+            pct = true
+        } else if !quoted && (c == 32 || c == 9 || c == 13 || c == 10) {
+            if any || word.len() > 0 {
+                words.push(word.clone())
+                word = ""
+            }
+            any = false
+        } else {
+            word.push_scalar(c)
+        }
+    }
+    if any || word.len() > 0 { words.push(word) }
+    words
+}
+
+/// The flags on the ExecStart line of the unit installed now, if any.
+pub fn installed_flags(unit: str) -> Vec<str> {
+    for line in unit.lines() {
+        if line.starts_with("ExecStart=") {
+            let words = unquote(line[10..])
+            let out: Vec<str> = []
+            for i in 1..words.len() { out.push(words[i].clone()) }
+            return out
+        }
+    }
+    []
+}
+
+/// The systemd user unit text for `target` with `service_args`.
+pub fn render_unit(target: str, service_args: Vec<str>) -> str {
+    let parts: Vec<str> = [quote(target)]
+    for a in service_args { parts.push(quote(a)) }
+    let exec = join_words(parts, " ")
+    "# Written by `$SERVICE install`; run it again to change, `$SERVICE uninstall` to remove.\n[Unit]\nDescription=$SERVICE remote desktop host\nPartOf=graphical-session.target\nAfter=graphical-session.target\nRequisite=graphical-session.target\n\n[Service]\nExecStart=$exec\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n"
+}
+
+/// Copy `from` to `to` with mode 0755, removing any stale file at `to` first.
+pub fn copy_executable(from: str, to: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, peek.sys.C } {
+    let bytes = match try std.sys.Fs.read(from) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("cannot read $from"),
+    }
+    let _ = try std.sys.Fs.remove(to)
+    if std.os.target() is .Windows {
+        if (try std.sys.Fs.write(to, bytes)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(to)
+            return .Err("cannot write $to")
+        }
+        return .Ok(())
+    }
+    if std.os.target() is .Linux {
+        let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o755) {
+            .Ok(f) => f,
+            .Err(_) => return .Err("cannot create $to"),
+        }
+        let wrote = try std.sys.Fs.write_all(fd, bytes)
+        let closed = try std.sys.Fs.close(move fd)
+        if wrote is .Err(_) || closed is .Err(_) {
+            let _ = try std.sys.Fs.remove(to)
+            return .Err("cannot write $to")
+        }
+        let _ = try peek.sys.chmod(to, 0o755)
+    }
+    .Ok(())
+}
+
+fn dir_of(path: str) -> str {
+    if std.os.target() is .Windows {
+        let sep: u64 = 0
+        let has = false
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if b == 92 || b == 47 { sep = i; has = true }
+        }
+        return if has { path[..sep].clone() } else { "." }
+    }
+    (try std.path.parent(path)).ok() ?? "."
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ra = (try std.sys.Fs.resolve(a)).ok() ?? a.clone()
+    let rb = (try std.sys.Fs.resolve(b)).ok() ?? b.clone()
+    if std.os.target() is .Windows {
+        return std.text.ascii_lower_str(ra) == std.text.ascii_lower_str(rb)
+    }
+    ra == rb
+}
+
+fn flag_port(flags: Vec<str>) -> u16 {
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] == "--port" && i + 1 < flags.len() {
+            let n = std.num.parse_u64(flags[i + 1]) ?? 9182
+            if n > 0 && n <= 65535 { return n.to_u16() }
+        } else if flags[i].starts_with("--port=") {
+            let n = std.num.parse_u64(flags[i][7..]) ?? 9182
+            if n > 0 && n <= 65535 { return n.to_u16() }
+        }
+        i += 1
+    }
+    9182
+}
+
+fn run_win_cmd(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000,
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return .Err("could not run $program"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("`$program ${join_words(args, " ")}` failed: ${out.stderr.trim()}")
+    }
+    .Ok(())
+}
+
+/// Install `peek-blood` as a systemd user service (Linux) or Windows logon task
+/// + private-network firewall rule. With `.None`, keeps the flags of the last
+/// install (re-validating them with `check`).
+pub fn install(service_args: Option<Vec<str>>, check: (Vec<str>) -> Result<(), str>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
+    if std.os.target() is .Windows {
+        let target = match installed_exe() {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let dir = dir_of(target)
+        let flags_path = "$dir\\install-flags.txt"
+        let kept = service_args is .None
+        let flags: Vec<str> = match service_args {
+            .Some(list) => list.clone(),
+            .None => {
+                let existing = (try std.sys.Fs.read_text(flags_path)).ok() ?? ""
+                let old = unquote(existing.trim())
+                if check(old) is .Err(e) {
+                    return .Err("the flags of the last install (${join_words(old, " ")}) no longer work: $e.\nGive new ones after `$SERVICE install`, or `$SERVICE install --defaults` for none")
+                }
+                old
+            },
+        }
+        let source = match peek.win.self_exe_path() {
+            .Some(p) => p,
+            .None => return .Err("cannot find the running executable"),
+        }
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+            return .Err("cannot create $dir")
+        }
+        if !same_file(source, target) {
+            let staged = "$dir\\$SERVICE.new.exe"
+            let old_bin = "$dir\\$SERVICE.old.exe"
+            if copy_executable(source, staged) is .Err(e) { return .Err("cannot copy $SERVICE to $dir: $e") }
+            let _ = try std.sys.Fs.remove(old_bin)
+            if (try std.sys.Fs.exists(target)).ok() ?? false {
+                let _ = try std.sys.Fs.rename(target, old_bin)
+            }
+            if (try std.sys.Fs.rename(staged, target)) is .Err(_) {
+                let _ = try std.sys.Fs.rename(old_bin, target)
+                let _ = try std.sys.Fs.remove(staged)
+                return .Err("cannot place $target")
+            }
+        }
+        let saved_parts: Vec<str> = []
+        for a in flags { saved_parts.push(quote(a)) }
+        let _ = try std.sys.write_text(flags_path, join_words(saved_parts, " "))
+        if run_win_cmd("schtasks.exe", peek.win.logon_task_args(target, flags)) is .Err(e) { return .Err(e) }
+        let port = flag_port(flags)
+        let fw_args = peek.win.firewall_rule_args(port)
+        let fw_note = ""
+        if peek.win.Win.is_elevated() != 0 {
+            let _ = run_win_cmd("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=$SERVICE"])
+            if run_win_cmd("netsh.exe", fw_args) is .Err(e) { fw_note = "Note: firewall rule was not updated ($e)." }
+        } else {
+            fw_note = "Note: run in an elevated terminal to open private-network port $port:\n  netsh ${join_words(fw_args, " ")}"
+        }
+        let _ = run_win_cmd("schtasks.exe", ["/Run", "/TN", SERVICE])
+        println("$SERVICE now starts when you sign in, from $target.")
+        let shown = join_words(saved_parts, " ")
+        if flags.len() == 0 {
+            println("It runs with no flags.")
+        } else if kept {
+            println("It runs with the flags of the last install: $shown")
+        } else {
+            println("It runs with: $shown")
+        }
+        if fw_note.len() > 0 { println(fw_note) }
+        return .Ok(())
+    }
+    let path = match unit_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let kept = service_args is .None
+    let flags: Vec<str> = match service_args {
+        .Some(list) => list.clone(),
+        .None => {
+            let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            let old = installed_flags(existing)
+            if check(old) is .Err(e) {
+                return .Err("the flags of the last install (${join_words(old, " ")}) no longer work: $e.\nGive new ones after `$SERVICE install`, or `$SERVICE install --defaults` for none")
+            }
+            old
+        },
+    }
+    let source = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => return .Err("cannot find the running executable"),
+    }
+    let target = match installed_exe() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let dir = dir_of(target)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Err("cannot create $dir")
+    }
+    if !same_file(source, target) {
+        // Copy beside it and rename over it: a running peek-blood keeps its
+        // old inode, which writing directly onto it would fail on (ETXTBSY).
+        let staged = "$dir/.$SERVICE.new"
+        if copy_executable(source, staged) is .Err(e) { return .Err("cannot copy $SERVICE to $dir: $e") }
+        if (try std.sys.Fs.rename(staged, target)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(staged)
+            return .Err("cannot place $target")
+        }
+    }
+    let unit = render_unit(target, flags)
+    let unit_dir = dir_of(path)
+    if (try std.sys.Fs.make_dir_all(unit_dir)) is .Err(_) {
+        return .Err("cannot create $unit_dir")
+    }
+    if (try std.sys.write_text(path, unit)) is .Err(_) {
+        return .Err("cannot write $path")
+    }
+    if systemctl(["daemon-reload"]) is .Err(e) { return .Err(e) }
+    if systemctl(["enable", SERVICE]) is .Err(e) { return .Err(e) }
+    if systemctl(["restart", SERVICE]) is .Err(e) { return .Err(e) }
+
+    println("$SERVICE now starts with the graphical session, from $target.")
+    let quoted: Vec<str> = []
+    for a in flags { quoted.push(quote(a)) }
+    let shown = join_words(quoted, " ")
+    if flags.len() == 0 {
+        println("It runs with no flags.")
+    } else if kept {
+        println("It runs with the flags of the last install: $shown")
+    } else {
+        println("It runs with: $shown")
+    }
+    println("`journalctl --user -u $SERVICE` shows its output. Run `$SERVICE install` again after updating $SERVICE:")
+    println("it keeps these flags. Flags after it replace them, and `$SERVICE install --defaults` drops them.")
+    .Ok(())
+}
+
+/// Remove the systemd unit / Windows logon task and installed binary. Returns
+/// false when nothing was installed.
+pub fn uninstall() -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, peek.win.Win } {
+    if std.os.target() is .Windows {
+        let target = match installed_exe() {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let dir = dir_of(target)
+        let has_target = (try std.sys.Fs.exists(target)).ok() ?? false
+        let had_task = run_win_cmd("schtasks.exe", ["/Query", "/TN", SERVICE]) is .Ok(())
+        if !had_task && !has_target { return .Ok(false) }
+        if had_task {
+            let _ = run_win_cmd("schtasks.exe", ["/End", "/TN", SERVICE])
+            let _ = run_win_cmd("schtasks.exe", ["/Delete", "/TN", SERVICE, "/F"])
+        }
+        if peek.win.Win.is_elevated() != 0 {
+            let _ = run_win_cmd("netsh.exe", ["advfirewall", "firewall", "delete", "rule", "name=$SERVICE"])
+        }
+        let _ = try std.sys.Fs.remove("$dir\\install-flags.txt")
+        let _ = try std.sys.Fs.remove("$dir\\$SERVICE.prev.exe")
+        let _ = try std.sys.Fs.remove("$dir\\$SERVICE.old.exe")
+        if has_target {
+            if (try std.sys.Fs.remove(target)) is .Err(_) {
+                let _ = try std.sys.Fs.rename(target, "$dir\\$SERVICE.old.exe")
+            }
+        }
+        let _ = try std.sys.Fs.remove(dir)
+        println("Removed the $SERVICE logon task and $target.")
+        return .Ok(true)
+    }
+    let path = match unit_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let target = match installed_exe() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let has_unit = (try std.sys.Fs.exists(path)).ok() ?? false
+    let has_target = (try std.sys.Fs.exists(target)).ok() ?? false
+    if !has_unit && !has_target { return .Ok(false) }
+    if has_unit {
+        let _ = systemctl(["disable", "--now", SERVICE])
+        if (try std.sys.Fs.remove(path)) is .Err(_) { return .Err("cannot remove $path") }
+        let _ = systemctl(["daemon-reload"])
+    }
+    if has_target {
+        if (try std.sys.Fs.remove(target)) is .Err(_) { return .Err("cannot remove $target") }
+        let prev = "$target.prev"
+        if (try std.sys.Fs.exists(prev)).ok() ?? false { let _ = try std.sys.Fs.remove(prev) }
+        let _ = try std.sys.Fs.remove(dir_of(target))
+    }
+    println("Removed the $SERVICE service and $target.")
+    .Ok(true)
+}
+
+test "unit flags survive a round trip through quote and unquote" {
+    let flags: Vec<str> = ["--view-only", "--port", "9321", "--client", "/tmp/a b/café/dist", "--web", "100%\\\"x"]
+    let unit = render_unit("/home/u/.local/share/peek-blood/peek-blood", flags)
+    assert installed_flags(unit) == flags
+    assert installed_flags("[Service]\nExecStart=%h/.local/bin/peek-blood\n").len() == 0
+    assert installed_flags("").len() == 0
+}

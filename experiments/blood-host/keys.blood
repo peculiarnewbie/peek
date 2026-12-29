@@ -1,0 +1,93 @@
+/// The keyboard: a uinput device, which the compositor treats like any other,
+/// so its own layout decides what is typed.
+namespace peek.keys
+
+/// `KeyboardEvent.code` to Linux key code, as in src/platform/linux/input.rs.
+const KEYS: [(str, u16); 140] = [
+    ("Escape", 1), ("Digit1", 2), ("Digit2", 3), ("Digit3", 4), ("Digit4", 5), ("Digit5", 6), ("Digit6", 7),
+    ("Digit7", 8), ("Digit8", 9), ("Digit9", 10), ("Digit0", 11), ("Minus", 12), ("Equal", 13),
+    ("Backspace", 14), ("Tab", 15), ("KeyQ", 16), ("KeyW", 17), ("KeyE", 18), ("KeyR", 19), ("KeyT", 20),
+    ("KeyY", 21), ("KeyU", 22), ("KeyI", 23), ("KeyO", 24), ("KeyP", 25), ("BracketLeft", 26),
+    ("BracketRight", 27), ("Enter", 28), ("ControlLeft", 29), ("KeyA", 30), ("KeyS", 31), ("KeyD", 32),
+    ("KeyF", 33), ("KeyG", 34), ("KeyH", 35), ("KeyJ", 36), ("KeyK", 37), ("KeyL", 38), ("Semicolon", 39),
+    ("Quote", 40), ("Backquote", 41), ("ShiftLeft", 42), ("Backslash", 43), ("KeyZ", 44), ("KeyX", 45),
+    ("KeyC", 46), ("KeyV", 47), ("KeyB", 48), ("KeyN", 49), ("KeyM", 50), ("Comma", 51), ("Period", 52),
+    ("Slash", 53), ("ShiftRight", 54), ("NumpadMultiply", 55), ("AltLeft", 56), ("Space", 57),
+    ("CapsLock", 58), ("F1", 59), ("F2", 60), ("F3", 61), ("F4", 62), ("F5", 63), ("F6", 64), ("F7", 65),
+    ("F8", 66), ("F9", 67), ("F10", 68), ("NumLock", 69), ("ScrollLock", 70), ("Numpad7", 71),
+    ("Numpad8", 72), ("Numpad9", 73), ("NumpadSubtract", 74), ("Numpad4", 75), ("Numpad5", 76),
+    ("Numpad6", 77), ("NumpadAdd", 78), ("Numpad1", 79), ("Numpad2", 80), ("Numpad3", 81), ("Numpad0", 82),
+    ("NumpadDecimal", 83), ("IntlBackslash", 86), ("F11", 87), ("F12", 88), ("IntlRo", 89), ("Convert", 92),
+    ("KanaMode", 93), ("NonConvert", 94), ("NumpadEnter", 96), ("ControlRight", 97), ("NumpadDivide", 98),
+    ("PrintScreen", 99), ("AltRight", 100), ("Home", 102), ("ArrowUp", 103), ("PageUp", 104),
+    ("ArrowLeft", 105), ("ArrowRight", 106), ("End", 107), ("ArrowDown", 108), ("PageDown", 109),
+    ("Insert", 110), ("Delete", 111), ("AudioVolumeMute", 113), ("AudioVolumeDown", 114),
+    ("AudioVolumeUp", 115), ("NumpadEqual", 117), ("Pause", 119), ("NumpadComma", 121), ("Lang1", 122),
+    ("Lang2", 123), ("IntlYen", 124), ("MetaLeft", 125), ("MetaRight", 126), ("OSLeft", 125), ("OSRight", 126),
+    ("ContextMenu", 127),
+    ("BrowserBack", 158), ("BrowserForward", 159), ("MediaTrackNext", 163), ("MediaPlayPause", 164),
+    ("MediaTrackPrevious", 165), ("MediaStop", 166), ("BrowserHome", 172), ("BrowserRefresh", 173),
+    ("F13", 183), ("F14", 184), ("F15", 185), ("F16", 186), ("F17", 187), ("F18", 188), ("F19", 189),
+    ("F20", 190), ("F21", 191), ("F22", 192), ("F23", 193), ("F24", 194), ("BrowserSearch", 217),
+]
+
+const SET_EVBIT: u64 = 0x40045564
+const SET_KEYBIT: u64 = 0x40045565
+const DEV_CREATE: u64 = 0x5501
+const EV_KEY: u16 = 1
+
+pub fn lookup(code: str) -> Option<u16> {
+    for k in KEYS { if k.0 == code { return .Some(k.1) } }
+    .None
+}
+
+/// Make the keyboard. It lasts until the descriptor is closed.
+pub fn open() -> i32 needs { std.os.Libc, peek.sys.C } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    // O_WRONLY | O_NONBLOCK | O_CLOEXEC
+    let fd = std.os.Libc.open("/dev/uinput", 0x80801, 0)?
+    errdefer { let _ = try std.os.close(std.os.from_raw(fd)) }
+    let _ = peek.sys.C.ioctl(fd, SET_EVBIT, EV_KEY.to_u64())?
+    for k in KEYS { let _ = peek.sys.C.ioctl(fd, SET_KEYBIT, k.1.to_u64())? }
+    let _ = std.os.Libc.write(fd, device())?
+    let _ = peek.sys.C.ioctl(fd, DEV_CREATE, 0)?
+    fd
+}
+
+/// `struct uinput_user_dev`: a name, an id, and no axes.
+priv fn device() -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_str("peek (Blood) keyboard")
+    d.resize(80, 0)
+    d.push_u16_le(3) // BUS_USB
+    d.push_u16_le(0x7065)
+    d.push_u16_le(0x656b)
+    d.push_u16_le(1)
+    d.resize(1116, 0)
+    d
+}
+
+/// A key's `struct input_event`, and the report that ends it. The kernel
+/// fills in the times.
+priv fn events(key: u16, down: bool) -> std.bytes.Bytes {
+    let e = std.bytes.Bytes.zeroed(48)
+    e.put_u16_le(16, EV_KEY)
+    e.put_u16_le(18, key)
+    e.put_u32_le(20, if down { 1 } else { 0 })
+    e
+}
+
+pub fn press(fd: i32, key: u16, down: bool) needs { std.os.Libc } {
+    let _ = try std.os.Libc.write(fd, events(key, down))
+}
+
+test "codes map to keys, and unknown ones to none" {
+    assert (lookup("KeyA") ?? 0) == 30 && (lookup("Escape") ?? 0) == 1
+    assert lookup("Nonsense") is .None && lookup("") is .None
+}
+
+test "the kernel's structures have their sizes" {
+    assert device().len() == 1116
+    let e = events(30, true)
+    assert e.len() == 48 && e.byte(16) == 1 && e.byte(18) == 30 && e.byte(20) == 1 && e.byte(40) == 0
+}

@@ -1,0 +1,1442 @@
+/// The server: one thread waiting on the listener, every connection and the
+/// compositor. Only encoding a frame uses more threads.
+namespace peek.server
+
+const PROTOCOL: str = "4"
+/// What a viewer may set, on connecting and in a `cfg` message: numbers and
+/// names first, then switches.
+const SETTINGS: [str; 14] = ["mon", "scale", "fps", "q", "auto", "soft", "lossless", "copy", "strip", "pal", "cache", "webp", "vid", "stat"]
+pub const VERSION: str = peek.update.VERSION
+const LISTENER: u64 = 1u64 << 63
+const COMPOSITOR: u64 = 1u64 << 62
+/// Marks the pipes of the clipboard.
+const PIPE: u64 = 1u64 << 61
+/// Marks the pipes of providers.
+const PROVIDER: u64 = 1u64 << 60
+/// Marks the signalfd for graceful SIGINT/SIGTERM shutdown.
+const SIGNAL: u64 = 1u64 << 59
+const MS: u64 = 1_000_000
+const CAPTURE_EVERY: u64 = 16_600_000
+const IDLE_RELEASE: u64 = 5000 * MS
+const RECENT: u64 = 20 * MS
+/// How soon the compositor hands over an image that has changed.
+const ANSWERS_WITHIN: u64 = 5 * MS
+/// How long after the last viewer left the next is taken for the same one.
+const BACK: u64 = 1500 * MS
+const RETRY: u64 = 300 * MS
+const PING_EVERY: u64 = 5000 * MS
+const DEAD_AFTER: u64 = 15000 * MS
+const MAX_CLIENTS: u64 = 64
+/// The first byte of a list of the tiles a browser has on disk.
+const OFFER: u8 = 3
+/// A pasted image is the longest message there is.
+const MAX_MESSAGE: u64 = peek.clipboard.MAX_IMAGE + 4096
+/// Answers waiting for a slow reader, before its requests are left unread.
+const MAX_OUT: u64 = 1 << 20
+const TCP_NOTSENT_LOWAT: i32 = 25
+
+pub shareable extern service Brotli {
+    fn compress(src: [u8], quality: u32, mut out: [u8]) -> i64 = "peek_brotli_compress";
+}
+
+pub struct Asset {
+    path: str
+    content_type: str
+    body: std.bytes.Bytes
+    gzip: std.bytes.Bytes
+    br: std.bytes.Bytes
+}
+
+pub struct Config {
+    ip: std.sys.IpAddr
+    port: u16
+    view_only: bool
+    token: str
+    /// The compositor's socket.
+    display: str
+    /// What `/.well-known/peek` answers beside the providers, as the inside of an object.
+    about: str
+    name: str
+    /// Origins of hosted clients, whose pages may connect with a token.
+    web: Vec<str>
+    assets: Vec<Asset>
+    /// The page that manages plugins, or empty.
+    manager: std.bytes.Bytes
+}
+
+pub struct Server {
+    config: Config
+    poll: std.sys.Poller
+    clients: Vec<peek.client.Client>
+    wayland: Option<peek.wayland.Wayland> = .None
+    screens: Vec<peek.screen.Screen>
+    /// Per monitor: when its last capture was due, and it last had a viewer.
+    captured_at: Vec<u64>
+    watched_at: Vec<u64>
+    /// When its next image was asked for.
+    asked_at: Vec<u64>
+    retry_at: u64 = 0
+    /// Why there is no compositor, so that it is said only once.
+    lost: str = ""
+    /// The uinput keyboard, or -1.
+    keyboard: i32 = -1
+    pairing: peek.pairing.Pairing
+    clipboard: peek.clipboard.Clipboard
+    plugins: peek.plugins.Plugins
+    operations: peek.operations.Grants
+    updater: peek.update.Updater
+    /// The last channel given to a connection or a request.
+    last_id: u64 = 0
+    /// Somebody is looking at the screen, as providers were last told.
+    watched: bool = false
+    /// Reused JPEG quantization tables for idle warm-preview preparation.
+    preview_tables: Vec<peek.jpeg.Tables>
+    /// Windows DXGI capture handle, monitor bounds `[x, y, w, h]`, and state.
+    win_cap: u64 = 0
+    win_mons: Vec<[i32; 4]>
+    win_back: Vec<u64>
+    win_timer: bool = false
+    win_clip_seq: u32 = 0
+    win_cursor: i32 = -1
+    win_blocked: bool = false
+    win_poll_at: u64 = 0
+}
+
+/// `body` as a gzip file.
+pub fn gzip(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+    out.push_bytes(std.compress.deflate.deflate_level(body, 6))
+    out.push_u32_le(std.hash.crc32(body))
+    out.push_u32_le(body.len().to_u32())
+    out
+}
+
+/// `body` as a Brotli stream (quality 6, pre-compressed once at startup).
+pub fn brotli(body: [u8]) -> std.bytes.Bytes needs { Brotli } {
+    if body.len() == 0 { return std.bytes.Bytes.new() }
+    let cap = body.len() + body.len() / 8 + 128
+    let buf: Vec<u8> = Vec.zeroed_u8(cap)
+    let n = Brotli.compress(body, 6, mut buf)
+    if n <= 0 { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf.view_of()[..n.to_u64()])
+    out
+}
+
+priv fn close(fd: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(fd)) ?? () }
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("peek: $what") }
+
+priv fn param(query: str, name: str) -> str { peek.http.param(query, name) ?? "" }
+
+// ---------------------------------------------------------------- connections
+
+fn Server.accept(mut s: Server, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, peek.sys.C } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let got = (try std.sys.Net.accept_nonblocking(l)).ok()
+        let _ = std.os.into_raw(move l)
+        match got {
+            .None => return,
+            .Some(sock) => {
+                std.os.set_option(sock, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
+                let fd = std.os.into_raw(move sock)
+                let peer = peek.sys.peer_addr(fd) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+                let ok_ip = if s.config.token.len() == 0 {
+                    peek.http.tailnet_connection(peer, peek.sys.local_addr(fd))
+                } else {
+                    peek.http.allowed_ip(peer)
+                }
+                let token = std.sys.Token { raw: fd.to_u64() }
+                if !ok_ip || s.clients.len() >= MAX_CLIENTS
+                    || (try std.sys.Poll.register(mut s.poll, fd, token, std.sys.Interest.of(.Readable))) is .Err(_) {
+                    close(fd)
+                } else {
+                    let c = peek.client.Client.new(fd, peer, now)
+                    s.last_id += 1
+                    c.id = s.last_id
+                    s.clients.push(move c)
+                }
+            },
+        }
+    }
+}
+
+/// Take in what a connection sent.
+fn Server.read(mut s: Server, i: u64, now: u64) needs { std.sys.Net } {
+    let f = std.os.from_raw(s.clients[i].fd)
+    let got = try std.sys.Net.recv_upto(f, mut s.clients[i].inbox, 65536)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => if n == 0 { s.clients[i].dead = true } else { s.clients[i].heard_at = now },
+        .Err(e) => if !again(e) { s.clients[i].dead = true },
+    }
+    if s.clients[i].inbox.len() > MAX_MESSAGE * 2 { s.clients[i].dead = true }
+}
+
+priv fn again(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Send what the socket has room for.
+fn Server.flush(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    s.refill(i)
+    if s.clients[i].dead { return }
+    while s.clients[i].out_at < s.clients[i].out.len() {
+        let f = std.os.from_raw(s.clients[i].fd)
+        let put = try std.sys.Net.send_from(f, s.clients[i].out, s.clients[i].out_at)
+        let _ = std.os.into_raw(move f)
+        match put {
+            .Ok(n) => {
+                s.clients[i].out_at += n
+                // A download says nothing while it goes on.
+                if s.clients[i].file >= 0 { s.clients[i].heard_at = now + DOWNLOAD_WAITS }
+            },
+            .Err(e) => {
+                if !again(e) { s.clients[i].dead = true }
+                break
+            },
+        }
+    }
+    let left = s.clients[i].out_at < s.clients[i].out.len()
+    if !left {
+        s.clients[i].out.clear()
+        s.clients[i].out_at = 0
+        if s.clients[i].closing { s.clients[i].dead = true }
+    }
+    if s.clients[i].file >= 0 { left = true }
+    if left != s.clients[i].wants_write && !s.clients[i].dead {
+        let interest = std.sys.Interest.of(.Readable)
+        if left { interest = interest.with(.Writable) }
+        let fd = s.clients[i].fd
+        std.sys.Poll.modify(mut s.poll, fd, std.sys.Token { raw: fd.to_u64() }, interest) ?? ()
+        s.clients[i].wants_write = left
+    }
+}
+
+/// Answer every whole request or message received so far.
+fn Server.take(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env } {
+    if s.clients[i].upload is .Some(_) {
+        s.feed_upload(i, now)
+    }
+    while !s.clients[i].dead && !s.clients[i].closing && s.clients[i].out.len() < MAX_OUT && s.clients[i].asking is .None && s.clients[i].upload is .None && s.clients[i].file < 0 {
+        let more = if s.clients[i].open() { s.take_message(i, now) } else { s.take_request(i, now) }
+        if !more { return }
+    }
+}
+
+fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env } {
+    if s.clients[i].inbox.len() == 0 { return false }
+    match peek.http.parse(s.clients[i].inbox) {
+        .Partial => false,
+        .Bad => {
+            peek.http.push_response(mut s.clients[i].out, "400 Bad Request", "text/plain", "Connection: close\r\n", "")
+            s.clients[i].closing = true
+            false
+        },
+        .StreamUpload { request, head_size, content_length } => {
+            s.clients[i].inbox.consume(head_size)
+            s.start_operation_upload(i, request, content_length, now)
+            true
+        },
+        .Request { request, size } => {
+            let close_after = request.close
+            s.clients[i].inbox.consume(size)
+            if request.path == "/ws" { s.upgrade(i, request, now) }
+            else if page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
+            else {
+                s.respond(i, request, now)
+                if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].asking is .None && s.clients[i].upload is .None {
+                    s.clients[i].closing = true
+                }
+            }
+            true
+        },
+    }
+}
+
+fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env } {
+    let api = r.path.starts_with("/api/") || r.path == "/.well-known/peek"
+    if api && r.method == "OPTIONS" {
+        s.answer(i, r, "204 No Content", "text/plain", "")
+        return
+    }
+    if r.path == "/api/pair" && r.method == "POST" {
+        s.pair(i, r, now)
+        return
+    }
+    if r.path == "/api/update" && r.method == "POST" {
+        s.handle_update(i, r, now)
+        return
+    }
+    if r.path == "/api/restart" && r.method == "POST" {
+        s.handle_restart(i, r, now)
+        return
+    }
+    if r.path == "/api/pair-code" || r.path == "/api/clients" || r.path == "/api/clients/revoke" {
+        s.command(i, r, now)
+        return
+    }
+    if s.for_providers(i, r, now) { return }
+    if r.method != "GET" {
+        peek.http.push_response(mut s.clients[i].out, "405 Method Not Allowed", "text/plain", "", "")
+        return
+    }
+    if r.path == "/.well-known/peek" {
+        let upd = if s.config.view_only { "null" } else {
+            match s.updater.available() {
+                .Some(v) => std.json.encode(v),
+                .None => "null",
+            }
+        }
+        let about = "{${s.config.about},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        s.answer(i, r, "200 OK", "application/json", about)
+        return
+    }
+    if r.path.starts_with("/api/clip/") {
+        match s.clipboard.fetch(r.path[10..], now) {
+            .Some(png) => s.answer(i, r, "200 OK", "image/png", png),
+            .None => s.answer(i, r, "404 Not Found", "text/plain", "This image is fetched or expired."),
+        }
+        return
+    }
+    for a in s.config.assets {
+        if a.path == r.path {
+            let head = "Cache-Control: no-cache\r\nVary: Accept-Encoding\r\n"
+            if r.br && a.br.len() > 0 {
+                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
+            } else if r.gzip {
+                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
+            } else {
+                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, a.body)
+            }
+            return
+        }
+    }
+    peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "Not found")
+}
+
+/// Answer a request that a hosted client may read too.
+fn Server.answer(mut s: Server, i: u64, r: peek.http.Request, status: str, content_type: str, body: [u8]) {
+    let head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
+    peek.http.push_response(mut s.clients[i].out, status, content_type, head, body)
+}
+
+/// Trade a one-time code for a token of this browser's own.
+fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    // Other pages must not even try. Outside a browser there is no origin.
+    if r.origin.len() > 0 && !s.config.web.contains(r.origin) && !peek.http.origin_ok(r.host, r.origin) {
+        s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"origin\"}")
+        return
+    }
+    let m = std.json.Cursor.new(r.body)
+    let read = try { (m.str_or("code", "")?, m.str_or("label", "")?) }
+    let (code, label) = read.ok() ?? {
+        s.answer(i, r, "400 Bad Request", "application/json", "{\"error\":\"request\"}")
+        return
+    }
+    let wall = unix_seconds()
+    let from = peek.http.client_ip(s.clients[i].ip, r)
+    match s.pairing.redeem(code, label, now, wall) ?? .Busy {
+        .Paired { browser, label, token } => {
+            say("paired a browser: $label ($browser) from $from")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("token", token)
+            w.field_str("client", browser)
+            w.field_str("id", s.pairing.host_id)
+            w.field_str("name", s.config.name)
+            w.end_object()
+            s.answer(i, r, "200 OK", "application/json", w.finish())
+        },
+        .Invalid => {
+            say("wrong pairing code from $from")
+            s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"code\"}")
+        },
+        .Busy => s.answer(i, r, "429 Too Many Requests", "application/json", "{\"error\":\"busy\"}"),
+    }
+}
+
+/// Authenticate a host-control request (/api/update, /api/restart): either
+/// local CLI with local-secret, or an authenticated browser when not view-only.
+fn Server.host_request(mut s: Server, i: u64, r: peek.http.Request) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let no_token = s.config.token.len() == 0
+    let local = r.origin.len() == 0 && peek.http.token_ok(r.bearer, s.pairing.local_secret)
+    let web = s.config.web.contains(r.origin)
+    if !local && r.origin.len() > 0 && !web && !peek.http.origin_ok_trusted(r.host, r.origin, no_token) {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("origin"))
+        return .None
+    }
+    let raw_body = if r.body.len() == 0 && (r.bearer.len() > 0 || no_token) { b"{}".to_vec() } else { r.body.clone() }
+    let (obj, body_token) = (try without_token(raw_body)).ok() ?? {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
+        return .None
+    }
+    if !local {
+        let given = if r.bearer.len() > 0 { r.bearer.clone() } else { body_token }
+        let authed = s.pairing.check(given, unix_seconds()) is .Some(_)
+            || (if no_token { !web } else { peek.http.token_ok(given, s.config.token) })
+        if !authed {
+            s.answer(i, r, "403 Forbidden", JSON, refusal("token"))
+            return .None
+        }
+        if s.config.view_only {
+            s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
+            return .None
+        }
+    }
+    .Some((local, obj))
+}
+
+fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, peek.sys.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let (local, obj) = s.host_request(i, r) ?? return
+    let c = std.json.Cursor.new(obj)
+    let do_check = (try c.bool_or("check", false)).ok() ?? false
+    if do_check {
+        match s.updater.check_self() {
+            .Ok(checked) => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("t", "checked")
+                w.field_str("version", checked.version)
+                w.field_str("latest", checked.latest)
+                match checked.update {
+                    .Some(v) => w.field_str("update", v),
+                    .None => w.field_null("update"),
+                }
+                w.end_object()
+                s.answer(i, r, "200 OK", JSON, w.finish())
+            },
+            .Err(why) => s.answer(i, r, "409 Conflict", JSON, refusal(why)),
+        }
+        return
+    }
+    let channel: Option<str> = .None
+    if local {
+        let ch = (try c.str_or("channel", "")).ok() ?? ""
+        if ch.len() > 0 {
+            if ch != "stable" && ch != "next" {
+                s.answer(i, r, "400 Bad Request", JSON, refusal("no such channel"))
+                return
+            }
+            channel = .Some(ch)
+        }
+    }
+    let back = local && ((try c.bool_or("rollback", false)).ok() ?? false)
+    let who = if local { "peek-blood update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
+    say("update: asked by $who")
+    let done = if back { s.updater.rollback_self(now) } else { s.updater.update_self(channel, now) }
+    match done {
+        .Ok(.Current { version }) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("t", "current")
+            w.field_str("version", version)
+            w.end_object()
+            s.answer(i, r, "200 OK", JSON, w.finish())
+        },
+        .Ok(.Changed { from, to }) => {
+            say("update: $from to $to; restarting")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("t", "updated")
+            w.field_str("from", from)
+            w.field_str("to", to)
+            w.field_str("instance", s.updater.instance)
+            w.end_object()
+            s.answer(i, r, "200 OK", JSON, w.finish())
+        },
+        .Err(why) => {
+            say("update: $why")
+            s.answer(i, r, "409 Conflict", JSON, refusal(why))
+        },
+    }
+}
+
+fn Server.handle_restart(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let _ = s.host_request(i, r) ?? return
+    match s.updater.restart_soon(now) {
+        .Ok(()) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("t", "restarting")
+            w.field_str("instance", s.updater.instance)
+            w.end_object()
+            s.answer(i, r, "200 OK", JSON, w.finish())
+        },
+        .Err(why) => s.answer(i, r, "409 Conflict", JSON, refusal(why)),
+    }
+}
+
+/// Requests from commands on this machine. They hold the secret in the config
+/// folder, and browsers, which name their origin, are refused.
+fn Server.command(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Fs, peek.win.Win } {
+    if r.origin.len() > 0 || !peek.http.token_ok(r.bearer, s.pairing.local_secret) {
+        peek.http.push_response(mut s.clients[i].out, "403 Forbidden", "text/plain", "", "")
+    } else if r.path == "/api/pair-code" && r.method == "POST" {
+        let offer = s.offer(now, "")
+        peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", offer)
+    } else if r.path == "/api/clients" && r.method == "GET" {
+        peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", s.pairing.list())
+    } else if r.path == "/api/clients/revoke" && r.method == "POST" {
+        let id = std.text.from_utf8_lossy(r.body).trim().clone()
+        if !s.pairing.revoke(id) {
+            peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "")
+            return
+        }
+        say("unpaired browser $id")
+        for c in mut s.clients { if c.open() && c.browser == id { c.refuse(4403, "unpaired") } }
+        peek.http.push_response(mut s.clients[i].out, "204 No Content", "text/plain", "", "")
+    } else {
+        peek.http.push_response(mut s.clients[i].out, "405 Method Not Allowed", "text/plain", "", "")
+    }
+}
+
+/// A new code, and where to use it: Tailscale Serve links when configured,
+/// and this machine's own page on its private networks. As a message of type
+/// `t`, if one is given.
+pub fn Server.offer(mut s: Server, now: u64, t: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Random, peek.win.Win } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if t.len() > 0 { w.field_str("t", t) }
+    match (try s.pairing.new_code(now)).ok() {
+        .None => w.field_str("error", "no random numbers"),
+        .Some(made) => {
+            let code = peek.pairing.shown(made)
+            let ts_name = peek.tailscale.tailscale_name()
+            let host: Option<str> = .None
+            if ts_name is .Some(ts) {
+                if peek.tailscale.tailscale_cmd() is .Some(cmd) {
+                    if peek.tailscale.serve_status(cmd) is .Ok(status) {
+                        let target = peek.tailscale.serve_target(s.config.ip, s.config.port)
+                        if peek.tailscale.peek_port(status, ts, target) is .Some(p) {
+                            host = .Some(peek.tailscale.serve_host(ts, p))
+                        }
+                    }
+                }
+            }
+            let serve_unset = ts_name is .Some(_) && host is .None
+            w.field_str("code", code)
+            w.field_u64("expires", peek.pairing.CODE_SECONDS)
+            w.field_str("name", s.config.name)
+            match host {
+                .Some(h) => w.field_str("host", h),
+                .None => w.field_null("host"),
+            }
+            if s.config.web.len() > 0 { w.field_str("web", s.config.web[0]) } else { w.field_null("web") }
+            match host {
+                .Some(h) if s.config.web.len() > 0 => w.field_str("link", peek.tailscale.pair_link(s.config.web[0], h, s.config.name, made)),
+                _ => w.field_null("link"),
+            }
+            match host {
+                .Some(h) => w.field_str("own", peek.tailscale.own_link(h, made)),
+                .None => w.field_null("own"),
+            }
+            w.key("lan")
+            w.begin_array()
+            if s.config.token.len() > 0 {
+                for ip in peek.tailscale.lan_addresses(s.config.ip) {
+                    w.str("http://${std.sys.Ipv4Addr.from_bits(ip).text()}:${s.config.port}/#code=$code")
+                }
+            }
+            w.end_array()
+            w.field_bool("serve_unset", serve_unset)
+            w.field_bool("tailscale_only", s.config.token.len() == 0)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Accept a socket. A refusal comes after it, since only then can the page
+/// read the reason.
+fn Server.shake_hands(mut s: Server, i: u64, r: peek.http.Request) -> bool {
+    if !r.upgrade || r.key.len() == 0 || r.method != "GET" {
+        peek.http.push_response(mut s.clients[i].out, "426 Upgrade Required", "text/plain", "", "")
+        return false
+    }
+    let key = peek.ws.accept(r.key)
+    s.clients[i].out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n")
+    true
+}
+
+/// Open a viewer's socket.
+fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, peek.win.Win } {
+    if !s.shake_hands(i, r) { return }
+    let no_token = s.config.token.len() == 0
+    let web = s.config.web.contains(r.origin)
+    if !peek.http.origin_ok_trusted(r.host, r.origin, no_token) && !web {
+        s.clients[i].refuse(4401, "bad origin")
+        return
+    }
+    let token = param(r.query, "token")
+    if s.pairing.check(token, unix_seconds()) is .Some(browser) {
+        s.clients[i].browser = browser
+    } else if no_token {
+        if web {
+            s.clients[i].refuse(4403, "bad token")
+            return
+        }
+    } else if !peek.http.token_ok(token, s.config.token) {
+        s.clients[i].refuse(4403, "bad token")
+        return
+    }
+    if param(r.query, "v") != PROTOCOL {
+        s.clients[i].refuse(4426, "outdated")
+        return
+    }
+    s.clients[i].live = true
+    s.clients[i].asked_at = now
+    if std.os.target() is .Linux && !peek.http.is_loopback(s.clients[i].ip) {
+        // What is not on its way yet waits here, where a newer picture can
+        // still take its place. A proxy on this machine says nothing of the link.
+        let f = std.os.from_raw(s.clients[i].fd)
+        std.os.set_option(f, std.os.IPPROTO_TCP, TCP_NOTSENT_LOWAT, 16384) ?? ()
+        let _ = std.os.into_raw(move f)
+    }
+    for name in SETTINGS { s.clients[i].set(name, param(r.query, name)) }
+    s.clients[i].set("img", param(r.query, "img"))
+    s.clients[i].set("clipurl", param(r.query, "clipurl"))
+    s.clients[i].visible = param(r.query, "vis") != "0"
+    let files = param(r.query, "pcache")
+    if s.clients[i].link.view.cache && (files == "1" || files == "2") {
+        s.clients[i].offers = true
+        if files == "2" {
+            // It lists its tiles first, then says that it is watching.
+            s.clients[i].arriving = s.clients[i].visible
+            s.clients[i].visible = false
+        }
+    }
+    if s.wayland is .Some(_) || s.win_cap != 0 { s.hello(i) }
+    let mon = s.clients[i].link.view.mon
+    s.clients[i].back = mon < s.watched_at.len() && s.watched_at[mon] > 0 && now < s.watched_at[mon] + BACK
+}
+
+/// Describe the monitors. The first one goes out as soon as they are known.
+fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
+    let list = ""
+    let count: u64 = 0
+    let clipboard = false
+    let extra = ""
+    if std.os.target() is .Windows {
+        if s.win_cap == 0 || s.win_mons.len() == 0 { return }
+        for m in s.win_mons {
+            if list.len() > 0 { list = "$list," }
+            list = "$list{\"w\":${m[2]},\"h\":${m[3]}}"
+        }
+        count = s.win_mons.len()
+        clipboard = s.clipboard.on
+        let sas_code = peek.win.Win.sas_state(peek.win.Win.is_system())
+        let sas = if sas_code == 0 { "ready" } else if sas_code == 1 { "service" } else { "policy" }
+        extra = ",\"sas\":\"$sas\""
+    } else {
+        let .Some(w) = s.wayland else { return }
+        for m in w.monitors {
+            if list.len() > 0 { list = "$list," }
+            list = "$list{\"w\":${m.width()},\"h\":${m.height()}}"
+        }
+        count = w.monitors.len()
+        clipboard = s.clipboard.on && w.seat.device != 0
+    }
+    if s.clients[i].link.view.mon >= count { s.clients[i].link.view.mon = 0 }
+    let mon = s.clients[i].link.view.mon
+    let files = if s.clients[i].offers || s.clients[i].shared.caches.len() == 2 { ",\"pcache\":1" } else { "" }
+    s.clients[i].text("{\"t\":\"hello\",\"monitors\":[$list],\"mon\":$mon,\"viewOnly\":${s.config.view_only},\"clipboard\":$clipboard,\"viewport\":2,\"version\":\"$VERSION\"$files$extra}")
+}
+
+// ------------------------------------------------------------------- messages
+
+fn Server.take_message(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+    match peek.ws.next(s.clients[i].inbox, MAX_MESSAGE) {
+        .Partial => false,
+        .Bad => { s.clients[i].refuse(1002, "bad frame"); false },
+        .Frame(f) => {
+            s.clients[i].inbox.consume(f.size)
+            if f.opcode == peek.ws.PING {
+                peek.ws.push_message(mut s.clients[i].out, peek.ws.PONG, f.payload)
+            } else if f.opcode == peek.ws.CLOSE {
+                s.clients[i].refuse(1000, "")
+            } else if f.opcode != peek.ws.PONG {
+                s.take_piece(i, f, now)
+            }
+            true
+        },
+    }
+}
+
+/// A message, or a piece of one: browsers send a big image in several.
+fn Server.take_piece(mut s: Server, i: u64, f: peek.ws.Frame, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+    let more = s.clients[i].pieces_are != 0
+    if (f.opcode == peek.ws.MORE) != more || s.clients[i].pieces.len() + f.payload.len() > MAX_MESSAGE {
+        s.clients[i].refuse(1002, "unexpected frame")
+        return
+    }
+    if !more && f.fin {
+        s.whole(i, f.opcode, f.payload, now)
+        return
+    }
+    if !more { s.clients[i].pieces_are = f.opcode }
+    s.clients[i].pieces.push_bytes(f.payload)
+    if f.fin {
+        let opcode = s.clients[i].pieces_are
+        let payload = s.clients[i].pieces.view_of().to_vec()
+        s.clients[i].pieces_are = 0
+        s.clients[i].pieces.clear()
+        s.whole(i, opcode, payload, now)
+    }
+}
+
+fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+    if s.clients[i].page != "" {
+        s.from_page(i, opcode, payload, now)
+        return
+    }
+    if opcode == peek.ws.BINARY {
+        if payload.len() > 0 && payload[0] == OFFER {
+            let salt = std.sys.Random.bytes(8) ?? return
+            s.clients[i].offer(payload[1..], std.bytes.load_u64_le(salt, 0))
+            return
+        }
+        // Or an image pasted there, as PNG.
+        if payload.len() > 1 && payload[0] == 1 && !s.config.view_only && s.clipboard.take_image(payload[1..]) {
+            s.put_on_clipboard(.Image, payload[1..])
+        }
+        return
+    }
+    try { s.message(i, std.json.Cursor.new(payload), now)? } catch {
+        // Not a message we know: a newer client's, say.
+        _ => {},
+    }
+}
+
+fn Server.put_on_clipboard(mut s: Server, kind: peek.seat.Kind, bytes: [u8]) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if kind is .Text {
+            let _ = peek.win.Win.clip_write_utf8(bytes)
+            s.win_clip_seq = peek.win.Win.clip_seq()
+        }
+        return
+    }
+    let .Some(w) = s.wayland.take() else { return }
+    let done = try peek.seat.offer(mut w, kind, bytes.to_vec())
+    s.wayland = .Some(move w)
+    if done is .Err(.Lost { why }) { s.lose(why) }
+}
+
+/// Type text as characters, whatever the keyboard layout here.
+fn Server.type_text(mut s: Server, text: str, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        let _ = peek.win.Win.desktop_follow()
+        peek.win.type_text(text)
+        return
+    }
+    let .Some(w) = s.wayland.take() else { return }
+    let failed = try {
+        if !peek.seat.write(mut w, text, (now / MS & 0xffff_ffff).to_u32())? { say("cannot type text: the compositor offers no virtual keyboard, or no layout") }
+        ""
+    } catch {
+        peek.wayland.Error.Lost { why } => why,
+        std.os.Errno { code } => {
+            say("cannot type text (errno $code)")
+            ""
+        },
+    }
+    s.wayland = .Some(move w)
+    if failed.len() > 0 { s.lose(failed) }
+}
+
+/// Something was copied here: tell the viewers.
+fn Server.spread(mut s: Server, news: peek.clipboard.News, now: u64) needs { std.sys.Random } {
+    match news {
+        .Text(text) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("t", "clip")
+            w.field_str("s", text)
+            w.end_object()
+            let message = w.finish()
+            for c in mut s.clients { if c.live && !c.closing { c.text(message) } }
+        },
+        .Image(png) => for i in 0..s.clients.len() {
+            if !s.clients[i].live || s.clients[i].closing || !s.clients[i].visible || !s.clients[i].images { continue }
+            if s.clients[i].clip_url {
+                // Fetched on its own, so it does not hold up the screen.
+                let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? return)
+                s.clipboard.keep(id, png, now)
+                s.clients[i].text("{\"t\":\"clipimg\",\"id\":\"$id\"}")
+            } else {
+                peek.ws.push_head(mut s.clients[i].out, peek.ws.BINARY, png.len() + 1)
+                s.clients[i].out.push_byte(2)
+                s.clients[i].out.push_bytes(png)
+            }
+        },
+    }
+}
+
+fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { std.json.Bad } {
+    let t = m.str_or("t", "")?
+    if t == "ack" {
+        let seq = m.u64_or("s", 0)?
+        if seq <= 0xffff_ffff { s.clients[i].link.ack(seq.to_u32(), now) }
+    } else if t == "ping" {
+        let n = m.f64_or("n", 0.0)?
+        s.clients[i].text("{\"t\":\"pong\",\"n\":$n}")
+    } else if t == "vis" {
+        s.clients[i].visible = m.bool_or("v", true)?
+        s.clients[i].arriving = false
+        // Changes from while it was asleep are not latency.
+        s.clients[i].pending_since = .None
+    } else if t == "cfg" {
+        let before = s.clients[i].link.view
+        for n in 0..SETTINGS.len() {
+            let name = SETTINGS[n]
+            if n < 3 {
+                if m.opt_u64(name)? is .Some(v) { s.clients[i].set(name, "$v") }
+            } else if n == 3 {
+                s.clients[i].set(name, m.str_or(name, "")?)
+            } else if name == "vid" {
+                if (try m.opt_u64(name)).ok() is .Some(.Some(v)) { s.clients[i].set(name, "$v") }
+                else if (try m.opt_bool(name)).ok() is .Some(.Some(on)) { s.clients[i].set(name, if on { "1" } else { "0" }) }
+            } else if m.opt_bool(name)? is .Some(on) {
+                s.clients[i].set(name, if on { "1" } else { "0" })
+            }
+        }
+        if s.clients[i].link.view.mon != before.mon {
+            let to = s.clients[i].link.view.mon
+            // What it holds is held on the monitor it leaves.
+            s.clients[i].link.view.mon = before.mon
+            s.release_held(i, now)
+            s.clients[i].link.view.mon = to
+        }
+        if s.clients[i].settle(before, now) { s.hello(i) }
+    } else if t == "clipimg" {
+        s.clients[i].images = m.bool_or("on", false)?
+    } else if t == "viewport" {
+        let mon = m.u64_or("mon", s.clients[i].link.view.mon)?
+        let w = m.u64_or("w", 0)?
+        let h = m.u64_or("h", 0)?
+        let drag = m.bool_or("drag", false)?
+        let cells: Option<[u64; 4]> = .None
+        if m.opt_field("r")? is .Some(arr) {
+            let cur = arr
+            let vals: Vec<u64> = []
+            while (try cur.next_elem()).ok() is .Some(.Some(el)) {
+                if (try el.as_u64()).ok() is .Some(v) { vals.push(v) }
+            }
+            if vals.len() == 4 { cells = .Some([vals[0], vals[1], vals[2], vals[3]]) }
+        }
+        s.clients[i].set_viewport(mon, w, h, cells, drag, now)
+    } else if t == "open" || t == "to" || t == "close" {
+        s.for_channel(i, t, m)?
+    } else if t == "paircode" {
+        let offer = s.offer(now, "paircode")
+        s.clients[i].text(offer)
+    } else if !s.config.view_only {
+        s.input(i, t, m, now)?
+    }
+}
+
+fn Server.input(mut s: Server, i: u64, t: str, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } fails { std.json.Bad } {
+    let mon = s.clients[i].link.view.mon
+    let ms = (now / MS & 0xffff_ffff).to_u32()
+    if t == "rel" {
+        s.release_held(i, now)
+    } else if t == "sas" {
+        if std.os.target() is .Windows {
+            let st = peek.win.Win.sas_state(peek.win.Win.is_system())
+            if st == 0 {
+                if peek.win.Win.send_sas() != 0 {
+                    s.clients[i].text("{\"t\":\"sas\",\"ok\":true}")
+                } else {
+                    s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"This Windows has no sas.dll to send Ctrl+Alt+Del with.\"}")
+                }
+            } else if st == 1 {
+                s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"Install peek as a Windows service to send Ctrl+Alt+Del.\"}")
+            } else {
+                s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"Enable SoftwareSASGeneration policy to send Ctrl+Alt+Del.\"}")
+            }
+        }
+    } else if t == "k" {
+        let down = m.u64_or("d", 0)? == 1
+        let code = m.str_or("c", "")?
+        if std.os.target() is .Windows {
+            if peek.win.lookup_key(code) is .Some(_) && s.clients[i].hold_win_key(code, down) {
+                let _ = peek.win.Win.desktop_follow()
+                peek.win.send_key(code, down)
+            }
+        } else if peek.keys.lookup(code) is .Some(key) {
+            // Pressed again while held: the browser's own key repeat, which
+            // the compositor makes for itself.
+            if s.clients[i].hold_key(key, down) { s.press(key, down) }
+        }
+    } else if t == "type" {
+        let text = m.str_or("s", "")?
+        if text.len() > 0 && text.len() <= peek.clipboard.MAX_TEXT { s.type_text(text, now) }
+    } else if t == "clip" {
+        let text = m.str_or("s", "")?
+        if s.clipboard.take_text(text) { s.put_on_clipboard(.Text, text) }
+    } else if t == "m" || t == "b" || t == "w" {
+        if (s.wayland is .None && s.win_cap == 0) || mon >= s.screens.len() { return }
+        let x = m.f64_or("x", 0.0)?
+        let y = m.f64_or("y", 0.0)?
+        let button = m.u64_or("b", 9)?
+        let down = m.u64_or("d", 0)? == 1
+        let dx = std.num.clamp(m.f64_or("dx", 0.0)?, -12000.0, 12000.0).to_i32()
+        let dy = std.num.clamp(m.f64_or("dy", 0.0)?, -12000.0, 12000.0).to_i32()
+        if t == "b" && (button > 4 || !s.clients[i].hold_button(button, down)) { return }
+        if t == "w" { s.point(mon, .Wheel { dx, dy }, ms) } else { s.point(mon, .Move { x, y }, ms) }
+        if t == "b" { s.point(mon, .Button { button, down }, ms) }
+    }
+}
+
+enum Pointer {
+    Move { x: f64, y: f64 }
+    Button { button: u64, down: bool }
+    Wheel { dx: i32, dy: i32 }
+}
+
+fn Server.point(mut s: Server, mon: u64, what: Pointer, ms: u32) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if mon >= s.win_mons.len() { return }
+        let _ = peek.win.Win.desktop_follow()
+        let mb = s.win_mons[mon]
+        match what {
+            .Move { x, y } => {
+                let px = mb[0] + (std.num.clamp(x, 0.0, 1.0) * std.num.max(mb[2] - 1, 1).to_f64() + 0.5).to_i32()
+                let py = mb[1] + (std.num.clamp(y, 0.0, 1.0) * std.num.max(mb[3] - 1, 1).to_f64() + 0.5).to_i32()
+                peek.win.move_pointer(px, py)
+            },
+            .Button { button, down } => peek.win.Win.mouse_button(button.to_u32(), if down { 1u32 } else { 0u32 }),
+            .Wheel { dx, dy } => peek.win.Win.mouse_wheel(dx, -dy),
+        }
+        return
+    }
+    let .Some(w) = s.wayland.take() else { return }
+    let done = try {
+        match what {
+            .Move { x, y } => w.move_to(mon, x, y, ms)?,
+            .Button { button, down } => w.button(mon, button, down, ms)?,
+            .Wheel { dx, dy } => w.wheel(mon, dx, dy, ms)?,
+        }
+    }
+    s.wayland = .Some(move w)
+    if done is .Err(.Lost { why }) { s.lose(why) }
+}
+
+fn Server.press(mut s: Server, key: u16, down: bool) needs { std.os.Libc } {
+    if s.keyboard >= 0 { peek.keys.press(s.keyboard, key, down) }
+}
+
+/// Let go of every key and button a viewer holds.
+fn Server.release_held(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
+    let keys = s.clients[i].keys.clone()
+    let win_keys = s.clients[i].win_keys.clone()
+    let buttons = s.clients[i].buttons.clone()
+    let mon = s.clients[i].link.view.mon
+    s.clients[i].keys.clear()
+    s.clients[i].win_keys.clear()
+    s.clients[i].buttons.clear()
+    for k in keys { s.press(k, false) }
+    if std.os.target() is .Windows {
+        for wk in win_keys { peek.win.send_key(wk, false) }
+    }
+    if buttons.len() > 0 && mon < s.screens.len() {
+        for b in buttons { s.point(mon, .Button { button: b, down: false }, (now / MS & 0xffff_ffff).to_u32()) }
+    }
+}
+
+// -------------------------------------------------------------------- capture
+
+/// Drop the compositor's connection, to try again soon.
+fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
+    if why != s.lost { say(why) }
+    s.lost = why.clone()
+    if std.os.target() is .Windows {
+        if s.win_timer {
+            peek.win.Win.timer_end()
+            s.win_timer = false
+        }
+        if s.win_cap != 0 {
+            peek.win.Win.capture_close(s.win_cap)
+            s.win_cap = 0
+        }
+        s.win_mons.clear()
+        s.win_back.clear()
+        return
+    }
+    if s.wayland.take() is .Some(w) {
+        for m in w.monitors { for b in m.buffers { if b is .Some(b) { close(b.fd) } } }
+        for fd in w.fds { close(fd) }
+        for ask in w.seat.asked { close(ask.1) }
+        // The poller forgets a descriptor once it is closed.
+        close(w.fd)
+    }
+}
+
+/// Connect to the compositor (or DXGI on Windows) and tell every viewer what is there.
+pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sys.Poll, std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
+    s.retry_at = now + RETRY
+    if std.os.target() is .Windows {
+        let _ = peek.win.Win.desktop_follow()
+        let h = peek.win.Win.capture_open()
+        if h == 0 {
+            s.lose("cannot initialize Windows DXGI display capture")
+            return
+        }
+        let n = peek.win.Win.monitor_count(h).to_u64()
+        if n == 0 {
+            peek.win.Win.capture_close(h)
+            s.lose("no attached Windows monitors found")
+            return
+        }
+        s.win_cap = h
+        s.win_mons = []
+        s.win_back = Vec.filled(n, 0u64)
+        s.screens = []
+        s.captured_at = Vec.filled(n, 0u64)
+        s.watched_at = Vec.filled(n, 0u64)
+        s.asked_at = Vec.filled(n, 0u64)
+        for i in 0..n {
+            let b: [i32; 4] = [0; 4]
+            let _ = peek.win.Win.monitor_bounds(h, i.to_u32(), mut b)
+            s.win_mons.push(b)
+            say("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
+            s.screens.push(peek.screen.Screen.new())
+        }
+        s.win_clip_seq = peek.win.Win.clip_seq()
+        s.lost = ""
+        for i in 0..s.clients.len() {
+            if s.clients[i].live {
+                s.clients[i].reset(now)
+                s.hello(i)
+            }
+        }
+        return
+    }
+    let found = try peek.wayland.Wayland.connect(s.config.display, s.clipboard.on)
+    match found {
+        .Err(.Lost { why }) => s.lose(why),
+        .Ok(w) => {
+            let fd = w.fd
+            s.screens = []
+            s.captured_at = Vec.filled(w.monitors.len(), 0u64)
+            s.watched_at = Vec.filled(w.monitors.len(), 0u64)
+            s.asked_at = Vec.filled(w.monitors.len(), 0u64)
+            for m in w.monitors {
+                say("${m.name} is ${m.width()}x${m.height()}")
+                s.screens.push(peek.screen.Screen.new())
+            }
+            s.clipboard.start_over(mut s.poll, w.seat.changes)
+            s.wayland = .Some(move w)
+            std.sys.Poll.register(mut s.poll, fd, std.sys.Token { raw: COMPOSITOR }, std.sys.Interest.of(.Readable)) ?? {
+                s.lose("cannot watch the compositor's socket")
+                return
+            }
+            s.lost = ""
+            for i in 0..s.clients.len() {
+                if s.clients[i].live {
+                    s.clients[i].reset(now)
+                    s.hello(i)
+                }
+            }
+        },
+    }
+}
+
+/// Whether any viewer is watching monitor `mon`, and when one could take a
+/// new image of it.
+fn Server.demand(s: Server, mon: u64, now: u64) -> (bool, Option<u64>) {
+    let watched = false
+    let first: Option<u64> = .None
+    for c in s.clients {
+        if c.link.view.mon != mon || !(c.watching() || (c.arriving && !c.closing)) { continue }
+        watched = true
+        if c.takes_at(now) is .Some(at) && at < (first ?? std.u64.MAX) { first = .Some(at) }
+    }
+    (watched, first)
+}
+
+/// From when monitor `mon`'s picture is known to be what it shows: it is
+/// recent, or the compositor has been asked for changes and has none.
+fn Server.known_at(s: Server, w: peek.wayland.Wayland, mon: u64, now: u64) -> u64 {
+    if now < s.screens[mon].captured_at + RECENT { 0 } else if w.monitors[mon].frame != 0 { s.asked_at[mon] + ANSWERS_WITHIN } else { std.u64.MAX }
+}
+
+/// Whether looking for scrolls on monitor `mon` is worth the time.
+fn Server.wants_copies(s: Server, mon: u64) -> bool {
+    for c in s.clients { if c.link.view.mon == mon && c.link.view.copy && c.watching() { return true } }
+    false
+}
+
+/// Read what the compositor sent, take in finished images, and ask for the
+/// next ones.
+fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.film.Film, readable: bool, now: u64) needs { std.os.Libc, peek.sys.C } fails { peek.wayland.Error, std.os.Errno } {
+    if readable { while w.receive()? {} }
+    if w.changed { fail peek.wayland.Error.Lost { why: "the monitors changed" } }
+    for i in 0..s.screens.len() {
+        if w.advance(i)? {
+            let place = i * 2 + w.monitors[i].back
+            if w.monitors[i].buffers[w.monitors[i].back] is .Some(b) {
+                film.hold(place, b.fd, b.shape.stride.to_u64() * b.shape.h.to_u64(), b.serial)?
+                let before = s.screens[i].generation
+                let damage = if w.monitors[i].seen { w.monitors[i].damage.clone() } else { [] }
+                // Apply wl_output::transform only when the compositor buffer is
+                // still in physical mode orientation (odd transforms whose
+                // buffer matches mode_w x mode_h instead of logical w x h).
+                let tr = w.monitors[i].transform
+                if tr % 2 == 1 && b.shape.w == w.monitors[i].width() && b.shape.h == w.monitors[i].height() && w.monitors[i].mode_w != w.monitors[i].mode_h {
+                    tr = 0
+                }
+                if s.screens[i].update(film, place, b.shape, damage, tr, w.monitors[i].y_invert, s.wants_copies(i), now) {
+                    for c in mut s.clients { if c.live && c.link.view.mon == i { c.note(s.screens[i], before) } }
+                }
+            }
+            w.done(i)?
+            // Kept in step, so that images arriving a little late don't slow the rate.
+            let due = s.captured_at[i] + CAPTURE_EVERY
+            s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
+        }
+        let (watched, room) = s.demand(i, now)
+        if watched { s.watched_at[i] = now }
+        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY {
+            if w.monitors[i].frame == 0 { s.asked_at[i] = now }
+            w.request(i)?
+        } else if !watched && w.monitors[i].manager != 0 && now >= s.watched_at[i] + IDLE_RELEASE {
+            w.release(i)?
+            for place in [i * 2, i * 2 + 1] { film.drop(place) }
+            // The count goes on, so no viewer takes a later image for one it drew.
+            let count = s.screens[i].generation
+            s.screens[i] = peek.screen.Screen.new()
+            s.screens[i].generation = count
+        }
+    }
+}
+
+/// Windows DXGI capture + cursor/clipboard/elevated-window polling.
+fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Random, peek.win.Win } {
+    if !(std.os.target() is .Windows) || s.win_cap == 0 { return }
+    let _ = peek.win.Win.desktop_follow()
+    let any_watched = false
+    for i in 0..s.screens.len() {
+        let (watched, room) = s.demand(i, now)
+        if watched {
+            any_watched = true
+            s.watched_at[i] = now
+        }
+        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY {
+            let mb = s.win_mons[i]
+            let w = mb[2].to_u64()
+            let h = mb[3].to_u64()
+            if w > 0 && h > 0 {
+                let place = i * 2 + s.win_back[i]
+                let need = w * h * 4
+                film.ensure_buf(place, need)
+                let got = peek.win.Win.capture_acquire(s.win_cap, i.to_u32(), 0, mut film.bufs[place])
+                if got > 0 {
+                    let shape = peek.wayland.Shape { w: w.to_u32(), h: h.to_u32(), stride: (w * 4).to_u32(), format: 1 }
+                    let before = s.screens[i].generation
+                    if s.screens[i].update(film, place, shape, [], 0, false, s.wants_copies(i), now) {
+                        for c in mut s.clients { if c.live && c.link.view.mon == i { c.note(s.screens[i], before) } }
+                    }
+                    s.win_back[i] = 1 - s.win_back[i]
+                    let due = s.captured_at[i] + CAPTURE_EVERY
+                    s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
+                } else if got == 0 {
+                    s.asked_at[i] = now
+                } else {
+                    s.lose("Windows display capture reset")
+                    return
+                }
+            }
+        }
+    }
+    if any_watched && !s.win_timer {
+        s.win_timer = peek.win.Win.timer_begin() != 0
+    } else if !any_watched && s.win_timer {
+        peek.win.Win.timer_end()
+        s.win_timer = false
+        peek.win.Win.capture_release(s.win_cap)
+    }
+    let (anyone, _) = s.wants_clipboard()
+    if anyone && now >= s.win_poll_at {
+        s.win_poll_at = now + 50 * MS
+        let cur = peek.win.Win.cursor_id()
+        if cur != s.win_cursor {
+            s.win_cursor = cur
+            let msg = "{\"t\":\"cur\",\"c\":\"${peek.win.cursor_css(cur)}\"}"
+            for c in mut s.clients { if c.live && !c.closing { c.text(msg) } }
+        }
+        let blk = peek.win.Win.foreground_elevated() != 0
+        if blk != s.win_blocked {
+            s.win_blocked = blk
+            let msg = "{\"t\":\"blocked\",\"v\":$blk}"
+            for c in mut s.clients { if c.live && !c.closing { c.text(msg) } }
+        }
+        if s.clipboard.on {
+            let seq = peek.win.Win.clip_seq()
+            if seq != s.win_clip_seq {
+                s.win_clip_seq = seq
+                let buf: Vec<u8> = Vec.zeroed_u8(peek.clipboard.MAX_TEXT)
+                let n = peek.win.Win.clip_read_utf8(mut buf)
+                if n > 0 {
+                    let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+                    s.spread(.Text(text), now)
+                }
+            }
+        }
+    }
+}
+
+/// Whether anyone is connected to be told of what is copied, and of images.
+fn Server.wants_clipboard(s: Server) -> (bool, bool) {
+    let anyone = false
+    let images = false
+    for c in s.clients {
+        if c.live && !c.closing {
+            anyone = true
+            if c.images && c.visible { images = true }
+        }
+    }
+    (anyone, images)
+}
+
+// ----------------------------------------------------------------------- loop
+
+/// How long nothing needs doing, as long as nothing arrives.
+fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
+    let at = now + 60_000 * MS
+    if s.clients.len() > 0 { at = now + 1000 * MS }
+    if std.os.target() is .Windows {
+        if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
+        for i in 0..s.screens.len() {
+            let (watched, room) = s.demand(i, now)
+            if room is .Some(from) { at = std.num.min(at, std.num.max(from, s.captured_at[i] + CAPTURE_EVERY)) }
+            if watched { at = std.num.min(at, now + 8 * MS) }
+        }
+        for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
+        if s.clients.len() > 0 { at = std.num.min(at, now + 50 * MS) }
+    } else {
+        match s.wayland {
+            .None => { if s.clients.len() > 0 { at = std.num.min(at, s.retry_at) } },
+            .Some(w) => {
+                for i in 0..s.screens.len() {
+                    let (watched, room) = s.demand(i, now)
+                    if room is .Some(from) && w.monitors[i].frame == 0 { at = std.num.min(at, std.num.max(from, s.captured_at[i] + CAPTURE_EVERY)) }
+                    if !watched && w.monitors[i].manager != 0 { at = std.num.min(at, s.watched_at[i] + IDLE_RELEASE) }
+                }
+            },
+        }
+    }
+    for l in s.plugins.links { if l.due_at() is .Some(due) { at = std.num.min(at, due) } }
+    if s.clipboard.due_at() is .Some(due) { at = std.num.min(at, due) }
+    if s.updater.restart_at is .Some(due) { at = std.num.min(at, due) }
+    if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 { at = std.num.min(at, s.updater.next_check_at) }
+    let any_viewer = false
+    for c in s.clients { if c.watching() { any_viewer = true } }
+    for m in 0..s.screens.len() {
+        if s.screens[m].w > 0 && s.screens[m].generation > 0 && s.screens[m].preview_for(4, 50) is .None {
+            let idle_after = if !any_viewer { 0u64 } else { 1000 * MS }
+            at = std.num.min(at, s.screens[m].captured_at + idle_after)
+        }
+    }
+    for c in s.clients {
+        let mon = c.link.view.mon
+        let known = if mon < s.screens.len() {
+            if std.os.target() is .Windows {
+                if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
+            } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
+        } else { std.u64.MAX }
+        if mon < s.screens.len() && (s.wayland is .Some(_) || s.win_cap != 0) && c.due_at(s.screens[mon], known, now) is .Some(due) { at = std.num.min(at, due) }
+        if c.asking is .Some(a) { at = std.num.min(at, a.until) }
+        if c.watching() && c.link.stat_at(now) is .Some(due) { at = std.num.min(at, due) }
+    }
+    .Some(if at > now { at - now } else { 0 })
+}
+
+/// Close the connections that ended or went quiet, letting go of what they held.
+fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    for i in 0..s.clients.len() {
+        if now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
+        if s.clients[i].open() && now >= s.clients[i].pinged_at + PING_EVERY {
+            s.clients[i].pinged_at = now
+            peek.ws.push_message(mut s.clients[i].out, peek.ws.PING, "")
+        }
+        if s.clients[i].dead {
+            s.release_held(i, now)
+            s.clients[i].close_video()
+            s.plugins.close(s.clients[i].id)
+            s.abort_upload(i)
+            if s.clients[i].asking is .Some(a) {
+                if a.temp_file.len() > 0 { let _ = try std.sys.Fs.remove(a.temp_file) }
+                s.plugins.close(a.channel)
+            }
+            if s.clients[i].file >= 0 { close(s.clients[i].file) }
+            std.sys.Poll.deregister(mut s.poll, s.clients[i].fd) ?? ()
+            close(s.clients[i].fd)
+        }
+    }
+    s.clients.retain({ c => !c.dead })
+}
+
+/// Lazily pre-encode single-rect warm previews when a monitor is settled or
+/// idle so reconnecting/reloading viewers receive frame 1 in < 0.8 ms.
+fn Server.warm_previews(mut s: Server, film: peek.film.Film, now: u64) {
+    let any_viewer = false
+    for c in s.clients { if c.watching() { any_viewer = true } }
+    for m in 0..s.screens.len() {
+        if s.screens[m].w == 0 || s.screens[m].generation == 0 { continue }
+        if s.screens[m].preview_for(4, 50) is .Some(_) && s.screens[m].preview_for(2, 30) is .Some(_) { continue }
+        let busy = false
+        for c in s.clients {
+            if c.watching() && c.link.view.mon == m && (c.dirty.contains(true) || c.moves.len() > 0 || c.out.len() > 0) {
+                busy = true
+                break
+            }
+        }
+        if busy { continue }
+        let settled = !any_viewer || now >= s.screens[m].captured_at + 1000 * MS
+        if !settled { continue }
+        let need_q4 = s.screens[m].preview_for(4, 50) is .None
+        let need_q2 = s.screens[m].preview_for(2, 30) is .None
+        if need_q4 {
+            let b4 = peek.frame.build_preview(s.screens[m], s.screens[m].pixels(film), 4, 50, mut s.preview_tables)
+            s.screens[m].store_preview(4, 50, move b4)
+        }
+        if need_q2 && s.screens[m].w * s.screens[m].h <= 2_097_152 {
+            let b2 = peek.frame.build_preview(s.screens[m], s.screens[m].pixels(film), 2, 30, mut s.preview_tables)
+            s.screens[m].store_preview(2, 30, move b2)
+        }
+    }
+}
+
+/// Serve until SIGINT/SIGTERM, a restart is scheduled, or waiting fails.
+pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sig_fd = peek.sys.signal_fd()
+    let film = peek.film.Film.new()
+    let ended = try s.turn(mut film, listener, sig_fd)
+    film.close()
+    if sig_fd >= 0 { close(sig_fd) }
+    // Always release held keys/buttons, stop providers, close encoders, and
+    // delete any in-flight upload temp files on both graceful shutdown and restart.
+    let now = std.sys.Clock.now()
+    for i in 0..s.clients.len() {
+        s.release_held(i, now)
+        s.abort_upload(i)
+        s.clients[i].close_video()
+        if s.clients[i].asking is .Some(a) && a.temp_file.len() > 0 {
+            let _ = try std.sys.Fs.remove(a.temp_file)
+        }
+        if s.clients[i].file >= 0 { close(s.clients[i].file) }
+        close(s.clients[i].fd)
+    }
+    s.clients.clear()
+    s.plugins.stop_all(mut s.poll)
+    s.lose("")
+    if s.keyboard >= 0 {
+        close(s.keyboard)
+        s.keyboard = -1
+    }
+    close(listener)
+    let restart = ended?
+    if restart {
+        say("restarting peek-blood")
+        let why = s.updater.exec_restart()
+        if why.len() > 0 { say("cannot restart peek-blood: $why") }
+    }
+}
+
+fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i32) -> bool needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut s.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if sig_fd >= 0 {
+        std.sys.Poll.register(mut s.poll, sig_fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) ?? ()
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        if std.os.target() is .Windows && peek.win.Win.stop_requested() != 0 { return false }
+        let _ = std.sys.Poll.wait(mut s.poll, mut ready, s.wait_for(std.sys.Clock.now()))?
+        let now = std.sys.Clock.now()
+        let from_compositor = false
+        for ev in ready {
+            if ev.token.raw == SIGNAL {
+                return false
+            } else if ev.token.raw == LISTENER {
+                s.accept(listener, now)
+            } else if ev.token.raw == COMPOSITOR {
+                from_compositor = true
+            } else if ev.token.raw & PIPE != 0 {
+                if s.clipboard.moved(mut s.poll, (ev.token.raw ^ PIPE).to_i32()) is .Some(news) { s.spread(news, now) }
+            } else if ev.token.raw & PROVIDER != 0 {
+                s.provider_moved((ev.token.raw ^ PROVIDER).to_i32(), now)
+            } else {
+                for i in 0..s.clients.len() {
+                    if s.clients[i].fd.to_u64() == ev.token.raw && (ev.readable || ev.hangup || ev.error) { s.read(i, now) }
+                }
+            }
+        }
+        for i in 0..s.clients.len() {
+            s.take(i, now)
+            s.flush(i, now)
+        }
+        if std.os.target() is .Windows {
+            if s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
+                s.find_screens(now)
+                if s.win_cap != 0 { film.clear() }
+            }
+            s.capture_win(mut film, now)
+        } else {
+            if s.wayland is .None && s.clients.len() > 0 && now >= s.retry_at {
+                s.find_screens(now)
+                if s.wayland is .Some(_) { film.clear() }
+            }
+            if s.wayland.take() is .Some(w) {
+                let failed = try {
+                    s.capture(mut w, mut film, from_compositor, now)?
+                    let (anyone, images) = s.wants_clipboard()
+                    s.clipboard.tend(mut w, mut s.poll, PIPE, anyone, images, now)?
+                    w.flush()?
+                    ""
+                } catch {
+                    peek.wayland.Error.Lost { why } => why,
+                    std.os.Errno { code } => "cannot read the capture (errno $code)",
+                }
+                s.wayland = .Some(move w)
+                if failed.len() > 0 { s.lose(failed) }
+            }
+        }
+        for i in 0..s.clients.len() {
+            let mon = s.clients[i].link.view.mon
+            let known = if mon < s.screens.len() {
+                if std.os.target() is .Windows {
+                    if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
+                } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
+            } else { std.u64.MAX }
+            if mon < s.screens.len() { let _ = s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) }
+            if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
+                let stat = s.clients[i].link.stat(now)
+                s.clients[i].text(stat)
+            }
+            s.flush(i, now)
+        }
+        s.sweep(now)
+        s.warm_previews(film, now)
+        s.tend_providers(now)
+        if s.updater.restart_at is .Some(at) && now >= at {
+            return true
+        }
+        if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at {
+            s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
+            match s.updater.check_self() {
+                .Ok(checked) => if checked.update is .Some(v) { say("update: peek-blood $v is available") },
+                .Err(e) => say("update: cannot check for a new version: $e"),
+            }
+        }
+    }
+    false
+}

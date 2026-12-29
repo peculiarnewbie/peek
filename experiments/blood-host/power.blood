@@ -1,0 +1,501 @@
+/// The power provider (`peek-blood --provider power`), as src/power.rs is on
+/// Linux: this machine is not put to sleep, but it wakes others on its
+/// network, with a Wake-on-LAN packet a browser cannot send. What the others
+/// may know of it, and it of them, the browser carries between them.
+namespace peek.power
+
+/// Seconds a machine has to be back in, from the first packet; longer for one
+/// that wakes itself on a timer if no packet does.
+const AWAKE_WITHIN: u64 = 90
+const AWAKE_BY_TIMER_WITHIN: u64 = 225
+/// A wake that woke nothing is told to the others for this long.
+const TELL_UNWOKEN_FOR: u64 = 7 * 86400
+/// The longest a wake can be put off.
+const MAX_WAKE_AFTER: u64 = 300
+/// A wake put off is sent this often, in case the machine is slow to fall asleep.
+const WAKES: u64 = 4
+const WAKE_AGAIN: u64 = 10
+const WOL_PORT: u16 = 9
+const SOL_SOCKET: i32 = 1
+const SO_BROADCAST: i32 = 6
+
+/// An address and the length of its network's prefix.
+@derive(Copy, Eq, Show)
+struct Net { ip: u32, prefix: u64 }
+
+struct Wake {
+    mac: str
+    /// When its first packet goes, or went, in Unix seconds.
+    at: u64
+    /// The machine wakes itself if no packet does.
+    timer: bool
+}
+
+/// Packets still to send.
+struct Armed {
+    mac: str
+    local: u32
+    broadcast: u32
+    at: u64
+    left: u64
+}
+
+struct State {
+    name: str
+    view_only: bool
+    wakes: Vec<Wake>
+    /// Wakes that woke nothing: the card they were for, and when.
+    unwoken: Vec<(str, u64)>
+    armed: Vec<Armed>
+}
+
+fn mask(prefix: u64) -> u32 { if prefix == 0 { 0 } else { 0xffff_ffffu32 << (32 - prefix).to_u32() } }
+
+/// Our address on the network `to` is on, and that network's broadcast address.
+fn same_network(to: Net, lan: Vec<Net>) -> Option<(u32, u32)> {
+    let m = mask(to.prefix)
+    for n in lan { if n.prefix == to.prefix && n.ip & m == to.ip & m { return .Some((n.ip, to.ip & m | ~m)) } }
+    .None
+}
+
+/// A card's address, written the one way it is kept: 0a:1b:2c:3d:4e:5f.
+fn mac(text: str) -> Option<str> {
+    let out = ""
+    let n: u64 = 0
+    for part in std.text.replace(std.text.ascii_lower_str(text), "-", ":").split(":") {
+        if part.len() != 2 { return .None }
+        for c in part.chars() { if !((c >= 48 && c < 58) || (c >= 97 && c < 103)) { return .None } }
+        if n > 0 { out.push(":") }
+        out.push(part)
+        n += 1
+    }
+    if n == 6 { .Some(out) } else { .None }
+}
+
+fn net(text: str) -> Option<Net> {
+    let p = (try text.split_once("/")).ok() ?? return .None
+    let prefix = std.num.parse_u64(p.after) ?? return .None
+    if prefix < 8 || prefix > 30 { return .None }
+    .Some(Net { ip: (std.sys.Ipv4Addr.parse(p.before) ?? return .None).bits(), prefix })
+}
+
+fn shown(n: Net) -> str { "${std.sys.Ipv4Addr.from_bits(n.ip).text()}/${n.prefix}" }
+
+/// Six bytes of 0xFF, then the card's address sixteen times.
+fn magic_packet(mac: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(6, 0xffu8)
+    for _ in 0..16u64 { for part in mac.split(":") { out.push((std.num.parse_u64_radix(part, 16) ?? 0).to_u8()) } }
+    out
+}
+
+/// The IPv4 networks in what the kernel answers a request for all addresses,
+/// other than loopback, link-local and Tailscale's. True once that was the end.
+fn read_addresses(b: [u8], mut lan: Vec<Net>) -> bool {
+    let at: u64 = 0
+    while at + 16 <= b.len() {
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        let kind = std.bytes.load_u16_le(b, at + 4)
+        if kind == 3 || kind == 2 || len < 16 || at + len > b.len() { return true }
+        if kind == 20 && len >= 24 && b[at + 16] == 2 {
+            let prefix = b[at + 17].to_u64()
+            let a = at + 24
+            while a + 4 <= at + len {
+                let size = std.bytes.load_u16_le(b, a).to_u64()
+                if size < 4 { break }
+                if std.bytes.load_u16_le(b, a + 2) == 2 && size == 8 && a + 8 <= at + len {
+                    let ip = std.bytes.load_u32_be(b, a + 4)
+                    if ip >> 24 != 127 && ip >> 16 != 0xa9fe && ip >> 22 != 0x191 && prefix >= 8 && prefix <= 30 { lan.push(Net { ip, prefix }) }
+                }
+                a += (size + 3) / 4 * 4
+            }
+        }
+        at += (len + 3) / 4 * 4
+    }
+    false
+}
+
+/// The networks this machine is on.
+fn networks() -> Vec<Net> needs { std.os.Libc, peek.win.Win } {
+    let lan: Vec<Net> = []
+    if std.os.target() is .Windows {
+        let buf: Vec<u8> = Vec.zeroed_u8(16384)
+        let n = peek.win.Win.adapters(mut buf)
+        if n <= 0 { return lan }
+        let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        for line in text.split("\n") {
+            let p = (try line.split_once("\t")).ok() ?? continue
+            if net(p.after) is .Some(v) && v.ip >> 22 != 0x191 { lan.push(v) }
+        }
+        return lan
+    }
+    // AF_NETLINK, SOCK_RAW and close-on-exec: RTM_GETADDR, for all of IPv4.
+    let fd = std.os.Libc.socket(16, 3 | 0x80000, 0) ?? return lan
+    let ask = std.bytes.Bytes.new()
+    ask.push_u32_le(24)
+    ask.push_u16_le(22)
+    ask.push_u16_le(0x301)
+    ask.push_u32_le(1)
+    ask.push_u32_le(0)
+    ask.push_u32_le(2)
+    ask.push_u32_le(0)
+    if (try std.os.Libc.write(fd, ask)) is .Ok(_) {
+        let buf: Vec<u8> = Vec.zeroed_u8(65536)
+        while true {
+            let n = (std.os.Libc.read(fd, mut buf) ?? 0).to_u64()
+            if n == 0 || read_addresses(buf.view_of()[..n], mut lan) { break }
+        }
+    }
+    std.os.close(std.os.from_raw(fd)) ?? ()
+    lan
+}
+
+/// Send the packet from `local` onto its network. True if it went.
+fn send_wake(mac: str, local: u32, broadcast: u32) -> bool needs { std.sys.Net, std.os.Libc, peek.win.Win } {
+    let packet = magic_packet(mac)
+    if std.os.target() is .Windows {
+        let sent = true
+        for _ in 0..3u64 {
+            if !sent { break }
+            sent = peek.win.Win.send_wol(broadcast, packet) != 0
+            let _ = peek.win.Win.send_wol(0xffff_ffff, packet)
+            peek.win.Win.sleep_ms(50)
+        }
+        return sent
+    }
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(local), 0)) ?? return false
+    let sent = (try std.os.set_option(sock, SOL_SOCKET, SO_BROADCAST, 1)) is .Ok(_)
+    // A few times over: it is one datagram, with nothing to say it arrived.
+    for _ in 0..3u64 {
+        if !sent { break }
+        sent = (try std.os.send_to(sock, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(broadcast), WOL_PORT), packet)) is .Ok(_)
+        let _ = try std.os.send_to(sock, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xffff_ffff), WOL_PORT), packet)
+        peek.wayland.wait_readable(-1, 50) // nothing to wait on: a pause
+    }
+    std.sys.Net.close_quiet(move sock)
+    sent
+}
+
+fn refused(why: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "error")
+    w.field_str("why", why)
+    w.end_object()
+    w.finish()
+}
+
+/// Send a wake, or arm one for later, and answer that. A refusal is an error.
+fn State.wake(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> Result<str, str> needs { std.sys.Net, std.os.Libc, peek.win.Win } fails { std.json.Bad } {
+    let bad = "a wake needs mac and addr"
+    let card = mac(ask.str_or("mac", "")?) ?? return .Err(bad)
+    let to = net(ask.str_or("addr", "")?) ?? return .Err(bad)
+    let .Some((local, broadcast)) = same_network(to, lan) else { return .Err("${s.name} is not on the network of ${shown(to)}") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if ask.opt_u64("after")? is .Some(after) {
+        if after > MAX_WAKE_AFTER { return .Err("a wake can be put off $MAX_WAKE_AFTER seconds at most") }
+        s.armed.push(Armed { mac: card, local, broadcast, at: now + after, left: WAKES })
+        w.field_str("t", "wake-armed")
+        w.field_u64("after", after)
+    } else {
+        if !send_wake(card, local, broadcast) { return .Err("could not send the wake packet") }
+        w.field_str("t", "wake-sent")
+    }
+    w.field_str("from", s.name)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// The requests that do something, or say what could be done.
+fn State.act(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> Result<str, str> needs { std.sys.Net, std.os.Libc, peek.win.Win } fails { std.json.Bad } {
+    let t = ask.str_or("t", "")?
+    if t == "info" { return .Ok(s.info(lan)) }
+    if t != "sleep" && t != "wake" { return .Err("no request is called $t") }
+    if s.view_only { return .Err("this machine is view-only") }
+    if t == "sleep" {
+        if std.os.target() is .Windows {
+            if peek.win.Win.power_caps() == 0 { return .Err("this machine cannot sleep") }
+            if peek.win.Win.power_sleep() == 0 { return .Err("Windows refused to sleep") }
+            return .Ok("{\"t\":\"sleeping\"}")
+        }
+        return .Err("this machine cannot sleep")
+    }
+    s.wake(ask, lan, now)?
+}
+
+/// Note a wake under way for the card it names.
+fn State.note(mut s: State, ask: std.json.Cursor, at: u64, timer: bool) fails { std.json.Bad } {
+    let card = mac(ask.str_or("mac", "")?) ?? return
+    s.unwoken.retain({ u => u.0 != card })
+    s.wakes.retain({ w => w.mac != card })
+    s.wakes.push(Wake { mac: card, at, timer })
+}
+
+/// The answer to one request.
+fn State.answer(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str needs { std.sys.Net, std.os.Libc, peek.win.Win } fails { std.json.Bad } {
+    let t = ask.str_or("t", "")?
+    if t == "view" {
+        return if ask.str_or("place", "")? == "card" { s.card(ask, lan, now)? } else { refused("power shows nothing there") }
+    }
+    if t != "do" && t != "peer" {
+        return match s.act(ask, lan, now)? { .Ok(done) => done, .Err(why) => refused(why) }
+    }
+    let what = ask.field("do")?
+    let wake = what.str_or("t", "")? == "wake"
+    if t == "peer" && !wake { return refused("another machine may only ask this one to wake it") }
+    if s.act(what, lan, now)? is .Err(why) { return refused(why) }
+    if t == "peer" {
+        s.note(what, now + what.u64_or("after", 0)?, what.bool_or("timer", false)?)?
+        return "{\"t\":\"ok\"}"
+    }
+    if wake { s.note(what, now, false)? }
+    s.card(ask, lan, now)?
+}
+
+fn push_lan(mut w: std.json.Writer, lan: Vec<Net>) {
+    w.key("lan")
+    w.begin_array()
+    for n in lan { w.str(shown(n)) }
+    w.end_array()
+}
+
+fn State.info(s: State, lan: Vec<Net>) -> str needs { peek.win.Win } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "power")
+    w.field_str("name", s.name)
+    if std.os.target() is .Windows {
+        let caps = peek.win.Win.power_caps()
+        w.field_bool("sleep", caps != 0)
+        if caps == 2 { w.field_str("standby", "modern") }
+        else if caps == 1 { w.field_str("standby", "s3") }
+        else { w.field_null("standby") }
+        let buf: Vec<u8> = Vec.zeroed_u8(16384)
+        let n = peek.win.Win.adapters(mut buf)
+        let wake_target: Option<(str, str)> = .None
+        if n > 0 {
+            let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+            for line in text.split("\n") {
+                if (try line.split_once("\t")).ok() is .Some(p) && p.before.len() == 17 && p.after.len() > 0 {
+                    wake_target = .Some((p.before.clone(), p.after.clone()))
+                    break
+                }
+            }
+        }
+        match wake_target {
+            .Some((m, a)) => {
+                w.key("wake")
+                w.begin_object()
+                w.field_str("mac", m)
+                w.field_str("addr", a)
+                w.end_object()
+            },
+            .None => w.field_null("wake"),
+        }
+        w.field_null("tested")
+        w.field_null("why")
+        push_lan(mut w, lan)
+        w.field_bool("timer", peek.win.Win.wake_timers_allowed() != 0)
+    } else {
+        w.field_bool("sleep", false)
+        for none in ["standby", "wake", "tested"] { w.field_null(none) }
+        w.field_str("why", "Waking is only set up on Windows so far.")
+        push_lan(mut w, lan)
+        w.field_bool("timer", false)
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn text(mut w: std.json.Writer, about: str, text: str, tone: str) {
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("text", text)
+    if tone.len() > 0 { w.field_str("tone", tone) } else { w.field_bool("busy", true) }
+    w.field_str("about", about)
+    w.end_object()
+}
+
+/// The cards of the machines this one can wake, and what the others may know
+/// of this one.
+fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "view")
+    w.field_str("place", "card")
+    w.key("view")
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    let busy = false
+    if !s.view_only && ask.opt_field("peers")? is .Some(peers) {
+        let cur = peers
+        while cur.next_elem()? is .Some(peer) {
+            if s.other(mut w, peer, lan, now)? { busy = true }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    s.unwoken.retain({ u => u.1 + TELL_UNWOKEN_FOR > now })
+    w.key("record")
+    w.begin_object()
+    w.field_str("name", s.name)
+    for none in ["mac", "addr", "adapter", "standby", "tested_at"] { w.field_null(none) }
+    push_lan(mut w, lan)
+    w.field_bool("wakes", !s.view_only)
+    w.key("unwoken")
+    w.begin_object()
+    for u in s.unwoken { w.field_u64(u.0, u.1) }
+    w.end_object()
+    w.end_object()
+    if busy { w.field_u64("again", 2) } else { w.field_null("again") }
+    w.end_object()
+    w.finish()
+}
+
+/// The card of one other machine. True while its wake is under way.
+fn State.other(mut s: State, mut w: std.json.Writer, peer: std.json.Cursor, lan: Vec<Net>, now: u64) -> bool fails { std.json.Bad } {
+    let .Some(r) = peer.opt_field("record")? else { return false }
+    let card = mac(r.opt_str("mac")? ?? "") ?? return false
+    let at = net(r.opt_str("addr")? ?? "") ?? return false
+    if same_network(at, lan) is .None { return false }
+    let id = peer.str_or("id", "")?
+    let up = peer.bool_or("up", false)?
+    let name = peer.str_or("name", "")?
+    if name.len() == 0 { name = r.str_or("name", "")? }
+    // It has learnt of a wake that woke nothing: no need to go on saying.
+    if r.opt_u64("tested_at")? is .Some(learnt) { s.unwoken.retain({ u => u.0 != card || learnt < u.1 }) }
+    for i in 0..s.wakes.len() {
+        if s.wakes[i].mac != card { continue }
+        let sent = now >= s.wakes[i].at
+        // Not asleep yet.
+        if up && !sent { break }
+        if !up && !sent {
+            text(mut w, id, "Asleep. ${s.name} is about to wake it…", "")
+            return true
+        }
+        if !up && now - s.wakes[i].at < (if s.wakes[i].timer { AWAKE_BY_TIMER_WITHIN } else { AWAKE_WITHIN }) {
+            text(mut w, id, "Waking, sent from ${s.name}…", "")
+            return true
+        }
+        if !up { s.unwoken.push((card.clone(), s.wakes[i].at)) }
+        s.wakes.retain({ k => k.mac != card })
+        break
+    }
+    if up { return false }
+    if s.unwoken.any({ u => u.0 == card }) {
+        let adapter = r.opt_str("adapter")? ?? "its network card"
+        let modern = if (r.opt_str("standby")? ?? "") == "modern" { " It also uses Modern Standby, which can turn the network card off while asleep." } else { "" }
+        text(mut w, id, "$name did not wake. Most often Wake-on-LAN is off in its BIOS or UEFI settings (\"Wake on LAN\", \"Power on by PCI-E\"), or \"Wake on Magic Packet\" is off for $adapter in Windows' Device Manager.$modern Press its power button, then test again. (${s.name} sent the packet.)", "error")
+    }
+    w.begin_object()
+    w.field_str("kind", "button")
+    w.field_str("label", "Wake")
+    w.field_str("style", "primary")
+    w.field_str("note", "from ${s.name}")
+    w.key("do")
+    w.begin_object()
+    w.field_str("t", "wake")
+    w.field_str("mac", card)
+    w.field_str("addr", shown(at))
+    w.end_object()
+    w.field_str("about", id)
+    w.end_object()
+    false
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Answer until the host goes away.
+pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.os.Libc, peek.win.Win } fails { std.os.Errno } {
+    peek.pipe.say(peek.pipe.ABOUT, 0, "{\"places\":[\"card\"],\"peers\":true}")?
+    let host = peek.pipe.Host.new()
+    let s = State { name: name.clone(), view_only, wakes: [], unwoken: [], armed: [] }
+    while true {
+        let m = host.hear(if s.armed.len() > 0 { 500 } else { -1 })?
+        let now = unix_seconds()
+        for i in 0..s.armed.len() {
+            if now < s.armed[i].at || s.armed[i].left == 0 { continue }
+            let sent = send_wake(s.armed[i].mac, s.armed[i].local, s.armed[i].broadcast)
+            peek.pipe.say(peek.pipe.LOG, 0, "power: ${if sent { "sent" } else { "could not send" }} a wake packet to ${s.armed[i].mac}")?
+            s.armed[i].at += WAKE_AGAIN
+            s.armed[i].left -= 1
+        }
+        s.armed.retain({ a => a.left > 0 })
+        if m is .Some(m) && m.kind == peek.pipe.TEXT {
+            let answer = (try s.answer(std.json.Cursor.new(m.payload), networks(), now)).ok() ?? refused("not a request")
+            peek.pipe.say(peek.pipe.TEXT, m.channel, answer)?
+        }
+    }
+}
+
+const CARD: str = "0a:1b:2c:3d:4e:5f"
+
+fn known(text: str) -> Net { net(text) ?? Net { ip: 0, prefix: 0 } }
+
+fn test_state(view_only: bool) -> State { State { name: "DESK", view_only, wakes: [], unwoken: [], armed: [] } }
+
+test "addresses and packets" {
+    assert (mac("0A-1B-2C-3D-4E-5F") ?? "") == CARD
+    for no in ["0a:1b:2c:3d:4e", "0a:1b:2c:3d:4e:zz", "0a:1b:2c:3d:4e:5f:60", ""] { assert mac(no) is .None }
+    let p = magic_packet(CARD)
+    assert p.len() == 102 && p[5] == 0xff && p[6] == 0x0a && p[101] == 0x5f
+    assert net("192.168.1.40/32") is .None && net("192.168.1.40") is .None && net("x/24") is .None
+    let lan: Vec<Net> = [known("10.0.0.5/8"), known("192.168.1.23/24")]
+    assert (same_network(known("192.168.1.40/24"), lan) ?? (0u32, 0u32)) == (0xc0a80117, 0xc0a801ff)
+    assert (same_network(known("10.200.3.4/8"), lan) ?? (0u32, 0u32)) == (0x0a000005, 0x0affffff)
+    // Another network, and the same addresses with another prefix.
+    assert same_network(known("192.168.2.40/24"), lan) is .None && same_network(known("192.168.1.40/16"), lan) is .None
+}
+
+test "the kernel's addresses are read" {
+    let b = std.bytes.Bytes.new()
+    for a in [(24u8, 0xc0a80114u32), (8, 0x7f000001), (10, 0x64400001)] {
+        b.push_u32_le(40)
+        b.push_u16_le(20)
+        b.push_bytes([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, a.0, 0, 0, 3, 0, 0, 0])
+        b.push_u16_le(8)
+        b.push_u16_le(1)
+        b.push_u32_le(1)
+        b.push_u16_le(8)
+        b.push_u16_le(2)
+        b.push_u32_be(a.1)
+    }
+    let lan: Vec<Net> = []
+    assert !read_addresses(b, mut lan) && lan == [Net { ip: 0xc0a80114, prefix: 24 }]
+    b.push_u32_le(20)
+    b.push_u16_le(3)
+    b.push_bytes([0u8; 14])
+    assert read_addresses(b, mut lan)
+}
+
+test "a machine away can be woken from here, and its card says how that goes" {
+    let lan: Vec<Net> = [known("192.168.1.20/24")]
+    let s = test_state(false)
+    let peers = "\"peers\":[{\"id\":\"x\",\"name\":\"LAPTOP\",\"up\":false,\"record\":{\"mac\":\"$CARD\",\"addr\":\"192.168.1.30/24\",\"lan\":[]}},{\"id\":\"y\",\"name\":\"FAR\",\"up\":false,\"record\":{\"mac\":\"$CARD\",\"addr\":\"192.168.7.30/24\"}},{\"id\":\"z\",\"up\":true,\"record\":null}]"
+    let ask = std.json.Cursor.new("{\"t\":\"view\",\"place\":\"card\",$peers}")
+    let v = std.json.Cursor.new(s.card(ask, lan, 1000)?)
+    let items = v.field("view")?.field("items")?
+    assert items.index(0)?.str_or("label", "")? == "Wake" && items.index(0)?.str_or("about", "")? == "x" && (try items.index(1)) is .Err(_)
+    assert v.field("record")?.field("lan")?.index(0)?.as_str()? == "192.168.1.20/24"
+    s.note(std.json.Cursor.new("{\"mac\":\"$CARD\"}"), 1000, false)?
+    assert s.card(ask, lan, 1010)?.contains("Waking, sent from DESK") && s.card(ask, lan, 1010)?.contains("\"again\":2")
+    let failed = s.card(ask, lan, 1200)?
+    assert failed.contains("LAPTOP did not wake.") && failed.contains("\"unwoken\":{\"$CARD\":1000}") && failed.contains("\"again\":null")
+}
+
+test "a view-only machine wakes nobody, and none leaves its network or sleeps" {
+    let lan: Vec<Net> = [known("192.168.1.20/24")]
+    provide { std.sys.Net.Live, std.os.Libc, peek.win.Win } {
+        let s = test_state(true)
+        for ask in ["{\"t\":\"wake\"}", "{\"t\":\"do\",\"do\":{\"t\":\"sleep\"}}", "{\"t\":\"peer\",\"do\":{\"t\":\"wake\"}}"] {
+            assert s.answer(std.json.Cursor.new(ask), lan, 5)?.contains("this machine is view-only")
+        }
+        s = test_state(false)
+        assert s.answer(std.json.Cursor.new("{\"t\":\"peer\",\"do\":{\"t\":\"sleep\"}}"), lan, 5)?.contains("may only ask")
+        assert s.answer(std.json.Cursor.new("{\"t\":\"wake\",\"mac\":\"$CARD\",\"addr\":\"10.1.1.1/8\"}"), lan, 5)?.contains("DESK is not on the network of 10.1.1.1/8")
+        assert s.answer(std.json.Cursor.new("{\"t\":\"wake\",\"mac\":\"$CARD\",\"addr\":\"192.168.1.9/24\",\"after\":301}"), lan, 5)?.contains("at most")
+        assert s.answer(std.json.Cursor.new("{\"t\":\"peer\",\"do\":{\"t\":\"wake\",\"mac\":\"$CARD\",\"addr\":\"192.168.1.9/24\",\"after\":15}}"), lan, 5)? == "{\"t\":\"ok\"}"
+        assert s.armed.len() == 1 && s.armed[0].at == 20 && s.wakes[0].at == 20
+    }
+}
