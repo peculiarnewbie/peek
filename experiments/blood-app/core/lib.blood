@@ -369,6 +369,7 @@ priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
 
 pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
     let out: Vec<Effect> = []
+    let embedded = s.direct && s.section == "plugins" && s.page.is_empty()
     let watch = m is .Desktop(_,_) | .Preference(_,_) | .Hidden(_) | .Control(_) | .Reply(_) | .Frame(_) | .Go(_) | .History(_) | .Back(_)
     match m {
         .Copy => { s.copy_id = s.issue(); out.push(.Copy(s.copy_id,COMMAND.clone())) },
@@ -513,6 +514,9 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .AccessDenied(v) => s.denied = v,
         .Nothing => {},
     }
+    if embedded && s.page.is_empty() && s.section != "plugins" { close_frame(mut s,mut out) }
+    if s.direct && s.section == "plugins" && s.frame.id == 0 && s.frame.request == 0 &&
+        s.frame.error.is_empty() && embedded_plugins(s) { ticket(mut s,mut out) }
     finish_fleet(mut s)
     if watch { watch_pages(mut s,mut out) }
     if s.loading == 0 { watch_updates(mut s,mut out) }

@@ -315,9 +315,9 @@ pub fn settings_view(s:State) -> SettingsPage {
         },
         "plugins" if !s.direct => page.plugins = .Some(plugins_view(s)),
         "plugins" => {
-            if !s.machines.is_empty() && (providers(s.machines[0]).any { p => text(p,"name") == "plugins" && yes(p,"frame") }) {
-                page.groups.push(Group { rows:[SettingsRow { key:"plugins",title:"Plugins",
-                    control:.Actions([button("manage","Manage plugins",.Frame(.Open("plugins","")))]) }] })
+            if embedded_plugins(s) {
+                let wait = if !s.frame.error.is_empty() { s.frame.error.clone() } else if s.frame.id == 0 { "Opening…" } else { "" }
+                page.groups.push(Group { status:wait })
             } else { page.groups.push(Group { help:"This machine has no plugins page (an older peek)." }) }
         },
         _ => {},

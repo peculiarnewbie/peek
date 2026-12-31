@@ -89,3 +89,25 @@ test "a machine page ignores hosted plugin, picker and shortcut actions" {
     assert update(mut s,.Launch("?favorite")).is_empty()
     assert s.current == "own" && s.machines[0].inventory.read == 0
 }
+
+test "direct plugin settings own a frame until dismissed and leave the desktop active" {
+    let s = State.new(.Direct,false,"http://localhost","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,path:"/",values:[],search:"",hash:"" })
+    s.machines[0].data = json(r#"{"providers":[{"name":"plugins","frame":true}]}"#)
+    let _ = update(mut s,.Settings("plugins",""))
+    let request = s.frame.request
+    assert request != 0 && active(s) && s.page.is_empty()
+    let _ = answer(mut s,request,r#"{"ticket":"temporary","path":"/p/plugins/"}"#)
+    assert s.frame.id == request
+    let effects = update(mut s,.Back(""))
+    assert s.frame.id == 0 && active(s)
+    assert effects.any { e => e is .CloseFrame(id) && id == request }
+}
+
+test "the provider bar keeps the selected tab until discovery catches up" {
+    let s = loaded("/screen/desk/jobs")
+    let p = provider_page(s,s.machines[0])
+    assert p.actions.any { a => a.key == "tab-jobs" && a.selected }
+    assert !(p.actions.any { a => a.key == "star" })
+}
