@@ -49,13 +49,6 @@ priv fn tile(mut pic: Picture, t: peek_stream.Tile, put: bool) -> bool {
     true
 }
 
-priv fn pixel(mut rgba: Vec<u8>, at: u64, color: u32) {
-    rgba[at] = (color & 255).to_u8()
-    rgba[at + 1] = ((color >> 8) & 255).to_u8()
-    rgba[at + 2] = ((color >> 16) & 255).to_u8()
-    rgba[at + 3] = (color >> 24).to_u8()
-}
-
 pub fn paint(mut pic: Picture, f: peek_stream.Frame) -> bool {
     let w = f.head.width
     if pic.width != w || pic.height != f.head.height {
@@ -80,13 +73,13 @@ pub fn paint(mut pic: Picture, f: peek_stream.Frame) -> bool {
             },
             .Fill { dst: r, color } => {
                 let at = (r.y * w + r.x) * 4
-                for x in 0..r.w { pixel(mut pic.rgba, at + x * 4, color) }
+                for x in 0..r.w { pic.rgba.put_u32_le(at + x * 4, color) }
                 for y in 1..r.h { pic.rgba.copy_within(at + y * w * 4, at, r.w * 4) }
             },
             .Pixels { dst: r, start } => {
                 for y in 0..r.h {
                     let at = ((r.y + y) * w + r.x) * 4
-                    for x in 0..r.w { pixel(mut pic.rgba, at + x * 4, f.pixels[start + y * r.w + x]) }
+                    for x in 0..r.w { pic.rgba.put_u32_le(at + x * 4, f.pixels[start + y * r.w + x]) }
                 }
             },
         }
