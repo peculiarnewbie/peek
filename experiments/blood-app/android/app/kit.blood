@@ -226,6 +226,46 @@ priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
         }
     }
 }
+priv fn stats_header(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
+    v.row("stats",ui.Box { gap:3.0,align:.Center }) { mut v =>
+        line(mut v,"title",p.title,.Normal)
+        v.on_drag { e =>
+            let event:peek_core.ChartMsg = match e.kind {
+                .Start => .Start(1,e.x.to_f64(),e.y.to_f64()),
+                .Move => .Move(1,e.x.to_f64(),e.y.to_f64()),
+                .End | .Cancel => .End(1),
+            }
+            .Some(.Core(.Chart(event)))
+        }
+        icon(kit,mut v,p.pin,.Pin);icon(kit,mut v,p.close,.X)
+    }
+}
+
+priv fn machine(kit:Adapter,mut v:ui.View<Msg>,c:peek_core.MachineCard,listed:bool) {
+    let box = panel(mut v)
+    if listed { box.pad = ui.Insets.xy(8.0,4.0); box.gap = 4.0 }
+    v.col(c.host,box) { mut v =>
+        v.row("card",ui.Box { gap:9.0,align:.Center }) { mut v =>
+            if !listed { icon(kit,mut v,c.open,.Monitor) }
+            v.col("who",ui.Box { w:.Fill,gap:3.0 }) { mut v =>
+                line(mut v,"name",c.name,.Normal)
+                line(mut v,"host",c.host,.Quiet)
+                line(mut v,"reach","●  ${c.status}",if c.reach == .Up { .Good } else { .Warning })
+            }
+            if c.open.enabled { v.on_click(.Core(c.open.msg.clone())); v.describe_label(c.name) }
+            icon(kit,mut v,c.favorite,.Star)
+            icon(kit,mut v,c.forget,.X)
+        }
+        if c.update is .Some(u) {
+            line(mut v,"update",u.message.text,u.message.tone)
+            if u.upgrade is .Some(b) { tap(mut v,b) }
+        }
+        for item in c.providers { provider(kit,mut v,item) }
+        if c.comparison is .Some(info) { cell(mut v,info) }
+        actions(mut v,c.tags);line(mut v,"last",c.last_seen,.Quiet)
+    }
+}
+
 impl peek_core.Kit<ui.View<Msg>> for Adapter {
     fn welcome(kit:Self,mut v:ui.View<Msg>,p:peek_core.Welcome) {
         if kit.dialog { return }
@@ -254,28 +294,16 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         head(kit,mut v,p.header); fleet(mut v,p.fleet)
         for e in p.errors { line(mut v,e,e,.Error) }
         if !p.filters.is_empty() { line(mut v,"filter",p.filters_title,.Quiet); for f in p.filters { tap(mut v,peek_core.Button { label:"${f.action.label} ${f.tally}",..f.action.clone() }) } }
-        for c in p.cards {
-            let box = panel(mut v)
-            v.col(c.host,box) { mut v =>
-                v.row("card",ui.Box { gap:9.0,align:.Center }) { mut v =>
-                    icon(kit,mut v,c.open,.Monitor)
-                    v.col("who",ui.Box { w:.Fill,gap:3.0 }) { mut v =>
-                        line(mut v,"name",c.name,.Normal)
-                        line(mut v,"host",c.host,.Quiet)
-                        line(mut v,"reach","●  ${c.status}",if c.reach == .Up { .Good } else { .Warning })
-                    }
-                    if c.open.enabled { v.on_click(.Core(c.open.msg.clone())); v.describe_label(c.name) }
-                    icon(kit,mut v,c.favorite,.Star)
-                    icon(kit,mut v,c.forget,.X)
+        if !p.listed && kit.width >= 700.0 && p.cards.len() > 1 {
+            for i in 0u64..((p.cards.len()+1)/2) {
+                v.row_ix(i,ui.Box { gap:12.0 }) { mut v =>
+                    machine(kit,mut v,p.cards[2*i],false)
+                    if 2*i+1 < p.cards.len() { machine(kit,mut v,p.cards[2*i+1],false) }
+                    else { v.space() }
                 }
-                if c.update is .Some(u) {
-                    line(mut v,"update",u.message.text,u.message.tone)
-                    if u.upgrade is .Some(b) { tap(mut v,b) }
-                }
-                for item in c.providers { provider(kit,mut v,item) }
-                if c.comparison is .Some(info) { cell(mut v,info) }
-                actions(mut v,c.tags);line(mut v,"last",c.last_seen,.Quiet)
             }
+        } else {
+            for c in p.cards { machine(kit,mut v,c,p.listed) }
         }
         for c in p.unavailable { line(mut v,c.name,"${c.name} · ${c.reason}",.Warning);tap(mut v,c.forget) }
         if p.form is .Some(f) { pair(kit,mut v,f) }
@@ -336,18 +364,6 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn stats(kit:Self,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         if kit.dialog { return }
-        v.row("stats",ui.Box { gap:3.0,align:.Center }) { mut v =>
-            line(mut v,"title",p.title,.Normal)
-            v.on_drag { e =>
-                let event:peek_core.ChartMsg = match e.kind {
-                    .Start => .Start(1,e.x.to_f64(),e.y.to_f64()),
-                    .Move => .Move(1,e.x.to_f64(),e.y.to_f64()),
-                    .End | .Cancel => .End(1),
-                }
-                .Some(.Core(.Chart(event)))
-            }
-            icon(kit,mut v,p.pin,.Pin);icon(kit,mut v,p.close,.X)
-        }
         v.row("figures",ui.Box { gap:4.0 }) { mut v =>
             for f in p.figures {
                 v.col(f.label,ui.Box { w:.Fill }) { mut v =>

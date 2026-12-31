@@ -88,7 +88,7 @@ impl ui.App<Msg> for Panel {
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
             else if screen && s.cover && state.index(state.current) is .Some(i) {
-                // Keep the hardware keyboard and the toolbar in their usual slots.
+                // Keep the keyboard and the toolbar in their usual slots.
                 // Only the controls over the picture scroll.
                 toolbar(kit,mut v,peek_core.toolbar_view(state,state.machines[i]))
                 let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
@@ -106,9 +106,13 @@ impl ui.App<Msg> for Panel {
                     let box = panel(mut v)
                     let limit = if centered { 380.0f32 } else { 280.0f32 }
                     let height = if centered { 166.0f32 } else { 295.0f32 }
-                    v.scroll("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style }) { mut v =>
-                        v.col("body",ui.Box { gap:8.0,pad:ui.Insets.all(10.0) }) { mut v =>
-                            peek_core.draw(state,kit,mut v)
+                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets.all(10.0) }) { mut v =>
+                        // The title receives two-axis drags outside the scrolling details.
+                        if state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
+                        v.scroll("details",ui.Box { h:.Fill }) { mut v =>
+                            v.col("body",ui.Box { gap:8.0 }) { mut v =>
+                                peek_core.draw(state,kit,mut v)
+                            }
                         }
                     }
                     if centered { v.space() }
