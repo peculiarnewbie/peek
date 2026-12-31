@@ -317,6 +317,19 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     fn stats(kit:Self,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         if kit.dialog { return }
         heading(mut v,"stats",p.summary);tap(mut v,p.pin);tap(mut v,p.close)
+        for f in p.figures { line(mut v,f.label,"${f.label} · ${f.value}",.Normal) }
+        let chart = p.chart
+        line(mut v,"rate",chart.unit,.Quiet)
+        let bar = v.style(ui.Style { bg:.Some(color(0x339545)) })
+        v.row("rate-chart",ui.Box { h:.Fixed { pt:56.0 },gap:1.0,align:.End }) { mut v =>
+            for i in 0..60u64 {
+                let n = i + chart.values.len()
+                let h = if n < 60 || chart.max <= 0.0 { 0.0f32 } else {
+                    (54.0*chart.values[n-60]/chart.max).to_f32()
+                }
+                v.col("bar-$i",ui.Box { w:.Fill,h:.Fixed {pt:h},style:bar }) { mut _v => }
+            }
+        }
         for (k,t) in p.details { line(mut v,k,"$k · $t",.Normal) }
         for item in p.providers { provider(mut v,item) }
         tap(mut v,p.download)

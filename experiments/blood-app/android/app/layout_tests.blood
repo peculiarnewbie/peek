@@ -5,12 +5,36 @@ pub fn sample(page:str) -> peek_core.State {
     if page == "welcome" { return s }
     let start = peek_core.update(mut s,.Start)
     let .Load(id) = start[0] else { return s }
-    let path = if page == "plugins" { "/plugins" } else if page == "desktop" { "/screen/desk" } else { "/" }
+    let path = if page == "plugins" { "/plugins" } else if page.starts_with("desktop") { "/screen/desk" } else { "/" }
     let _ = peek_core.update(mut s,.Loaded { id,path,search:"",hash:"",
         values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
     s.machines[0].reach = .Up
     s.machines[1].reach = .Down
-    if page == "stream" || page == "keyboard" { let _ = peek_core.update(mut s,.Settings(page.clone(),"")) }
+    if page.starts_with("settings-") { let _ = peek_core.update(mut s,.Settings(page[9..].clone(),"")) }
+    match page {
+        "scan" => { s.pairing.scan = 1; s.pairing.refused = true },
+        "add" => s.pairing.open = true,
+        "confirm" => s.confirm = "Forget machine?",
+        "desktop-menu" => s.desktop.keys = true,
+        "desktop-full" => s.desktop.text_dock = false,
+        "desktop-paused" => s.desktop.sleeping = true,
+        "desktop-blocked" => s.desktop.blocked = true,
+        "desktop-provider" => s.page = "files",
+        "desktop-picker" => { s.page = "files"; s.op.step = .Choose },
+        "desktop-approve" => { s.page = "files"; s.op.step = .Approve; s.op.target = "laptop" },
+        "desktop-stats" => {
+            s.stats.rate = [0.0,16.0,5.0,14.0]
+            let _ = peek_core.update(mut s,.Preference("stats","open"))
+        },
+        "updates" | "download" | "ready" | "error" => {
+            s.app.open = true
+            s.app.installed = "0.1.0"
+            s.app.version = "0.1.1"
+            s.app.status = match page { "updates" => .Available,"download" => .Downloading,"ready" => .Ready,_ => .None }
+            if page == "error" { s.app.failure = "Invalid release" }
+        },
+        _ => {},
+    }
     return s
 }
 test "phone and tablet headless layout" {
@@ -18,8 +42,12 @@ test "phone and tablet headless layout" {
         let scene = ui.Scene.open<Msg>(4096,width,if width < 400.0 { 853.0 } else { 384.0 })
         scene.prefer(.Instant)
         let shell = ui.Window.headless(.Dark)
-        for page in ["welcome","machines","plugins","stream","keyboard","desktop"] {
-            let s = Panel { shared:sample(page),open:page=="desktop",cover:page=="desktop" }
+        for page in ["welcome","machines","plugins","scan","add","confirm",
+            "settings-stream","settings-keyboard","settings-general","settings-toolbar","settings-plugins","settings-machines",
+            "desktop","desktop-menu","desktop-full","desktop-paused","desktop-blocked","desktop-provider",
+            "desktop-picker","desktop-approve","desktop-stats","updates","download","ready","error"] {
+            let state = sample(page)
+            let s = Panel { open:page.starts_with("desktop"),cover:covered(state),shared:move state }
             let _ = scene.step(s,mut shell,ui.OutlineText {})
             assert scene.node_count() > 0
         }
