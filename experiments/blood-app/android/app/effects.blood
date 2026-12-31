@@ -1,0 +1,138 @@
+namespace peek_phone
+
+priv fn post(mut s: Screen, move msg: peek_core.Msg) { s.panel.mail.push(move msg) }
+
+priv fn http(s: Screen, r: peek_core.Request) needs { Host } {
+    let meta = peek_core.object([("url",peek_core.string("https://${r.host}${r.path}"))])
+    if r.bearer is .Some(key) { peek_core.put(mut meta,"bearer",peek_core.string(key.expose())) }
+    if r.post is .Some(body) { peek_core.put(mut meta,"body",peek_core.string(body.expose())) }
+    if r.upload is .Some(file) {
+        peek_core.put(mut meta,"resource",peek_core.number(file.0))
+        peek_core.put(mut meta,"source",peek_core.string(file.1))
+        peek_core.put(mut meta,"grant",peek_core.string(file.2.expose()))
+    }
+    Host.command(s.owner,30,r.id,r.timeout_ms,meta.encode(),[])
+}
+
+priv fn load_prefs(mut s: Screen, id: u64) needs { Host } {
+    let bytes: Vec<u8> = []
+    let n = Host.read(s.owner,"*",mut bytes)
+    bytes.resize_u8(n,0)
+    let count = Host.read(s.owner,"*",mut bytes)
+    let raw = peek_core.json(std.bytes.to_str(bytes) ?? "")
+    let values:Vec<(str,str)> = []
+    if count == n {
+        for key in peek_core.keys_of(raw) { values.push((key.clone(),peek_core.text(raw,key))) }
+    }
+    post(mut s,.Loaded { id,values:move values,path:"/",search:"",hash:"" })
+}
+
+priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost } {
+    let owner = s.owner
+    match e {
+        .Load(id) => load_prefs(mut s,id),
+        .Save(key,value) => Host.command(owner,7,0,0,key,value.expose()),
+        .Remove(key) => Host.command(owner,31,0,0,key,[]),
+        .After(id,ms) => Host.command(owner,32,id,s.now+ms,[],[]),
+        .Clock(id) => post(mut s,.Now(id,Host.wall())),
+        .Random(id,n) => Host.command(owner,33,id,n,[],[]),
+        .Http(r) => http(s,r),
+        .Abort(id) => Host.command(owner,34,id,0,[],[]),
+        .Copy(id,text) => Host.command(owner,35,id,0,text,[]),
+        .Download(name,body) => Host.command(owner,36,0,0,name,body),
+        .StatsContext(id) => Host.command(owner,37,id,0,[],[]),
+        .Scan(id) => Host.command(owner,38,id,0,[],[]),
+        .StopScan => Host.command(owner,39,0,0,[],[]),
+        .CameraSettings => Host.command(owner,40,0,0,[],[]),
+        .Fullscreen(on) => Host.command(owner,41,s.session,if on { 1 } else { 0 },[],[]),
+        .App(id,action) => Host.command(owner,42,id,0,action,[]),
+        .Capture(id,key) => Host.command(owner,43,id,0,key,[]),
+        .Qr(id,link) => Host.command(owner,44,id,0,link.expose(),[]),
+        .Frame { id,origin,path,ticket } => {
+            let link = "$origin$path#ticket=${ticket.expose()}"
+            Host.command(owner,45,id,0,link,[])
+        },
+        .Post(id,data) => Host.command(owner,46,id,0,data.encode(),[]),
+        .Theme(id) => Host.command(owner,46,id,0,r#"{"t":"theme","dark":true}"#,[]),
+        .CloseFrame(id) => Host.command(owner,47,id,0,[],[]),
+        .Navigate(path,replace) => {
+            if !replace && s.path != path { s.history.push(s.path.clone()) }
+            s.path = path.clone()
+            if path == "/" { s.history.clear() }
+        },
+        .Connect { session,host,token,cfg,active:on } => connect(mut s,session,host,token,cfg,on),
+        .Disconnect(id) => { if s.session == id { disconnect(mut s) } },
+        .Stream(id,c) => { if s.session == id { control(mut s,c) } },
+        .Focus => blur(mut s),
+        .LockKeys(_) | .Reload | .ClearTiles(_) | .RememberTiles(_,_) => {},
+    }
+}
+
+priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
+    if s.panel.mail.is_empty() { return }
+    while !s.panel.mail.is_empty() {
+        let batch = std.mem.take(mut s.panel.mail)
+        for msg in batch {
+            let before = s.panel.shared.section.clone()
+            let effects = peek_core.update(mut s.panel.shared,msg.clone())
+            if before != s.panel.shared.section { blur(mut s) }
+            for item in effects { effect(mut s,item) }
+        }
+    }
+    if s.panel.open {
+        let direct = s.panel.shared.pref("touch") == "direct"
+        if direct != s.pointer.direct { reset(mut s); s.pointer.direct = direct }
+        let dock_h = dock_height(s.panel.shared)
+        let overlay = covered(s.panel.shared)
+        if overlay != s.panel.cover || s.panel.dock != dock_h {
+            s.panel.dock = dock_h
+            s.panel.cover = overlay
+            let size = s.view.canvas
+            layout(mut s,size)
+        }
+    }
+    s.surface.inner.window.invalidate()
+}
+
+priv fn callback(mut s: Screen, kind:i32, bytes:[u8]) needs { Host, ui.WindowHost } {
+    if bytes.len() < 8 { return }
+    let id = std.bytes.load_u64_le(bytes,0)
+    let b = bytes[8..]
+    let now = Host.wall()
+    if kind == 30 && b.len() >= 4 {
+        let code = std.bytes.load_u32_le(b,0)
+        post(mut s,.Reply(peek_core.Reply { id,status:code.to_u64(),timeout:code==0 && b.len()==5,
+            body:std.bytes.to_str(b[4..]) ?? "",now }))
+        return
+    }
+    let text = std.bytes.to_str(b) ?? ""
+    if kind == 32 { post(mut s,.Timer(id,now)) }
+    else if kind == 33 { post(mut s,.Operation(.Random(id,text,now))) }
+    else if kind == 35 { post(mut s,.Copied(id,!text.is_empty())) }
+    else if kind == 37 {
+        let meta = peek_core.json(text)
+        post(mut s,.Stats(s.session,.Context { id,saved:peek_core.text(meta,"utc"),stamp:peek_core.text(meta,"stamp"),
+            origin:s.origin.clone(),browser:meta,w:s.pic.width,h:s.pic.height,scale:s.stream.subscribed.to_u64() }))
+    } else if kind == 38 && s.panel.shared.pairing.scan == id {
+        let event = peek_core.json(text)
+        match peek_core.text(event,"kind") {
+            "code" => post(mut s,.Pair(.Scanned(id,peek_core.text(event,"url")))),
+            "cancel" => post(mut s,.Pair(.Cancel)),
+            "refused" => post(mut s,.Pair(.CameraError(id,true))),
+            _ => post(mut s,.Pair(.CameraError(id,false))),
+        }
+    } else if kind == 41 { post(mut s,.Desktop(id,.Fullscreen(text=="1"))) }
+    else if kind == 42 { post(mut s,.App(.Answer { id,ok:!text.is_empty(),data:peek_core.json(text),now })) }
+    else if kind == 43 { post(mut s,.Captured(id,peek_core.json(text))) }
+    else if kind == 45 { post(mut s,.Frame(.Loaded(id))) }
+    else if kind == 46 {
+        let event = peek_core.json(text)
+        let data = peek_core.field(event,"data")
+        let file = peek_core.field(event,"file")
+        let upload:Option<peek_core.Upload> = if peek_core.field(event,"resource").as_u64() is .Some(resource) {
+            .Some(peek_core.Upload {resource,name:peek_core.text(file,"name"),size:peek_core.field(file,"size").as_u64() ?? 0})
+        } else { .None }
+        post(mut s,.Frame(.Message { id,origin:peek_core.text(event,"origin"),data,activated:peek_core.yes(event,"touched"),now,file:upload }))
+    } else if kind == 50 || kind == 51 { post(mut s,.External(text,kind==51)) }
+    else if kind == 52 { post(mut s,.Launch(text)) }
+}

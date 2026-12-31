@@ -26,47 +26,9 @@ priv fn dock(mut s: Screen, move event: peek_stream.Dock) needs { Host, ui.Windo
 }
 
 priv fn reset(mut s: Screen) needs { Host, ui.WindowHost } {
+    act(mut s,peek_stream.reset_keys(mut s.keys))
     point(mut s, .Reset)
     send(mut s, .Contact(.Reset))
-}
-
-priv fn request(mut s: Screen) needs { Host, ui.WindowHost } {
-    let m = s.panel.ask
-    s.panel.ask = .None
-    if m == .Open && !s.panel.open && s.panel.test_host {
-        s.panel.open = true
-        s.marked = false
-        s.view = peek_stream.View {}
-        let size = s.view.canvas
-        layout(mut s, size)
-        send(mut s, .Start)
-    } else if m == .Back && s.panel.open {
-        reset(mut s)
-        send(mut s, .Stop)
-        if !s.panel.image.is_none() {
-            let _ = ui.WindowHost.release_image(s.handle, s.panel.image.raw.to_u64())
-            s.panel.image = ui.ImageId.none()
-        }
-        command(s, 14, 0)
-        s.panel.open = false
-        s.panel.draft.set("", 0, 0)
-    } else if m == .Mode {
-        reset(mut s)
-        s.panel.direct = !s.panel.direct
-        s.pointer.direct = s.panel.direct
-    } else if s.stream.active && s.stream.phase == .Open && !s.stream.view_only && !s.stream.blocked {
-        if m == .Send {
-            let text = s.panel.draft.value.clone()
-            dock(mut s, .Draft(move text))
-            s.panel.draft.set("", 0, 0)
-        } else if m == .Ctrl { dock(mut s, .Latch("ControlLeft")) }
-        else if m == .Tab || m == .Escape || m == .Erase {
-            let key = if m == .Tab { "Tab" } else if m == .Escape { "Escape" } else { "Backspace" }
-            dock(mut s, .Down(move key))
-            dock(mut s, .Up)
-        }
-    }
-    s.surface.inner.window.invalidate()
 }
 
 priv fn touch(mut s: Screen, data: [u8]) needs { Host, ui.WindowHost } {
@@ -88,10 +50,11 @@ priv fn touch(mut s: Screen, data: [u8]) needs { Host, ui.WindowHost } {
 }
 
 priv fn external(mut s: Screen, kind: i32, bytes: [u8]) needs { Host, ui.WindowHost } {
+    if kind >= 30 { callback(mut s,kind,bytes); return }
     if kind == 20 || kind == 21 {
         let on = kind == 20
         if !on { reset(mut s) }
-        send(mut s, .Visibility { active: on, awake: on })
+        post(mut s,.Hidden(!on))
         return
     }
     if kind == 22 { reset(mut s); return }

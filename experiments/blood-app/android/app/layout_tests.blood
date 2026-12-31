@@ -1,0 +1,28 @@
+namespace peek_phone
+pub fn sample(page:str) -> peek_core.State {
+    let s = peek_core.State.new(.Android,true,"https://peek.peculiarnewbie.com","Linux Chrome/130")
+    let _ = peek_core.update(mut s,.CanLock(true))
+    if page == "welcome" { return s }
+    let start = peek_core.update(mut s,.Start)
+    let .Load(id) = start[0] else { return s }
+    let path = if page == "plugins" { "/plugins" } else if page == "desktop" { "/screen/desk" } else { "/" }
+    let _ = peek_core.update(mut s,.Loaded { id,path,search:"",hash:"",
+        values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
+    s.machines[0].reach = .Up
+    s.machines[1].reach = .Down
+    if page == "stream" || page == "keyboard" { let _ = peek_core.update(mut s,.Settings(page.clone(),"")) }
+    return s
+}
+test "phone and tablet headless layout" {
+    for width in [384.0f32,853.0] {
+        let scene = ui.Scene.open<Msg>(4096,width,if width < 400.0 { 853.0 } else { 384.0 })
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        for page in ["welcome","machines","plugins","stream","keyboard","desktop"] {
+            let s = Panel { shared:sample(page),open:page=="desktop",cover:page=="desktop" }
+            let _ = scene.step(s,mut shell,ui.OutlineText {})
+            assert scene.node_count() > 0
+        }
+    }
+}
+

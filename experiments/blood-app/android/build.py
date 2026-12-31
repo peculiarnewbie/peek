@@ -8,6 +8,7 @@ BLOOD_SRC: a checkout of anomalyco/blood at the version in workspace.blood, for 
 pipeline-cache.patch when not set.
 """
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -58,8 +59,8 @@ ui = source() / "pkg/ui"
 # Only the Android target needs ui.android or native host sources.
 stage = OUT / "workspace"
 stage.mkdir(exist_ok=True)
-(stage / "workspace.blood").write_text('Workspace { toolchain: "' + VERSION + '", members: ["stream", "android", "phone"] }')
-for name in ("stream", "android"):
+(stage / "workspace.blood").write_text('Workspace { toolchain: "' + VERSION + '", members: ["stream", "core", "android", "phone"] }')
+for name in ("stream", "core", "android"):
     src = APP.parent / name
     dst = fresh(stage / name)
     for f in src.glob("*.blood"):
@@ -81,8 +82,15 @@ env = {**os.environ, "ANDROID_NDK_HOME": str(NDK)}
 env["BLOOD_JOBS"] = "1"
 shutil.copy2(APP / "../../blood-android/package.lock", stage)
 if "--check" in sys.argv:
-    for action in ("check", "lint", "test"):
+    for action in ("check", "lint"):
         run("nice", BLOOD, action, cwd=stage, env=env)
+    # A Linux headless test must not link the Android-only JNI entry points.
+    # Keep the same UI package, including the native editor declarations.
+    for name in ("desktop", "input", "main", "session", "effects"):
+        (package / (name + ".blood")).unlink()
+    manifest = package / "package.blood"
+    manifest.write_text(manifest.read_text().split("    ffi:")[0].replace('entry: "peek_phone.main"', 'src: "."') + "}\n")
+    run("nice", BLOOD, "test", cwd=stage, env=env)
     sys.exit()
 
 library = OUT / "libpeek.so"
@@ -99,19 +107,41 @@ spec.loader.exec_module(peek)
 java = fresh(OUT / "java")
 made = fresh(OUT / "made")
 peek.OUT = OUT
+key = Path(os.getenv("PEEK_BLOOD_KEY", OUT / "local.jks"))
+if not key.exists():
+    run("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-alias", "local",
+        "-keyalg", "RSA", "-validity", "10000", "-dname", "CN=local")
 test = "--test-host" in sys.argv
+key_hash = hashlib.sha256(subprocess.check_output(["keytool", "-exportcert", "-keystore", key,
+                                                   "-storepass", "android", "-alias", "local"])).hexdigest()
+feed_key = peek.public_key(peek.test_key()) if test else ""
+feed_url = peek.TEST_FEED if test else ""
+(made / "BuildConfig.java").write_text(f"""package dev.peek.blood;
+final class BuildConfig {{
+    static final boolean TEST_HOST = {str(test).lower()};
+    static final String FEED = "{feed_url}", KEY = "{feed_key}", CERTIFICATE = "{key_hash}";
+}}
+""")
 (made / "Build.java").write_text("package dev.peek.blood; final class Build { static final boolean TEST = " +
                                 str(test).lower() + "; }")
 manifest = (APP / "app/AndroidManifest.xml").read_text()
 res = shutil.copytree(APP / "app/res", made / "res")
+(res / "xml").mkdir()
+(res / "drawable-nodpi").mkdir()
+shutil.copy2(PEEK.parents[1] / "client/public/icon-192.png", res / "drawable-nodpi/peek.png")
+for file in ("xml/shortcuts.xml", "xml/data_extraction.xml", "values/strings.xml"):
+    data = (PEEK / "android/res" / file).read_text()
+    (res / file).write_text(data.replace("dev.peek.app", "dev.peek.blood").replace(
+        "dev.peach.core.PeekActivity", "dev.peek.blood.MainActivity"))
 if test:
+    manifest = manifest.replace("<application ", '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>'
+                                '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><application ')
     if "--instrument" in sys.argv:
         shutil.copy2(APP / "tests/InputTest.java", made)
         run(NDK / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang",
             "-std=c17", "-D_DEFAULT_SOURCE", "-shared", "-fPIC", "-O2", "-Wl,-z,max-page-size=16384",
             APP / "tests/codec_jni.c", APP / "app/codec.c", "-lmediandk", "-ldl", "-o", made / "libtrial.so")
         manifest = manifest.replace("</manifest>", '<instrumentation android:name=".InputTest" android:targetPackage="dev.peek.blood" /></manifest>')
-    (res / "xml").mkdir()
     (res / "xml/network.xml").write_text("""<network-security-config>
         <base-config cleartextTrafficPermitted="false"/>
         <domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain></domain-config>
@@ -122,7 +152,22 @@ if test:
 clip = (PEEK / "android/ClipImages.java").read_text().replace("package dev.peek.app;", "package dev.peek.blood;")
 (made / "ClipImages.java").write_text(clip[:clip.index("    public static void fetch(")] +
                                      clip[clip.index("    /** Reads an image"):])
-jars = [peek.fetch_jar(name, digest) for name, digest in peek.LIBS.items() if "zxing" not in name]
+for name in ("Downloads", "FileName", "QrDecoder", "QrOverlay", "PluginWebView", "Routes",
+             "Updates", "Release", "Delta", "UpdateReceiver"):
+    src = (PEEK / "android" / (name + ".java")).read_text()
+    if name == "Routes":
+        src = src.split("    private static String value(")[0] + "}\n"
+    if name == "PluginWebView":
+        src = src.replace("if (!mainFrame) return;", "if (!mainFrame || frames.get(id) != entry) return;")
+        src = src.replace("Object data = new JSONTokener", "if (message.getData().length() > 65536) return; Object data = new JSONTokener")
+        src = src.replace("Handed handed = new Handed", 'if (file.optLong("size",-1) < 0 || file.optLong("size") > 67108864 || !entry.files.isEmpty()) return; Handed handed = new Handed')
+    (made / (name + ".java")).write_text(src.replace("dev.peek.app", "dev.peek.blood"))
+jars = [peek.fetch_jar(name, digest) for name, digest in peek.LIBS.items()]
+with ZipFile(peek.fetch_webkit()) as aar:
+    webkit = made / "webkit.jar"
+    webkit.write_bytes(aar.read("classes.jar"))
+    (made / "webkit.pro").write_bytes(aar.read("proguard.txt"))
+    jars.append(webkit)
 # The app gets this one from One. OkHttp needs it.
 jars.append(peek.fetch_jar("org/jetbrains/kotlin/kotlin-stdlib/1.9.10/kotlin-stdlib-1.9.10",
                            "55e989c512b80907799f854309f3bc7782c5b3d13932442d0379d5c472711504"))
@@ -130,8 +175,8 @@ run("javac", "-nowarn", "-Xlint:-options", "--release", "17", "-classpath", os.p
     *(ui / "android/java").rglob("*.java"), *(APP / "app/java").glob("*.java"), *made.glob("*.java"))
 run("jar", "--create", "--file", OUT / "classes.jar", "-C", java, ".")
 run("java", "-Xmx768m", "-XX:ActiveProcessorCount=2", "-cp", TOOLS / "lib/d8.jar", "com.android.tools.r8.R8", "--release", "--min-api", "33",
-    "--lib", JAR, "--output", java, "--pg-conf", APP / "app/keep.pro", OUT / "classes.jar", *jars,
-    stderr=subprocess.DEVNULL)
+    "--lib", JAR, "--output", java, "--pg-conf", APP / "app/keep.pro", "--pg-conf", made / "webkit.pro", OUT / "classes.jar", *jars,
+    stderr=OUT.joinpath("r8.log").open("w"))
 
 run(TOOLS / "aapt2", "compile", "--dir", res, "-o", OUT / "res.zip")
 raw = OUT / "raw.apk"
@@ -143,10 +188,6 @@ with ZipFile(raw, "a") as out:
     out.write(library, "lib/arm64-v8a/libpeek.so", ZIP_STORED)
     if (made / "libtrial.so").exists():
         out.write(made / "libtrial.so", "lib/arm64-v8a/libtrial.so", ZIP_STORED)
-key = Path(os.getenv("PEEK_BLOOD_KEY", OUT / "local.jks"))
-if not key.exists():
-    run("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-alias", "local",
-        "-keyalg", "RSA", "-validity", "10000", "-dname", "CN=local")
 final = OUT / "peek-blood.apk"
 aligned = OUT / "aligned.apk"
 run(TOOLS / "zipalign", "-f", "-P", "16", "4", raw, aligned)
