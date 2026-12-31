@@ -34,7 +34,7 @@ try {
           document.querySelector("#stage").dataset.machineId=${JSON.stringify(id)};
         })()`);
         gate.resolve();
-        await p.until('!!document.querySelector("#toolbar button")');
+        await p.until('!!document.querySelector("#stage").dataset.status');
         assert(await p.evaluate("!location.hash && localStorage.getItem('peek-token')==='local-only'"));
         assert(await p.evaluate(id==='selected'?'window.correct===true':'window.correct===undefined'));
       } finally {gate.resolve(); await p.close();}

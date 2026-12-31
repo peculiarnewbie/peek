@@ -2,7 +2,7 @@
 # Run serially, including across browsers. Each part owns its rig and profile.
 set -eu
 cd "$(dirname "$0")"
-if [ "$#" = 0 ]; then set -- input pixels cache preview selection; fi
+if [ "$#" = 0 ]; then set -- input pixels cache preview selection flows; fi
 for part in "$@"; do
   case "$part" in
     input|pixels)
@@ -15,6 +15,13 @@ for part in "$@"; do
         done
       done
       if [ "$part" = pixels ]; then nice bun pixels.ts vp8; fi ;;
+    flows)
+      for host in blood rust; do
+        nice bun flows.ts "$host" chromium
+        nice bun flows.ts "$host" firefox
+        nice bun flows.ts "$host" chromium hosted
+      done ;;
+    assets) nice bun assets.ts ;;
     cache) nice bun cache.ts; nice bun cache.ts rust ;;
     preview) nice bun preview.ts ;;
     selection) nice bun selection.ts ;;

@@ -103,7 +103,7 @@ try {
           bytes = [];
           await p.go(warm?t.base+'/'+site+'.html':t.url(site));
           await p.until('window.timings?.present',10000);
-          await p.until(site==='ship'?'window.timings?.cost.length':'!!document.querySelector("#toolbar button")');
+          await p.until(site==='ship'?'window.timings?.cost.length':'!!document.querySelector("#bar button")',15000);
           await sleep(80);
           const row = await p.evaluate(`(() => {
             const files=[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')];

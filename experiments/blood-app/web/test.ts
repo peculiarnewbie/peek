@@ -12,10 +12,10 @@ try {
     const key = () => 'key' in p?p.key('a','KeyA',65):p.type('a');
     const messages = (type:string) => t.inputs.filter(m=>m.t===type);
     const wait = (what:string,f:()=>unknown) => until(what,f,4000);
-    const connected = () => p.until("document.querySelector('#toolbar .state')?.innerText==='Connected'",4000);
+    const connected = () => p.until("!!document.querySelector('#dot.on')",4000);
     const canvas = 'document.querySelector("#screen")';
     try {
-      await p.go(t.url('index'));
+      await p.go(t.url('touch'));
       await wait('first ACK',()=>t.counts.acks);
       await connected();
       assert(await js("!location.hash && !!localStorage.getItem('peek-token') && !!localStorage.getItem('peek-mon-size:ws://'+location.host+'/ws')"));
@@ -24,7 +24,7 @@ try {
       await wait('keyboard',()=>messages('k').length>=2);
       assert.deepEqual(messages('k').map(k=>[k.c,k.d]),[['KeyA',1],['KeyA',0]]);
       await wait('button at fake compositor',()=>t.r.log.includes('button 0x110 0'));
-      const [x,y]=await js("(()=>{const r=document.querySelector('#toolbar button').getBoundingClientRect();return [r.right-12,r.y+12]})()");
+      const [x,y]=await js("(()=>{const r=document.querySelector('#bar button[data-action=touch]').getBoundingClientRect();return [r.right-12,r.y+12]})()");
       const old = messages('b').length;
       await p.click(Math.round(x),Math.round(y));
       await p.until("localStorage.getItem('peek-touch')==='direct'",3000);
@@ -110,8 +110,8 @@ try {
       for (const [code,state] of [[4401,'Origin rejected'],[4426,'Update required'],[4403,'Token rejected']] as const) {
         if (code===4426) await js("sessionStorage.setItem('peek-reloaded',Date.now())");
         t.close(code);
-        await p.until('document.querySelector(".state")?.textContent==='+JSON.stringify(state),4000);
-        if (code!==4403) { await js('location.reload()'); await sleep(200); await connected(); }
+        await p.until('document.querySelector("#stage")?.dataset.status==='+JSON.stringify(state),4000);
+        if (code!==4403) { await js('location.assign(\'/touch.html\')'); await sleep(200); await connected(); }
       }
       assert(await js("!localStorage.getItem('peek-token')"));
       console.log('visibility, reconnect, 4401/4426/4403 passed');
