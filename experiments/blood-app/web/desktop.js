@@ -54,10 +54,12 @@ function notify(t, fields) {
 }
 export async function wipe(key, dir) {
   try { localStorage.removeItem(key); } catch {}
-  for (const delay of [0,100,300,1000,2500]) {
+  for (let attempt=0;;attempt++) {
+    const delay=wasm.peek_clear_delay(attempt,false);
+    if (delay<0) return;
     if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
     try {
-      if (localStorage.getItem(key)) return;
+      if (wasm.peek_clear_delay(attempt,!!localStorage.getItem(key))<0) return;
       await (await navigator.storage.getDirectory()).removeEntry(dir,{recursive:true});
       return;
     } catch(e) { if (e.name === 'NotFoundError') return; }

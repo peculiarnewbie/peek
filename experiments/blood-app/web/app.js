@@ -149,7 +149,9 @@ const service={
     try { await navigator.clipboard.writeText(value); dispatch('copy',{id,on:true}); }
     catch { dispatch('copy',{id,on:false}); }
   },
-  capture(id,key){ capture={id,key}; },
+  capture(id,key){ capture=id?{id,key}:null; },
+  settings(){ dispatch('settings',{data:storage()}); },
+  invalidate(key){ desktop?.storageLost(key); },
   navigate(path,replace){ history[replace?'replaceState':'pushState'](null,'',path); },
   reload(){ location.reload(); },
   full(on){ (on?document.documentElement.requestFullscreen?.():document.exitFullscreen?.())?.catch(()=>{}); },
@@ -256,17 +258,9 @@ function events() {
   addEventListener('online',()=>dispatch('probe'));
   addEventListener('resize',resize);
   addEventListener('pagehide',stopScan);
-  addEventListener('storage',e=>{
-    if (e.key?.startsWith('peek-pcache:')) {
-      service.tiles();
-      if (!e.newValue) desktop?.storageLost(e.key);
-    }
-    if (e.key==='peek-settings') dispatch('settings',{data:storage()});
-    if (e.key==='peek-token' && direct && !plugin) location.reload();
-    if (!direct && e.key==='peek-machines') {
-      const identities=raw=>JSON.stringify(JSON.parse(raw||'[]').map(m=>[m.id,m.host,m.token]));
-      try { if (identities(e.oldValue)!==identities(e.newValue)) location.reload(); } catch {}
-    }
+  addEventListener('storage',({key,oldValue,newValue,storageArea})=>{
+    if (storageArea===localStorage && key?.startsWith('peek-') && !plugin)
+      dispatch('storage',{key,before:oldValue,value:newValue});
   });
   for (const type of ['focus','blur']) addEventListener(type,()=>dispatch('focused',{on:document.hasFocus()}));
   document.addEventListener('visibilitychange',()=>dispatch('hidden',{on:document.hidden}));
@@ -290,12 +284,7 @@ function events() {
     if (capture) {
       e.preventDefault(); e.stopImmediatePropagation();
       const {id,key}=capture;
-      const mods=['ctrl','alt','shift','meta'].filter(m=>e[m+'Key']);
-      const combo={key:e.code,mods};
-      if (!['key','keyMap'].includes(key) && /^(Control|Shift|Alt|Meta)(Left|Right)$/.test(e.code)) return;
-      const value=key==='keyMap'?{from:e.code,to:e.code}:key==='shortcuts'?{from:combo,to:combo}:combo;
-      capture=null;
-      dispatch('capture',{id,data:e.key==='Escape'?null:value});
+      dispatch('capture',{id,key,code:e.code,ctrl:e.ctrlKey,alt:e.altKey,shift:e.shiftKey,meta:e.metaKey,cancel:e.key==='Escape'});
     } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#qrscan,#ppage')) {
       e.preventDefault(); e.stopImmediatePropagation(); dispatch('escape');
     } else if (e.code==='Space' && $('#sleep')) { e.preventDefault(); dispatch('resume'); }
