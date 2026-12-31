@@ -257,3 +257,50 @@ test "peer cards wait for every probe, receive only records, and distinguish qui
     let _ = answer(mut s,s.machines[1].panels[0].read,r#"{"t":"error"}"#)
     assert s.machines[1].panels[0].failed
 }
+
+priv const INVENTORY: str = r#"{"t":"list","view_only":false,"remote_install":true,"items":[{"name":"screen"},{"name":"jobs","description":"Jobs","kind":"a plugin","version":"1.10.0","on":true,"from":"jobs","values":{"secret":"private"},"status":{"running":true,"ready":true,"starts":2,"ended":"exit code 1","log":["private"]}},{"name":"other","from":"https://user:private@git.test/jobs"}]}"#
+
+test "inventory summaries coalesce, forced lists supersede and runtime stays out of storage" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let old = s.machines[0].inventory.read
+    let forced = update(mut s,.Plugin(.Refresh("first")))
+    assert forced[0] is .Http(req) && req.post is .Some(b) && yes(json(b.expose()),"summary")
+    let saved = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    assert saved[0] is .Save(_,v) && !v.expose().contains("private") && !v.expose().contains("exit code")
+    assert answer(mut s,old,"{}").is_empty()
+    let item = plugin_items(s.machines[0])[0].clone()
+    assert health(s.machines[0],item) == "Ready" && can_restart(s.machines[0],item)
+    assert !can_open(s.machines[0],item)
+    let _ = update(mut s,.Plugin(.Refresh("first")))
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"error","why":"token"}"#)
+    assert !can_restart(s.machines[0],item) && s.machines[0].inventory.status == "denied"
+}
+
+test "fleet updates require a matching portable source and dotted versions" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    let c = Column { name:"jobs", kind:"a plugin", description:"", source:"jobs", latest:"2.0" }
+    assert offers(s.machines[0],c).len() == 2
+    c.source = "other"
+    assert offers(s.machines[0],c).len() == 1
+    assert newer("1.100000000000000000000000","1.10") && !newer("02.0.0","2")
+    assert !dotted("stable") && !dotted("1.0-beta") && !portable("local.tgz") && portable("@scope/jobs@1.0")
+    assert !portable("https://a:b@git.test/other") && !portable("https://git.test/pkg?secret")
+}
+
+test "install only the reviewed stage, and never after declining" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    for ok in [false,true] {
+        let _ = update(mut s,.Plugin(.Inspect { machine:"first",source:"new-package",expected:"",version:"" }))
+        let _ = answer(mut s,s.machines[0].inventory.write,r#"{"t":"inspected","name":"new-app","id":"reviewed","runs":"node index.js","version":"1.2"}"#)
+        assert s.confirm.contains("Install new-app 1.2 on Desk") && s.confirm.contains("node index.js")
+        let effects = update(mut s,.Confirm(ok))
+        if ok {
+            assert effects[0] is .Http(req) && req.post is .Some(b) && text(json(b.expose()),"id") == "reviewed"
+        } else { assert effects.is_empty() }
+    }
+}

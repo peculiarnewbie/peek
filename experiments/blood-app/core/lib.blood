@@ -24,6 +24,7 @@ pub struct State {
     pub pairing: Pairing = Pairing {}
     pub desktop: Desktop = Desktop {}
     pub confirm: str = ""
+    priv review: str = ""
     priv pressing: Option<(u64,u64)> = .None
     priv forgetting: str = ""
     priv serial: u64 = 0
@@ -82,6 +83,7 @@ pub enum Msg {
     Pair(PairMsg)
     Probe
     Provider(ProviderMsg)
+    Plugin(PluginMsg)
     Go(str)
     History(str)
     Launch(str)
@@ -189,6 +191,8 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
         return
     }
     for i in 0u64..s.machines.len() {
+        if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); return }
+        if s.machines[i].inventory.write == r.id { plugin_reply(mut s,i,r,mut out); return }
         for j in 0u64..s.machines[i].panels.len() {
             if s.machines[i].panels[j].read == r.id || s.machines[i].panels[j].write == r.id {
                 panel_reply(mut s,i,j,r,mut out)
@@ -223,11 +227,22 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         },
         .Reply(r) => reply(mut s, r, mut out),
         .Timer(id, _) => {
-            if id != 0 { panel_timer(mut s,id,mut out) }
+            if id != 0 {
+                panel_timer(mut s,id,mut out)
+                for i in 0u64..s.machines.len() {
+                    if s.machines[i].inventory.retry != id { continue }
+                    s.machines[i].inventory.retry = 0
+                    if s.hidden { continue }
+                    inventory(mut s,i,true,0,mut out)
+                    s.machines[i].probe = s.issue()
+                    about(mut out,s.machines[i].probe,s.machines[i].host,5000)
+                }
+            }
             if id != 0 && id == s.poll { probe_all(mut s, mut out) }
             if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
         },
         .Pair(p) => pair(mut s, move p, mut out),
+        .Plugin(p) => plugin(mut s,move p,mut out),
         .Provider(p) => provider(mut s,move p,mut out),
         .Probe => probe_all(mut s, mut out),
         .Go(path) => visit(mut s, path, true, false, mut out),
@@ -249,6 +264,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             let id = s.forgetting.clone()
             s.forgetting = ""
             s.confirm = ""
+            if !s.review.is_empty() { reviewed(mut s,ok,mut out) }
             if s.pressing is .Some(selection) {
                 s.pressing = .None
                 if ok { press(mut s,selection.0,selection.1,true,mut out) }

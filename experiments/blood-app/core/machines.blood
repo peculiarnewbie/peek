@@ -23,6 +23,7 @@ pub struct Machine {
     /// Everything else the client keeps, including fields from newer versions.
     pub data: std.json.Value
     priv token: Secret
+    pub inventory: Inventory = Inventory {}
     pub panels: Vec<Panel> = []
     priv probe: u64 = 0
 }
@@ -142,6 +143,8 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
     let i = s.index(id) ?? return
     if s.direct { return }
     let m = s.machines.remove(i) ?? return
+    if s.review == id { s.review = ""; s.confirm = "" }
+    if s.forgetting == id { s.forgetting = ""; s.confirm = "" }
     if !m.panels.is_empty() { save_cards(s,mut out) }
     for other in mut s.machines {
         for p in mut other.panels { if p.peer == id { p.write = 0; p.peer = "" } }
@@ -187,6 +190,8 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         learn(mut s.machines[i], info)
         if before != s.machines[i].data { save_machines(s, mut out) }
     }
+    if reach == .Up { inventory(mut s,i,false,r.now,mut out) }
+    else { s.machines[i].inventory = Inventory {} }
     reconcile_panels(mut s,i,mut out)
     if reach == .Up { refresh_cards(mut s,i,false,mut out) }
     if !(s.machines.any { m => m.probe != 0 }) {

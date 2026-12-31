@@ -1,0 +1,288 @@
+namespace peek_core
+
+pub struct Inventory {
+    pub status: str = ""
+    pub runtime: std.json.Value = .Null
+    pub error: str = ""
+    pub changing: str = ""
+    priv read: u64 = 0
+    priv write: u64 = 0
+    priv retry: u64 = 0
+    priv source: str = ""
+    priv version: str = ""
+    priv stage: str = ""
+}
+
+pub enum PluginMsg {
+    Refresh(str)
+    Turn(str, str, bool)
+    Restart(str, str)
+    Inspect { machine: str, source: str, expected: str, version: str }
+}
+
+pub fn portable(source: str) -> bool {
+    if source.starts_with("https://") {
+        let u = std.url.parse(source) ?? return false
+        return u.userinfo.is_empty() && u.query is .None && u.fragment is .None && !u.host.is_empty()
+    }
+    if source.ends_with(".tgz") { return false }
+    let plain = source.clone()
+    if source.starts_with("@") {
+        let scoped = source.split_once("/") ?? return false
+        if !identifier(scoped.before.strip_prefix("@") ?? "",source.len(),"._~-") { return false }
+        plain = scoped.after.clone()
+    }
+    if (try plain.split_once("@")).ok() is .Some(pair) {
+        if pair.after.is_empty() || pair.after.contains("/") || pair.after.contains("\\") { return false }
+        let bytes: [u8] = pair.after
+        for c in bytes { if c <= 32 { return false } }
+        plain = pair.before.clone()
+    }
+    identifier(plain,source.len(),"._~-")
+}
+
+priv fn dotted(version: str) -> bool {
+    for part in version.split(".") {
+        if part.is_empty() { return false }
+        let bytes: [u8] = part
+        for c in bytes { if !digit(c) { return false } }
+    }
+    true
+}
+
+priv fn normalized(part: str) -> str {
+    let bytes: [u8] = part
+    let i = 0u64
+    while i < bytes.len() && bytes[i] == '0' { i += 1 }
+    part[i..].clone()
+}
+
+/// Compare dotted integers of any length, padding absent components with zero.
+priv fn newer(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0u64..std.num.max(x.len(),y.len()) {
+        let left = normalized(x.get(i) ?? "")
+        let right = normalized(y.get(i) ?? "")
+        if left.len() != right.len() { return left.len() > right.len() }
+        if left != right { return left > right }
+    }
+    false
+}
+
+pub struct Column {
+    pub name: str
+    pub kind: str
+    pub description: str
+    pub latest: str = ""
+    pub source: str = ""
+    pub fallback: str = ""
+}
+
+pub fn columns(s: State) -> Vec<Column> {
+    let list: Vec<Column> = []
+    for m in s.machines {
+        for item in plugin_items(m) {
+            let name = text(item,"name")
+            if !is_provider(name) { continue }
+            let index = list.find_index { c => c.name == name } ?? list.len()
+            if index == list.len() {
+                list.push(Column { name, kind: text(item,"kind"), description: text(item,"description") })
+            }
+            if list[index].description.is_empty() { list[index].description = text(item,"description") }
+            if text(item,"kind") != "a plugin" || yes(item,"linked") { continue }
+            let source = text(item,"from")
+            if portable(source) && list[index].fallback.is_empty() { list[index].fallback = source.clone() }
+            let v = text(item,"version")
+            if !dotted(v) { continue }
+            let prev = list[index].latest.clone()
+            if prev.is_empty() || newer(v,prev) || (!newer(prev,v) && !portable(list[index].source) && portable(source)) {
+                list[index].latest = v
+                list[index].source = source
+            }
+        }
+    }
+    list.sort_by_key { c => if c.kind == "peek's own" { "0${c.name}" } else { "1${c.name}" } }
+    list
+}
+
+pub fn health(m: Machine, item: std.json.Value) -> str {
+    if !yes(item,"on") { return "Off" }
+    if field(item,"missing").len() > 0 { return "Missing dependencies" }
+    let status = m.inventory.runtime.get(text(item,"name")) ?? return "On"
+    if status.is_null() { return "Unavailable" }
+    if !yes(status,"running") { return "Restarting" }
+    if !has(status,"ready") { return "Running" }
+    if yes(status,"ready") { "Ready" } else { "Starting" }
+}
+
+priv fn inventory_live(m: Machine) -> bool {
+    m.reach == .Up && !one_of(m.inventory.status,["failed","denied"]) && has(m.data,"plugins")
+}
+
+pub fn can_open(m: Machine, item: std.json.Value) -> bool {
+    let name = text(item,"name")
+    inventory_live(m) && m.inventory.changing != name && one_of(health(m,item),["On","Ready","Running"]) &&
+        shortcut_apps(m).contains(name)
+}
+
+pub fn can_restart(m: Machine, item: std.json.Value) -> bool {
+    inventory_live(m) && !yes(field(m.data,"plugins"),"viewOnly") && yes(item,"on") &&
+        field(item,"missing").len() == 0 && field(m.inventory.runtime,text(item,"name")).is_object()
+}
+
+pub fn offers(m: Machine, c: Column) -> Vec<PluginMsg> {
+    let list = field(m.data,"plugins")
+    let actions: Vec<PluginMsg> = []
+    if !inventory_live(m) || yes(list,"viewOnly") { return actions }
+    let item = plugin_items(m).find { v => text(v,"name") == c.name } ?? std.json.Value.Null
+    if !item.is_null() { actions.push(.Turn(m.id.clone(),c.name.clone(),!yes(item,"on"))) }
+    if !yes(list,"remoteInstall") || c.kind != "a plugin" { return actions }
+    let source = if portable(c.source) { c.source.clone() } else { c.fallback.clone() }
+    if !portable(source) { return actions }
+    let v = text(item,"version")
+    if item.is_null() || (text(item,"kind") == "a plugin" && !yes(item,"linked") && dotted(v) &&
+        source == c.source && text(item,"from") == source && newer(c.latest,v)) {
+        actions.push(.Inspect { machine: m.id.clone(), expected: c.name.clone(), source,
+            version: if item.is_null() { "" } else { c.latest.clone() } })
+    }
+    actions
+}
+
+priv fn inventory(mut s: State, i: u64, force: bool, now: u64, mut out: Vec<Effect>) {
+    let at = field(field(s.machines[i].data,"plugins"),"at").as_u64() ?? 0
+    if !force && (s.machines[i].inventory.read != 0 || (!s.machines[i].inventory.runtime.is_null() &&
+        now >= at && now - at < 60000 && s.path == "/" && s.pref("plugins-picked").is_empty())) { return }
+    let id = s.issue()
+    s.machines[i].inventory.read = id
+    if !one_of(s.machines[i].inventory.status,["denied","failed"]) { s.machines[i].inventory.status = "loading" }
+    post(mut out,id,s.machines[i],"/api/plugins",json(r#"{"t":"list","summary":true}"#),8000)
+}
+
+priv fn inventory_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
+    let data = value(r)
+    s.machines[i].inventory.read = 0
+    if !r.ok() || text(data,"t") != "list" || !field(data,"items").is_array() {
+        s.machines[i].inventory.status = if text(data,"why") == "token" { "denied" } else { "failed" }
+        s.machines[i].inventory.runtime = .Null
+        return
+    }
+    let items: Vec<std.json.Value> = []
+    let runtime = std.json.object()
+    for raw in elements(field(data,"items")) {
+        let name = text(raw,"name")
+        if name == "screen" || !is_provider(name) { continue }
+        let status = field(raw,"status")
+        if status.is_null() && has(raw,"status") { runtime.push(name,.Null) }
+        if field(status,"running").is_bool() {
+            let clean = object([("running",field(status,"running"))])
+            if field(status,"ready").is_bool() { put(mut clean,"ready",field(status,"ready")) }
+            if field(status,"starts").is_number() { put(mut clean,"starts",field(status,"starts")) }
+            if field(status,"ended").is_str() { put(mut clean,"ended",string(short(text(status,"ended"),240))) }
+            runtime.push(name,clean)
+        }
+        let source = text(raw,"from")
+        let missing = elements(field(raw,"missing"))
+        missing.retain { v => v.is_str() }
+        let item = object([("name",string(name)),("kind",string(text(raw,"kind"))),("description",string(text(raw,"description"))),
+            ("on",boolean(yes(raw,"on"))),("linked",boolean(yes(raw,"linked"))),("missing",array(missing.view_of())),
+            ("from", if portable(source) { string(source) } else { std.json.Value.Null })])
+        if !text(raw,"version").is_empty() { put(mut item,"version",field(raw,"version")) }
+        items.push(move item)
+    }
+    let list = object([("items",array(items.view_of())),("at",number(r.now)),
+        ("remoteInstall",boolean(yes(data,"remote_install"))),("viewOnly",boolean(yes(data,"view_only")))])
+    put(mut s.machines[i].data,"plugins",list)
+    s.machines[i].inventory.status = ""
+    s.machines[i].inventory.runtime = runtime.finish()
+    save_machines(s,mut out)
+}
+
+priv fn plugin_post(mut s: State, i: u64, name: str, body: std.json.Value, ms: u64, mut out: Vec<Effect>) {
+    let id = s.issue()
+    s.machines[i].inventory.write = id
+    s.machines[i].inventory.changing = name.clone()
+    s.machines[i].inventory.error = ""
+    post(mut out,id,s.machines[i],"/api/plugins",body,ms)
+}
+
+priv fn plugin(mut s: State, move msg: PluginMsg, mut out: Vec<Effect>) {
+    let machine = match msg {
+        .Refresh(id) | .Turn(id,_,_) | .Restart(id,_) => id.clone(),
+        .Inspect { machine, .. } => machine.clone(),
+    }
+    let i = s.index(machine) ?? return
+    if msg is .Refresh(_) { inventory(mut s,i,true,0,mut out); return }
+    let m = s.machines[i]
+    if !inventory_live(m) || yes(field(m.data,"plugins"),"viewOnly") || m.inventory.write != 0 || !m.inventory.stage.is_empty() { return }
+    match msg {
+        .Turn(_,name,on) => {
+            if !is_provider(name) { return }
+            plugin_post(mut s,i,name,object([("t",string("on")),("name",string(name)),("on",boolean(on))]),15000,mut out)
+        },
+        .Restart(_,name) => {
+            if !(plugin_items(m).any { item => text(item,"name") == name && can_restart(m,item) }) { return }
+            plugin_post(mut s,i,name,object([("t",string("restart")),("name",string(name))]),15000,mut out)
+        },
+        .Inspect { source, expected, version, .. } => {
+            if !yes(field(m.data,"plugins"),"remoteInstall") || !portable(source) { return }
+            s.machines[i].inventory.source = source.clone()
+            s.machines[i].inventory.version = version.clone()
+            plugin_post(mut s,i,expected,object([("t",string("inspect")),("source",string(source))]),120000,mut out)
+        },
+        .Refresh(_) => {},
+    }
+}
+
+priv fn plugin_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
+    let data = value(r)
+    let p = s.machines[i].inventory.clone()
+    s.machines[i].inventory.write = 0
+    s.machines[i].inventory.changing = ""
+    s.machines[i].inventory.source = ""
+    if !r.ok() || text(data,"t") == "error" || !data.is_object() {
+        s.machines[i].inventory.error = "The machine refused the plugin change."
+        inventory(mut s,i,true,0,mut out)
+        return
+    }
+    if !p.source.is_empty() {
+        let name = text(data,"name")
+        let source = field(data,"from").as_str() ?? p.source.clone()
+        let version = text(data,"version")
+        if text(data,"t") != "inspected" || !is_provider(name) || text(data,"id").is_empty() ||
+            (!p.changing.is_empty() && (p.changing != name || source != p.source)) ||
+            !portable(source) || (p.version.is_empty() && yes(data,"taken")) ||
+            (!p.version.is_empty() && version != p.version) || field(data,"missing").len() > 0 || !s.confirm.is_empty() {
+            s.machines[i].inventory.error = "Cannot install this plugin. Check its source, version and dependencies."
+            return
+        }
+        let verb = if p.version.is_empty() { "Install" } else { "Update" }
+        let deps = if yes(data,"dependencies") { "It also installs npm dependencies. " } else { "" }
+        s.confirm = "$verb $name $version on ${s.machines[i].name}?\n\n${deps}It runs \"${text(data,"runs")}\" there, with peek's rights on that machine (SYSTEM under the Windows service), so install only what you trust.\n\nFrom: $source"
+        s.review = s.machines[i].id.clone()
+        s.machines[i].inventory.changing = name
+        s.machines[i].inventory.stage = text(data,"id")
+        return
+    }
+    s.machines[i].panels.retain { panel => panel.name != p.changing }
+    save_cards(s,mut out)
+    inventory(mut s,i,true,0,mut out)
+    s.machines[i].probe = s.issue()
+    about(mut out,s.machines[i].probe,s.machines[i].host,5000)
+    if !s.hidden {
+        s.machines[i].inventory.retry = s.issue()
+        out.push(.After(s.machines[i].inventory.retry,1500))
+    }
+}
+
+priv fn reviewed(mut s: State, ok: bool, mut out: Vec<Effect>) {
+    let target = s.review.clone()
+    s.review = ""
+    let i = s.index(target) ?? return
+    let p = s.machines[i].inventory.clone()
+    s.machines[i].inventory.stage = ""
+    s.machines[i].inventory.changing = ""
+    if !ok || p.stage.is_empty() || !inventory_live(s.machines[i]) { return }
+    let verb = if p.version.is_empty() { "install" } else { "update" }
+    plugin_post(mut s,i,p.changing,object([("t",string(verb)),("id",string(p.stage))]),120000,mut out)
+}
