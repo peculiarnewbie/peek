@@ -1,0 +1,13 @@
+Package {
+    name: "peek_web"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["bw_call", "peek_*"]
+    }
+    deps: [
+        Dep { name: "peek_stream" }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa", path: "pkg/web" } }
+    ]
+}

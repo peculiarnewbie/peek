@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Peek</title>
+<link rel="preload" href="desktop.wasm" as="fetch" crossorigin>
+<style>
+  :root { color-scheme: dark; font: 14px system-ui; background: #101214 }
+  body { margin: 0; overflow: hidden }
+  #stage { position: fixed; inset: 0; touch-action: none; user-select: none }
+  canvas, #pointer { position: absolute; left: 0; top: 0; outline: none }
+  #pointer { pointer-events: none; filter: drop-shadow(0 1px 2px black) }
+  #toolbar { position: fixed; top: max(env(safe-area-inset-top), 10px); right: 10px;
+    background: #191c20ee; color: #f7f7fa; display: flex; align-items: center; gap: 12px;
+    border: 1px solid #ffffff30; border-radius: 12px; padding: 5px 5px 5px 14px }
+  #toolbar:empty, .bridge { display: none }
+  button { font: inherit; border: none; border-radius: 8px; background: #354149; padding: 7px 12px }
+  button:hover { background: #425560 }
+  button:focus-visible { outline: 2px solid #88dbff }
+</style>
+<body>
+<main id="stage">
+  <canvas id="screen" width="16" height="9" tabindex="0" aria-label="Remote desktop"></canvas>
+  <svg id="pointer" width="16" height="22" style="visibility:hidden"><path d="M1 1v17l5-4 3 7 3-2-3-6h6Z" stroke="black" fill="white"/></svg>
+</main>
+<aside id="toolbar" data-bw-island="toolbar"></aside>
+<script type="module" src="desktop.js"></script>

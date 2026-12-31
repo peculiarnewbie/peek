@@ -1,0 +1,133 @@
+// Chromium only. One incognito context per pair of cold/returning visits.
+// Hook the same canvas methods in each page, including the shipping preview.
+import {readFileSync} from 'node:fs';
+import {chromium} from '../../blood-web/browser';
+import {setup} from './rig';
+import {sleep,until} from '../../blood-host/tests/rig';
+const hook = `(() => {
+  const P = CanvasRenderingContext2D.prototype;
+  const timings = window.timings = {first:0,arrivals:[],cost:[],video:0,bytes:0};
+  for(const method of ['putImageData','fillRect','drawImage']) {
+    const original = P[method];
+    P[method] = function(...args) {
+      const result = original.apply(this,args);
+      if (!timings.first && ['screen','early'].includes(this.canvas.id) && this.canvas.width>16)
+        {
+          timings.first = performance.now();
+          requestAnimationFrame(()=>{
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => { timings.present = performance.now(); channel.port1.close(); };
+            channel.port2.postMessage(null);
+          });
+        }
+      return result;
+    };
+  }
+  const WS = WebSocket;
+  window.WebSocket = class extends WS {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener('message',e=>{
+        timings.bytes += typeof e.data==='string'?e.data.length:e.data.byteLength;
+        if (typeof e.data!=='string') timings.arrivals.push(performance.now());
+      });
+    }
+    send(m) {
+      if (typeof m==='string' && m.startsWith('{"t":"ack"')) timings.cost.push(performance.now()-timings.arrivals.shift());
+      super.send(m);
+    }
+  };
+  if (window.VideoDecoder) {
+    const real=VideoDecoder.prototype.decode;
+    VideoDecoder.prototype.decode=function(chunk){timings.video++;return real.call(this,chunk)};
+  }
+})()`;
+const results:any[] = [];
+const median = (nums:number[]) => { nums.sort((a,b)=>a-b); return (nums[Math.floor(nums.length/2)]+nums[Math.floor((nums.length-1)/2)])/2; };
+const t = await setup(Bun.argv.includes('rust'));
+try {
+  const browser = await chromium(['--disable-gpu']);
+  let docId = '', clock = 0, bytes: {time:number,n:number}[] = [];
+  browser.on(({method,params}) => {
+    if (method === 'Network.requestWillBeSent' && params.type === 'Document') {
+      docId = params.requestId; clock = (params.wallTime - params.timestamp)*1000;
+    }
+    if (method === 'Network.dataReceived' && params.requestId!==docId && params.encodedDataLength)
+      bytes.push({time:clock+params.timestamp*1000,n:params.encodedDataLength});
+  });
+  const processes = async () => (await browser.call('SystemInfo.getProcessInfo')).processInfo;
+  const cpu = async () => (await processes()).reduce((a:number,p:any)=>a+p.cpuTime*1000,0);
+  async function memory() {
+    return Math.max(...(await processes()).filter((p:any)=>p.type==='renderer').map((p:any)=>{
+      try { return +/^Pss:\s+(\d+)/m.exec(readFileSync('/proc/'+p.id+'/smaps_rollup','utf8'))![1]/1024; } catch { return 0; }
+    }));
+  }
+  const page = async (slow:boolean) => {
+    const p = await browser.page({width:1920,height:1080});
+    await p.call('Page.addScriptToEvaluateOnNewDocument',{source:hook});
+    if (slow) {
+      await p.call('Network.emulateNetworkConditions',{offline:false,latency:150,downloadThroughput:200000,uploadThroughput:93750});
+      await p.call('Emulation.setCPUThrottlingRate',{rate:4});
+    }
+    return p;
+  };
+  const sites = Bun.argv.includes('compare')?['ship','combined','index','preview']:['ship','index'];
+  try {
+    if (Bun.argv.includes('frames')) {
+      for (let i=0;i<2;i++) for (const site of i?sites.toReversed():sites) {
+        const p = await page(false);
+        await p.go(t.url(site)); await p.until('window.timings?.first'); await sleep(400);
+        for (const scene of ['scroll','anim']) {
+          const step = async (j:number) => {
+            const before = t.counts.acks;
+            t.r.tell(scene+' 0 0 1920 1080 '+(scene==='scroll'?j*24:j));
+            await until('frame',()=>t.counts.acks>before,3000);
+          };
+          for(let j=0;j<6;j++) await step(j);
+          await p.evaluate('timings.cost.length=timings.video=0');
+          const c = await cpu(), start = performance.now();
+          for(let j=6;j<46;j++) await step(j);
+          const elapsed = performance.now()-start, used = await cpu()-c;
+          const {cost,video} = await p.evaluate('timings');
+          console.log(JSON.stringify({scene,site,n:cost.length,video,ms:median(cost),cpu:used/cost.length,interval:elapsed/cost.length,pss:await memory()}));
+        }
+        await p.close();
+      }
+    } else {
+      const count = Number(process.env.LOADS || 10);
+      for(const slow of [false,true]) for(let i=0;i<count;i++) for(const site of i%2?sites.toReversed():sites) {
+        const p = await page(slow);
+        for(const warm of [false,true]) {
+          if (warm) { await p.go('about:blank'); await p.until('location.href==="about:blank"'); }
+          const connections = t.counts.opens;
+          bytes = [];
+          await p.go(warm?t.base+'/'+site+'.html':t.url(site));
+          await p.until('window.timings?.present',10000);
+          await p.until(site==='ship'?'window.timings?.cost.length':'!!document.querySelector("#toolbar button")');
+          await sleep(80);
+          const row = await p.evaluate(`(() => {
+            const files=[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')];
+            let total=0,before=0;
+            for (const r of files) if(r.transferSize) {
+              total+=r.encodedBodySize;
+              if(r.responseEnd<=timings.first) before+=r.encodedBodySize;
+            }
+            return {first:timings.first,present:timings.present,epoch:performance.timeOrigin,html:files[0].encodedBodySize,before,total,ws:timings.bytes};
+          })()`);
+          const arrived=bytes.reduce((sum,e)=>sum+(e.time<=row.epoch+row.first?e.n:0),0);
+          // CDP may attach the document body to loadingFinished rather than
+          // dataReceived. ResourceTiming supplies that complete response.
+          delete row.epoch;
+          const result = {site,slow,warm,...row,received:Math.min(row.total,Math.max(row.before,arrived+row.html)),opens:t.counts.opens-connections,pss:await memory()};
+          results.push(result);
+          console.log(JSON.stringify(result));
+        }
+        await p.close();
+      }
+      for (const slow of [false,true]) for (const warm of [false,true]) for (const site of sites) {
+        const rows=results.filter(r=>r.slow===slow && r.warm===warm && r.site===site);
+        console.error(site,slow?'slow':'fast',warm?'warm':'cold',...['present','first','received','total','ws','pss'].map(k=>median(rows.map(r=>r[k])).toFixed(1)),Math.max(...rows.map(r=>r.present)).toFixed(1));
+      }
+    }
+  } finally {await browser.stop();}
+} finally {await t.stop();}

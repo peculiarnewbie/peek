@@ -1,0 +1,71 @@
+namespace peek_web
+
+/// Read only the machine-page stream fields. Leave the complete settings
+/// document to core, including fields this stand-in doesn't know about.
+priv fn configured(raw: str, mon: str, images: bool, record: bool) -> peek_stream.Config {
+    let c = peek_stream.Config { images, record }
+    let n = std.num.parse_u64(mon) ?? 0
+    if n <= 9007199254740991 { c.mon = n }
+    let layer = std.json.Cursor.new(raw).field("all") ?? return c
+    c.quality = match layer.str_or("quality", "") ?? "" {
+        "lowest" => .Lowest, "low" => .Low, "high" => .High, _ => .Med,
+    }
+    let scale = layer.u64_or("scale", 0) ?? 0
+    if scale <= 2 { c.resolution = scale.to_u8() }
+    let fps = layer.u64_or("fps", 60) ?? 60
+    if fps == 10 || fps == 15 || fps == 30 || fps == 60 { c.fps = fps }
+    c.soft = layer.bool_or("soft", false) ?? false
+    c.lossless = layer.bool_or("lossless", true) ?? true
+    c.images = images && (layer.bool_or("clipImages", true) ?? true)
+    c
+}
+
+test "stream settings use machine defaults and validate each saved field" {
+    let c = configured(r#"{"all":{"quality":"high","scale":2,"fps":30,"clipImages":false}}"#, "1", true, false)
+    assert c.mon == 1 && c.resolution == 2 && c.quality == .High && c.fps == 30 && !c.images && !c.record
+    assert configured(r#"{"all":{"scale":"auto","fps":999}}"#, "-1", false, true) == peek_stream.Config {}
+}
+
+/// util.ts prefixes store keys, while opfs-policy.ts uses localStorage
+/// directly and already includes the prefix.
+priv fn storage_key(key: str) -> str {
+    if key.starts_with("peek-pcache:") { key.clone() } else { "peek-$key" }
+}
+
+test "share storage keys with the shipped page" {
+    assert storage_key("token") == "peek-token"
+    assert storage_key("settings") == "peek-settings"
+    let t = peek_stream.local("https://machine.test", "", "")?
+    assert storage_key(peek_stream.monitor_key(t)) == "peek-mon-size:wss://machine.test/ws"
+    assert storage_key(peek_stream.cache_key(t)) == "peek-pcache:wss://machine.test/ws"
+}
+
+/// The future Kit supplies only an id. Read both authority and credential
+/// from one saved record, never from a URL, two lookups or the local token.
+priv fn paired(origin: str, id: str, saved: str) -> Option<peek_stream.Target> {
+    if id == "" || !origin.starts_with("https://") { return .None }
+    let check = std.json.Cursor.new(saved)
+    check.skip_value() ?? return .None
+    if !check.at_end() { return .None }
+    let list = std.json.Cursor.new(saved)
+    while (list.next_elem() ?? return .None) is .Some(row) {
+        if (row.str_or("id", "") ?? "") != id { continue }
+        let host = row.str_or("host", "") ?? return .None
+        let token = row.str_or("token", "") ?? return .None
+        if token == "" { return .None }
+        return .Some(peek_stream.remote(host, token, origin, false) ?? return .None)
+    }
+    .None
+}
+
+test "hosted selection is by stored id and cannot redirect a machine token" {
+    let list = r#"[{"id":"one","host":"a.test","token":"one"},{"id":"two","host":"b.test","token":"two"}]"#
+    let .Some(t) = paired("https://site.test", "two", list) else { fail std.Malformed { at: 0 } }
+    assert peek_stream.address(t) == "wss://b.test/ws"
+    let s = peek_stream.stream(move t, peek_stream.Config {}, peek_stream.Features {})
+    let effects = peek_stream.update(mut s, peek_stream.Msg { id: 0, now: 0, event: .Start })
+    assert effects[0] is .Open { request, .. } && peek_stream.socket_url(request).contains("&token=two&")
+    assert paired("https://site.test", "a.test", list) is .None
+    assert paired("http://site.test", "one", list) is .None
+    assert paired("https://site.test", "one", r#"[{"id":"one","host":"a.test@b.test","token":"one"}]"#) is .None
+}
