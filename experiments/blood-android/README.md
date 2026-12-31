@@ -33,7 +33,8 @@ python3 measure.py 12        # beside the installed Peek; --video checks it agai
 
 - The host is on the same cable, so these are the apps' own share. A real network adds the same to both.
 - In Peek the desktop is first drawn dimmed under "Connecting…", and clears a frame or so later. The recording
-  counts it once clear.
+  counts it once clear. That comes from `host.ts`, which sends its picture in the same instant it accepts the
+  connection: Peek clears both when the connection opens, and a real host's first picture is later than that.
 - Memory with the desktop open (PSS, once): Peek 224 MB, Blood 121 MB. APK: 49 MB and 1.5 MB.
 - Blood's surface has to be on top of the window (`setZOrderOnTop`): as BloodView sets it up, it lies behind the
   window and cuts a hole through the desktop's view. What a full-screen layer on top costs per frame is not measured.

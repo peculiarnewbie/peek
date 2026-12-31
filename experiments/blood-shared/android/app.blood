@@ -1,0 +1,12 @@
+/// The app as pkg/ui runs it. Effects wait in the state for the glue of blood-android/main.blood.
+namespace peek_shared
+
+pub struct Phone {
+    pub shared: State = State {}
+    pub effects: Vec<Effect> = []
+}
+
+impl ui.App<Msg> for Phone {
+    fn draw(s: Phone, mut v: ui.View<Msg>) { draw_machines(s.shared, mut v) }
+    fn on(mut s: Phone, m: Msg, mut _cmds: ui.Cmds<Msg>) { s.effects = update(mut s.shared, m.clone()) }
+}
