@@ -18,9 +18,10 @@ WEB = Path(os.environ.get("BLOOD_WEB", ROOT / ".src/blood-web"))
 REV = "6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa"
 BLOOD = shutil.which("blood") or Path.home() / ".blood/bin/blood"
 os.environ["BLOOD_JOBS"] = "1"
+NICE = ["nice"] if shutil.which("nice") else [] # not on Windows
 
 def run(*cmd, cwd=HERE):
-    subprocess.run(["nice", *cmd], cwd=cwd, check=True)
+    subprocess.run([*NICE, *cmd], cwd=cwd, check=True)
 
 if not WEB.exists():
     run("git", "clone", "https://github.com/anomalyco/blood-web.git", WEB)
@@ -97,7 +98,7 @@ if not welcome.exists() or "--only" not in sys.argv or "welcome" in sys.argv:
     (dest / "package.blood").write_text(package)
     shutil.copy2(HERE / "kit.blood",dest)
     shutil.copy2(HERE / "render.in",dest / "render.blood")
-    html = subprocess.check_output(["nice",BLOOD,"run"],cwd=dest)
+    html = subprocess.check_output([*NICE,BLOOD,"run"],cwd=dest)
     assert b'Add a machine' in html
     welcome.write_bytes(html)
 for file in (CLIENT / "public").iterdir():
@@ -125,7 +126,7 @@ for old in SITE.glob("blood-*.min.js"): old.unlink()
 if "--compare" in sys.argv:
     (SITE / "combined.html").write_text(html.replace("<!--welcome-->","").replace("desktop.wasm", "combined.wasm"))
     wasm("early", ["profile", "early"])
-    js = subprocess.check_output(["nice", "bun", "build", "early.js", "--minify"], cwd=HERE).decode()
+    js = subprocess.check_output([*NICE, "bun", "build", "early.js", "--minify"], cwd=HERE).decode()
     inline = js.replace("BOOT_BYTES", base64.b64encode((SITE / "early.wasm").read_bytes()).decode())
     assert "</script" not in inline and len(inline) > 10000
     (SITE / "preview.html").write_text(html.replace("<!--welcome-->","").replace('<script type="module"' , '<script>' + inline + '</script><script type="module"'))

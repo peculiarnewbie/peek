@@ -169,7 +169,8 @@ for the wake packets. Keys are therefore not tested end to end.
 
 ## What is missing
 
-Windows has only been cross-compiled in this experiment. This integration
+Windows has only been cross-compiled in this experiment.
+[WINDOWS.md](WINDOWS.md) says how to run it there for the first time. This integration
 was exercised on Linux with a fake compositor. The screen-plugin test
 uses the Rust screen provider inside the sandbox. No physical display,
 real input device, live Tailscale configuration, autostart or system update
