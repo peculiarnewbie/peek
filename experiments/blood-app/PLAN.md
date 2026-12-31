@@ -48,6 +48,10 @@ Read it, `blood-web/README.md` and `blood-android/README.md` in `experiments/` f
 
 Each step is reviewed and merged before the next one starts.
 
+**1 January 2027:** all three steps are merged. Each folder's README has its numbers and what is missing. Still open
+as a whole: the host on Windows (only compiled), real cameras, keyboards and mice, screen readers, package installation, and
+the web client's size (407 KB for a machine's page, against 89).
+
 ## Working here
 
 - The laptop has 7 GB of memory. Builds with `nice`, one heavy build at a time. Never an emulator or virtual machine.
