@@ -61,7 +61,7 @@ priv fn with_peers(s: State, i: u64, name: str, body: std.json.Value) -> std.jso
 
 priv fn read_panel(mut s: State, i: u64, name: str, bar: bool, invalidated: bool, mut out: Vec<Effect>) {
     let place = if bar { "toolbar" } else { "card" }
-    if !advertised(s.machines[i], name, place) { return }
+    if s.machines[i].reach == .Changed || !advertised(s.machines[i], name, place) { return }
     let filter = s.pref("plugins-picked")
     if !bar && (s.hidden || s.path != "/" || s.machines[i].reach != .Up || (!filter.is_empty() && filter != name)) { return }
     let j = s.machines[i].panels.len()
@@ -266,6 +266,7 @@ priv fn press(mut s: State, version: u64, index: u64, approved: bool, mut out: V
                 let first = field(item,"first")
                 let peer = text(first,"peer")
                 let k = s.index(peer) ?? return
+                if s.machines[k].reach == .Changed { return }
                 let from = object([("id",string(id)),("name",string(s.machines[i].name))])
                 let body = object([("t",string("peer")),("from",from),("do",field(first,"do"))])
                 let request = s.issue()

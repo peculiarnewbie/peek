@@ -117,6 +117,11 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
     if s.direct { return }
     let parts = screen_parts(path)
     let id = if parts.is_empty() { "" } else { machine_at(s, std.text.ascii_lower_str(parts[0])) }
+    if s.index(id) is .Some(target) && s.machines[target].reach == .Changed {
+        s.pairing = Pairing { open:true,host:s.machines[target].host.clone(),error:"Host changed · pair again" }
+        visit(mut s,"/",true,true,mut out)
+        return
+    }
     let invalid = id.is_empty() && path != "/" && path != "/plugins" && path != "/plugins/"
     let dest = if invalid { "/" } else { path.clone() }
     let next_page = if !id.is_empty() && parts.len() >= 2 { parts[1].clone() } else { "" }

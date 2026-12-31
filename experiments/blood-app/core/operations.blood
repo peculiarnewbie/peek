@@ -100,6 +100,7 @@ priv fn refused(mut s: State, why: str, mut out: Vec<Effect>) {
 
 priv fn operation_request(mut s: State, dest: str, body: std.json.Value, mut out: Vec<Effect>) -> u64 {
     let i = s.index(dest) ?? return 0
+    if s.machines[i].reach == .Changed { return 0 }
     let id = s.issue()
     let invoking = text(body,"t") == "invoke"
     let request = Request { id, host:s.machines[i].host.clone(), path:"/api/operations/${s.page}",
@@ -234,7 +235,7 @@ priv fn operation_reply(mut s: State, r: Reply, mut out: Vec<Effect>) -> bool {
                 s.op.needs_file = yes(item,"file")
                 for i in 0u64..s.machines.len() {
                     let machine = s.machines[i].id.clone()
-                    if machine == s.current { continue }
+                    if machine == s.current || s.machines[i].reach == .Changed { continue }
                     let request = operation_request(mut s,machine,json(r#"{"t":"describe"}"#),mut out)
                     s.op.choices.push(Choice { machine,request })
                 }

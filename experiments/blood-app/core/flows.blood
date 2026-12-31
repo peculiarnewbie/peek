@@ -304,3 +304,73 @@ test "install only the reviewed stage, and never after declining" {
         } else { assert effects.is_empty() }
     }
 }
+
+test "peer-first card actions require live confirmation, use each destination's own key and stop on refusal" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = answer(mut s,read,r#"{"t":"view","view":{"items":[{"kind":"button","label":"Wake","confirm":"Wake it?","do":"wake","first":{"peer":"second","do":"prepare"}}]}}"#)
+    assert update(mut s,.Provider(.Press(read,0))).is_empty()
+    assert s.confirm == "Wake it?"
+    let peer = update(mut s,.Confirm(s.confirm_id,true))
+    assert peer[0] is .Http(r) && r.host == "book.example.test" && r.post is .Some(b) &&
+        text(json(b.expose()),"token") == "two" && text(json(b.expose()),"t") == "peer"
+    let failure = answer(mut s,s.machines[0].panels[0].write,r#"{"t":"error"}"#)
+    assert !(failure.any { effect => effect is .Http(_) })
+    let _ = update(mut s,.Provider(.Press(read,0)))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    let action = answer(mut s,s.machines[0].panels[0].write,r#"{"t":"ok"}"#)
+    assert action[0] is .Http(r) && r.host == "desk.example.test" && r.post is .Some(b) &&
+        text(json(b.expose()),"token") == "one" && text(json(b.expose()),"do") == "wake"
+    let pending = s.machines[0].panels[0].write
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert answer(mut s,pending,CARD).is_empty()
+}
+
+test "a failed about lookup, changed machine ID and malformed storage never send credentials" {
+    let s = loaded("/")
+    let effects = answer(mut s,s.machines[0].probe,r#"{"id":"someone-else","protocol":4}"#)
+    assert s.machines[0].reach == .Changed && effects.is_empty()
+    let _ = update(mut s,.Reply(Reply { id:s.machines[1].probe,status:503 }))
+    assert s.machines[1].reach == .Stopped
+    assert load_machines(r#"[null,{"id":"a","host":"other@host.test","token":"secret"},{"id":"b","host":"host.test"}]"#).is_empty()
+    assert load_machines("{broken").is_empty()
+}
+
+test "pins survive refresh of a different provider and disabled buttons never run" {
+    let s = loaded("/screen/desk")
+    put(mut s.machines[0].data,"providers",json(r#"[{"name":"jobs","places":["toolbar"]},{"name":"extra","places":["toolbar"]}]"#))
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    assert update(mut s,.Provider(.Toolbar("first",true))).len() == 2
+    let other = s.machines[0].panels[1].read
+    let _ = answer(mut s,other,TOOL)
+    assert update(mut s,.Provider(.Toolbar("first",false))).len() == 1
+    let id = s.machines[0].panels[0].read
+    let _ = answer(mut s,id,r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{},"disabled":"Empty"}]}}"#)
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    assert s.machines[0].panels[1].version == other
+}
+
+test "a hidden list drops reports and accepts no late card media" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Hidden(true))
+    assert answer(mut s,read,CARD).is_empty()
+    assert s.machines[0].panels[0].version == 0
+}
+
+test "a host changed since pairing cannot receive an authenticated toolbar, app or desktop request" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"new","protocol":4}"#)
+    assert update(mut s,.Provider(.Toolbar("first",true))).is_empty()
+    assert update(mut s,.Plugin(.Refresh("first"))).is_empty()
+    for path in ["/screen/desk","/screen/desk/jobs"] {
+        for effect in update(mut s,.Go(path.clone())) {
+            assert !(effect is .Connect { .. })
+            if effect is .Http(req) { assert req.post is .None && req.bearer is .None }
+        }
+        assert s.current.is_empty() && s.pairing.open
+    }
+}

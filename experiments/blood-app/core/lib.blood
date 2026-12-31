@@ -243,7 +243,13 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
         s.desktop.discover = 0
         let i = s.index(s.current) ?? return
         let info = value(r)
-        if r.ok() && valid_about(info) && (s.direct || text(info, "id") == s.current) {
+        if r.ok() && valid_about(info) && !s.direct && text(info,"id") != s.current {
+            changed_identity(mut s,i,mut out)
+            reconcile_panels(mut s,i,mut out)
+            return
+        }
+        if r.ok() && valid_about(info) {
+            s.machines[i].reach = .Up
             learn(mut s.machines[i], info)
             if s.direct { s.machines[i].name = text(info, "name") }
             else {

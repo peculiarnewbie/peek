@@ -188,6 +188,7 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         else if !r.ok() || !valid_about(info) { .Down }
         else if text(info, "id") != s.machines[i].id { .Changed } else { .Up }
     s.machines[i].reach = reach
+    if reach == .Changed { changed_identity(mut s,i,mut out) }
     if reach == .Up {
         let before = s.machines[i].data.clone()
         learn(mut s.machines[i], info)
@@ -201,5 +202,22 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         for j in 0u64..s.machines.len() {
             if s.machines[j].reach == .Up { refresh_cards(mut s,j,true,mut out) }
         }
+    }
+}
+
+
+/// Once discovery contradicts a pairing, no authenticated action may use
+/// that authority until a new public probe or pairing establishes identity.
+priv fn changed_identity(mut s: State, i: u64, mut out: Vec<Effect>) {
+    let id = s.machines[i].id.clone()
+    s.machines[i].reach = .Changed
+    s.machines[i].updating = HostUpdate {}
+    s.machines[i].inventory = Inventory {}
+    if s.review == id { confirm(mut s,s.confirm_id,false,mut out) }
+    if s.op.target == id || s.current == id { refused(mut s,EXPIRED,mut out) }
+    if s.current == id {
+        let host = s.machines[i].host.clone()
+        visit(mut s,"/",true,true,mut out)
+        s.pairing = Pairing { open:true,host,error:"Host changed · pair again" }
     }
 }

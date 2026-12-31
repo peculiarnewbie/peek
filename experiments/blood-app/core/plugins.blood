@@ -150,6 +150,7 @@ pub fn offers(m: Machine, c: Column) -> Vec<PluginMsg> {
 }
 
 priv fn inventory(mut s: State, i: u64, force: bool, now: u64, mut out: Vec<Effect>) {
+    if s.machines[i].reach == .Changed { return }
     let at = field(field(s.machines[i].data,"plugins"),"at").as_u64() ?? 0
     if !force && (s.machines[i].inventory.read != 0 || (!s.machines[i].inventory.runtime.is_null() &&
         now >= at && now - at < 60000 && s.path == "/" && s.pref("plugins-picked").is_empty())) { return }
