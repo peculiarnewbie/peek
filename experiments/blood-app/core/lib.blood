@@ -40,6 +40,7 @@ pub struct State {
     pub now: u64 = 0
     pub fleet: Fleet = Fleet {}
     pub app: AppUpdate = AppUpdate {}
+    pub chart: StatsPanel = StatsPanel {}
     pub stats: Stats = Stats {}
     pub frame: Frame = Frame {}
     pub op: Operation = Operation {}
@@ -152,6 +153,7 @@ pub enum Msg {
     Preset(str, bool)
     Apply(u64)
     Preference(str, str)
+    Chart(ChartMsg)
     Stats(u64,StatMsg)
     Desktop(u64, DesktopMsg)
     Control(Control)
@@ -194,6 +196,11 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     }
     for k in keys_of(raw) {
         if k.starts_with("peek-mon-size:") { put(mut s.prefs,k.strip_prefix("peek-") ?? "",field(raw,k)) }
+    }
+    let pos = json(s.pref("stats-pos"))
+    if field(pos,"x").as_f64() is .Some(x) && field(pos,"y").as_f64() is .Some(y) {
+        s.chart.requested = Position { x,y }
+        s.chart.position = s.chart.requested
     }
     set_recording(mut s.stats,s.pref("stats-record") != "0")
     if s.pref("stats") == "folded" { put(mut s.prefs, "stats", string("open")) }
@@ -472,6 +479,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
                 }
             }
         },
+        .Chart(event) => chart_event(mut s,event,mut out),
         .Stats(session,event) => {
             if session != 0 && session == s.desktop.session { stats_event(mut s,move event,mut out) }
         },
