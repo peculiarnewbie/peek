@@ -229,6 +229,7 @@ priv fn plugin_post(mut s: State, i: u64, name: str, body: std.json.Value, ms: u
 }
 
 priv fn plugin(mut s: State, move msg: PluginMsg, mut out: Vec<Effect>) {
+    if s.direct { return }
     let machine = match msg {
         .Refresh(id) | .Turn(id,_,_) | .Restart(id,_) => id.clone(),
         .Inspect { machine, .. } => machine.clone(),

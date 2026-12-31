@@ -6,10 +6,10 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { here, root, sleep, until } from './rig';
+import { here, isolateCli, sleep, until } from './rig';
 
 const bloodBin = resolve(here, '../peek-blood');
-const clientDist = resolve(root, 'client/dist');
+await isolateCli();
 const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
 const assetName = arch === 'aarch64' ? 'peek-linux-arm64' : 'peek-linux-x64';
 
@@ -173,7 +173,7 @@ async function testTailscaleServe(check: Check) {
     check('--serve-port without Tailscale fails cleanly', noTs.code !== 0 && noTs.err.includes('Tailscale is not running'), noTs);
 
     // Start host with --web https://peek.example
-    host = Bun.spawn([bloodBin, '--view-only', '--port', String(port), '--client', clientDist, '--web', 'https://peek.example'],
+    host = Bun.spawn([bloodBin, '--view-only', '--port', String(port), '--web', 'https://peek.example'],
       { env: s.env, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'host.log')) });
     const base = `http://127.0.0.1:${port}`;
     await until('host up', () => fetch(`${base}/.well-known/peek`));
@@ -229,7 +229,7 @@ async function testTailscaleServe(check: Check) {
     host = null;
     const port2 = 9352;
     s.setTs(null);
-    const pairHost = Bun.spawn([bloodBin, 'pair', '--view-only', '--port', String(port2), '--client', clientDist],
+    const pairHost = Bun.spawn([bloodBin, 'pair', '--view-only', '--port', String(port2)],
       { env: s.env, stdout: 'pipe', stderr: 'ignore' });
     let pairOut = '';
     const reader = pairHost.stdout.getReader();
@@ -347,7 +347,7 @@ async function testUpdateAndRestart(check: Check) {
     servedVersion = '9.9.9';
     servedFile = fakeV9;
 
-    host = Bun.spawn([installedExe, '--view-only', '--port', String(livePort), '--client', clientDist],
+    host = Bun.spawn([installedExe, '--view-only', '--port', String(livePort)],
       { env: { ...s.env, PEEK_UPDATE_URL: updateUrl }, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'live.log')) });
     const base = `http://127.0.0.1:${livePort}`;
     await until('live host up', () => fetch(`${base}/.well-known/peek`));

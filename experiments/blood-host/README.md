@@ -1,28 +1,37 @@
 # peek's host in Blood
 
-An experiment: feature-complete Linux and Windows parity with peek's Rust host
-(`src/`), written in [Blood](https://github.com/anomalyco/blood) 0.0.28. It
-serves the ordinary browser client from `client/dist` (with Brotli and gzip
-pre-compression) and speaks protocol 4 on Linux (Wayland `wlr-screencopy`:
-niri, sway, …) and Windows (DXGI Desktop Duplication + GDI fallback, `SendInput`,
+An experimental protocol 4 host written in [Blood](https://github.com/anomalyco/blood)
+0.0.28. It embeds the [Blood browser client](../blood-app/web/README.md).
+It supports Linux (Wayland `wlr-screencopy` on niri, sway and others)
+and has a Windows implementation (DXGI Desktop Duplication + GDI fallback, `SendInput`,
 Win32 clipboard, native vitals/power/files/processes, logon task + firewall
 install, self-update).
 
 ```
-cd client && bun run build                 # once, for client/dist
-cd ../experiments/blood-host
-bun scripts/embed.ts                       # embed client/dist, plugins.html & page_sdk.js
-blood build peek.main -o ./peek-blood --lto=thin
-./peek-blood --view-only                   # runs standalone from any directory
+export BLOOD_JOBS=1
+cd experiments/blood-app/web
+nice python3 build.py
+cd ../../blood-host
+nice bun scripts/embed.ts
+nice blood build peek.main -o ./peek-blood --lto=thin
 
 # Cross-emit Windows MSVC LLVM IR + turnkey bootstrap.ps1 (builds peek-blood.exe with clang.exe):
 blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win-ir
 ```
 
-It embeds the browser client, `plugins.html`, `files.html`, `processes.html`,
-and `page_sdk.js` into a single 2.7 MB binary (`--client DIR` still overrides
-the client for development) that links only `libc.so.6` (`ldd ./peek-blood`)
-and loads optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
+Run the embed step before compiling or testing a fresh checkout. It writes
+the ignored `c/embedded_data.inc` with the machine page, its six modules,
+PWA files, page SDK, plugin manager, Files and Processes pages. Rebuild
+the client, regenerate the include and relink after changes. Brotli and
+gzip are generated at build time where smaller. Identity requests inflate
+the stored gzip when needed. The six modules use a single content-hashed
+directory with immutable one-year caching, including both sides of the
+app/desktop import cycle. The other client files revalidate with ETags.
+
+`--client DIR` accepts either `../blood-app/.out/site` or a shipping
+`../../client/dist`. Disk overrides have unversioned URLs, ETags and
+startup compression. The binary links only `libc.so.6` on Linux and loads
+optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
 for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`, `libwebp`,
 `libbrotlienc`) — zero hard codec `.so` dependencies and zero GPL code. It
 listens on `127.0.0.1:9320` (or IPv6 such as `--bind ::1` / `--bind ::`),
@@ -74,8 +83,8 @@ restarts a running host in place.
   and lowers the quality of motion (and video bitrate ceiling) until it fits,
   as `src/engine.rs` does.
 - Networking & assets: IPv4 and IPv6 (`::1`, `::`, ULA/Tailscale `fc00::/7`,
-  link-local `fe80::/10`, IPv4-mapped `::ffff:...`), plus Brotli (`br`, via
-  `libbrotlienc`) and gzip pre-compression for static client assets.
+  link-local `fe80::/10`, IPv4-mapped `::ffff:...`), Brotli, gzip, wasm MIME and
+  conditional GETs for client files.
 - Several monitors and viewers, with quality, scale and frame limit each.
 - Mouse, wheel and keys, let go of when a viewer leaves. Typing text (phone
   keyboards) whatever the layout here.
@@ -141,8 +150,9 @@ CORS), `ws`, `plugins` (catalogue, fetching, staging, settings), `operations`
 ## Tests
 
 ```
-blood test $(ls *.blood | grep -v package) --engine native   # 95 unit tests
-bun tests/e2e.ts [PART...]    # half a minute; parts are named at its end
+nice blood check && nice blood lint && nice blood test    # 98 tests
+nice bun tests/start.ts [OLD_BINARY]  # ten interleaved starts per build
+nice bun tests/e2e.ts [PART...]       # serial, parts named at the end
 bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
 bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin fetching
 bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
@@ -151,13 +161,34 @@ python3 tests/twins.py        # vitals and power, beside Rust's
 ```
 
 `e2e.ts` uses the real client in headless Chromium and a socket of its own,
-against a fake compositor. Both scripts hide `/dev/uinput` with bwrap, so
-nothing reaches the desktop. `ops.ts` runs against fake `systemctl` and
+against a fake compositor. The browser, operations and features suites
+run hosts with `/dev/uinput` hidden by bwrap. `ops.ts` runs against fake `systemctl` and
 `tailscale` scripts on `PATH`, temporary `HOME`/`XDG_*`/`PEEK_CONFIG_DIR`
 folders, and a local mock release server. `twins.py` has a network of its own,
 for the wake packets. Keys are therefore not tested end to end.
 
+## What is missing
+
+Windows has only been cross-compiled in this experiment. This integration
+was exercised on Linux with a fake compositor. The screen-plugin test
+uses the Rust screen provider inside the sandbox. No physical display,
+real input device, live Tailscale configuration, autostart or system update
+was used. Browser gaps and the client size breakdown are in the
+[web report](../blood-app/web/README.md).
+
 ## Measured
+
+The x86-64 Linux binary with thin LTO grew from 2,783,616 to 3,546,184
+bytes. Median startup fell from 28.2 to 7.7 ms over ten alternating starts
+per binary. The new binary serves precompressed files and no longer
+compresses the main page on startup. The timing includes bwrap, token
+creation in an empty configuration directory and a loopback discovery
+request polled every 2 ms.
+
+The embedded page passed the Linux browser and protocol suite (67 checks).
+The isolated operations and features suites passed 33 and 23 checks.
+The browser also completed cross-machine echo and file upload from Blood
+to both Blood and Rust, with operation labels preserved.
 
 2026-12-28, Blood 0.0.23, Ryzen 5 5600U (Radeon Renoir VCN), over loopback, `tests/compare.ts`:
 1920×1080, with what the client asks for (`auto=1`). CPU and bytes are for

@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import {chromium} from '../../blood-web/browser';
 import {rig,until} from '../../blood-host/tests/rig';
 import {setup,pair} from './rig';
-const rust=Bun.argv.includes('rust');
+const rust=Bun.argv.includes('rust'), mixed=Bun.argv.includes('mixed');
 const t=await setup(rust,true,true);
 const port=rust?19586:19585;
 let peer:Awaited<ReturnType<typeof rig>>|undefined;
 try {
   assert(!Bun.spawnSync(['ss','-ltnH','sport = :'+port]).stdout.length);
-  peer=await rig(port,[t.host,'--bind','127.0.0.1','--no-clipboard','--web',t.base]);
+  const destination=mixed?(process.env.PEEK_BUILD_ROOT||new URL('../../../',import.meta.url).pathname)+'/target/release/peek':t.host;
+  peer=await rig(port,[destination,'--bind','127.0.0.1','--no-clipboard','--web',t.base]);
   t.peer(peer);
   const machines=[];
   for (const [r,name] of [[t.r,'desk'],[peer,'peer']] as const) {
@@ -35,6 +36,8 @@ try {
       onmessage=e=>{
         if (e.source!==parent || e.origin!==${JSON.stringify(t.base)}) return;
         const m=e.data;
+        if(m.t==='test-route') post({t:'peek-navigate',to:'route',route:'job-a',replace:false});
+        if(m.t==='peek-context' && m.route==='job-a') post({t:'test-route'});
         if(m.t==='peek-capabilities' && m.features.includes('machine-operations')) post({t:'test-ready'});
         if(m.t!=='peek-machine-result')return;
         if(m.error) {post({t:'test-error'}); return}
@@ -44,7 +47,8 @@ try {
       };
       post({t:'peek-hello'});
     `);
-    const result=Bun.spawnSync([t.host,'--port',String(r.port),'plugin',...(rust?['add','--link']:['link']),dir],{env:r.env});
+    const binary=r===peer?destination:t.host;
+    const result=Bun.spawnSync([binary,'--port',String(r.port),'plugin',...(rust || (mixed && r===peer)?['add','--link']:['link']),dir],{env:r.env});
     assert(result.success);
     await until('plugin',async()=> (await (await fetch(r.base+'/.well-known/peek')).json()).providers?.some((p:any)=>p.name==='optest' && p.frame),7000);
     machines.push({host:name+'.localhost:'+new URL(t.base).port,name,added:Date.now(),...await pair(r,t.base)});
@@ -62,22 +66,12 @@ try {
       await p.go(t.base+'/screen/desk/optest');
       await p.until("window.events?.includes('test-ready')",7500);
       assert(await p.evaluate(`document.querySelector('iframe').sandbox.value==='allow-scripts allow-same-origin allow-forms allow-downloads'`));
-      await p.evaluate(`window.postMessage({t:'peek-navigate',to:'route',route:'forged'},location.origin)`);
+      await p.evaluate(`window.postMessage({t:'peek-navigate',to:'route',route:'forged',replace:false},location.origin)`);
       for (const expected of ['echoed','uploaded']) {
         const [x,y]=await p.evaluate(`(()=>{const r=document.querySelector('iframe').getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2]})()`);
         await p.click(x,y);
         await p.until('events.includes("test-error") || !!document.querySelector(".op-choice:enabled")',6000);
-        if (!rust && await p.evaluate("events.includes('test-error')")) {
-          // The experimental host currently drops operation labels. Fail
-          // closed, as the shipping client does, without a fabricated label.
-          const catalog=await (await fetch(t.r.base+'/api/operations/optest',{method:'POST',
-            headers:{Origin:t.base,Authorization:'Bearer '+machines[0].token,'Content-Type':'application/json'},
-            body:JSON.stringify({t:'describe'})})).json();
-          assert(catalog.operations?.echo && !catalog.operations.echo.label);
-          assert(!await p.evaluate("!!document.querySelector('dialog')"));
-          console.log('sandboxed page, refused catalog without operation labels');
-          break;
-        }
+        assert(!await p.evaluate("events.includes('test-error')"));
         await p.evaluate('document.querySelector(".op-choice:enabled").click()');
         await p.until('!!document.querySelector(".operation-approve")',5000);
         await p.evaluate('document.querySelector(".operation-approve").click()');
@@ -85,7 +79,15 @@ try {
         assert(await p.evaluate("location.pathname==='/screen/desk/optest'"));
       }
       assert(await p.evaluate("location.pathname==='/screen/desk/optest'"));
-      if (rust) console.log('sandboxed page, identity checks, picker, echo and file operation passed');
+      await p.evaluate(`document.querySelector("iframe").contentWindow.postMessage({t:"test-route"},new URL(document.querySelector("iframe").src).origin)`);
+      await p.until("location.pathname==='/screen/desk/optest/job-a' && events.includes('test-route')",4500);
+      await p.evaluate('document.querySelector("#ppage .dfav").click()');
+      await p.until("localStorage.getItem('peek-favorite')?.endsWith('/optest/job-a')");
+      await p.evaluate('document.querySelector("#ppage-tabs .ptab").click()');
+      await p.until("location.pathname==='/screen/desk' && !!document.querySelector('#dot.on') && !document.querySelector('iframe')",6000);
+      await p.evaluate('history.back()');
+      await p.until("location.pathname==='/screen/desk/optest/job-a' && !!document.querySelector('#ppage iframe')",6000);
+      console.log('sandbox, identity checks, picker, echo, upload, route, favorite, Screen and Back passed');
     } catch(e) {
       console.log(await p.evaluate(`[location.pathname,window.events,!!document.querySelector("iframe"),!!document.querySelector("dialog"),document.querySelectorAll(".op-choice").length]`));
       throw e;

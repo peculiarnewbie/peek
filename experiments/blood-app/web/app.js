@@ -5,7 +5,7 @@ import {send,effects} from './bus.js';
 const $ = selector => document.querySelector(selector);
 const direct=document.body.dataset.mode!=='hosted', plugin=document.body.dataset.mode==='plugin';
 const requests=new Map(), uploads=new Map();
-let desktop, loading, session, fragment, frame, capture, camera, nextFile=0;
+let desktop, loading, session, fragment, frame, capture, camera, pendingLink, nextFile=0;
 const dispatch=(t,fields={})=>send({t,now:Date.now(),...fields});
 const moduleURL=name=>new URL(name,import.meta.url);
 function storage() {
@@ -128,6 +128,7 @@ const service={
   load(id) {
     dispatch('load',{id,path:location.pathname,search:location.search,hash:fragment,data:storage()});
     fragment='';
+    if (pendingLink) { dispatch('go',{value:pendingLink}); pendingLink=undefined; }
   },
   store(key,value) {
     try { if (value===null) localStorage.removeItem(key); else localStorage.setItem(key,value); } catch {}
@@ -148,7 +149,9 @@ const service={
     try { await navigator.clipboard.writeText(value); dispatch('copy',{id,on:true}); }
     catch { dispatch('copy',{id,on:false}); }
   },
-  capture(id,key){ capture={id,key}; },
+  capture(id,key){ capture=id?{id,key}:null; },
+  settings(){ dispatch('settings',{data:storage()}); },
+  invalidate(key){ desktop?.storageLost(key); },
   navigate(path,replace){ history[replace?'replaceState':'pushState'](null,'',path); },
   reload(){ location.reload(); },
   full(on){ (on?document.documentElement.requestFullscreen?.():document.exitFullscreen?.())?.catch(()=>{}); },
@@ -164,16 +167,16 @@ const service={
     if (id===session) d.stream(id,cmd);
   },
   stop(id){ if (id===session) { desktop?.stop(id); session=undefined; } },
-  frame(id,origin,path,ticket,sandbox,allow) {
+  frame(id,origin,path,ticket,sandbox,allow,title,embedded) {
     const el=document.createElement('iframe');
     frame={id,origin,el};
-    el.title=$('#ppage-from').textContent;
+    el.title=title;
     el.setAttribute('sandbox',sandbox);
     el.allow=allow;
     el.referrerPolicy='no-referrer';
     el.onload=()=>{ if (frame?.el===el) { uploads.clear(); dispatch('frame',{id}); } };
-    el.src=origin+path+'#ticket='+encodeURIComponent(ticket);
-    $('#ppage').append(el);
+    el.src=origin+path+'#ticket='+encodeURIComponent(ticket)+(embedded?'&embed=1':'');
+    $(embedded?'.sp-frame':'#ppage,#frame').append(el);
   },
   closeFrame(id){ if (frame?.id===id) { frame.el.remove(); frame=null; uploads.clear(); } },
   theme(id) {
@@ -197,6 +200,7 @@ const service={
     el.replaceChildren(svg);
   },
   context(id,session) {
+    desktop?.stream(session,{t:"flush"});
     const d=new Date(), pad=n=>String(n).padStart(2,'0'), canvas=$('#screen');
     const stamp=d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'-'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds());
     dispatch('context',{id,session,value:d.toISOString(),stamp,w:canvas.width,h:canvas.height,
@@ -232,7 +236,7 @@ function reconcile() {
   document.body.classList.toggle('home',home);
   document.body.classList.toggle('sleeping',!!$('#sleep'));
   document.body.classList.toggle('stale',!!$('#bar') && !$('#dot.on'));
-  $('#stage').inert=!!(home || $('#ppage,#settings,#sleep,#pairhere'));
+  $('#stage').inert=!!(home || $('#ppage,#frame,#settings,#sleep,#pairhere'));
   const kbd=$('#kbd'), stats=$('#stats'), modal=$('dialog');
   if (kbd!==dock || stats!==panel) {
     observer.disconnect();
@@ -255,17 +259,9 @@ function events() {
   addEventListener('online',()=>dispatch('probe'));
   addEventListener('resize',resize);
   addEventListener('pagehide',stopScan);
-  addEventListener('storage',e=>{
-    if (e.key?.startsWith('peek-pcache:')) {
-      service.tiles();
-      if (!e.newValue) desktop?.storageLost(e.key);
-    }
-    if (e.key==='peek-settings') dispatch('settings',{data:storage()});
-    if (e.key==='peek-token' && direct && !plugin) location.reload();
-    if (!direct && e.key==='peek-machines') {
-      const identities=raw=>JSON.stringify(JSON.parse(raw||'[]').map(m=>[m.id,m.host,m.token]));
-      try { if (identities(e.oldValue)!==identities(e.newValue)) location.reload(); } catch {}
-    }
+  addEventListener('storage',({key,oldValue,newValue,storageArea})=>{
+    if (storageArea===localStorage && key?.startsWith('peek-') && !plugin)
+      dispatch('storage',{key,before:oldValue,value:newValue});
   });
   for (const type of ['focus','blur']) addEventListener(type,()=>dispatch('focused',{on:document.hasFocus()}));
   document.addEventListener('visibilitychange',()=>dispatch('hidden',{on:document.hidden}));
@@ -289,13 +285,8 @@ function events() {
     if (capture) {
       e.preventDefault(); e.stopImmediatePropagation();
       const {id,key}=capture;
-      const mods=['ctrl','alt','shift','meta'].filter(m=>e[m+'Key']);
-      const combo={key:e.code,mods};
-      if (!['key','keyMap'].includes(key) && /^(Control|Shift|Alt|Meta)(Left|Right)$/.test(e.code)) return;
-      const value=key==='keyMap'?{from:e.code,to:e.code}:key==='shortcuts'?{from:combo,to:combo}:combo;
-      capture=null;
-      dispatch('capture',{id,data:e.key==='Escape'?null:value});
-    } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#qrscan,#ppage')) {
+      dispatch('capture',{id,key,code:e.code,ctrl:e.ctrlKey,alt:e.altKey,shift:e.shiftKey,meta:e.metaKey,cancel:e.key==='Escape'});
+    } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#qrscan,#ppage,#frame')) {
       e.preventDefault(); e.stopImmediatePropagation(); dispatch('escape');
     } else if (e.code==='Space' && $('#sleep')) { e.preventDefault(); dispatch('resume'); }
     else if (e.target.id==='kbd-text' && e.key==='Enter' && !e.shiftKey && !e.isComposing) {
@@ -350,17 +341,54 @@ export async function mount(live,hash,ex) {
   const [exports]=await Promise.all([ex??WebAssembly.instantiateStreaming(fetch(moduleURL('app.wasm'))).then(r=>r.instance.exports),preloadFeatures('host')]);
   if (!ex) exports.__wasm_call_ctors?.();
   effects((name,...args)=>service[name](...args));
+  $('#app').removeEventListener('click',earlyLink,true);
   mountIsland($('#app'),createRuntime(exports),1,'peek');
   events();
   const touch=matchMedia('(pointer:coarse)').matches;
   document.body.classList.toggle('touch',touch);
   dispatch('init',{on:direct,plugin,touch,origin:location.origin,ua:navigator.userAgent,hidden:document.hidden,
     lock:!!navigator.keyboard?.lock,scan:!!(navigator.mediaDevices?.getUserMedia && window.BarcodeDetector),
-    tiles:!!(isSecureContext && navigator.storage?.getDirectory && window.Worker && window.OffscreenCanvas)});
+    tiles:!!(isSecureContext && crypto.subtle && globalThis.createImageBitmap && navigator.storage?.getDirectory && window.Worker && window.OffscreenCanvas)});
   if (!direct) navigator.permissions?.query({name:'local-network-access'}).then(status=>{
     const report=()=>dispatch('denied',{on:status.state==='denied'});
     status.addEventListener('change',report); report();
   }).catch(()=>{});
   if (!plugin && isSecureContext) navigator.serviceWorker?.register('/sw.js').catch(()=>{});
 }
-if (!direct) void mount(null,location.hash);
+// With a service worker the complete app is already cached. On a cold
+// visit let Blood draw the saved list while the interactive module loads.
+// The only early action is following a link. Keep modified clicks native.
+async function firstList() {
+  if (location.pathname!=='/' || location.search || location.hash || navigator.serviceWorker?.controller) return;
+  const values={};
+  for (const key of ['peek-machines','peek-cards','peek-machines-view','peek-favorite','peek-plugins-picked'])
+    values[key]=localStorage.getItem(key);
+  if (!values['peek-machines'] || values['peek-machines']==='[]') return;
+  const root=$('#app');
+  const data=new TextEncoder().encode(JSON.stringify(values));
+  const {instance:{exports:ex}}=await WebAssembly.instantiateStreaming(fetch(moduleURL('list.wasm')), {env:{
+    peek_list_html(p,n) {
+      root.innerHTML=new TextDecoder().decode(new Uint8Array(ex.memory.buffer,p,n));
+      for (const b of root.querySelectorAll('button')) b.disabled=true;
+      root.addEventListener('click',earlyLink,true);
+    },
+  }});
+  ex.__wasm_call_ctors?.();
+  const p=ex.blood_alloc(data.length,16);
+  new Uint8Array(ex.memory.buffer,p,data.length).set(data);
+  ex.peek_list(p,data.length);
+  // Avoid competing with the layout of the saved list. The full module
+  // replaces it once it can handle commands and start discovery.
+  if (root.querySelector('.dopen') && !document.hidden) await new Promise(resolve=>{
+    const next=()=>{ document.removeEventListener('visibilitychange',next);resolve(); };
+    requestAnimationFrame(next);
+    document.addEventListener('visibilitychange',next);
+  });
+}
+function earlyLink(e) {
+  const a=e.target.closest('a.dopen');
+  if (!a || a.origin!==location.origin || e.button || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  e.preventDefault();
+  pendingLink=a.pathname;
+}
+if (!direct) void firstList().catch(()=>{}).then(()=>mount(null,location.hash));

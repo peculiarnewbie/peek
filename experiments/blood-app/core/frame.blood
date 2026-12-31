@@ -36,24 +36,37 @@ priv fn close_frame(mut s: State, mut out: Vec<Effect>) {
     s.frame = Frame {}
 }
 
+// Direct Settings borrows the ticket and message machinery without
+// replacing the desktop. A full-page provider owns it at all other times.
+priv fn embedded_plugins(s:State) -> bool {
+    s.direct && s.section == "plugins" && s.page.is_empty() && !s.machines.is_empty() &&
+        (providers(s.machines[0]).any { p => text(p,"name") == "plugins" && yes(p,"frame") })
+}
+
+priv fn frame_name(s:State) -> str {
+    if embedded_plugins(s) { "plugins" } else { s.page.clone() }
+}
+
 priv fn ticket(mut s: State, mut out: Vec<Effect>) {
     let i = s.index(s.current) ?? return
-    if !is_provider(s.page) { return }
+    let name = frame_name(s)
+    if !is_provider(name) { return }
     let failures = s.frame.failures
     close_frame(mut s,mut out)
     let id = s.issue()
     s.frame.request = id
     s.frame.failures = failures
-    post(mut out,id,s.machines[i],"/api/frame/${s.page}",object([]),12000)
+    post(mut out,id,s.machines[i],"/api/frame/$name",object([]),12000)
 }
 
 priv fn frame_reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     s.frame.request = 0
     let data = value(r)
-    let path = "/p/${s.page}/"
+    let name = frame_name(s)
+    let path = "/p/$name/"
     let key = text(data,"ticket")
     if !r.ok() || text(data,"path") != path || key.is_empty() {
-        s.frame.error = if text(data,"error") == "no page" { "No page called ${s.page}." } else { "Cannot open this page." }
+        s.frame.error = if text(data,"error") == "no page" { "No page called $name." } else { "Cannot open this page." }
         if (r.status == 0 || r.status == 404 || r.status >= 500) && s.frame.failures < 10 {
             s.frame.failures += 1
             s.frame.timer = s.issue()
@@ -70,7 +83,7 @@ priv fn frame_reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
 
 priv fn context(mut out: Vec<Effect>, s: State) {
     if !s.frame.ready { return }
-    if s.page == "plugins" {
+    if frame_name(s) == "plugins" {
         if is_provider(s.route) { out.push(.Post(s.frame.id,object([("t",string("focus-plugin")),("name",string(s.route))]))) }
         return
     }
@@ -108,7 +121,7 @@ priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
             if id == 0 || id != s.frame.id { return }
             cancel_operation(mut s,mut out)
             out.push(.Theme(id))
-            if s.page == "plugins" {
+            if frame_name(s) == "plugins" {
                 s.frame.ready = true
                 context(mut out,s)
                 let i = s.index(s.current) ?? return
@@ -139,7 +152,7 @@ priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
                     out.push(.After(s.frame.changed,1500))
                 },
                 "peek-navigate" => {
-                    if s.hidden || s.page == "plugins" { return }
+                    if s.hidden || frame_name(s) == "plugins" { return }
                     match page_navigation(data) {
                         .Some(.Route { route,replace }) => open_page(mut s,s.page.clone(),route,replace,mut out),
                         .Some(.Settings) if activated => open_page(mut s,"plugins",s.page.clone(),false,mut out),
@@ -148,7 +161,7 @@ priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
                     }
                 },
                 "peek-pick-machine" | "peek-invoke-machine" | "peek-cancel-machine" => {
-                    if s.frame.remote && s.frame.ready && !s.hidden { receive(mut s,data,activated,now,file,mut out) }
+                    if !s.direct && s.frame.remote && s.frame.ready && !s.hidden { receive(mut s,data,activated,now,file,mut out) }
                 },
                 _ => {},
             }

@@ -573,14 +573,14 @@ pub fn Link.stat(mut l: Link, now: u64) -> str {
 
 // The cases below are the ones src/engine.rs tests its Session by.
 
-fn test_link(quality: u64) -> Link { Link.new(View { quality, fps: 60, lossless: true }, 0) }
+priv fn test_link(quality: u64) -> Link { Link.new(View { quality, fps: 60, lossless: true }, 0) }
 
-fn send(mut l: Link, at: u64, bytes: u64, pass: Pass) {
+priv fn send(mut l: Link, at: u64, bytes: u64, pass: Pass) {
     l.seq = l.seq.wrapping_add(1)
     l.sent(at * MS, bytes, pass, 1, 510, l.view.scale, false)
 }
 
-fn round_trip(mut l: Link, at: u64, rtt: u64, bytes: u64, pass: Pass) {
+priv fn round_trip(mut l: Link, at: u64, rtt: u64, bytes: u64, pass: Pass) {
     send(mut l, at, bytes, pass)
     l.ack(l.seq, (at + rtt) * MS)
 }

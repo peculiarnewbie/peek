@@ -3,10 +3,18 @@
 import {readFileSync} from 'node:fs';
 import {chromium} from '../../blood-web/browser';
 import {setup,pair} from './rig';
-import {sleep,until} from '../../blood-host/tests/rig';
+import {root,rig,sleep,until} from '../../blood-host/tests/rig';
 const hook = `(() => {
   const P = CanvasRenderingContext2D.prototype;
-  const timings = window.timings = {first:0,arrivals:[],cost:[],video:0,bytes:0};
+  const heaps=[];
+  window.wasmMiB=()=>heaps.reduce((total,ref)=>total+(ref.deref()?.buffer.byteLength||0),0)/1048576;
+  const instantiate=WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming=async(...args)=>{
+    const result=await instantiate(...args);
+    if (result.instance.exports.memory) heaps.push(new WeakRef(result.instance.exports.memory));
+    return result;
+  };
+  const timings = window.timings = {first:0,arrivals:[],cost:[],video:0,bytes:0,opens:0};
   for(const method of ['putImageData','fillRect','drawImage']) {
     const original = P[method];
     P[method] = function(...args) {
@@ -26,7 +34,7 @@ const hook = `(() => {
   const WS = WebSocket;
   window.WebSocket = class extends WS {
     constructor(...args) {
-      super(...args);
+      super(...args); timings.opens++;
       this.addEventListener('message',e=>{
         timings.bytes += typeof e.data==='string'?e.data.length:e.data.byteLength;
         if (typeof e.data!=='string') timings.arrivals.push(performance.now());
@@ -38,6 +46,12 @@ const hook = `(() => {
     }
   };
   if (window.VideoDecoder) {
+    const configure=VideoDecoder.prototype.configure;
+    VideoDecoder.prototype.configure=function(cfg){
+      timings.codec=cfg.codec;
+      timings.size=[cfg.codedWidth,cfg.codedHeight];
+      return configure.call(this,cfg);
+    };
     const real=VideoDecoder.prototype.decode;
     VideoDecoder.prototype.decode=function(chunk){timings.video++;return real.call(this,chunk)};
   }
@@ -45,8 +59,19 @@ const hook = `(() => {
 const results:any[] = [];
 const median = (nums:number[]) => { nums.sort((a,b)=>a-b); return (nums[Math.floor(nums.length/2)]+nums[Math.floor((nums.length-1)/2)])/2; };
 const hosted=Bun.argv.includes('hosted');
-const t = await setup(Bun.argv.includes('rust'),hosted,hosted);
+const rust=Bun.argv.includes('rust');
+const own=!hosted && !Bun.argv.includes('compare') && !Bun.argv.includes('relay');
+const t = await setup(rust,hosted,hosted);
+let shipping:Awaited<ReturnType<typeof rig>>|undefined;
 try {
+  if (own && !rust) shipping=await rig(19588,[t.host,'--bind','127.0.0.1','--client',(process.env.PEEK_BUILD_ROOT||root)+'/client/dist']);
+  // Rust has no override. Use its own page for shipping and the same
+  // isolated host behind the loopback relay for the Blood modules.
+  function address(site:string,warm=false) {
+    if (!own || (rust && site==='index')) return warm?t.base+'/'+site+'.html':t.url(site);
+    const r=site==='ship' && shipping?shipping:t.r;
+    return r.base+'/'+(warm?'':'#'+r.token);
+  }
   const browser = await chromium(['--disable-gpu','--ignore-certificate-errors','--host-resolver-rules=MAP desk.localhost 127.0.0.1']);
   let docId = '', clock = 0, bytes: {time:number,n:number}[] = [];
   browser.on(({method,params}) => {
@@ -103,25 +128,27 @@ try {
         await p.close();
       }
     } else if (Bun.argv.includes('frames')) {
-      for (let i=0;i<2;i++) for (const site of i?sites.toReversed():sites) {
+      for (let i=0;i<Number(process.env.SCENES||2);i++) for (const site of i%2?sites.toReversed():sites) {
         const p = await page(false);
-        await p.go(t.url(site)); await p.until('window.timings?.first'); await sleep(400);
+        await p.go(address(site)); await p.until('window.timings?.first'); await sleep(400);
         const idle=await cpu(), startIdle=performance.now();
         await sleep(2000);
         console.log(JSON.stringify({scene:'idle',site,cpu:100*(await cpu()-idle)/(performance.now()-startIdle),pss:await memory()}));
         for (const scene of ['scroll','anim']) {
           const step = async (j:number) => {
-            const before = t.counts.acks;
-            t.r.tell(scene+' 0 0 1920 1080 '+(scene==='scroll'?j*24:j));
-            await until('frame',()=>t.counts.acks>before,3000);
+            const before = await p.evaluate('timings.cost.length');
+            const host=site==='ship' && shipping?shipping:t.r;
+            host.tell(scene+' 0 0 1920 1080 '+(scene==='scroll'?j*24:j));
+            await p.until('timings.cost.length>'+before,3000);
           };
           for(let j=0;j<6;j++) await step(j);
           await p.evaluate('timings.cost.length=timings.video=0');
           const c = await cpu(), start = performance.now();
           for(let j=6;j<46;j++) await step(j);
           const elapsed = performance.now()-start, used = await cpu()-c;
-          const {cost,video} = await p.evaluate('timings');
-          console.log(JSON.stringify({scene,site,n:cost.length,video,ms:median(cost),cpu:used/cost.length,interval:elapsed/cost.length,pss:await memory()}));
+          const {cost,video,codec,size} = await p.evaluate('timings');
+          const wasm=await p.evaluate('wasmMiB()');
+          console.log(JSON.stringify({scene,site,n:cost.length,video,codec,size,wasm,ms:median(cost),cpu:used/cost.length,interval:elapsed/cost.length,pss:await memory()}));
         }
         await p.close();
       }
@@ -132,26 +159,27 @@ try {
         const p = await page(slow);
         for(const warm of [false,true]) {
           if (warm) { await p.go('about:blank'); await p.until('location.href==="about:blank"'); }
-          const connections = t.counts.opens;
           bytes = [];
-          await p.go(warm?t.base+'/'+site+'.html':t.url(site));
+          await p.go(address(site,warm));
           await p.until('window.timings?.present',10000);
           await p.until(site==='ship'?'window.timings?.cost.length':'!!document.querySelector("#bar button")',15000);
           await sleep(80);
           const row = await p.evaluate(`(() => {
             const files=[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')];
             let total=0,before=0;
-            for (const r of files) if(r.transferSize) {
+            // Chromium counts 300 bytes of headers for revalidations.
+            // encodedBodySize on a 304 reports the cached representation.
+            for (const r of files) if(r.transferSize>300) {
               total+=r.encodedBodySize;
               if(r.responseEnd<=timings.first) before+=r.encodedBodySize;
             }
-            return {first:timings.first,present:timings.present,epoch:performance.timeOrigin,html:files[0].encodedBodySize,before,total,ws:timings.bytes};
+            return {first:timings.first,present:timings.present,epoch:performance.timeOrigin,html:files[0].transferSize>300?files[0].encodedBodySize:0,before,total,ws:timings.bytes,opens:timings.opens};
           })()`);
           const arrived=bytes.reduce((sum,e)=>sum+(e.time<=row.epoch+row.first?e.n:0),0);
           // CDP may attach the document body to loadingFinished rather than
           // dataReceived. ResourceTiming supplies that complete response.
           delete row.epoch;
-          const result = {site,slow,warm,...row,received:Math.min(row.total,Math.max(row.before,arrived+row.html)),opens:t.counts.opens-connections,pss:await memory()};
+          const result = {site,slow,warm,...row,received:Math.min(row.total,Math.max(row.before,arrived+row.html)),pss:await memory()};
           results.push(result);
           console.log(JSON.stringify(result));
         }
@@ -163,4 +191,4 @@ try {
       }
     }
   } finally {await browser.stop();}
-} finally {await t.stop();}
+} finally {await shipping?.stop();await t.stop();}

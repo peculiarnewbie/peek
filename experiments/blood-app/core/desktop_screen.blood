@@ -240,18 +240,38 @@ pub fn stats_view(s:State) -> StatsView {
 }
 
 pub fn provider_page(s:State, m:Machine) -> ProviderPage {
-    let page = ProviderPage { id:s.frame.id,title:"${s.page} from ${m.name}",actions:[],status:Note { text:"" } }
-    if !s.direct {
-        page.actions.push(destination("/","Machines",false))
-        let star = "${m.id}/${s.page}"
-        if !s.route.is_empty() { star.push("/${s.route}") }
-        let on = s.pref("favorite") == star
-        page.actions.push(Button { selected:on,..icon_button("star","Favorite",.Star,.Shortcut("favorite",if on { "" } else { star.clone() })) })
+    let page = ProviderPage { id:s.frame.id,title:"",actions:[],status:Note { text:"" } }
+    let manage = false
+    if s.direct {
+        page.title = if s.frame.id == 0 { "opening…" } else { "a page from ${m.name}" }
+        page.actions.push(Button { title:s.page.clone(),..button("close","Close",.Frame(.Open("",""))) })
+    } else {
+        page.actions.push(Button { icon:.Back,..destination("/",m.name,false) })
+        page.actions.push(Button { icon:.Monitor,..button("screen","Screen",.Frame(.Open("",""))) })
+        let seen = false
+        for p in providers(m) {
+            let name = text(p,"name")
+            if !yes(p,"frame") || !is_provider(name) { continue }
+            if name == "plugins" { manage = true; continue }
+            if name == s.page { seen = true }
+            page.actions.push(Button { selected:name == s.page,..button("tab-$name",name,.Frame(.Open(name.clone(),""))) })
+        }
+        if !seen { page.actions.push(Button { selected:true,..button("tab-${s.page}",s.page,.Frame(.Open(s.page.clone(),""))) }) }
+        if s.frame.id != 0 {
+            page.title = "drawn by ${s.page} on ${m.name}"
+            if s.page != "plugins" {
+                let star = "${m.id}/${s.page}"
+                if !s.route.is_empty() { star.push("/${s.route}") }
+                let on = s.pref("favorite") == star
+                let label = if on { "Remove favorite" } else { "Open this app with the Favorite shortcut" }
+                page.actions.push(Button { selected:on,..icon_button("star",label,.Star,.Shortcut("favorite",if on { "" } else { star.clone() })) })
+            }
+        }
     }
-    page.actions.push(button("screen","Screen",.Frame(.Open("",""))))
     if !s.frame.error.is_empty() {
         page.status = Note { tone:.Error,text:s.frame.error.clone() }
         page.actions.push(button("retry","Retry",.Frame(.Renew)))
+        if manage && s.page != "plugins" { page.actions.push(button("manage","Manage",.Frame(.Open("plugins","")))) }
     } else if s.frame.id == 0 { page.status = Note { tone:.Busy,text:"Opening…" } }
     page
 }

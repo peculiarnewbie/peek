@@ -283,13 +283,10 @@ fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
     "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
 }
 
-fn load_asset(dir: str, from_disk: bool, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, peek.sys.C } {
-    if from_disk {
-        let body = std.bytes.Bytes.new()
-        if (try std.sys.Fs.read_into("$dir/$name", mut body)) is .Ok(_) { return .Some(move body) }
-        return .None
-    }
-    peek.sys.embedded_asset(name)
+fn disk_asset(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("$dir/$name", mut body)) is .Ok(_) { return .Some(move body) }
+    .None
 }
 
 fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C, peek.server.Brotli } fails { Error } {
@@ -301,35 +298,37 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
         ("/icon-192.png", "icon-192.png", "image/png"),
         ("/icon-512.png", "icon-512.png", "image/png"),
     ]
-    // A development build may split the viewer across ES modules and
-    // WebAssembly. Only serve these known assets from --client DIR.
-    if from_disk {
-        for name in ["desktop.js","app.js","tiles.js","desktop.wasm","app.wasm","tiles.wasm"] {
-            let mime = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript" }
-            files.push(("/$name",name.clone(),mime))
-        }
+    let prefix = if from_disk { "/" } else { std.bytes.to_str(peek.sys.embedded_asset("prefix") ?? std.bytes.Bytes.new()) ?? "" }
+    if prefix == "" { return wrong("missing client: run bun scripts/embed.ts and rebuild")? }
+    for name in ["desktop.js","app.js","tiles.js","desktop.wasm","app.wasm","tiles.wasm"] {
+        let mime = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript" }
+        files.push(("${prefix}$name",name.clone(),mime))
     }
+    files.push(("/p/_sdk.js","page_sdk.js","text/javascript; charset=utf-8"))
     let found: Vec<peek.server.Asset> = []
     for f in files {
-        let .Some(body) = load_asset(dir, from_disk, f.1) else {
-            if f.1.ends_with(".wasm") || (f.1.ends_with(".js") && f.1 != "sw.js") { continue }
+        let sdk = f.1 == "page_sdk.js"
+        let module_file = f.1.ends_with(".wasm") || (f.1.ends_with(".js") && !sdk && f.1 != "sw.js")
+        let disk = if sdk { "../../src/page_sdk.js" } else { f.1.clone() }
+        if from_disk && disk_asset(dir,disk) is .Some(body) {
+            let etag = "W/\"${std.enc.hex_str(std.crypto.sha256(body))}\""
+            let gzip = peek.server.gzip(body)
+            let br = peek.server.brotli(body)
+            found.push(peek.server.Asset { etag, path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
+            continue
+        }
+        if from_disk && !sdk {
+            // The original, single-file client has no modules.
+            if module_file { continue }
             return wrong("$dir/${f.1} is missing: build the client, or omit --client to use the embedded bundle")?
         }
-        let etag = if from_disk { "W/\"${std.enc.hex_str(std.crypto.sha256(body))}\"" } else { "" }
-        let gzip = peek.server.gzip(body)
-        let br = peek.server.brotli(body)
-        found.push(peek.server.Asset { etag, path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
-    }
-    let sdk: Option<std.bytes.Bytes> = .None
-    if from_disk {
-        let disk = std.bytes.Bytes.new()
-        if (try std.sys.Fs.read_into("$dir/../../src/page_sdk.js", mut disk)) is .Ok(_) { sdk = .Some(move disk) }
-    }
-    if sdk is .None { sdk = peek.sys.embedded_asset("page_sdk.js") }
-    if sdk is .Some(body) {
-        let gzip = peek.server.gzip(body)
-        let br = peek.server.brotli(body)
-        found.push(peek.server.Asset { path: "/p/_sdk.js", content_type: "text/javascript; charset=utf-8", body: move body, gzip: move gzip, br: move br })
+        let name = f.1
+        let etag = std.bytes.to_str(peek.sys.embedded_asset("$name.etag") ?? std.bytes.Bytes.new()) ?? ""
+        if etag == "" { return wrong("missing embedded $name")? }
+        let body = peek.sys.embedded_asset(name) ?? std.bytes.Bytes.new()
+        let gzip = peek.sys.embedded_asset("$name.gz") ?? std.bytes.Bytes.new()
+        let br = peek.sys.embedded_asset("$name.br") ?? std.bytes.Bytes.new()
+        found.push(peek.server.Asset { etag, immutable: module_file, path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
     }
     found
 }

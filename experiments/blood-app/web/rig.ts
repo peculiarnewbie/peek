@@ -19,7 +19,7 @@ const touch = readFileSync(join(site,'index.html'),'utf8').replace('<body data-m
 <script>const nativeMatch=matchMedia; window.matchMedia=q=>q==='(pointer:coarse)'?{matches:true}:nativeMatch(q);localStorage.setItem('peek-pin','1');</script>`);
 asset('/touch.html',Buffer.from(touch),'text/html');
 export async function setup(rust=false, secure=false, hosted=false) {
-  const host = resolve(rust?'target/release/peek':'experiments/blood-host/peek-blood');
+  const host = rust?resolve('target/release/peek'):join(import.meta.dir,'../../blood-host/peek-blood');
   if (!existsSync(host)) throw Error('Build the test host or set PEEK_BUILD_ROOT');
   const port = rust ? 19582 : 19581;
   if (Bun.spawnSync(['ss','-ltnH','sport = :'+port]).stdout.length) throw Error('test port in use');
@@ -47,7 +47,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
   }
   const r = await rig(port,[host,...(hosted?['--web',web]:[]),...(rust?['--no-clipboard']:[]),'--bind','127.0.0.1']);
   try {
-    const html = await (await fetch(r.base+'/')).bytes();
+    const html = readFileSync(resolve('client/dist/index.html'));
     asset('/ship.html',html,'text/html');
     const scheme = secure?'https':'http';
     let tls;
@@ -80,7 +80,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
         pos += 13+b.readUInt32LE(pos+9);
       }
     }
-    let opens = 0, frames = 0, acks = 0, total = 0;
+    let opens = 0, frames = 0, acks = 0, lastAck = -1, total = 0;
     const inputs:any[] = [], sockets = new Set<any>();
     const server = Bun.serve<any>({
       hostname:'127.0.0.1',port:hosted?Number(new URL(web).port):0,tls,
@@ -88,11 +88,6 @@ export async function setup(rust=false, secure=false, hosted=false) {
         const url = new URL(req.url);
         if (url.pathname === '/ws' && req.headers.get('origin') === scheme+'://127.0.0.1:'+server.port) {
           if (server.upgrade(req,{data:{query:url.search,queue:[]}})) return;
-        }
-        if (!hosted && url.pathname.startsWith('/p/screen/')) {
-          const path=url.pathname.slice('/p/screen/'.length) || 'plugin.html';
-          const file=assets.get('/'+path);
-          if (file) return new Response(file.body,{headers:{'content-encoding':'br','content-type':file.type}});
         }
         if (url.pathname==='/favicon.ico') return new Response(null,{status:204});
         if (url.pathname.startsWith('/api/clip/')) return fetch(r.base+url.pathname,{redirect:'error'});
@@ -136,7 +131,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
           if (typeof m !== 'string' && m[0]===3) offers.push(m.length);
           if (typeof m === 'string') {
             const ev = JSON.parse(m);
-            if (ev.t === 'ack') acks++; else inputs.push(ev);
+            if (ev.t === 'ack') { acks++; lastAck = ev.s; } else inputs.push(ev);
           }
           if (!ws.data.peer) return;
           if (ws.data.peer.readyState === 1) ws.data.peer.send(m); else ws.data.queue.push(m);
@@ -146,7 +141,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
     });
     return {r,host,inputs,offers,videos,images,base:scheme+'://127.0.0.1:'+server.port,
       url:(path:string) => scheme+'://127.0.0.1:'+server.port+'/'+path+'.html#'+r.token,
-      get counts(){return {opens,frames,acks,total,hits,video};},
+      get counts(){return {opens,frames,acks,lastAck,total,hits,video};},
       peer(other:Awaited<ReturnType<typeof rig>>) { alternate=other; },
       shipping(value:boolean) { shipping=value; },
       replay() { replay=true; },

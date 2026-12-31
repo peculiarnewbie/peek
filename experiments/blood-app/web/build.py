@@ -2,6 +2,7 @@
 """Build ../.out/site and ../.out/hosted. --compare adds combined and inline preview variants."""
 import base64
 import os
+import re
 import json
 import hashlib
 from pathlib import Path
@@ -40,22 +41,46 @@ for part in ["stream","core"]:
         old.unlink()
     for path in (ROOT / part).glob("*.blood"):
         shutil.copy2(path, work / part)
+# Each copy of the UI has exactly one mode for its lifetime. Fold just
+# the two State flag reads in the temporary workspace so LTO can remove
+# unreachable screens, reducers and their tables. The shared source and
+# native tests continue to handle all three modes.
+def specialize(direct):
+    for src in (ROOT / "core").glob("*.blood"):
+        if "test" in src.name or src.name == "package.blood": continue
+        text = re.sub(r"\bs\.android\b", "false", src.read_text())
+        text = re.sub(r"\bs\.direct\b", "true" if direct else "false", text)
+        (work / "core" / src.name).write_text(text)
+
 def wasm(name, files):
-    if "--only" in sys.argv and name not in sys.argv: return
+    if "--only" in sys.argv and name not in sys.argv and not (name == "hosted" and "app" in sys.argv): return
+    if "app" in files: specialize(name != "hosted")
+    if name == "list":
+        specialize(False)
+        shutil.copy2(HERE / "list_core.in", work / "core/list_core.blood")
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
     package = (HERE / "package.blood").read_text().replace("ffi: Ffi {", 'ffi: Ffi { common: Link { ld_flags: ["--allow-undefined"] }')
     (dest / "package.blood").write_text(package)
     for file in files:
-        shutil.copy2(HERE / (file + ".blood"), dest)
-    run(BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
-        "--opt", "z", "--lto", "full", "-o", SITE / (name + ".wasm"), cwd=dest)
+        shutil.copy2(HERE / (file + (".in" if file == "list" else ".blood")), dest / (file+".blood"))
+    cmd = [BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
+           "--opt", "z", "--lto", "full"]
+    target = (OUT if name in ("hosted","list") else SITE) / (name + ".wasm")
+    run(*cmd, "-o", target, cwd=dest)
+    (work / "core/list_core.blood").unlink(missing_ok=True)
+    if "--profile" in sys.argv and name in ["app", "hosted", "desktop"]:
+        named = OUT / (name+".named.wasm")
+        run(*cmd, "--symbols", "-o", named, cwd=dest)
+        run(sys.executable, HERE / "size.py", named, target)
 
 live = ["desktop", "paint", "profile", "input", "commands"]
 wasm("desktop", live)
 ui = ["app","kit","qr"]
 wasm("app", ui)
+wasm("hosted", ui)
+wasm("list", ["kit","list"])
 if "--compare" in sys.argv:
     wasm("combined", live + ui)
 wasm("tiles", ["tiles"])
@@ -67,6 +92,7 @@ if not welcome.exists() or "--only" not in sys.argv or "welcome" in sys.argv:
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
+    specialize(False)
     package = (HERE / "package.blood").read_text().replace("    caps: []", '    entry: "peek_web.main"\n    caps: [.Stdio]')
     (dest / "package.blood").write_text(package)
     shutil.copy2(HERE / "kit.blood",dest)
@@ -108,11 +134,39 @@ else:
     for file in ["combined.html", "combined.wasm", "preview.html", "early.wasm"]:
         (SITE / file).unlink(missing_ok=True)
 
+# Keep the native static builder out of the wasm workspace. Use the
+# same pinned checkout as the DOM runtime and the shipping source files.
+manual = OUT / "manual"
+manual.mkdir(exist_ok=True)
+docs = manual / "site"
+(docs / "input").mkdir(parents=True,exist_ok=True)
+(manual / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["web","web/build","web/runtime","site"] }')
+for part in ["web","web/build","web/runtime","web/diff","web/internal"]:
+    target = manual / part
+    target.mkdir(exist_ok=True)
+    for src in (WEB / "pkg" / part).glob("*.blood"):
+        shutil.copy2(src,target)
+(docs / "package.blood").write_text('''Package {
+    name: "peek_site"
+    src: "."
+    entry: "peek_site.main"
+    caps: [.Fs,.Stdio]
+    test_caps: []
+    deps: [Dep { name: "web.build", caps: [.Fs,.Stdio] }]
+}''')
+shutil.copy2(HERE/"site.in",docs/"site.blood")
+for src in [*(CLIENT/"site/pages").glob("*"),*(CLIENT/"hosted").glob("*")]:
+    if src.is_file() and src.name != "og.svg": shutil.copy2(src,docs/"input")
+if "--only" not in sys.argv or "docs" in sys.argv or not (docs/"home-head").exists():
+    run(BLOOD,"pkg","lock",cwd=manual)
+    run(BLOOD,"run",cwd=docs)
+
 # The hosted URL always points at the root, including under /screen/...
 # Resolve leaves first so names cover the full dependency graph.
 for path in (HOSTED / "assets").glob("*"):
     path.unlink()
 (HOSTED / "assets").mkdir(exist_ok=True)
+shutil.copytree(docs/"output",HOSTED,dirs_exist_ok=True)
 for icon in (CLIENT / "public").glob("icon*"):
     shutil.copy2(icon,HOSTED)
 manifest = json.loads((SITE / "manifest.webmanifest").read_text())
@@ -120,8 +174,9 @@ manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts
     for name,query in [("Favorite","favorite"),("Shortcut A","shortcut=a"),("Shortcut B","shortcut=b")]]
 (HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
 names = {}
-for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app.js"]:
-    body = (SITE / file).read_bytes()
+for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","list.wasm","app.wasm","app.js"]:
+    source = {"app.wasm":OUT/"hosted.wasm", "list.wasm":OUT/"list.wasm"}.get(file,SITE/file)
+    body = source.read_bytes()
     if file.endswith(".js"):
         for before,after in names.items():
             body = body.replace(('"'+before+'"').encode(),('"'+after+'"').encode())
@@ -130,7 +185,8 @@ for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app
     names[file] = name
     (HOSTED/"assets"/name).write_bytes(body)
 home = html.replace('data-mode="direct"','data-mode="hosted" class="home"')
-home = home.replace('<link rel="preload" data-desktop href="desktop.wasm"', '<link rel="preload" href="/assets/'+names["app.wasm"]+'"')
+home = home.replace("<title>peek</title>",(docs/"home-head").read_text())
+home = home.replace('<link rel="preload" data-desktop href="desktop.wasm" as="fetch" crossorigin>', '')
 home = home.replace('src="desktop.js"','src="/assets/'+names["app.js"]+'"').replace("<!--welcome-->",welcome.read_text())
 home = home.replace('href="manifest.webmanifest"', 'href="/manifest.webmanifest"').replace('href="icon.svg"','href="/icon.svg"')
 (HOSTED / "index.html").write_text(home)
@@ -173,5 +229,9 @@ for name in ["app.js","app.wasm","desktop.js","desktop.wasm","icon.svg"]:
 /sw.js
   Cache-Control: no-cache
 /manifest.webmanifest
+  Cache-Control: no-cache
+/docs/*
+  Cache-Control: no-cache
+/changelog/*
   Cache-Control: no-cache
 """)

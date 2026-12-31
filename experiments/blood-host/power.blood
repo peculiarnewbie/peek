@@ -431,9 +431,9 @@ pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.o
 
 const CARD: str = "0a:1b:2c:3d:4e:5f"
 
-fn known(text: str) -> Net { net(text) ?? Net { ip: 0, prefix: 0 } }
+priv fn known(text: str) -> Net { net(text) ?? Net { ip: 0, prefix: 0 } }
 
-fn test_state(view_only: bool) -> State { State { name: "DESK", view_only, wakes: [], unwoken: [], armed: [] } }
+priv fn test_state(view_only: bool) -> State { State { name: "DESK", view_only, wakes: [], unwoken: [], armed: [] } }
 
 test "addresses and packets" {
     assert (mac("0A-1B-2C-3D-4E-5F") ?? "") == CARD

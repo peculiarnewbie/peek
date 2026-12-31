@@ -1,0 +1,17 @@
+// Compiled beside the private storage readers in the temporary list build.
+// Only the fields displayed by the list are needed. Do not put credentials
+// or any raw storage values in the markup.
+namespace peek_core
+
+pub fn saved_list(raw:str) -> Option<MachineList> {
+    let values = json(raw)
+    let s = State.new(.Hosted,false,"","")
+    restore_machines(mut s,text(values,"peek-machines"))
+    if s.machines.is_empty() && s.slots.is_empty() { return .None }
+    restore_cards(mut s,json(text(values,"peek-cards")))
+    s.prefs = object([])
+    for key in ["machines-view","favorite","plugins-picked"] {
+        put(mut s.prefs,key,field(values,"peek-$key"))
+    }
+    .Some(machines_view(s))
+}

@@ -76,7 +76,13 @@ priv fn effect(page:Page, mut c:web.Cmds<Ui>, e:peek_core.Effect) {
         .Http(r) => { if !page.plugin { request(mut c,r) } },
         .Abort(id) => emit(mut c,"abort","$id"),
         .Random(id,n) => emit(mut c,"random","$id,$n"),
-        .Frame { id,origin,path,ticket } => emit(mut c,"frame","$id,${q(origin)},${q(path)},${q(ticket.expose())},${q(peek_core.SANDBOX)},${q(peek_core.ALLOW)}"),
+        .Frame { id,origin,path,ticket } => {
+            let embedded = s.direct && s.section == "plugins" && s.page.is_empty()
+            let name = if embedded { "plugins" } else { s.page.clone() }
+            let machine = if s.index(s.current) is .Some(i) { s.machines[i].name.clone() } else { "" }
+            let title = "$name from $machine"
+            emit(mut c,"frame","$id,${q(origin)},${q(path)},${q(ticket.expose())},${q(peek_core.SANDBOX)},${q(peek_core.ALLOW)},${q(title)},$embedded")
+        },
         .CloseFrame(id) => emit(mut c,"closeFrame","$id"),
         .Post(id,data) => emit(mut c,"post","$id,${data.encode()}"),
         .Theme(id) => emit(mut c,"theme","$id"),
@@ -131,7 +137,10 @@ priv fn host_event(mut page:Page, mut c:web.Cmds<Ui>, session:u64, v:std.json.Va
         "hello" => {
             let monitors:Vec<(u64,u64)> = []
             for m in peek_core.elements(peek_core.field(data,"monitors")) { monitors.push((num(m,"w"),num(m,"h"))) }
-            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",data.clone())),mut c)
+            let info = data.clone()
+            let list = peek_core.field(data,"monitors")
+            peek_core.put(mut info,"monitor",list.at(num(data,"mon")) ?? .Null)
+            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",move info)),mut c)
             update_page(mut page,.Stats(session,.Info(data.clone())),mut c)
             .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard") }
         },
@@ -204,7 +213,23 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
             else { return }
         },
         "copy" => .Copied(id,on),
-        "capture" => .Captured(id,data),
+        "capture" => {
+            let rule = captured_rule(txt(v,"key"),v) ?? return
+            emit(mut c,"capture","0")
+            .Captured(id,move rule)
+        },
+        "storage" => {
+            let key = txt(v,"key")
+            if key.starts_with("peek-pcache:") {
+                emit(mut c,"tiles","0")
+                if value.is_empty() { emit(mut c,"invalidate",q(key)) }
+            } else if key == "peek-settings" { emit(mut c,"settings","0") }
+            else if (page.state.direct && key == "peek-token") ||
+                (!page.state.direct && key == "peek-machines" && identities_changed(txt(v,"before"),value)) {
+                emit(mut c,"reload","0")
+            }
+            return
+        },
         "random" => .Operation(.Random(id,value,now)),
         "scanned" => .Pair(.Scanned(id,value)),
         "camera" => .Pair(.CameraError(id,on)),
@@ -230,11 +255,20 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
         },
         "scale" => .Desktop(id,.Scale(if x == 2.0 { 2 } else { 1 })),
         "phase" => {
-            let name = if value == "live" { "open" } else { "close" }
-            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,.Null)),mut c)
+            if value == "live" { update_page(mut page,.Stats(id,.Event(real(v,"at"),"open",.Null)),mut c) }
             .Desktop(id,match value {
             "live" => .Live, "token" => .BadToken, "origin" => .BadOrigin, "outdated" => .Outdated, _ => .Lost(num(v,"attempts")),
             })
+        },
+        "connect" | "cfg" | "recover" | "closed" | "active" | "inactive" => {
+            let name = txt(v,"t")
+            if name == "connect" && page.state.index(page.state.current) is .Some(i) {
+                peek_core.put(mut data,"to",peek_core.string(page.state.machines[i].name))
+            }
+            if name == "closed" { name = "close" }
+            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,data)),mut c)
+            c.skip_draw()
+            return
         },
         "frames" => {
             if id == session {
@@ -282,4 +316,46 @@ priv fn interval(data:std.json.Value,at:u64) -> peek_core.Tick {
 test "averages survive a multi-frame sample" {
     let t = interval(peek_core.json(r#"{"frames":3,"pongs":2,"host_ms":2.5,"draw_ms":4,"rtt_ms":13}"#),1000)
     assert t.host == 7.5 && t.client == 12.0 && t.rtt == 26.0
+}
+
+/// Ignore provider data and last-seen metadata written by discovery in
+/// other tabs. A changed identity invalidates the session and its grants.
+priv fn identities_changed(before:str, after:str) -> bool {
+    let a = peek_core.elements(peek_core.json(before))
+    let b = peek_core.elements(peek_core.json(after))
+    if a.len() != b.len() { return true }
+    for i in 0u64..a.len() {
+        for k in ["id","host","token"] { if txt(a[i],k) != txt(b[i],k) { return true } }
+    }
+    false
+}
+
+priv fn captured_rule(key:str, v:std.json.Value) -> Option<std.json.Value> {
+    if peek_core.yes(v,"cancel") { return .Some(.Null) }
+    let code = txt(v,"code")
+    let raw = peek_core.string(code)
+    if key == "keyMap" { return .Some(peek_core.object([("from",raw.clone()),("to",raw.clone())])) }
+    let side = code.strip_suffix("Left") ?? code.strip_suffix("Right") ?? ""
+    if key != "key" && (side == "Control" || side == "Alt" || side == "Shift" || side == "Meta") { return .None }
+    let mods:Vec<std.json.Value> = []
+    for name in ["ctrl","alt","shift","meta"] { if peek_core.yes(v,name) { mods.push(peek_core.string(name)) } }
+    let combo = peek_core.object([("key",raw.clone()),("mods",peek_core.array(mods.view_of()))])
+    if key == "shortcuts" { return .Some(peek_core.object([("from",combo.clone()),("to",combo.clone())])) }
+    .Some(move combo)
+}
+
+test "only changes of machine identity invalidate other tabs" {
+    let a = r#"[{"id":"id","host":"desk","token":"a"}]"#
+    assert !identities_changed(a,r#"[{"id":"id","host":"desk","token":"a","name":"New"}]"#)
+    assert identities_changed(a,r#"[{"id":"id","host":"desk","token":"b"}]"#)
+    assert identities_changed(a,"[]")
+}
+
+test "capture waits for a chord but can remap a bare modifier" {
+    let ctrl = peek_core.json(r#"{"code":"ControlLeft","ctrl":true}"#)
+    assert captured_rule("shortcuts",ctrl) is .None
+    assert txt(captured_rule("keyMap",ctrl) ?? { assert false; return },"from") == "ControlLeft"
+    let chord = captured_rule("shortcuts",peek_core.json(r#"{"code":"KeyK","alt":true}"#)) ?? { assert false; return }
+    assert peek_core.field(chord,"from") == peek_core.json(r#"{"key":"KeyK","mods":["alt"]}"#)
+    assert captured_rule("key",peek_core.json(r#"{"cancel":true}"#)) is .Some(.Null)
 }

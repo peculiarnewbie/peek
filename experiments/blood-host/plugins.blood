@@ -993,7 +993,7 @@ test "names a provider may have" {
     for no in ["", "A", "a b", "vitals", "power", "files", "processes", "plugins", "../x", "abcdefghijklmnopqrstuvwxyz0123456"] { assert !name_ok(no) }
 }
 
-fn on_now(p: Plugins) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn on_now(p: Plugins) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let out = ""
     let s = p.state()
     for o in p.specs(s) { if o.on { out.push("${o.name} ") } }

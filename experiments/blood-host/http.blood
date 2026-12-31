@@ -323,3 +323,22 @@ test "conditional client requests retain a weak entity tag" {
     let r = parse("GET /app.wasm HTTP/1.1\r\nIf-None-Match: W/\"abc\"\r\n\r\n")
     assert r is .Request { request,.. } && request.if_none_match == "W/\"abc\""
 }
+
+/// Generated tags contain a hex digest and never a comma. GET validators
+/// match either strength, across all encodings of the same representation.
+pub fn unchanged(header:str, tag:str) -> bool {
+    if header.is_empty() { return false }
+    if header == tag || header == "*" { return true }
+    let expected = tag.strip_prefix("W/") ?? tag.clone()
+    for part in header.split(",") {
+        let candidate = part.trim()
+        if candidate == expected || candidate == tag { return true }
+    }
+    false
+}
+
+test "a conditional GET accepts the digest in a list or a wildcard" {
+    let tag = "W/\"abc\""
+    assert unchanged("\"other\", \"abc\"",tag) && unchanged("*",tag)
+    assert !unchanged("\"abcd\"",tag) && !unchanged("",tag)
+}

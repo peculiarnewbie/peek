@@ -54,10 +54,12 @@ function notify(t, fields) {
 }
 export async function wipe(key, dir) {
   try { localStorage.removeItem(key); } catch {}
-  for (const delay of [0,100,300,1000,2500]) {
+  for (let attempt=0;;attempt++) {
+    const delay=wasm.peek_clear_delay(attempt,false);
+    if (delay<0) return;
     if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
     try {
-      if (localStorage.getItem(key)) return;
+      if (wasm.peek_clear_delay(attempt,!!localStorage.getItem(key))<0) return;
       await (await navigator.storage.getDirectory()).removeEntry(dir,{recursive:true});
       return;
     } catch(e) { if (e.name === 'NotFoundError') return; }
@@ -252,7 +254,9 @@ const paint = {
       const current = decoder = new VideoDecoder({
         output(vf) {
           const job = decoder === current && waiting.shift();
-          if (job) createImageBitmap(vf).then(job.resolve,job.reject).finally(()=>vf.close());
+          // Canvas accepts VideoFrame directly. discard() closes it after
+          // paint, including cancellation and stale generations.
+          if (job) job.resolve(vf);
           else vf.close();
         },
         error() { if (decoder === current) reply(id,7,1); },
@@ -434,7 +438,7 @@ function open(selection,hash,active) {
   data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); data.set(spec,origin.length+fragment.length+candidate.length); load(data);
   const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
     !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
-    !!(!plugin && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
+    !!(!plugin && isSecureContext && crypto.subtle && globalThis.createImageBitmap && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
     !!(active && !document.hidden)<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
     /Win/.test(navigator.platform)<<7;
   handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,
@@ -476,6 +480,7 @@ export const ready = loaded.then(() => {
   if (plugin) {
     const login=pluginLogin();
     if (!login.plugin || !login.token) return;
+    history.replaceState(null,'',location.pathname+location.search);
     open(login,'',true);
   }
   else if (!originalHash.startsWith('#code=')) open(null,originalHash,true);

@@ -251,11 +251,12 @@ priv fn picker_view(s:State) -> Picker {
 
 pub fn draw<V,K: Kit<V>>(s:State, kit:K, mut v:V) {
     if s.index(s.current) is .Some(i) { draw_desktop(s,s.machines[i],kit,mut v) }
+    else if s.direct { return }
     else if s.machines.is_empty() && s.slots.is_empty() { kit.welcome(mut v,welcome_view(s)) }
     else if s.path.starts_with("/plugins") { kit.plugins(mut v,plugins_view(s)) }
     else { kit.machines(mut v,machines_view(s)) }
     if !s.section.is_empty() { kit.settings(mut v,settings_view(s)) }
-    if s.pairing.scan != 0 {
+    if !s.direct && s.pairing.scan != 0 {
         let scan = Scanner { id:s.pairing.scan,title:"Scan a pairing QR code",
             note:Note { text:s.pairing.scan_note.clone(),tone:if s.pairing.refused { .Error } else { .Normal } },
             cancel:button("cancel","Cancel",.Pair(.Cancel)) }
@@ -267,6 +268,6 @@ pub fn draw<V,K: Kit<V>>(s:State, kit:K, mut v:V) {
             cancel:button("no","Cancel",.Confirm(s.confirm_id,false)),
             accept:Button { kind:.Primary,..button("yes","Continue",.Confirm(s.confirm_id,true)) } })
     }
-    if s.op.step is .Choose | .Approve { kit.picker(mut v,picker_view(s)) }
+    if !s.direct && s.op.step is .Choose | .Approve { kit.picker(mut v,picker_view(s)) }
     if s.android && s.current.is_empty() && s.section.is_empty() { kit.app_updates(mut v,app_view(s)) }
 }

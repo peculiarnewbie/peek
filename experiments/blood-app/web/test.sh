@@ -2,7 +2,7 @@
 # Run serially, including across browsers. Each part owns its rig and profile.
 set -eu
 cd "$(dirname "$0")"
-if [ "$#" = 0 ]; then set -- input pixels cache preview selection flows provider controls; fi
+if [ "$#" = 0 ]; then set -- input pixels cache preview selection flows provider controls screen; fi
 for part in "$@"; do
   case "$part" in
     input|pixels)
@@ -22,10 +22,12 @@ for part in "$@"; do
         nice bun flows.ts "$host" chromium hosted
         nice bun flows.ts "$host" firefox hosted
       done ;;
-    provider) nice bun provider.ts; nice bun provider.ts rust ;;
+    provider) nice bun provider.ts; nice bun provider.ts mixed; nice bun provider.ts rust ;;
     hosted) nice bun measure.ts hosted ;;
+    docs) python3 site_test.py ;;
     shots) python3 shots/run.py ;;
     controls) nice bun controls.ts ;;
+    screen) nice bun screen.ts ;;
     assets) nice bun assets.ts ;;
     cache) nice bun cache.ts; nice bun cache.ts rust ;;
     preview) nice bun preview.ts ;;

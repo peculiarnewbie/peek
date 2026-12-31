@@ -729,7 +729,7 @@ test "tiles merge along rows, then down, up to a chunk" {
 }
 
 test "a two-colour tile packs to one bit a pixel, red first" {
-    let s = peek.screen.Screen.blank(70, 3)
+    let s = peek.screen.Screen.new(70, 3)
     s.own[0] = 1 // blue
     s.own[2] = 9 // red
     let t = palette_tile(s, s.own, 0, 1)
@@ -742,7 +742,7 @@ test "a two-colour tile packs to one bit a pixel, red first" {
 
 test "indices are packed first pixel lowest, at every width" {
     for n in [2u64, 3, 4, 5, 16] {
-        let s = peek.screen.Screen.blank(61, 7)
+        let s = peek.screen.Screen.new(61, 7)
         let want: Vec<u64> = []
         for i in 0..61 * 7u64 {
             // Runs and single pixels, in an order that shows every colour early.
@@ -761,18 +761,18 @@ test "indices are packed first pixel lowest, at every width" {
 }
 
 test "a tile of many colours is left to JPEG" {
-    let s = peek.screen.Screen.blank(64, 64)
+    let s = peek.screen.Screen.new(64, 64)
     for i in 0..17u64 { s.own[i * 4] = i.to_u8() }
     assert palette_tile(s, s.own, 0, 1).len() == 0
 }
 
-fn plain(s: peek.screen.Screen) -> Work {
+priv fn plain(s: peek.screen.Screen) -> Work {
     Work { moves: [], hits: [], tiles: s.changed.clone(), hashes: Vec.filled(s.changed.len(), 0u64) }
 }
 
 /// 130 by 70, with one tile of 64 colours and a photo beside it.
-fn sample() -> peek.screen.Screen {
-    let s = peek.screen.Screen.blank(130, 70)
+priv fn sample() -> peek.screen.Screen {
+    let s = peek.screen.Screen.new(130, 70)
     for y in 0..70u64 {
         for x in 64..128u64 {
             s.own[(y * 130 + x) * 4] = (x * 5 + y * 3 & 255).to_u8()
@@ -891,6 +891,7 @@ test "half size is the same however wide" {
         s.swap_rb = swap
         // The same pixels, a few at a time and all at once.
         let whole = halved(s, s.own, 0, 0, 130, 70)
+        assert whole.pixels.len() == 65 * 35 * 4
         for x in 0..13u64 {
             let part = halved(s, s.own, x * 10, 0, 10, 70)
             for y in 0..35u64 { for i in 0..5 * 4u64 { if i % 4 != 3 { assert part.pixels[y * 20 + i] == whole.pixels[(y * 65 + x * 5) * 4 + i] } } }
@@ -899,7 +900,7 @@ test "half size is the same however wide" {
 }
 
 test "half size averages and rounds sizes up" {
-    let s = peek.screen.Screen.blank(3, 1)
+    let s = peek.screen.Screen.new(3, 1)
     s.own[2] = 100
     s.own[6] = 50
     s.own[10] = 8
@@ -908,7 +909,7 @@ test "half size averages and rounds sizes up" {
 }
 
 test "pixels become red, green, blue at every width" {
-    let s = peek.screen.Screen.blank(21, 2)
+    let s = peek.screen.Screen.new(21, 2)
     for i in 0..42u64 {
         s.own[i * 4] = i.to_u8()
         s.own[i * 4 + 1] = 100 + i.to_u8()

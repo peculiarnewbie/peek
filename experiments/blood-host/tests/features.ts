@@ -6,11 +6,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
-import { here, rig, root, sleep, until } from './rig';
+import { here, rig, isolateCli, sleep, until } from './rig';
 
 const bin = join(here, '../peek-blood');
-const clientDir = join(root, 'client/dist');
-const blood = [bin, '--client', clientDir];
+await isolateCli();
+const blood = [bin];
 
 let bad = 0;
 const check = (what: string, ok: boolean, detail: unknown = '') => {
@@ -39,8 +39,8 @@ send(7, 0, json.dumps({
     "remote": {
         "contract": "peek.test/v1",
         "operations": {
-            "echo": {"effect": "read"},
-            "upload": {"effect": "write", "file": True}
+            "echo": {"label":"Echo", "effect": "read"},
+            "upload": {"label":"Upload", "effect": "write", "file": True}
         }
     }
 }))
@@ -70,8 +70,8 @@ while True:
 console.log('1) IPv6 (--bind ::1) + Brotli static compression');
 {
   const dir = mkdtempSync(join(tmpdir(), 'peek-feat-v6-'));
-  const proc = Bun.spawn([bin, '--view-only', '--no-clipboard', '--bind', '::1', '--port', '9373', '--client', clientDir], {
-    env: { ...process.env, PEEK_CONFIG_DIR: dir, WAYLAND_DISPLAY: '/nonexistent' },
+  const proc = Bun.spawn([bin, '--view-only', '--no-clipboard', '--bind', '::1', '--port', '9373'], {
+    env: { ...process.env, PEEK_CONFIG_DIR: dir },
     stdout: 'ignore', stderr: 'ignore',
   });
   try {
@@ -155,7 +155,7 @@ console.log('2) Cross-machine operations (/api/operations/{name} and /file)');
       headers: { Authorization: `Bearer ${pairedToken}`, Origin: WEB, 'Content-Type': 'application/json' },
       body: JSON.stringify({ t: 'describe', ticket: frameRes.ticket }),
     })).json();
-    check('describe returns contract and operations', desc.t === 'operations' && desc.contract === 'peek.test/v1' && desc.operations?.upload?.file === true, desc);
+    check('describe returns contract and operations', desc.t === 'operations' && desc.contract === 'peek.test/v1' && desc.operations?.upload?.file === true && desc.operations?.echo?.label === 'Echo', desc);
 
     // Grant + Invoke read operation.
     const g1: any = await (await fetch(`${r.base}/api/operations/optest`, {
@@ -272,7 +272,7 @@ console.log('4) Zero-flag standalone binary (embedded assets), Connection: close
   // Run from /tmp with NO --client flag at all!
   const proc = Bun.spawn([bin, '--view-only', '--no-clipboard', '--port', '9376'], {
     cwd: tmpdir(),
-    env: { ...process.env, PEEK_CONFIG_DIR: dir, WAYLAND_DISPLAY: '/nonexistent' },
+    env: { ...process.env, PEEK_CONFIG_DIR: dir },
     stdout: 'ignore', stderr: 'ignore',
   });
   try {

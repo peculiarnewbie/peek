@@ -1,0 +1,18 @@
+namespace peek_web
+
+extern service FirstList {
+    fn render(markup:[u8]) = "peek_list_html"
+}
+
+// No effects, network access, or route changes. Real links work before
+// the interactive application has finished loading.
+@export("peek_list")
+pub fn first_list(raw:[u8]) needs { FirstList } {
+    let page = peek_core.saved_list(std.bytes.to_str(raw) ?? return) ?? return
+    let html = web.render_html { v =>
+        v.scope("peek",|move _m:peek_core.Msg| -> () {}) { mut sub =>
+            Adapter {}.machines(mut sub,page.clone())
+        }
+    }
+    FirstList.render(html)
+}

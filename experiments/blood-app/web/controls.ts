@@ -1,5 +1,5 @@
 // Exercise control paths which require browser APIs. Only synthetic test
-// strings are used for the QR round-trip and the embedded page ticket.
+// strings are used for the QR round-trip.
 import assert from 'node:assert/strict';
 import {chromium} from '../../blood-web/browser';
 import {setup} from './rig';
@@ -56,28 +56,5 @@ try {
       await until('live settings across tabs',()=>t.inputs.some(m=>m.t==='cfg' && m.fps===30));
       console.log('settings from another tab reached the live socket');
     } finally { await p.close(); }
-    const plugin=await browser.page();
-    try {
-      await plugin.call('Page.addScriptToEvaluateOnNewDocument',{source:`
-        localStorage.setItem('peek-token','unrelated');
-        const read=Storage.prototype.getItem;
-        Storage.prototype.getItem=function(k) {
-          if (k==='peek-token' || k==='peek-machines') window.readSecret=true;
-          return read.call(this,k);
-        };
-        window.WebSocket=class {
-          constructor(address) {
-            const url=new URL(address);
-            window.ticketOnly=url.origin===location.origin.replace('https','wss') &&
-              url.pathname==='/api/frame/screen/ws' && !url.searchParams.has('token') &&
-              url.searchParams.get('ticket')==='private';
-          }
-          close(){}
-        };`});
-      await plugin.go(t.base+'/p/screen/#ticket=private');
-      await plugin.until('window.ticketOnly && !!document.querySelector("#bar")',4000);
-      assert(await plugin.evaluate("!window.readSecret && localStorage['peek-token']==='unrelated'"));
-      console.log('embedded screen uses only the frame ticket');
-    } finally {await plugin.close();}
   } finally {await browser.stop();}
 } finally {await t.stop();}

@@ -281,7 +281,7 @@ test "a browser's own list is taken whole or not at all" {
 }
 
 test "a tile's hash follows its pixels and size" {
-    let s = peek.screen.Screen.blank(200, 64)
+    let s = peek.screen.Screen.new(200, 64)
     assert hash(s, s.own, 0) == hash(s, s.own, 1) && hash(s, s.own, 0) != hash(s, s.own, 3)
     s.own[70 * 4] = 1
     assert hash(s, s.own, 0) != hash(s, s.own, 1)
