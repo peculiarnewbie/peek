@@ -7,6 +7,7 @@ pub const BLOCKED_HELP: str = "This browser is blocking the site from reaching d
 pub struct State {
     pub apple_keys: bool = false
     pub touch: bool = false
+    pub can_scan: bool = false
     pub preset_name: str = ""
     pub plugin_source: str = ""
     pub copied: bool = false
@@ -97,6 +98,7 @@ pub enum Effect {
     ClearTiles(str)
     RememberTiles(str,bool)
     Scan(u64)
+    CameraSettings
     StopScan
     Connect { session: u64, host: str, token: Secret, cfg: std.json.Value, active: bool }
     Disconnect(u64)
@@ -148,6 +150,7 @@ pub enum Msg {
     Desktop(u64, DesktopMsg)
     Control(Control)
     Hidden(bool)
+    CanScan(bool)
     AccessDenied(bool)
     Nothing
 }
@@ -219,7 +222,8 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     }
     if path == "/pair" || path == "/pair/" {
         out.push(.Navigate("/", true))
-        if parse_link("${s.origin}/pair$search$hash") is .Some(link) {
+        let raw_link = "${s.origin}/pair$search$hash"
+        if (!s.android || intent(raw_link,false) is .Some(.Pair(_))) && parse_link(raw_link) is .Some(link) {
             s.pairing.host = link.host.clone()
             s.pairing.code = link.code.clone()
             pair(mut s, .Submit, mut out)
@@ -448,9 +452,10 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if v { refused(mut s,"Request cancelled.",mut out) }
             else if s.android { app_event(mut s,.Returned,mut out) }
             context(mut out,s)
-            if v { s.poll = 0 } else { probe_all(mut s, mut out) }
+            if v { s.poll = 0; stop_cards(mut s) } else { probe_all(mut s, mut out) }
             visibility(s, mut out)
         },
+        .CanScan(v) => s.can_scan = v,
         .AccessDenied(v) => s.denied = v,
         .Nothing => {},
     }
@@ -463,7 +468,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
 pub enum Mode { Hosted, Direct, Android }
 
 pub fn State.new(mode: Mode, touch: bool, origin: str, user_agent: str) -> State {
-    State { direct: mode == .Direct, android: mode == .Android, touch, origin: origin.clone(),
+    State { can_scan: mode == .Android, direct: mode == .Direct, android: mode == .Android, touch, origin: origin.clone(),
         apple_keys: user_agent.contains("Mac OS") || user_agent.contains("iPhone") || user_agent.contains("iPad"),
         label: device_label(user_agent, mode == .Android) }
 }

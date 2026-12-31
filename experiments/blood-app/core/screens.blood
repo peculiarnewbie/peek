@@ -53,7 +53,7 @@ priv fn draw_pair<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     kit.part(mut v,.Pair,"pair",if s.direct { "Pair this browser" } else { "Add a machine" }) { mut v =>
         kit.note(mut v,"instructions","Run peek pair on the machine and enter its code here.")
         if !s.direct {
-            kit.action(mut v,button("scan","Scan QR code",.Pair(.Scan)))
+            if s.can_scan { kit.action(mut v,button("scan","Scan QR code",.Pair(.Scan))) }
             kit.editor(mut v,.Host,"my-pc.tail1234.ts.net or pairing link",s.pairing.host,!busy)
         }
         kit.editor(mut v,.Code,"Code",s.pairing.code,!busy)
@@ -246,6 +246,10 @@ pub fn draw<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     if s.pairing.scan != 0 {
         kit.part(mut v,.Scanner,"scanner","Scan a pairing QR code") { mut v =>
             kit.embed(mut v,s.pairing.scan,"Camera")
+            kit.note(mut v,"aim",s.pairing.scan_note)
+            if s.android && s.pairing.refused {
+                kit.action(mut v,button("settings","Open Android’s settings",.Pair(.CameraSettings)))
+            }
             kit.action(mut v,button("cancel","Cancel",.Pair(.Cancel)))
         }
     }
@@ -257,5 +261,5 @@ pub fn draw<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
         }
     }
     if s.op.step is .Choose | .Approve { draw_picker(s,kit,mut v) }
-    if s.android && s.current.is_empty() { draw_app(s,kit,mut v) }
+    if s.android && s.current.is_empty() && s.section.is_empty() { draw_app(s,kit,mut v) }
 }

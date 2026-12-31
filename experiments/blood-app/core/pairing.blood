@@ -6,13 +6,15 @@ pub struct Pairing {
     pub code: str = ""
     pub error: str = ""
     pub scan: u64 = 0
+    pub scan_note: str = ""
+    pub refused: bool = false
     pub request: u64 = 0
     priv checking: bool = false
     priv expected: str = ""
     priv name: str = ""
 }
 
-pub enum PairMsg { Add, Host(str), Code(str), Submit, Scan, Scanned(u64, str), Cancel }
+pub enum PairMsg { Add, Host(str), Code(str), Submit, Scan, Scanned(u64, str), CameraError(u64,bool), CameraSettings, Cancel }
 
 pub fn device_label(ua: str, android: bool) -> str {
     if android { return "Peek app on Android" }
@@ -71,19 +73,36 @@ priv fn pair(mut s: State, move msg: PairMsg, mut out: Vec<Effect>) {
         .Code(code) => s.pairing.code = code.clone(),
         .Submit => submit(mut s, mut out),
         .Scan => {
+            if s.direct || s.pairing.scan != 0 { return }
             s.pairing.scan = s.issue()
+            s.pairing.scan_note = "Point the camera at the QR code that peek pair shows."
+            s.pairing.refused = false
             s.pairing.error = ""
             out.push(.Scan(s.pairing.scan))
         },
         .Scanned(id, raw) => {
             if id == 0 || id != s.pairing.scan { return }
-            s.pairing.scan = 0
-            out.push(.StopScan)
-            if parse_link(raw) is .Some(link) {
+            let url = (try std.url.parse(raw.trim())).ok()
+            if url is .Some(parsed) && parsed.origin() == s.origin && parse_link(raw) is .Some(link) {
+                s.pairing.scan = 0
+                out.push(.StopScan)
                 s.pairing.host = link.host.clone()
                 s.pairing.code = link.code.clone()
                 submit(mut s, mut out)
-            } else { s.pairing.error = "Scan a pairing link from peek." }
+            } else { s.pairing.scan_note = "That QR code is not a peek pairing link. Try the one that peek pair shows." }
+        },
+        .CameraError(id, denied) => {
+            if id == 0 || id != s.pairing.scan { return }
+            s.pairing.refused = denied
+            s.pairing.scan_note = if denied { "Camera access is blocked. Allow it, or scan the code with the camera app instead." }
+                else { "No camera is available." }
+        },
+        .CameraSettings => {
+            if s.android && s.pairing.scan != 0 && s.pairing.refused {
+                s.pairing.scan = 0
+                out.push(.StopScan)
+                out.push(.CameraSettings)
+            }
         },
         .Cancel => {
             if s.pairing.scan != 0 { out.push(.StopScan); s.pairing.scan = 0 }

@@ -168,6 +168,7 @@ pub fn draw_desktop<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
 pub fn draw_app<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     let app = s.app
     if !app.open {
+        if app.status == .None { return }
         kit.action(mut v,button("updates",headline(app),.App(.Open(true))))
         return
     }

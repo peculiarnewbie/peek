@@ -104,3 +104,14 @@ test "remember the active monitor size on its own socket and discard stale messa
     assert effects[0] is .Navigate("/",true) && effects[1] is .Disconnect(_) && effects[2] is .ClearTiles("")
     assert update(mut s,.Desktop(session,.BadToken)).is_empty() && !s.pairing.open
 }
+
+test "scanning refuses foreign pairing origins, stays open and then accepts a local code" {
+    let s = State.new(.Hosted,false,"https://peek.example","")
+    let _ = update(mut s,.CanScan(true))
+    let _ = update(mut s,.Pair(.Scan))
+    let id = s.pairing.scan
+    assert update(mut s,.Pair(.Scanned(id,"https://other.example/pair?host=box.test#code=123"))).is_empty()
+    assert s.pairing.scan == id && s.pairing.request == 0
+    let effects = update(mut s,.Pair(.Scanned(id,"https://peek.example/pair?host=box.test#code=123")))
+    assert effects[0] is .StopScan && effects[1] is .Http(r) && r.host == "box.test"
+}
