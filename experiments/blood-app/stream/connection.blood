@@ -1,0 +1,389 @@
+/// The adapter tags callbacks with the generation from Open. All times are
+/// monotonic milliseconds, including callbacks from decoders and storage.
+namespace peek_stream
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Connecting, Open, Waiting, Auth, Origin, Outdated }
+
+@derive(Copy, Eq, Show)
+pub enum Failure { Frame, Video, Atlas, File }
+
+pub enum Effect {
+    Open { id: u64, request: Request }
+    Close(u64)
+    Write(str)
+    Binary(Vec<u8>)
+    Decode(u32)
+    Paint(u32)
+    First { elapsed: u64, live: u64 }
+    Forget
+    Schedule(u64)
+    Animate
+    Watch(bool)
+    ProbeH264
+    Reload
+    RenewTicket
+    ClearToken
+    ClearTiles(str)
+    Store { key: str, value: str }
+    OpenTiles { machine: str, epoch: str }
+    CloseTiles
+    Snapshot(u32)
+    Save(u32)
+    Host(str)
+    Clipboard(str)
+    Image(Vec<u8>)
+    Fetch(str)
+    Sample(Sample)
+    HidePreview
+    Replay
+}
+
+pub enum Event {
+    Start
+    Stop
+    Opened
+    Closed(u32)
+    Fail(Failure)
+    H264(bool)
+    Text(str)
+    Set(Config)
+    Visibility { active: bool, awake: bool }
+    Layout(View)
+    Animate
+    Contact(Contact)
+    Arrived { head: Header, bytes: u64, file_puts: bool, file_hits: bool }
+    Ready(u32)
+    Drawn(u32)
+    Tick
+    Input(str)
+    PasteImage(Vec<u8>)
+    Copied(Vec<u8>)
+    Tiles(Vec<u8>)
+    SnapshotReady(u32)
+    Saved
+    Committed
+    StorageLost { corrupt: bool }
+}
+
+pub struct Msg {
+    pub id: u64
+    pub now: u64
+    pub event: Event
+}
+
+@derive(Copy, Show)
+pub struct Sample {
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub frames: u64 = 0
+    pub rects: u64 = 0
+    pub host_ms: f64 = 0.0
+    pub draw_ms: f64 = 0.0
+    pub rtt_ms: f64 = 0.0
+    pub pongs: u64 = 0
+}
+
+pub struct Stats {
+    pub total_in: u64 = 0
+    pub total_out: u64 = 0
+    pub current: Sample = Sample {}
+    pub last: Header = Header {}
+    pub last_bytes: u64 = 0
+    pub rates: Vec<u64> = []
+    next: u64 = 0
+    ping: u32 = 0
+    sent_at: u64 = 0
+    pending: bool = false
+}
+
+struct Pending {
+    head: Header
+    arrived: u64
+    bytes: u64
+    hello: u64
+    puts: bool
+    hits: bool
+    ready: bool = false
+}
+
+struct Files {
+    mode: u8 = 0
+    supported: bool = false
+    opening: bool = false
+    waiting: bool = false
+    active: bool = false
+    offer: Option<Vec<u8>> = .None
+    outstanding: u64 = 0
+    snapshots: Vec<(u32, bool)> = []
+    timeout: u64 = 0
+    recall: Option<u64> = .None
+}
+
+pub struct Stream {
+    target: Target
+    pub config: Config = Config {}
+    pub features: Features = Features {}
+    pub view: View = View {}
+    pub monitor: Size = Size {}
+    pub active: bool = true
+    pub awake: bool = true
+    pub phase: Phase = .Idle
+    pub id: u64 = 0
+    pub subscribed: u8 = 1
+    pub view_only: bool = true
+    pub clipboard: bool = false
+    pub blocked: bool = false
+    pub extras: bool = true
+    pub stats: Stats = Stats {}
+    pub attempts: u64 = 0
+    pub reloaded: Option<u64> = .None
+    now: u64 = 0
+    retry: u64 = 250
+    due: u64 = 0
+    delay: u64 = 0
+    recovered: Option<u64> = .None
+    started: Option<u64> = .None
+    scale_due: Option<u64> = .None
+    generation: u64 = 0
+    pending: Vec<Pending> = []
+    hints: Hints = Hints {}
+    files: Files = Files {}
+    reconcile: bool = false
+    preview: Option<u64> = .None
+    asked_stats: bool = false
+}
+
+pub fn stream(move t: Target, config: Config, features: Features) -> Stream {
+    Stream { target: move t, config, features }
+}
+
+priv fn later(now: u64, delta: u64) -> u64 { std.num.min(now, std.u64.MAX - delta) + delta }
+priv fn elapsed(now: u64, start: u64) -> u64 { now - std.num.min(start, now) }
+
+priv fn count_in(mut s: Stream, n: u64) {
+    s.stats.total_in = later(s.stats.total_in, n)
+    s.stats.current.received = later(s.stats.current.received, n)
+}
+
+priv fn count_out(mut s: Stream, n: u64) {
+    s.stats.total_out = later(s.stats.total_out, n)
+    s.stats.current.sent = later(s.stats.current.sent, n)
+}
+
+priv fn send(mut s: Stream, mut out: Vec<Effect>, move data: str) {
+    if s.phase != .Open { return }
+    count_out(mut s, data.len())
+    out.push(.Write(move data))
+}
+
+priv fn binary(mut s: Stream, mut out: Vec<Effect>, kind: u8, b: [u8]) {
+    if s.phase != .Open { return }
+    let bytes: Vec<u8> = Vec.with_capacity(1 + b.len())
+    bytes.push(kind)
+    bytes.push_bytes(b)
+    count_out(mut s, bytes.len())
+    out.push(.Binary(move bytes))
+}
+
+priv fn visible(mut s: Stream, mut out: Vec<Effect>) {
+    if !s.files.waiting { send(mut s, mut out, "{\"t\":\"vis\",\"v\":${s.active}}") }
+}
+
+priv fn open_files(mut s: Stream, mut out: Vec<Effect>) {
+    s.files.opening = true
+    s.files.timeout = later(s.now, if s.files.waiting { 100 } else { 3000 })
+    out.push(.OpenTiles {
+        machine: "peek-tiles-${std.enc.hex_str(std.crypto.sha256(s.target.base))}",
+        epoch: std.enc.hex_str(std.crypto.sha256(s.target.secret)),
+    })
+    out.push(.Schedule(s.files.timeout))
+}
+
+priv fn negotiate(mut s: Stream, mut out: Vec<Effect>) {
+    if !s.files.supported || s.files.active { return }
+    if s.files.offer is .Some(b) {
+        binary(mut s, mut out, 3, b)
+        s.files.offer = .None
+        s.files.active = true
+        if s.files.waiting {
+            s.files.waiting = false
+            visible(mut s, mut out)
+        }
+    }
+}
+
+priv fn cancel_files(mut s: Stream, mut out: Vec<Effect>) {
+    let resume = s.files.waiting
+    if s.files.opening { out.push(.CloseTiles) }
+    s.files = Files {}
+    if resume { visible(mut s, mut out) }
+}
+
+priv fn drop_socket(mut s: Stream, mut out: Vec<Effect>) {
+    if s.phase == .Open || s.phase == .Connecting { out.push(.Close(s.id)) }
+    if s.hints.watch { out.push(.Watch(false)) }
+    if s.files.opening { out.push(.CloseTiles) }
+    s.files = Files {}
+    s.hints = Hints {}
+    s.pending.clear()
+    s.scale_due = .None
+    s.blocked = false
+    s.clipboard = false
+    s.view_only = true
+    s.phase = .Idle
+    s.preview = .None
+    s.reconcile = false
+    s.stats.pending = false
+    out.push(.HidePreview)
+    out.push(.Forget)
+}
+
+priv fn begin(mut s: Stream, mut out: Vec<Effect>) {
+    s.id += 1
+    s.phase = .Connecting
+    if !s.active { s.started = .None }
+    else if s.started is .None { s.started = .Some(s.now) }
+    s.subscribed = scale(s.view, s.config.resolution, s.monitor)
+    s.asked_stats = s.config.stats || s.config.record
+    let r = options(s.target, s.config, s.features, s.subscribed, s.active, s.extras)
+    s.files.mode = r.persistent
+    s.files.waiting = r.persistent == 2
+    out.push(.Open { id: s.id, request: move r })
+    if s.files.waiting { open_files(mut s, mut out) }
+}
+
+priv fn retry(mut s: Stream, delay: u64, mut out: Vec<Effect>) {
+    s.phase = .Waiting
+    s.due = later(s.now, delay)
+    if s.awake { out.push(.Schedule(s.due)) }
+}
+
+priv fn recover(mut s: Stream, reason: Failure, mut out: Vec<Effect>) {
+    if s.phase != .Open && s.phase != .Connecting { return }
+    if reason == .File { s.extras = false }
+    let video = reason == .Video && s.features.video != 0
+    if video { s.features.video = 0 }
+    if !video && s.recovered is .Some(at) && elapsed(s.now, at) <= 10000 {
+        s.delay = std.num.clamp(s.delay * 2, 250, 3000)
+        s.extras = false
+    } else { s.delay = 0 }
+    s.recovered = .Some(s.now)
+    drop_socket(mut s, mut out)
+    retry(mut s, s.delay, mut out)
+}
+
+priv fn closed(mut s: Stream, code: u32, mut out: Vec<Effect>) {
+    drop_socket(mut s, mut out)
+    s.started = .None
+    if code == 4403 {
+        s.phase = .Auth
+        if s.target.plugin { out.push(.RenewTicket) }
+        else {
+            out.push(.ClearTiles(s.target.base.clone()))
+            if !s.target.hosted {
+                s.target.secret = ""
+                out.push(.ClearToken)
+            }
+        }
+    } else if code == 4401 { s.phase = .Origin }
+    else if code == 4426 {
+        s.phase = .Outdated
+        if s.features.reload && (s.reloaded is .None || elapsed(s.now, s.reloaded ?? 0) > 10000) {
+            s.reloaded = .Some(s.now)
+            out.push(.Reload)
+        }
+    } else {
+        s.attempts += 1
+        retry(mut s, s.retry, mut out)
+        s.retry = std.num.min(s.retry * 2, 3000)
+    }
+}
+
+priv fn configure(mut s: Stream, mut out: Vec<Effect>) {
+    s.subscribed = scale(s.view, s.config.resolution, s.monitor)
+    s.scale_due = .None
+    send(mut s, mut out, cfg(s.config, s.features, s.subscribed, s.extras))
+    hint(mut s, mut out)
+}
+
+priv fn check_scale(mut s: Stream, mut out: Vec<Effect>, immediate: bool) {
+    s.scale_due = .None
+    let want = scale(s.view, s.config.resolution, s.monitor)
+    if s.phase != .Open || want == s.subscribed { return }
+    if immediate {
+        s.subscribed = want
+        send(mut s, mut out, "{\"t\":\"cfg\",\"scale\":$want,\"auto\":${s.config.resolution == 0}}")
+        hint(mut s, mut out)
+    } else {
+        let at = later(s.now, 250)
+        s.scale_due = .Some(at)
+        out.push(.Schedule(at))
+    }
+}
+
+priv fn subscriptions(mut s: Stream, mut out: Vec<Effect>) {
+    let stat = s.config.stats || s.config.record
+    if stat != s.asked_stats {
+        send(mut s, mut out, "{\"t\":\"cfg\",\"stat\":$stat}")
+        s.asked_stats = stat
+    }
+}
+
+priv fn sampling(mut s: Stream, mut out: Vec<Effect>) {
+    s.stats.current = Sample {}
+    s.stats.pending = false
+    s.stats.next = later(s.now, 1000)
+    s.stats.sent_at = s.now
+    if s.active {
+        out.push(.Schedule(if s.config.stats { later(s.now, 500) } else { s.stats.next }))
+    }
+}
+
+priv fn opened(mut s: Stream, mut out: Vec<Effect>) {
+    s.phase = .Open
+    s.retry = 250
+    s.attempts = 0
+    sampling(mut s, mut out)
+    if s.target.plugin || s.reconcile { configure(mut s, mut out) }
+    visible(mut s, mut out)
+    send(mut s, mut out, "{\"t\":\"clipimg\",\"on\":${s.config.images}}")
+    subscriptions(mut s, mut out)
+    if s.extras && s.features.video == 1 { out.push(.ProbeH264) }
+}
+
+priv fn tick(mut s: Stream, mut out: Vec<Effect>) {
+    if s.phase == .Waiting && s.awake && s.now >= s.due { begin(mut s, mut out) }
+    if s.files.opening && !s.files.active && s.files.offer is .None && s.now >= s.files.timeout {
+        cancel_files(mut s, mut out)
+    }
+    if s.phase != .Open { return }
+    if s.files.recall is .Some(at) && s.now >= at {
+        out.push(.ClearTiles(s.target.base.clone()))
+        recover(mut s, .File, mut out)
+        return
+    }
+    if s.scale_due is .Some(at) && s.now >= at { check_scale(mut s, mut out, true) }
+    if !s.active { return }
+    if s.config.stats && elapsed(s.now, s.stats.sent_at) >= 500 {
+        s.stats.ping = if s.stats.ping == 0xffffffff { 0 } else { s.stats.ping + 1 }
+        s.stats.sent_at = s.now
+        s.stats.pending = true
+        send(mut s, mut out, "{\"t\":\"ping\",\"n\":${s.stats.ping}}")
+        out.push(.Schedule(later(s.now, 500)))
+    }
+    if s.now >= s.stats.next {
+        let a = s.stats.current
+        if a.frames > 0 {
+            a.host_ms /= a.frames.to_f64()
+            a.draw_ms /= a.frames.to_f64()
+        }
+        if a.pongs > 0 { a.rtt_ms /= a.pongs.to_f64() }
+        out.push(.Sample(a))
+        if s.stats.rates.len() == 60 { s.stats.rates.drop_front(1) }
+        s.stats.rates.push(a.received)
+        s.stats.current = Sample {}
+        s.stats.next = later(s.now, 1000)
+        out.push(.Schedule(s.stats.next))
+    }
+}

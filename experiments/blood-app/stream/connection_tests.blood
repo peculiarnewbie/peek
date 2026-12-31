@@ -1,0 +1,311 @@
+namespace peek_stream
+
+priv fn step(mut s: Stream, now: u64, move event: Event) -> Vec<Effect> {
+    let id = s.id
+    update(mut s, Msg { id, now, event: move event })
+}
+
+priv fn session(hint: u8) -> Stream fails { std.Malformed } {
+    let t = local("https://a.test", "secret", "")?
+    let s = stream(move t, Config { resolution: 1, stats: true, images: true }, Features { storage: true, hint, video: 1 })
+    let _ = step(mut s, 0, .Start)
+    let _ = step(mut s, 1, .Opened)
+    move s
+}
+
+priv fn writes(out: Vec<Effect>, part: str) -> bool {
+    for e in out { if e is .Write(data) && data.contains(part) { return true } }
+    false
+}
+
+priv fn arrival(seq: u32) -> Event {
+    .Arrived { head: Header { seq, count: 1, host_us: 1500 }, bytes: 100, file_hits: false, file_puts: false }
+}
+
+const HELLO: str = r#"{"t":"hello","monitors":[{"w":1920,"h":1080}],"mon":0,"clipboard":true,"viewOnly":false,"viewport":2,"pcache":1}"#
+
+test "out of order completion paints and ACKs strictly in order" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    assert s.monitor.w == 1920 && !s.view_only && s.clipboard
+    assert step(mut s, 3, arrival(3))[0] is .Decode(3)
+    let _ = step(mut s, 4, arrival(4))
+    assert step(mut s, 5, .Ready(4)).len() == 0
+    assert step(mut s, 6, .Drawn(4)).len() == 0
+    assert step(mut s, 7, .Ready(3))[0] is .Paint(3)
+    let effects = step(mut s, 8, .Drawn(3))
+    assert effects[0] is .Write(ack) && ack == r#"{"t":"ack","s":3}"#
+    assert effects[1] is .First { elapsed, .. } && elapsed == 8
+    assert effects[3] is .Watch(true)
+    assert effects[effects.len() - 1] is .Paint(4)
+    assert writes(step(mut s, 9, .Drawn(4)), "\"s\":4")
+    assert s.stats.current.frames == 2
+}
+
+test "failed picture invalidates queued work, first clock survives and retries cool down" {
+    let s = session(0)?
+    let _ = step(mut s, 10, arrival(1))
+    let _ = step(mut s, 11, arrival(2))
+    let old = s.id
+    let _ = step(mut s, 12, .Fail(.Atlas))
+    assert s.phase == .Waiting && s.pending.len() == 0 && s.delay == 0
+    let _ = step(mut s, 13, .Tick)
+    let _ = step(mut s, 14, .Opened)
+    assert update(mut s, Msg { id: old, now: 20, event: .Drawn(1) }).len() == 0
+    assert s.started == .Some(0)
+    let _ = step(mut s, 15, .Fail(.Frame))
+    assert s.delay == 250 && !s.extras
+    assert step(mut s, 264, .Tick).len() == 0
+    let _ = step(mut s, 265, .Tick)
+    let _ = step(mut s, 266, .Fail(.Frame))
+    assert s.delay == 500
+    let _ = step(mut s, 767, .Tick)
+    let _ = step(mut s, 10768, .Fail(.Frame))
+    assert s.delay == 0
+    let _ = step(mut s, 10769, .Stop)
+    assert step(mut s, 10770, .Tick).len() == 0 && s.extras
+}
+
+test "close codes, paused retry and video fallback" {
+    let s = session(0)?
+    assert writes(step(mut s, 2, .H264(true)), "\"vid\":2")
+    let _ = step(mut s, 3, .Fail(.Video))
+    assert s.features.video == 0 && s.extras
+    let _ = step(mut s, 4, .Tick)
+    let _ = step(mut s, 5, .Closed(1006))
+    assert s.due == 255
+    let _ = step(mut s, 6, .Visibility { active: false, awake: false })
+    assert step(mut s, 300, .Tick).len() == 0
+    let _ = step(mut s, 301, .Visibility { active: true, awake: true })
+    assert s.phase == .Connecting
+    let _ = step(mut s, 302, .Closed(4401))
+    assert s.phase == .Origin
+    let _ = step(mut s, 303, .Start)
+    let _ = step(mut s, 304, .Closed(4426))
+    assert s.phase == .Outdated && s.reloaded == .Some(304)
+    let _ = step(mut s, 305, .Start)
+    let o = step(mut s, 306, .Closed(4403))
+    assert s.phase == .Auth && o[o.len() - 1] is .ClearToken
+    assert o[o.len() - 2] is .ClearTiles(a) && a == "wss://a.test/ws"
+}
+
+test "first visit opens the worker after ACK, returning visit offers once before vis" {
+    let s = session(1)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    assert !s.files.opening
+    let _ = step(mut s, 3, arrival(1))
+    let _ = step(mut s, 4, .Ready(1))
+    let o = step(mut s, 5, .Drawn(1))
+    assert o[0] is .Write(_) && s.files.opening && s.files.timeout == 3005
+    assert step(mut s, 6, .Tiles([]))[0] is .Binary(b) && b == [3u8]
+    let _ = step(mut s, 7, .Committed)
+    assert s.features.hint == 2
+    let warm = session(2)?
+    assert step(mut warm, 2, .Tiles([])).len() == 0 && warm.files.waiting
+    let list = step(mut warm, 3, .Text(HELLO))
+    assert list[0] is .Binary(b) && b == [3u8]
+    assert list[1] is .Write(data) && data.contains("vis")
+    assert step(mut warm, 4, .Tiles([])).len() == 0
+    let _ = step(mut warm, 5, .StorageLost { corrupt: true })
+    assert warm.phase == .Waiting && !warm.extras && warm.features.hint == 0
+}
+
+test "warm timeout and unsupported hosts resume without an inventory" {
+    let s = session(2)?
+    assert writes(step(mut s, 100, .Tick), "vis")
+    assert step(mut s, 101, .Tiles([])).len() == 0
+    let _ = step(mut s, 102, .Text(HELLO))
+    assert !s.files.active
+    let t = session(2)?
+    assert writes(step(mut t, 3, .Text(r#"{"t":"hello","monitors":[{"w":10,"h":10}],"mon":0}"#)), "vis")
+    assert !t.files.opening
+}
+
+test "viewport waits for this hello, coalesces, pulses and releases immediately" {
+    let s = session(0)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, arrival(1))
+    let _ = step(mut s, 3, .Text(HELLO))
+    let _ = step(mut s, 4, .Ready(1))
+    let _ = step(mut s, 5, .Drawn(1))
+    assert !s.hints.armed
+    let v = View {}
+    layout(mut v, s.monitor, 960.0, 540.0, 1.0)
+    zoom(mut v, 2.0, Point {}, Point {})
+    let _ = step(mut s, 6, .Layout(v.clone()))
+    let _ = step(mut s, 7, arrival(2))
+    let _ = step(mut s, 8, .Ready(2))
+    let _ = step(mut s, 9, .Drawn(2))
+    assert s.hints.watch && s.hints.queued
+    assert step(mut s, 10, .Layout(move v)).len() == 0
+    assert writes(step(mut s, 11, .Animate), "[0,0,8,8]")
+    for id in 1..3u64 { let _ = step(mut s, 12, .Contact(.Down { id, touch: true, primary: id == 1 })) }
+    let _ = step(mut s, 13, .Contact(.Move(1)))
+    assert writes(step(mut s, 14, .Animate), "\"drag\":true")
+    assert step(mut s, 213, .Contact(.Move(2))).len() == 0
+    let _ = step(mut s, 214, .Contact(.Move(2)))
+    assert writes(step(mut s, 215, .Animate), "\"drag\":true")
+    assert step(mut s, 216, .Contact(.Up(1))).len() == 0
+    assert writes(step(mut s, 217, .Contact(.Up(2))), "\"drag\":false")
+    assert writes(step(mut s, 218, .Visibility { active: false, awake: false }), "\"r\":null")
+}
+
+test "stats, clipboard and scale debounce" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    let _ = step(mut s, 3, .Set(Config { images: true, stats: true }))
+    assert s.subscribed == 2
+    let v = View {}
+    layout(mut v, s.monitor, 1920.0, 1080.0, 1.0)
+    let _ = step(mut s, 4, .Layout(move v))
+    assert !writes(step(mut s, 253, .Tick), "scale")
+    assert writes(step(mut s, 254, .Tick), "\"scale\":1")
+    assert writes(step(mut s, 501, .Tick), "ping")
+    let _ = step(mut s, 511, .Text(r#"{"t":"pong","n":1}"#))
+    assert s.stats.current.rtt_ms == 10.0
+    assert step(mut s, 512, .PasteImage([137,80]))[0] is .Binary(b) && b == [1u8,137,80]
+    assert step(mut s, 513, .Text(r#"{"t":"clipimg","id":"a/b"}"#))[0] is .Fetch(url) && url == "https://a.test/api/clip/a%2Fb"
+    let _ = step(mut s, 1001, .Tick)
+    assert s.stats.rates.len() == 1 && s.stats.current.pongs == 0
+}
+
+test "truncated control messages cannot partially apply or leak a request" {
+    let s = session(0)?
+    for text in [HELLO, r#"{"t":"clip","s":"secret"}"#, r#"{"t":"clipimg","id":"id"}"#,
+        r#"{"t":"blocked","v":true}"#, r#"{"t":"cur","c":"text"}"#, r#"{"t":"pong","n":1}"#,
+        r#"{"t":"paircode","code":"x"}"#, r#"{"t":"stat","n":2}"#, r#"{"t":"from","p":"x"}"#, r#"{"t":"sas","ok":true}"#] {
+        for i in 0..text.len() {
+            assert step(mut s, 2, .Text(text[..i].clone())).len() == 0
+        }
+    }
+    assert s.monitor.w == 0 && s.view_only
+    assert step(mut s, 3, .Text(r#"{"t":"hello","mon":18446744073709551615,"monitors":[]}"#)).len() == 0
+}
+
+test "binary dispatch isolates clipboard, random control and file inputs" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    let d = Decoder {}
+    let f = Frame {}
+    let id = s.id
+    assert receive(mut s, id, 3, mut d, [2], mut f).len() == 0
+    assert receive(mut s, id, 4, mut d, [2,137,80], mut f)[0] is .Image(b) && b == [137u8,80]
+    let seed = 57u32
+    for i in 1..500u64 {
+        let b: Vec<u8> = [2]
+        let text = ""
+        for _ in 0..i % 85 {
+            let byte = random(mut seed)
+            b.push(byte)
+            text.push_byte(byte & 127)
+        }
+        let _ = receive(mut s, id, 5, mut d, b, mut f)
+        assert step(mut s, 5, .Text(move text)).len() == 0
+        assert (try restore(b, TILE_BYTES)) is .Err(_)
+    }
+    let _ = receive(mut s, id, 6, mut d, [], mut f)
+    assert s.phase == .Waiting
+}
+
+test "a recall waits for snapshots to reach the worker in ACK order" {
+    let s = session(2)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, .Tiles([]))
+    for seq in [1u32,2,3] {
+        let e = Event.Arrived { head: Header { seq }, bytes: 20, file_hits: seq == 3, file_puts: seq != 3 }
+        let _ = step(mut s, 3, move e)
+        let r = step(mut s, 4, .Ready(seq))
+        if seq == 3 { assert r.len() == 1 && r[0] is .Schedule(_) }
+        else { let _ = step(mut s, 5, .Drawn(seq)) }
+    }
+    assert step(mut s, 6, .SnapshotReady(2)).len() == 0
+    let list = step(mut s, 7, .SnapshotReady(1))
+    assert list.len() == 3 && list[0] is .Save(1) && list[1] is .Save(2) && list[2] is .Paint(3)
+}
+
+test "the socket rejects atlas references before a store or after reset" {
+    let s = session(0)?
+    let d = Decoder {}
+    let f = Frame {}
+    let id = s.id
+    let put = packet(32, 0, [0,0,0,1,0,0,0,255,3])
+    let hit = packet(32, 0, [0,1,0,0,0,255,3,0,0])
+    hit[1] = 10
+    assert receive(mut s, id, 1, mut d, put, mut f)[0] is .Decode(_)
+    assert receive(mut s, id, 2, mut d, hit, mut f)[0] is .Decode(_)
+    hit[17] = 1
+    hit[1] = 11
+    let _ = receive(mut s, id, 3, mut d, hit, mut f)
+    assert s.phase == .Waiting && s.pending.len() == 0
+}
+
+test "duplicate in-flight sequence cannot acknowledge two pictures" {
+    let s = session(0)?
+    let _ = step(mut s, 2, arrival(10))
+    let _ = step(mut s, 3, arrival(10))
+    assert s.phase == .Waiting && s.pending.len() == 0
+    assert step(mut s, 4, .Drawn(10)).len() == 0
+}
+
+test "level one does not watch contacts, level two preserves a pinch over Auto rebind" {
+    let s = session(0)?
+    s.features.viewport = 1
+    let _ = step(mut s, 2, .Text(HELLO))
+    let _ = step(mut s, 3, arrival(1))
+    let _ = step(mut s, 4, .Ready(1))
+    let _ = step(mut s, 5, .Drawn(1))
+    assert s.hints.armed && !s.hints.watch
+    s.features.viewport = 2
+    let _ = step(mut s, 6, .Text(HELLO))
+    let _ = step(mut s, 7, arrival(2))
+    let _ = step(mut s, 8, .Ready(2))
+    let _ = step(mut s, 9, .Drawn(2))
+    let _ = step(mut s, 10, .Contact(.Down { id: 1, touch: true, primary: true }))
+    let _ = step(mut s, 11, .Text(HELLO))
+    assert !s.hints.armed && s.hints.watch
+    let _ = step(mut s, 12, .Contact(.Move(1)))
+    assert s.hints.moved == .Some(12)
+    let _ = step(mut s, 13, .Contact(.Down { id: 2, touch: true, primary: true }))
+    assert s.hints.down.len() == 1 && s.hints.moved is .None
+    let _ = step(mut s, 14, .Contact(.Reset))
+    assert s.hints.down.len() == 0
+}
+
+test "negotiated files time out on a stalled recall and clear corrupted state" {
+    let s = session(2)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, .Tiles([]))
+    let _ = step(mut s, 3, .Arrived { head: Header { seq: 5 }, bytes: 80, file_hits: true, file_puts: false })
+    let _ = step(mut s, 4, .Ready(5))
+    let list = step(mut s, 3004, .Tick)
+    assert list[0] is .ClearTiles(_) && s.phase == .Waiting && !s.extras
+}
+
+test "cache corruption covers interrupted overwrite, short read, and missing slot" {
+    let c = Index {}
+    let rgba = Vec.filled(TILE_BYTES, 7u8)
+    saved(mut c, 0, 200, rgba, 1)?
+    let data = commit(mut c)
+    assert (try recalled(mut c, 1, rgba)) is .Err(_)
+    assert (try recalled(mut c, 0, rgba.view_of()[0..1000])) is .Err(_)
+    rgba[120] = 6
+    saved(mut c, 0, 201, rgba, 2)?
+    let restored = restore(data, TILE_BYTES)?
+    assert (try recalled(mut restored, 0, rgba)) is .Err(_)
+    assert inventory(restore([], TILE_BYTES)?).len() == 0
+}
+
+test "randomized fields of every control type leave the socket usable" {
+    let s = session(0)?
+    let seed = 13u32
+    for pair in [("hello","mon"),("clip","s"),("clipimg","id"),("cur","c"),("stat","fps"),("blocked","v"),
+        ("sas","why"),("pong","n"),("paircode","code"),("from","m")] {
+        for i in 0..48u64 {
+            let data = "{\"t\":\"${pair.0}\",\"${pair.1}\":"
+            for _ in 0..i { data.push_byte(random(mut seed) & 127) }
+            data.push("}")
+            let _ = step(mut s, 3, .Text(move data))
+            assert s.phase == .Open && s.pending.len() == 0
+        }
+    }
+}

@@ -1,0 +1,88 @@
+namespace peek_stream
+
+pub enum Dock {
+    Latch(str)
+    Lock(str)
+    Down(str)
+    Up
+    Release
+    Draft(str)
+    Sas
+}
+
+priv fn up_dock(mut k: Keyboard, mut a: Actions) {
+    if k.repeating == "" { return }
+    stroke(mut a, k.repeating, false)
+    k.repeating = ""
+    for code in k.latched { stroke(mut a, code, false) }
+    k.latched.clear()
+}
+
+pub fn dock(mut k: Keyboard, event: Dock, now: u64) -> Actions {
+    let a = Actions {}
+    match event {
+        .Latch(code) => {
+            if modifier(code) is .None { return move a }
+            if k.locked.contains(code) || k.latched.contains(code) {
+                stroke(mut a, code, false)
+                k.latched.retain({ item => item != code })
+                k.locked.retain({ item => item != code })
+            } else {
+                k.latched.push(code.clone())
+                stroke(mut a, code, true)
+            }
+        },
+        .Lock(code) => {
+            if modifier(code) is .None || k.locked.contains(code) { return move a }
+            if !k.latched.contains(code) { stroke(mut a, code, true) }
+            k.latched.retain({ item => item != code })
+            k.locked.push(code.clone())
+        },
+        .Down(code) => {
+            up_dock(mut k, mut a)
+            stroke(mut a, code, true)
+            k.repeating = code.clone()
+            k.repeat_at = later(now, 400)
+            a.schedule = .Some(k.repeat_at)
+        },
+        .Up => { up_dock(mut k, mut a) },
+        .Release => {
+            up_dock(mut k, mut a)
+            for code in k.latched { stroke(mut a, code, false) }
+            for code in k.locked { stroke(mut a, code, false) }
+            k.latched.clear()
+            k.locked.clear()
+        },
+        .Draft(text) => {
+            if text == "" { stroke(mut a, "Enter", true); stroke(mut a, "Enter", false) }
+            else if text.len() <= 1048576 { a.messages.push("{\"t\":\"type\",\"s\":${std.json.encode(text)}}") }
+        },
+        .Sas => { a.messages.push(r#"{"t":"sas"}"#) },
+    }
+    move a
+}
+
+pub fn key_tick(mut k: Keyboard, now: u64) -> Actions {
+    let a = Actions {}
+    if k.ctrl is .Some(at) && elapsed(now, at) >= 100 { settle(mut k, mut a) }
+    if k.paste is .Some(at) && now >= at {
+        let v = paste(mut k, "")
+        a.messages.append_move(move v.messages)
+    }
+    if k.repeating != "" && now >= k.repeat_at {
+        stroke(mut a, k.repeating, true)
+        k.repeat_at = later(now, 45)
+        a.schedule = .Some(k.repeat_at)
+    }
+    move a
+}
+
+pub fn built_in(windows: bool) -> Vec<Combo> {
+    if !windows {
+        return [Combo { key: "MetaLeft" }, Combo { key: "Tab", mods: [.Alt] },
+            Combo { key: "F4", mods: [.Alt] }, Combo { key: "PrintScreen" }]
+    }
+    [Combo { key: "Escape", mods: [.Ctrl,.Shift] }, Combo { key: "Tab", mods: [.Alt] },
+        Combo { key: "MetaLeft" }, Combo { key: "KeyR", mods: [.Meta] }, Combo { key: "KeyD", mods: [.Meta] },
+        Combo { key: "F4", mods: [.Alt] }, Combo { key: "PrintScreen" }]
+}
