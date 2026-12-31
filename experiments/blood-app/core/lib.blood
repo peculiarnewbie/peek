@@ -1,4 +1,528 @@
-/// Peek without a platform: see ../PLAN.md.
+/// A platform delivers one message at a time and executes returned effects in order.
 namespace peek_core
 
 pub const APP: str = "peek"
+pub const BLOCKED_HELP: str = "This browser is blocking the site from reaching devices on your network. Click the icon left of the address, allow \"Local network access\", and reload."
+
+pub struct State {
+    pub apple_keys: bool = false
+    pub touch: bool = false
+    pub can_scan: bool = false
+    pub preset_name: str = ""
+    pub plugin_source: str = ""
+    pub copied: bool = false
+    pub naming: bool = false
+    pub can_lock: bool = false
+    priv editing: Option<(RuleTarget,bool)> = .None
+    pub recording: u64 = 0
+    priv record_key: str = ""
+    priv copy_id: u64 = 0
+    priv page_action: Option<(u64,StreamCommand)> = .None
+    pub direct: bool = false
+    pub android: bool = false
+    pub label: str = "browser on unknown"
+    pub origin: str = "https://peek.peculiarnewbie.com"
+    pub machines: Vec<Machine> = []
+    priv slots: Vec<Slot> = []
+    priv dropping: u64 = 0
+    priv extra_cards: std.json.Value = .Null
+    pub current: str = ""
+    pub path: str = "/"
+    pub page: str = ""
+    pub route: str = ""
+    pub hidden: bool = false
+    pub denied: bool = false
+    pub prefs: std.json.Value = .Null
+    pub pins: std.json.Value = .Null
+    pub settings: Settings = Settings {}
+    pub section: str = ""
+    pub scope: str = ""
+    pub tile_settings: std.json.Value = .Null
+    pub pairing: Pairing = Pairing {}
+    pub checks: std.json.Value = .Null
+    pub now: u64 = 0
+    pub fleet: Fleet = Fleet {}
+    pub app: AppUpdate = AppUpdate {}
+    pub chart: StatsPanel = StatsPanel {}
+    pub stats: Stats = Stats {}
+    pub frame: Frame = Frame {}
+    pub op: Operation = Operation {}
+    pub desktop: Desktop = Desktop {}
+    pub confirm_id: u64 = 0
+    pub confirm: str = ""
+    priv review: str = ""
+    priv pressing: Option<(u64,u64)> = .None
+    priv forgetting: str = ""
+    priv serial: u64 = 0
+    priv loading: u64 = 0
+    priv poll: u64 = 0
+}
+
+pub fn State.issue(mut s: State) -> u64 { s.serial += 1; s.serial }
+pub fn State.pref(s: State, key: str) -> str { text(s.prefs, key) }
+
+/// An empty host means the page's own origin, exclusively in direct mode.
+/// POST JSON goes in the body. Reject redirects and omit cookies.
+pub struct Request {
+    pub id: u64
+    pub host: str
+    pub path: str
+    pub timeout_ms: u64
+    pub bearer: Option<Secret> = .None
+    pub upload: Option<(u64,str,Secret)> = .None
+    pub post: Option<Secret> = .None
+}
+
+pub struct Reply {
+    pub id: u64
+    pub status: u64 = 0
+    pub timeout: bool = false
+    pub body: str = ""
+    pub now: u64 = 0
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+priv fn value(r: Reply) -> std.json.Value { json(r.body) }
+
+pub enum Effect {
+    Copy(u64,str)
+    Capture(u64,str)
+    Clock(u64)
+    Qr(u64,Secret)
+    Load(u64)
+    Save(str, Secret)
+    Remove(str)
+    StatsContext(u64)
+    Download(str,str)
+    App(u64,str)
+    Http(Request)
+    Abort(u64)
+    Random(u64,u64)
+    Frame { id:u64, origin:str, path:str, ticket:Secret }
+    CloseFrame(u64)
+    Post(u64,std.json.Value)
+    Theme(u64)
+    After(u64, u64)
+    Navigate(str, bool)
+    ClearTiles(str)
+    RememberTiles(str,bool)
+    Scan(u64)
+    CameraSettings
+    StopScan
+    Connect { session: u64, host: str, token: Secret, cfg: std.json.Value, active: bool }
+    Disconnect(u64)
+    Stream(u64, StreamCommand)
+    Focus
+    Reload
+    Fullscreen(bool)
+    LockKeys(bool)
+}
+
+pub enum Msg {
+    Start
+    Copy
+    Copied(u64,bool)
+    Edit(Input,str)
+    NamePreset(bool)
+    CanLock(bool)
+    Rule(RuleTarget,RuleEdit)
+    Capture(str)
+    Captured(u64,std.json.Value)
+    Approve(u64)
+    Now(u64,u64)
+    PageItem(u64,str,u64)
+    Loaded { id: u64, values: Vec<(str, str)>, path: str, search: str, hash: str }
+    Reply(Reply)
+    Timer(u64, u64)
+    Pair(PairMsg)
+    Probe
+    Provider(ProviderMsg)
+    Frame(FrameMsg)
+    Operation(OperationMsg)
+    App(AppMsg)
+    Host(str,HostAction)
+    Plugin(PluginMsg)
+    Go(str)
+    History(str)
+    Launch(str)
+    External(str,bool)
+    Back(str)
+    Fragment(str)
+    TileStatus(str,bool)
+    Tiles(str,bool)
+    Shortcut(str, str)
+    Forget(str)
+    DropSaved(u64)
+    Confirm(u64,bool)
+    Settings(str, str)
+    Change(str, str, std.json.Value)
+    Preset(str, bool)
+    Apply(u64)
+    Preference(str, str)
+    Chart(ChartMsg)
+    Stats(u64,StatMsg)
+    Desktop(u64, DesktopMsg)
+    Control(Control)
+    Hidden(bool)
+    CanScan(bool)
+    AccessDenied(bool)
+    Nothing
+}
+
+priv fn save(mut out: Vec<Effect>, key: str, value: str) {
+    out.push(.Save("peek-$key", Secret.new(value)))
+}
+
+priv fn about(mut out: Vec<Effect>, id: u64, host: str, ms: u64) {
+    out.push(.Http(Request { id, host: host.clone(), path: "/.well-known/peek", timeout_ms: ms }))
+}
+
+priv fn stopped(status: u64) -> bool { status >= 502 && status <= 504 }
+priv fn valid_about(v: std.json.Value) -> bool { field(v, "id").is_str() && field(v, "protocol").is_number() }
+
+priv fn preference(mut s: State, key: str, value: str, mut out: Vec<Effect>) {
+    if value.is_empty() {
+        remove_field(mut s.prefs, key)
+        out.push(.Remove("peek-$key"))
+    } else {
+        put(mut s.prefs, key, string(value))
+        save(mut out, key, value)
+    }
+}
+
+priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash: str, mut out: Vec<Effect>) {
+    let storage = std.json.object()
+    for (k, v) in values { storage.push(k, string(v)) }
+    let raw = storage.finish()
+    s.settings = settings_from(raw)
+    s.prefs = object([])
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
+              "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
+        if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
+    }
+    for k in keys_of(raw) {
+        if k.starts_with("peek-mon-size:") { put(mut s.prefs,k.strip_prefix("peek-") ?? "",field(raw,k)) }
+    }
+    let pos = json(s.pref("stats-pos"))
+    if field(pos,"x").as_f64() is .Some(x) && field(pos,"y").as_f64() is .Some(y) {
+        s.chart.requested = Position { x,y }
+        s.chart.position = s.chart.requested
+    }
+    set_recording(mut s.stats,s.pref("stats-record") != "0")
+    if s.pref("stats") == "folded" { put(mut s.prefs, "stats", string("open")) }
+    if s.direct {
+        let token = text(raw, "peek-token")
+        if !hash.is_empty() {
+            out.push(.Navigate("/", true))
+            if hash.starts_with("#code=") {
+                s.pairing.code = std.url.query_param(hash.strip_prefix("#") ?? "", "code") ?? ""
+            } else {
+                let previous = token.clone()
+                token = hash.strip_prefix("#") ?? ""
+                if !previous.is_empty() && previous != token { out.push(.ClearTiles("")) }
+                if !token.is_empty() { save(mut out, "token", token) }
+            }
+        }
+        let host = if (try std.url.parse(s.origin)).ok() is .Some(url) { url.host.clone() } else { "this machine" }
+        s.machines = [Machine { id: "own", name: host, host: "", data: object([]), token: Secret.new(token) }]
+        s.current = "own"
+        if !s.pairing.code.is_empty() { pair(mut s, .Submit, mut out) }
+        else { connect(mut s, mut out) }
+        return
+    }
+    s.checks = json(text(raw,"peek-update-checks"))
+    restore_machines(mut s,text(raw,"peek-machines"))
+    restore_cards(mut s, json(text(raw,"peek-cards")))
+    let pins = json(text(raw, "peek-toolbar-pins"))
+    s.pins = object([])
+    for id in keys_of(pins) {
+        let names = elements(field(pins, id))
+        names.retain { v => is_provider(v.as_str() ?? "") }
+        if field(pins, id).is_array() { put(mut s.pins, id, array(names.view_of())) }
+    }
+    if path == "/pair" || path == "/pair/" {
+        out.push(.Navigate("/", true))
+        let raw_link = "${s.origin}/pair$search$hash"
+        if (!s.android || intent(raw_link,false) is .Some(.Pair(_))) && parse_link(raw_link) is .Some(link) {
+            s.pairing.host = link.host.clone()
+            s.pairing.code = link.code.clone()
+            pair(mut s, .Submit, mut out)
+            return
+        }
+    }
+    if path == "/" && !search.is_empty() { launch(mut s, search, mut out) }
+    else { visit(mut s, path, false, false, mut out) }
+}
+
+priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
+    if r.id == 0 { return }
+    s.now = std.num.max(s.now,r.now)
+    if r.id == s.frame.request { frame_reply(mut s,r,mut out); return }
+    if operation_reply(mut s,r,mut out) { return }
+    if r.id == s.pairing.request { paired(mut s, r, mut out); return }
+    if r.id == s.desktop.discover {
+        s.desktop.discover = 0
+        let i = s.index(s.current) ?? return
+        let info = value(r)
+        if r.ok() && valid_about(info) && !s.direct && text(info,"id") != s.current {
+            changed_identity(mut s,i,mut out)
+            reconcile_panels(mut s,i,mut out)
+            return
+        }
+        if r.ok() && valid_about(info) {
+            s.machines[i].reach = .Up
+            learn(mut s.machines[i], info)
+            if s.direct { if !text(info,"name").is_empty() { s.machines[i].name = text(info, "name") } }
+            else {
+                save_machines(s, mut out)
+                if s.desktop.ready { refresh_toolbar(mut s,i,false,mut out) }
+            }
+        }
+        return
+    }
+    for i in 0u64..s.machines.len() {
+        if s.machines[i].updating.request == r.id { host_reply(mut s,i,r,mut out); return }
+        if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); after_change(mut s,i,mut out); return }
+        if s.machines[i].inventory.write == r.id { plugin_reply(mut s,i,r,mut out); return }
+        for j in 0u64..s.machines[i].panels.len() {
+            if s.machines[i].panels[j].read == r.id || s.machines[i].panels[j].write == r.id {
+                panel_reply(mut s,i,j,r,mut out)
+                return
+            }
+        }
+        if s.machines[i].probe == r.id { probed(mut s,i,r,mut out); after_change(mut s,i,mut out); return }
+    }
+}
+
+priv fn change(mut s: State, scope: str, values: std.json.Value, mut out: Vec<Effect>) {
+    if !scope.is_empty() && (s.direct || s.index(scope) is .None) { return }
+    let before = config(s)
+    for k in keys_of(values) { s.settings.change(scope, k, field(values, k)) }
+    save(mut out, "settings", s.settings.saved())
+    let after = config(s)
+    if before != after && s.desktop.session != 0 {
+        if yes(before, "lockKeys") != yes(after, "lockKeys") { out.push(.LockKeys(yes(after, "lockKeys"))) }
+        out.push(.Stream(s.desktop.session, .Configure(move after)))
+    }
+}
+
+priv fn confirm(mut s: State, dialog: u64, ok: bool, mut out: Vec<Effect>) {
+    if dialog == 0 || dialog != s.confirm_id { return }
+    s.confirm_id = 0
+    if s.dropping != 0 {
+        let slot = s.dropping
+        s.dropping = 0
+        s.confirm = ""
+        if ok {
+            s.slots.retain { v => !(v is .Unavailable(saved) && saved.key == slot) }
+            save_machines(s,mut out)
+        }
+        return
+    }
+    let id = s.forgetting.clone()
+    s.forgetting = ""
+    s.confirm = ""
+    if s.page_action is .Some(pending) {
+        if ok && pending.0 == s.desktop.session && s.desktop.live { out.push(.Stream(pending.0,pending.1.clone())) }
+        s.page_action = .None
+    }
+    if !s.review.is_empty() { reviewed(mut s,ok,mut out) }
+    if s.pressing is .Some(selection) {
+        s.pressing = .None
+        if ok { press(mut s,selection.0,selection.1,true,mut out) }
+    }
+    if ok && s.index(id) is .Some(_) {
+        forget(mut s, id, false, mut out)
+        save_machines(s, mut out)
+    }
+}
+
+priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
+    s.now = std.num.max(s.now,now)
+    if id != 0 {
+        if id == s.copy_id { s.copy_id = 0; s.copied = false }
+        if id == s.desktop.offer_timer { offer_timer(mut s,now,mut out) }
+        if id == s.app.look {
+            s.app.look = 0
+            if s.current.is_empty() && s.section.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
+        }
+        if id == s.app.timer {
+            s.app.timer = 0
+            if s.current.is_empty() && s.section.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
+        }
+        if id == s.frame.timer { ticket(mut s,mut out) }
+        if id == s.frame.changed { s.frame.changed = 0; discover(mut s,mut out) }
+        if id == s.op.id && !s.op.reference.is_empty() { refused(mut s,"Request cancelled.",mut out) }
+        panel_timer(mut s,id,mut out)
+        for i in 0u64..s.machines.len() {
+            if id == s.machines[i].updating.timer { host_timer(mut s,i,now,mut out) }
+            if s.machines[i].inventory.retry != id { continue }
+            s.machines[i].inventory.retry = 0
+            if s.hidden { s.machines[i].inventory.after = ""; continue }
+            refresh_changed(mut s,i,mut out)
+        }
+    }
+    if id != 0 && id == s.poll { probe_all(mut s, mut out) }
+    if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
+}
+
+pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let watch = m is .Desktop(_,_) | .Preference(_,_) | .Hidden(_) | .Control(_) | .Reply(_) | .Frame(_) | .Go(_) | .History(_) | .Back(_)
+    match m {
+        .Copy => { s.copy_id = s.issue(); out.push(.Copy(s.copy_id,COMMAND.clone())) },
+        .Copied(id,ok) => {
+            if id != 0 && id == s.copy_id {
+                s.copied = ok
+                if ok { out.push(.After(id,1200)) }
+            }
+        },
+        .Edit(input,raw) => match input {
+            .Preset => s.preset_name = short(raw,40),
+            .PluginSource => s.plugin_source = raw.trim().clone(),
+            .Draft => s.desktop.draft = raw.clone(),
+            .Host | .Code => {},
+        },
+        .NamePreset(on) => { s.naming = on; s.preset_name = "" },
+        .CanLock(on) => s.can_lock = on,
+        .Rule(target,edit) => edit_rule(mut s,target,edit,mut out),
+        .Capture(key) => {
+            s.editing = .None
+            if s.section == "keyboard" && one_of(key,["keyMap","shortcuts","sendKeys"]) {
+                s.recording = s.issue()
+                s.record_key = key.clone()
+                out.push(.Capture(s.recording,key.clone()))
+            }
+        },
+        .Captured(id,rule) => captured(mut s,id,rule,mut out),
+        .Approve(id) => { if id == s.op.id && s.op.step == .Approve { out.push(.Clock(id)) } },
+        .Now(id,now) => operation(mut s,.Approve(id,true,now),mut out),
+        .PageItem(session,name,index) => page_item(mut s,session,name,index,mut out),
+        .Start => { s.loading = s.issue(); out.push(.Load(s.loading)) },
+        .Loaded { id, values, path, search, hash } => {
+            if id != 0 && id == s.loading {
+                s.loading = 0
+                restore(mut s, values.view_of(), path, search, hash, mut out)
+            }
+        },
+        .Reply(r) => reply(mut s, r, mut out),
+        .Timer(id,now) => timer(mut s,id,now,mut out),
+        .Pair(p) => pair(mut s, move p, mut out),
+        .Frame(f) => frame(mut s,move f,mut out),
+        .Operation(o) => operation(mut s,move o,mut out),
+        .App(a) => app_event(mut s,move a,mut out),
+        .Host(id,action) => {
+            if id.is_empty() { start_fleet(mut s,action,mut out) }
+            else if s.index(id) is .Some(i) { host_action(mut s,i,action,false,mut out) }
+        },
+        .Plugin(p) => plugin(mut s,move p,mut out),
+        .Provider(p) => provider(mut s,move p,mut out),
+        .Probe => probe_all(mut s, mut out),
+        .Go(path) => visit(mut s, path, true, false, mut out),
+        .History(path) => visit(mut s, path, false, false, mut out),
+        .Launch(query) => launch(mut s,query,mut out),
+        .Fragment(hash) => direct_fragment(mut s,hash,mut out),
+        .TileStatus(id,on) => {
+            if s.index(id) is .Some(_) { put(mut s.tile_settings,id,boolean(on)) }
+        },
+        .Tiles(id,on) => {
+            if s.index(id) is .Some(i) && has(s.tile_settings,id) {
+                out.push(.RememberTiles(s.machines[i].host.clone(),on))
+            }
+        },
+        .Back(previous) => back(mut s,previous,mut out),
+        .External(raw,shared) => external(mut s,raw,shared,mut out),
+        .Shortcut(k, dest) => {
+            if one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
+                (dest.is_empty() || path_for(s, dest, k == "favorite") != "/") {
+                preference(mut s, k, dest, mut out)
+            }
+        },
+        .DropSaved(key) => {
+            if s.confirm.is_empty() {
+                for slot in s.slots {
+                    if slot is .Unavailable(saved) && saved.key == key {
+                        s.dropping = key
+                        s.confirm_id = s.issue()
+                        s.confirm = "Forget ${saved.name}? Pairing it again needs a new code."
+                    }
+                }
+            }
+        },
+        .Forget(id) => {
+            if s.confirm.is_empty() && !s.direct && s.index(id) is .Some(i) {
+                s.confirm_id = s.issue()
+                s.confirm = "Forget ${s.machines[i].name}? Pairing it again needs a new code."
+                s.forgetting = id.clone()
+            }
+        },
+        .Confirm(id,ok) => confirm(mut s,id,ok,mut out),
+        .Settings(section, scope) => {
+            s.recording = 0
+            s.section = section.clone()
+            s.scope = scope.clone()
+            if section == "machines" || section == "plugins" { probe_all(mut s,mut out) }
+            if section == "toolbar" {
+                for i in 0u64..s.machines.len() {
+                    if s.machines[i].id == scope || scope.is_empty() { refresh_toolbar(mut s,i,true,mut out) }
+                }
+            }
+            s.desktop.keys = false
+            if s.desktop.session != 0 {
+                if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }
+                out.push(.Focus)
+            }
+        },
+        .Change(scope, key, v) => change(mut s, scope, object([(key.clone(), v.clone())]), mut out),
+        .Preset(name, delete) => {
+            s.naming = false
+            s.settings.preset(s.scope, name, delete)
+            save(mut out, "presets", array(s.settings.own.view_of()).encode())
+        },
+        .Apply(index) => {
+            let presets = s.settings.presets()
+            if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
+        },
+        .Preference(key, v) => {
+            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
+                preference(mut s, key, v, mut out)
+                if key == "stats-record" { set_recording(mut s.stats,v != "0") }
+                if one_of(key,["pause","stats","stats-record"]) && s.desktop.session != 0 {
+                    out.push(.Stream(s.desktop.session,.Configure(config(s))))
+                }
+            }
+        },
+        .Chart(event) => chart_event(mut s,event,mut out),
+        .Stats(session,event) => {
+            if session != 0 && session == s.desktop.session { stats_event(mut s,move event,mut out) }
+        },
+        .Desktop(session, event) => {
+            if session != 0 && session == s.desktop.session { desktop_event(mut s, move event, mut out) }
+        },
+        .Control(action) => control(mut s, move action, mut out),
+        .Hidden(v) => {
+            s.hidden = v
+            if v { refused(mut s,"Request cancelled.",mut out) }
+            else if s.android { app_event(mut s,.Returned,mut out) }
+            context(mut out,s)
+            if v { s.poll = 0; stop_cards(mut s) } else { probe_all(mut s, mut out) }
+            visibility(s, mut out)
+        },
+        .CanScan(v) => s.can_scan = v,
+        .AccessDenied(v) => s.denied = v,
+        .Nothing => {},
+    }
+    finish_fleet(mut s)
+    if watch { watch_pages(mut s,mut out) }
+    if s.loading == 0 { watch_updates(mut s,mut out) }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Hosted, Direct, Android }
+
+pub fn State.new(mode: Mode, touch: bool, origin: str, user_agent: str) -> State {
+    State { can_scan: mode == .Android, direct: mode == .Direct, android: mode == .Android, touch, origin: origin.clone(),
+        apple_keys: user_agent.contains("Mac OS") || user_agent.contains("iPhone") || user_agent.contains("iPad"),
+        label: device_label(user_agent, mode == .Android) }
+}

@@ -1,0 +1,102 @@
+namespace peek_core
+
+pub fn bytes_label(n: u64) -> str {
+    let b = n.to_f64()
+    if n >= 1073741824 { return "${std.text.fmt_f64_fixed(b/1073741824.0,2)} GB" }
+    if n >= 1048576 { return "${std.text.fmt_f64_fixed(b/1048576.0,1)} MB" }
+    "${std.text.fmt_f64_fixed(b/1024.0,if n < 10240 { 1 } else { 0 })} KB"
+}
+
+pub fn duration(ms: u64) -> str {
+    let seconds = ms/1000
+    let minutes = seconds/60
+    let hours = minutes/60
+    if hours != 0 { return "${hours}h ${minutes%60}m" }
+    if minutes != 0 { return "${minutes}m ${seconds%60}s" }
+    "${seconds}s"
+}
+
+pub fn chart_scale(peak: f64) -> (f64,str) {
+    let div = if peak >= 1024.0 { 1024.0f64 } else { 1.0f64 }
+    let p = if div == 1.0 { 10.0f64 } else { 1.0f64 }
+    let unit = if div == 1.0 { "KB/s" } else { "MB/s" }
+    let target = peak/div
+    while p*10.0 < target { p *= 10.0 }
+    for step in [1.0f64,1.2,1.5,2.0,2.5,3.0,4.0,5.0,6.0,8.0,10.0] {
+        if step*p >= target { return (p*step*div,unit.clone()) }
+    }
+    (peak,unit)
+}
+
+priv fn step_reason(why: str) -> str {
+    match why {
+        "moderate" => "replies slow (50–100 ms), four in a row",
+        "congested" => "replies late (over 100 ms)",
+        "severe" => "a reply very late (over 250 ms)",
+        "stall" => "no reply for 8 s",
+        "recover" => "replies prompt again, so a step back up",
+        _ => "quality adjusted",
+    }
+}
+
+/// Aggregate on the Stats screen only. Stream sends already counted seconds.
+pub fn host_details(stats: Stats) -> Vec<(str,str)> {
+    let rows: Vec<(str,str)> = []
+    if !stats.latest.is_object() { return [("Host figures","none yet (an older peek, or nothing sent)")] }
+    let bo = field(stats.latest,"bo").as_u64() ?? 0
+    let max = field(stats.latest,"max").as_u64() ?? 0
+    let motion = if bo > 0 { "$bo of $max steps down" } else { "not stepped down" }
+    if stats.moving is .Some(f) {
+        motion.push(", last moving frame q${f.q}")
+        if f.stretch == 2 { motion.push(", half size") }
+        else if f.stretch > 2 { motion.push(", 1/${f.stretch} size") }
+    }
+    rows.push(("Motion quality",motion))
+    let now = stats.shown.at.to_f64()
+    if stats.step.is_object() {
+        let age = (now-(field(stats.step,"at").as_f64() ?? now)).to_u64()
+        rows.push(("Last step","${step_reason(text(stats.step,"why"))}, ${duration(age)} ago"))
+    }
+    let link = "speed not measured yet"
+    if field(stats.latest,"bw").as_f64() is .Some(bw) { link = "${std.text.fmt_f64_fixed(bw/125000.0,1)} Mbit/s" }
+    if field(stats.latest,"rtt0").as_f64() is .Some(rtt) { link.push(", ${milliseconds(.Some(rtt))} round trip at best") }
+    if yes(stats.latest,"cong") { link.push(", congested") }
+    rows.push(("Link, as the host sees it",link))
+    let acks: [f64;4] = [0.0,0.0,0.0,0.0]
+    let counts: [f64;9] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let names = ["found","copied","superseded","behind","pending","scale","off","missed","small"]
+    let labels = ["found","sent as copies","overtaken by the next","canvas behind","tiles still to send",
+        "odd distance at half resolution","copies off","large changes matched no scroll","too small to copy"]
+    let worst = 0.0f64
+    for h in host_since(stats,now-60000.0) {
+        let delays = field(h,"acks")
+        for i in 0u64..4u64 { acks[i] += (delays.at(i) ?? std.json.Value.Null).as_f64() ?? 0.0 }
+        let x = field(h,"xmax").as_f64() ?? 0.0
+        if x > worst { worst = x }
+        let scroll = field(h,"scroll")
+        for i in 0u64..9u64 { counts[i] += field(scroll,names[i]).as_f64() ?? 0.0 }
+    }
+    if acks[0]+acks[1]+acks[2]+acks[3] > 0.0 {
+        rows.push(("Replies, last minute","${acks[0].to_u64()} prompt, ${acks[1].to_u64()} slow, ${(acks[2]+acks[3]).to_u64()} late, slowest ${milliseconds(.Some(worst))} over the best"))
+    }
+    if counts[0]+counts[7]+counts[8] > 0.0 {
+        let parts: Vec<str> = []
+        for i in 0u64..9u64 {
+            if i < 2 || counts[i] > 0.0 { parts.push("${counts[i].to_u64()} ${labels[i]}") }
+        }
+        rows.push(("Scrolls, last minute",std.text.join(parts,", ")))
+    }
+    rows
+}
+
+test "stat details use the last minute, decimal link speed and binary transfer sizes" {
+    let stats = Stats {}
+    tick(mut stats,Tick { at:70000,bytes_in:1024 })
+    record_host(mut stats,1.0,json(r#"{"acks":[20,0,0,0]}"#))
+    record_host(mut stats,69999.0,json(r#"{"acks":[5,1,1,1],"xmax":120,"scroll":{"found":3,"copied":2,"scale":1},"bw":2000000}"#))
+    let rows = host_details(stats)
+    assert rows[1].1.contains("16.0 Mbit/s") && rows[2].1.contains("5 prompt, 1 slow, 2 late")
+    assert rows[3].1.contains("odd distance")
+    assert chart_scale(1100.0) == (1228.8,"MB/s") && chart_scale(0.0) == (10.0,"KB/s")
+    assert duration(3600000) == "1h 0m" && bytes_label(1048576) == "1.0 MB"
+}

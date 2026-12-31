@@ -1,0 +1,296 @@
+/// A selection is bound to a single frame document. No machine address, ticket,
+/// token, grant, operation catalogue or network diagnostic is posted back.
+namespace peek_core
+
+pub struct Upload { pub resource: u64, pub name: str, pub size: u64 }
+pub struct Choice {
+    pub machine: str
+    pub reason: str = "Checking…"
+    pub label: str = ""
+    priv request: u64
+    priv installation: str = ""
+}
+
+@derive(Copy,Eq)
+pub enum Step { Idle, Source, Choose, Random, Selected, Approve, Recheck, Grant, Invoke }
+
+pub struct Operation {
+    pub step: Step = .Idle
+    pub id: u64 = 0
+    pub name: str = ""
+    pub label: str = ""
+    pub mode: str = ""
+    pub target: str = ""
+    pub choices: Vec<Choice> = []
+    pub args: std.json.Value = .Null
+    pub file: Option<Upload> = .None
+    priv needs_file: bool = false
+    priv reference: str = ""
+    priv handle: str = ""
+    priv until: u64 = 0
+    priv deadline: u64 = 0
+    priv request: u64 = 0
+    priv contract: str = ""
+    priv installation: str = ""
+    priv destination: str = ""
+}
+
+pub enum OperationMsg { Choose(u64,str), Random(u64,str,u64), Approve(u64,bool,u64), Cancel(u64) }
+priv const EXPIRED: str = "Selection expired. Choose a machine again."
+
+priv fn clean_label(label: str, max: u64) -> bool {
+    if label.trim().is_empty() { return false }
+    let count = 0u64
+    for c: u32 in label.chars() {
+        count += 1
+        if count > max || c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn valid_upload(file: Upload) -> bool {
+    file.resource != 0 && file.size <= 67108864 && file.name.len() <= 255 && clean_label(file.name,255) &&
+        file.name != "." && file.name != ".." && !file.name.contains("/") && !file.name.contains("\\") && !file.name.contains(":")
+}
+
+priv fn valid_args(v: std.json.Value, depth: u64, mut remaining: u64) -> bool {
+    if depth > 32 || remaining == 0 { return false }
+    remaining -= 1
+    if v.is_str() {
+        let n = units(v.as_str() ?? "")
+        if n > remaining { return false }
+        remaining -= n
+    }
+    if v.is_number() && v.as_f64() is .None { return false }
+    if v.is_object() {
+        for k in keys_of(v) {
+            let n = units(k)
+            if n > remaining { return false }
+            remaining -= n
+            if !valid_args(field(v,k),depth+1,mut remaining) { return false }
+        }
+    }
+    if v.is_array() {
+        for item in elements(v) { if !valid_args(item,depth+1,mut remaining) { return false } }
+    }
+    true
+}
+
+priv fn handle_ok(h: str) -> bool {
+    if h.len() != 32 { return false }
+    let bytes: [u8] = h
+    for c in bytes { if !digit(c) && !(c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+priv fn result(s: State, reference: str, key: str, data: std.json.Value, mut out: Vec<Effect>) {
+    out.push(.Post(s.frame.id,object([("t",string("peek-machine-result")),("ref",string(reference)),(key.clone(),data.clone())])))
+}
+
+priv fn cancel_operation(mut s: State, mut out: Vec<Effect>) {
+    if s.op.request != 0 { out.push(.Abort(s.op.request)) }
+    for c in s.op.choices { if c.request != 0 { out.push(.Abort(c.request)) } }
+    s.op = Operation {}
+}
+
+priv fn refused(mut s: State, why: str, mut out: Vec<Effect>) {
+    if !s.op.reference.is_empty() { result(s,s.op.reference,"error",string(why),mut out) }
+    cancel_operation(mut s,mut out)
+}
+
+priv fn operation_request(mut s: State, dest: str, body: std.json.Value, mut out: Vec<Effect>) -> u64 {
+    let i = s.index(dest) ?? return 0
+    if s.machines[i].reach == .Changed { return 0 }
+    let id = s.issue()
+    let invoking = text(body,"t") == "invoke"
+    let request = Request { id, host:s.machines[i].host.clone(), path:"/api/operations/${s.page}",
+        timeout_ms:if invoking { 12000 } else { 5000 }, bearer:.Some(s.machines[i].token.clone()),post:.Some(Secret.new(body.encode())) }
+    if invoking && s.op.file is .Some(file) {
+        request.post = .None
+        request.path.push("/file")
+        request.timeout_ms = 90000
+        request.upload = .Some((file.resource,s.current.clone(),Secret.new(text(body,"grant"))))
+    }
+    out.push(.Http(move request))
+    id
+}
+
+priv fn describe_source(mut s: State, recheck: bool, mut out: Vec<Effect>) {
+    s.op.step = if recheck { .Recheck } else { .Source }
+    let body = object([("t",string("describe")),("ticket",string(s.frame.ticket.raw))])
+    let id = operation_request(mut s,s.current.clone(),body,mut out)
+    s.op.request = id
+}
+
+priv fn receive(mut s: State, data: std.json.Value, activated: bool, now: u64, file: Option<Upload>, mut out: Vec<Effect>) {
+    let reference = text(data,"ref")
+    let suffix = reference.strip_prefix("remote:") ?? return
+    if suffix.is_empty() || suffix.len() > 16 { return }
+    let bytes: [u8] = suffix
+    for c in bytes { if !digit(c) { return } }
+    let t = text(data,"t")
+    if t == "peek-cancel-machine" {
+        if reference == s.op.reference { cancel_operation(mut s,mut out) }
+        return
+    }
+    if !s.op.reference.is_empty() {
+        result(s,reference,"error",string("Finish the current request first."),mut out)
+        return
+    }
+    let name = text(data,"operation")
+    let raw: [u8] = name
+    let handle = text(data,"handle")
+    let pick = t == "peek-pick-machine" && data.len() == 3 && identifier(name,48,"_-") && letter(raw[0]) && file is .None
+    // File is removed from the JSON envelope by the platform and passed as an opaque resource.
+    let invoke = t == "peek-invoke-machine" && data.len() == 4 && has(data,"args") && handle_ok(handle)
+    if !pick && !invoke { result(s,reference,"error",string("Invalid machine request."),mut out); return }
+    if pick && !activated { result(s,reference,"error",string("Choose a machine from a click or tap."),mut out); return }
+    if invoke && (s.op.step != .Selected || handle != s.op.handle) { result(s,reference,"error",string(EXPIRED),mut out); return }
+    if pick { cancel_operation(mut s,mut out) }
+    s.op.reference = reference.clone()
+    s.op.id = s.issue()
+    s.op.deadline = now + 90000
+    out.push(.After(s.op.id,90000))
+    if pick {
+        s.op.name = name.clone()
+        describe_source(mut s,false,mut out)
+        return
+    }
+    s.op.handle = ""
+    if now >= s.op.until || s.index(s.op.target) is .None { refused(mut s,EXPIRED,mut out); return }
+    let args = field(data,"args")
+    let remaining = 4096u64
+    if args.encode().len() > 4096 || !valid_args(args,0,mut remaining) {
+        refused(mut s,"Expected at most 4 KiB of JSON.",mut out)
+        return
+    }
+    if s.op.needs_file != (file is .Some(_)) || (file is .Some(f) && !valid_upload(f)) {
+        refused(mut s,"Choose a file with a valid name and a size of at most 64 MiB for a file operation.",mut out)
+        return
+    }
+    s.op.file = file.clone()
+    s.op.args = args.clone()
+    if s.op.mode == "write" || !args.is_null() { s.op.step = .Approve }
+    else { describe_source(mut s,true,mut out) }
+}
+
+priv fn declaration(data: std.json.Value, machine: str, name: str) -> std.json.Value {
+    let contract = text(data,"contract")
+    let raw: [u8] = contract
+    let item = field(field(data,"operations"),name)
+    if text(data,"t") != "operations" || text(data,"machine") != machine || !field(data,"viewOnly").is_bool() ||
+        !identifier(contract,96,"._-") || (!digit(raw[0]) && !letter(raw[0])) || text(data,"installation").is_empty() ||
+        !clean_label(text(item,"label"),80) || !one_of(text(item,"effect"),["read","write"]) ||
+        (has(item,"file") && !field(item,"file").is_bool()) || (yes(item,"file") && text(item,"effect") != "write") { return .Null }
+    item
+}
+
+priv fn compatible(op: Operation, data: std.json.Value, item: std.json.Value) -> bool {
+    op.contract == text(data,"contract") && op.mode == text(item,"effect") && op.needs_file == yes(item,"file")
+}
+
+priv fn operation_reply(mut s: State, r: Reply, mut out: Vec<Effect>) -> bool {
+    if s.op.step == .Choose {
+        for j in 0u64..s.op.choices.len() {
+            if s.op.choices[j].request != r.id { continue }
+            let data = value(r)
+            let item = declaration(data,s.op.choices[j].machine,s.op.name)
+            s.op.choices[j].request = 0
+            s.op.choices[j].reason = if !r.ok() || item.is_null() { "Unavailable" }
+                else if !compatible(s.op,data,item) { "Incompatible" }
+                else if yes(data,"viewOnly") && s.op.mode == "write" { "View only" } else { "" }
+            s.op.choices[j].label = text(item,"label")
+            s.op.choices[j].installation = text(data,"installation")
+            return true
+        }
+    }
+    if s.op.request != r.id { return false }
+    s.op.request = 0
+    if r.now >= s.op.deadline || (s.op.step != .Invoke && s.op.until != 0 && r.now >= s.op.until) {
+        refused(mut s,EXPIRED,mut out)
+        return true
+    }
+    let data = value(r)
+    match s.op.step {
+        .Source | .Recheck => {
+            let item = declaration(data,s.current,s.op.name)
+            if !r.ok() || item.is_null() { refused(mut s,"This app or pairing no longer offers the operation.",mut out); return true }
+            if text(item,"effect") == "write" && yes(data,"viewOnly") { refused(mut s,"This machine is view-only.",mut out); return true }
+            if s.op.step == .Recheck {
+                if !compatible(s.op,data,item) || s.op.installation != text(data,"installation") || s.index(s.op.target) is .None {
+                    refused(mut s,EXPIRED,mut out)
+                    return true
+                }
+                let grant = object([("t",string("grant")),("source",string(s.current)),("contract",string(s.op.contract)),
+                    ("installation",string(s.op.destination)),("operation",string(s.op.name)),("effect",string(s.op.mode)),("args",s.op.args.clone())])
+                if s.op.file is .Some(f) { put(mut grant,"file",object([("name",string(f.name)),("size",number(f.size))])) }
+                s.op.step = .Grant
+                s.op.request = operation_request(mut s,s.op.target.clone(),grant,mut out)
+            } else {
+                s.op.step = .Choose
+                s.op.contract = text(data,"contract")
+                s.op.installation = text(data,"installation")
+                s.op.label = text(item,"label")
+                s.op.mode = text(item,"effect")
+                s.op.needs_file = yes(item,"file")
+                for i in 0u64..s.machines.len() {
+                    let machine = s.machines[i].id.clone()
+                    if machine == s.current || s.machines[i].reach == .Changed { continue }
+                    let request = operation_request(mut s,machine,json(r#"{"t":"describe"}"#),mut out)
+                    s.op.choices.push(Choice { machine,request })
+                }
+            }
+        },
+        .Grant => {
+            let grant = text(data,"grant")
+            if !r.ok() || text(data,"t") != "grant" || grant.is_empty() { refused(mut s,EXPIRED,mut out); return true }
+            let body = object([("t",string("invoke")),("source",string(s.current)),("grant",string(grant))])
+            s.op.step = .Invoke
+            s.op.request = operation_request(mut s,s.op.target.clone(),body,mut out)
+        },
+        .Invoke => {
+            let result_value = field(data,"value")
+            if !r.ok() { refused(mut s,"No reply. Check the destination before trying again.",mut out) }
+            else if text(data,"t") != "result" || !has(data,"value") || result_value.encode().len() > 16384 {
+                refused(mut s,"The destination could not complete the operation.",mut out)
+            } else {
+                result(s,s.op.reference,"value",result_value,mut out)
+                cancel_operation(mut s,mut out)
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn operation(mut s: State, move msg: OperationMsg, mut out: Vec<Effect>) {
+    if s.hidden || s.op.id == 0 { return }
+    match msg {
+        .Choose(id,target) if id == s.op.id && s.op.step == .Choose => {
+            for c in s.op.choices {
+                if c.machine != target || !c.reason.is_empty() || s.index(target) is .None { continue }
+                s.op.target = target.clone()
+                s.op.destination = c.installation.clone()
+                s.op.label = c.label.clone()
+                s.op.step = .Random
+                out.push(.Random(id,16))
+                return
+            }
+        },
+        .Random(id,handle,now) if id == s.op.id && s.op.step == .Random => {
+            if !handle_ok(handle) || now >= s.op.deadline { refused(mut s,EXPIRED,mut out); return }
+            s.op.handle = handle.clone()
+            s.op.until = now + 60000
+            s.op.step = .Selected
+            result(s,s.op.reference,"value",string(handle),mut out)
+            s.op.reference = ""
+        },
+        .Approve(id,ok,now) if id == s.op.id && s.op.step == .Approve => {
+            if !ok { refused(mut s,"Cancelled",mut out) }
+            else if now >= s.op.until || now >= s.op.deadline || s.index(s.op.target) is .None { refused(mut s,EXPIRED,mut out) }
+            else { describe_source(mut s,true,mut out) }
+        },
+        .Cancel(id) if id == s.op.id => refused(mut s,"Cancelled",mut out),
+        _ => {},
+    }
+}

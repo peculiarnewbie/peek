@@ -1,0 +1,190 @@
+namespace peek_core
+
+@derive(Copy,Eq)
+pub enum RuleKind { Key, Shortcut, Send, BuiltIn }
+
+pub struct Chord {
+    pub key:str
+    pub mods:Vec<str> = []
+}
+
+pub struct RuleTarget {
+    pub kind:RuleKind
+    pub scope:str
+    pub index:u64
+    priv original:std.json.Value
+}
+
+pub enum RuleEdit {
+    From(Chord)
+    To(Chord)
+    Description(str)
+    Move(u64)
+    Delete
+    Capture(bool)
+}
+
+pub struct RuleEditor {
+    pub target:RuleTarget
+    pub from:Option<Chord> = .None
+    pub to:Chord
+    pub description:str = ""
+    pub description_hint:str = "What it does"
+    pub from_label:str = "Here"
+    pub to_label:str = "On the machine"
+    pub remove:Button
+    pub earlier:Option<Button> = .None
+    pub later:Option<Button> = .None
+    pub listen_from:Option<Button> = .None
+    pub listen_to:Button
+}
+
+pub struct Rules {
+    pub kind:RuleKind
+    pub rows:Vec<RuleEditor> = []
+    pub additions:Vec<Button> = []
+    pub built_in:Vec<SendEntry> = []
+}
+
+priv fn chord(v:std.json.Value) -> Chord {
+    if v.is_str() { return Chord { key:v.as_str() ?? "" } }
+    let c = Chord { key:text(v,"key") }
+    for m in elements(field(v,"mods")) { if m.as_str() is .Some(name) { c.mods.push(name.clone()) } }
+    c
+}
+
+priv fn chord_value(c:Chord, simple:bool) -> std.json.Value {
+    if simple { return string(c.key) }
+    let mods:Vec<std.json.Value> = []
+    for name in c.mods { mods.push(string(name)) }
+    object([("key",string(c.key)),("mods",array(mods.view_of()))])
+}
+
+priv fn rule_key(kind:RuleKind) -> str {
+    match kind { .Key => "keyMap", .Shortcut => "shortcuts", .Send => "sendKeys", .BuiltIn => "hideKeys" }
+}
+
+priv fn edit_rule(mut s:State, target:RuleTarget, edit:RuleEdit, mut out:Vec<Effect>) {
+    if s.section != "keyboard" || s.scope != target.scope || target.kind == .BuiltIn { return }
+    let key = rule_key(target.kind)
+    let list = elements(field(s.settings.resolve(s.scope),key))
+    let i = target.index
+    if i >= list.len() || list[i] != target.original { return }
+    let simple = target.kind == .Key
+    let send = target.kind == .Send
+    match edit {
+        .Capture(from) => {
+            if from && send { return }
+            s.recording = s.issue()
+            s.editing = .Some((target.clone(),from))
+            s.record_key = key.clone()
+            out.push(.Capture(s.recording,if simple { "key" } else { "combo" }))
+            return
+        },
+        .From(c) if !send => put(mut list[i],"from",chord_value(c,simple)),
+        .To(c) if send => {
+            put(mut list[i],"key",string(c.key))
+            put(mut list[i],"mods",field(chord_value(c,false),"mods"))
+        },
+        .To(c) => put(mut list[i],"to",chord_value(c,simple)),
+        .Description(label) if send => {
+            if label.trim().is_empty() { remove_field(mut list[i],"does") }
+            else { put(mut list[i],"does",string(short(label.trim(),40))) }
+        },
+        .Move(j) if j < list.len() => {
+            let current = list[i].clone()
+            let k = i
+            while k < j { list[k] = list[k+1].clone(); k += 1 }
+            while k > j { list[k] = list[k-1].clone(); k -= 1 }
+            list[j] = current
+        },
+        .Delete => { let _ = list.remove(i) ?? return },
+        _ => return,
+    }
+    let value = array(list.view_of())
+    if valid_rules(key,value) { change(mut s,s.scope.clone(),object([(key,value)]),mut out) }
+}
+
+priv fn rule_editor(s:State, kind:RuleKind, raw:std.json.Value, index:u64, count:u64) -> RuleEditor {
+    let target = RuleTarget { kind,scope:s.scope.clone(),index,original:raw.clone() }
+    let to = if kind == .Send { chord(raw) } else { chord(field(raw,"to")) }
+    let view = RuleEditor { target:target.clone(),to,description:text(raw,"does"),
+        remove:icon_button("remove","Remove",.X,.Rule(target.clone(),.Delete)),
+        listen_to:icon_button("listen","Press the key instead",.Keyboard,.Rule(target.clone(),.Capture(false))) }
+    if kind != .Send {
+        view.from = .Some(chord(field(raw,"from")))
+        view.listen_from = .Some(icon_button("from","Press the key instead",.Keyboard,.Rule(target.clone(),.Capture(true))))
+    }
+    if index > 0 { view.earlier = .Some(button("earlier","Move up",.Rule(target.clone(),.Move(index-1)))) }
+    if index+1 < count { view.later = .Some(button("later","Move down",.Rule(target.clone(),.Move(index+1)))) }
+    view
+}
+
+priv fn hidden_combo(list:std.json.Value, entry:std.json.Value) -> bool {
+    for c in elements(list) { if same_combo(c,entry) { return true } }
+    false
+}
+
+priv fn rules_view(s:State, kind:RuleKind) -> Rules {
+    let key = rule_key(kind)
+    let saved = field(s.settings.resolve(s.scope),key)
+    let list = elements(saved)
+    let view = Rules { kind }
+    if kind == .BuiltIn {
+        for entry in built_ins(true) {
+            let shown = !hidden_combo(saved,entry)
+            let next = list.clone()
+            if shown { next.push(selected_fields(entry,["key","mods"])) }
+            else { next.retain { c => !same_combo(c,entry) } }
+            let label = if shown { "In the menu: click to leave it out" } else { "Left out: click to put it back" }
+            let action = Button { kind:.Tag,selected:shown,..button(text(entry,"key"),label,.Change(s.scope.clone(),key.clone(),array(next.view_of()))) }
+            view.built_in.push(SendEntry { combo:chord(entry),action,windows:!hidden_combo(array(built_ins(false).view_of()),entry) })
+        }
+        return view
+    }
+    for i in 0u64..list.len() { view.rows.push(rule_editor(s,kind,list[i],i,list.len())) }
+    let listening = s.recording != 0 && s.record_key == key
+    let full = kind == .Send && list.len() >= MAX_SEND_KEYS
+    let label = match kind {
+        .Key => if listening { "Press the key to remap… (Esc to cancel)" } else { "Add a key remap" },
+        .Shortcut => if listening { "Press the combination… (Esc to cancel)" } else { "Add a shortcut remap" },
+        _ => if full { "The menu is full" } else { "Add to the menu" },
+    }
+    view.additions.push(Button { enabled:!full && !listening,..button("add-$key",label,.Capture(key.clone())) })
+    if kind == .Key {
+        for (title,rules) in key_presets(s.apple_keys) {
+            let additions = elements(rules)
+            let next = list.clone()
+            next.retain { old => !(additions.any { r => text(r,"from") == text(old,"from") }) }
+            next.append_cloned(additions)
+            if next != list {
+                view.additions.push(Button { kind:.Tag,icon:.Plus,..button(title,title,.Change(s.scope.clone(),key.clone(),array(next.view_of()))) })
+            }
+        }
+    }
+    if kind == .Shortcut && s.apple_keys {
+        let next = apple_editing(saved)
+        if next.len() != list.len() {
+            view.additions.push(Button { kind:.Tag,icon:.Plus,..button("mac-edit","Cmd+letter as Ctrl+letter, for editing",.Change(s.scope.clone(),key.clone(),next)) })
+        }
+    }
+    view
+}
+
+test "rule editing retains descriptions, reorders, and invalidates captures when the target changed" {
+    let s = loaded("/")
+    let _ = update(mut s,.Settings("keyboard","first"))
+    let _ = update(mut s,.Change("first","sendKeys",json(r#"[{"key":"KeyA","mods":[]},{"key":"KeyB","mods":[]}]"#)))
+    let view = rules_view(s,.Send)
+    let _ = update(mut s,.Rule(view.rows[0].target.clone(),.Description("One")))
+    assert update(mut s,.Rule(view.rows[0].target.clone(),.Delete)).is_empty()
+    let v = rules_view(s,.Send)
+    let _ = update(mut s,.Rule(v.rows[0].target.clone(),.Capture(false)))
+    let id = s.recording
+    let _ = update(mut s,.Rule(v.rows[0].target.clone(),.Move(1)))
+    assert update(mut s,.Captured(id,json(r#"{"key":"KeyC","mods":[]}"#))).is_empty()
+    let next = rules_view(s,.Send)
+    assert next.rows[1].description == "One" && next.rows[1].to.key == "KeyA"
+    let _ = update(mut s,.Rule(next.rows[1].target.clone(),.To(Chord { key:"KeyD",mods:["ctrl"] })))
+    assert rules_view(s,.Send).rows[1].to.key == "KeyD"
+}

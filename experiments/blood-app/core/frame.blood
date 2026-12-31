@@ -1,0 +1,157 @@
+namespace peek_core
+
+pub const SANDBOX: str = "allow-scripts allow-same-origin allow-forms allow-downloads"
+pub const ALLOW: str = "fullscreen; clipboard-write"
+
+pub struct Frame {
+    pub id: u64 = 0
+    pub ready: bool = false
+    pub error: str = ""
+    pub remote: bool = false
+    pub view_only: std.json.Value = .Null
+    priv ticket: Secret = Secret { raw: "" }
+    priv request: u64 = 0
+    priv timer: u64 = 0
+    priv changed: u64 = 0
+    priv failures: u64 = 0
+}
+
+pub enum FrameMsg {
+    Open(str,str)
+    Renew
+    Loaded(u64)
+    Message { id: u64, origin: str, data: std.json.Value, activated: bool, now: u64, file: Option<Upload> }
+}
+
+priv fn frame_origin(s: State) -> str {
+    if s.direct { return s.origin.clone() }
+    let i = s.index(s.current) ?? return ""
+    let url = std.url.parse("https://${s.machines[i].host}") ?? return ""
+    url.origin()
+}
+
+priv fn close_frame(mut s: State, mut out: Vec<Effect>) {
+    cancel_operation(mut s,mut out)
+    if s.frame.id != 0 { out.push(.CloseFrame(s.frame.id)) }
+    s.frame = Frame {}
+}
+
+priv fn ticket(mut s: State, mut out: Vec<Effect>) {
+    let i = s.index(s.current) ?? return
+    if !is_provider(s.page) { return }
+    let failures = s.frame.failures
+    close_frame(mut s,mut out)
+    let id = s.issue()
+    s.frame.request = id
+    s.frame.failures = failures
+    post(mut out,id,s.machines[i],"/api/frame/${s.page}",object([]),12000)
+}
+
+priv fn frame_reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
+    s.frame.request = 0
+    let data = value(r)
+    let path = "/p/${s.page}/"
+    let key = text(data,"ticket")
+    if !r.ok() || text(data,"path") != path || key.is_empty() {
+        s.frame.error = if text(data,"error") == "no page" { "No page called ${s.page}." } else { "Cannot open this page." }
+        if (r.status == 0 || r.status == 404 || r.status >= 500) && s.frame.failures < 10 {
+            s.frame.failures += 1
+            s.frame.timer = s.issue()
+            out.push(.After(s.frame.timer,1000))
+        }
+        return
+    }
+    s.frame.id = r.id
+    s.frame.remote = !s.direct && yes(data,"remote") && s.page != "plugins"
+    if field(data,"viewOnly").is_bool() { s.frame.view_only = field(data,"viewOnly") }
+    s.frame.ticket = Secret.new(key)
+    out.push(.Frame { id:r.id, origin:frame_origin(s), path, ticket:Secret.new(key) })
+}
+
+priv fn context(mut out: Vec<Effect>, s: State) {
+    if !s.frame.ready { return }
+    if s.page == "plugins" {
+        if is_provider(s.route) { out.push(.Post(s.frame.id,object([("t",string("focus-plugin")),("name",string(s.route))]))) }
+        return
+    }
+    let route = if s.route.is_empty() { std.json.Value.Null } else { string(s.route) }
+    out.push(.Post(s.frame.id,object([("t",string("peek-context")),("version",number(1)),("route",route),
+        ("visible",boolean(!s.hidden)),("viewOnly",s.frame.view_only.clone())])))
+}
+
+priv fn open_page(mut s: State, name: str, route: str, replace: bool, mut out: Vec<Effect>) {
+    if (!name.is_empty() && !is_provider(name)) || (!route.is_empty() && !is_route(route)) { return }
+    let i = s.index(s.current) ?? return
+    if s.direct {
+        s.section = ""
+        if name != s.page {
+            close_frame(mut s,mut out)
+            s.page = name.clone()
+            if !name.is_empty() { ticket(mut s,mut out) }
+        }
+        s.route = route.clone()
+        visibility(s,mut out)
+        context(mut out,s)
+        return
+    }
+    let path = "/screen/${slug(s.machines.view_of(),s.machines[i])}"
+    if !name.is_empty() { path.push("/$name") }
+    if !route.is_empty() { path.push("/$route") }
+    visit(mut s,path,true,replace,mut out)
+}
+
+priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
+    match msg {
+        .Open(name,route) => open_page(mut s,name,route,false,mut out),
+        .Renew => ticket(mut s,mut out),
+        .Loaded(id) => {
+            if id == 0 || id != s.frame.id { return }
+            cancel_operation(mut s,mut out)
+            out.push(.Theme(id))
+            if s.page == "plugins" {
+                s.frame.ready = true
+                context(mut out,s)
+                let i = s.index(s.current) ?? return
+                let list = field(s.machines[i].data,"plugins")
+                if !s.direct && list.is_object() {
+                    out.push(.Post(id,object([("t",string("preview")),("machine",string(s.machines[i].name)),
+                        ("items",field(list,"items")),("view_only",field(list,"viewOnly")),("remote_install",field(list,"remoteInstall"))])))
+                }
+            }
+        },
+        .Message { id,origin,data,activated,now,file } => {
+            if id == 0 || id != s.frame.id || origin != frame_origin(s) { return }
+            match text(data,"t") {
+                "peek-hello" => {
+                    cancel_operation(mut s,mut out)
+                    let client = if s.direct { "direct" } else { "hosted" }
+                    let features = elements(json(r#"["theme","renew-ticket","changed","context","route","screen","settings"]"#))
+                    if s.frame.remote { features.push(string("machine-operations")); features.push(string("machine-files")) }
+                    out.push(.Post(id,object([("t",string("peek-capabilities")),("version",number(1)),
+                        ("client",string(client)),("features",array(features.view_of()))])))
+                    s.frame.ready = true
+                    context(mut out,s)
+                },
+                "renew-ticket" => ticket(mut s,mut out),
+                "changed" => {
+                    discover(mut s,mut out)
+                    s.frame.changed = s.issue()
+                    out.push(.After(s.frame.changed,1500))
+                },
+                "peek-navigate" => {
+                    if s.hidden || s.page == "plugins" { return }
+                    match page_navigation(data) {
+                        .Some(.Route { route,replace }) => open_page(mut s,s.page.clone(),route,replace,mut out),
+                        .Some(.Settings) if activated => open_page(mut s,"plugins",s.page.clone(),false,mut out),
+                        .Some(.Screen) if activated => open_page(mut s,"","",false,mut out),
+                        _ => {},
+                    }
+                },
+                "peek-pick-machine" | "peek-invoke-machine" | "peek-cancel-machine" => {
+                    if s.frame.remote && s.frame.ready && !s.hidden { receive(mut s,data,activated,now,file,mut out) }
+                },
+                _ => {},
+            }
+        },
+    }
+}

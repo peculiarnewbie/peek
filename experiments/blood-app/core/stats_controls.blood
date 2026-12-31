@@ -1,0 +1,96 @@
+namespace peek_core
+
+@derive(Copy)
+pub struct Position {
+    pub x: f64 = 8.0
+    pub y: f64 = 56.0
+    pub height: f64 = 0.0
+}
+
+priv fn empty_bounds() -> (f64,f64,f64) { (0.0,0.0,0.0) }
+
+pub struct StatsPanel {
+    pub position: Position = Position {}
+    pub hover: Option<u64> = .None
+    priv requested: Position = Position {}
+    priv bounds: (f64,f64,f64) = empty_bounds()
+    priv drag: Option<(u64,f64,f64)> = .None
+}
+
+@derive(Copy)
+pub enum ChartMsg {
+    Resize { width:f64, height:f64, panel:f64 }
+    Start(u64,f64,f64)
+    Move(u64,f64,f64)
+    End(u64)
+    Hover(f64,f64)
+    Leave
+}
+
+priv fn position(mut s: State) {
+    let b = s.chart.bounds
+    if b.0 <= 0.0 || b.1 <= 0.0 { return }
+    let compact = s.touch || b.0 <= 640.0
+    let head = if compact { 34.0 } else { 40.0 }
+    let w = if b.2 > 0.0 { b.2 } else if compact { 280.0 } else { 320.0 }
+    let x = std.num.clamp(s.chart.requested.x,0.0,std.num.max(b.0-w,0.0))
+    let y = std.num.clamp(s.chart.requested.y,0.0,std.num.max(b.1-head,0.0))
+    let room = std.num.max(b.1-y-8.0,head)
+    let height = if compact { std.num.min(room,std.num.max(std.f64.round(b.1*0.4),210.0)) } else { room }
+    s.chart.position = Position { x,y,height }
+}
+
+priv fn chart_event(mut s: State, event: ChartMsg, mut out: Vec<Effect>) {
+    match event {
+        .Resize { width,height,panel } => { s.chart.bounds = (width,height,panel); position(mut s) },
+        .Start(id,x,y) => {
+            s.chart.drag = .Some((id,x-s.chart.position.x,y-s.chart.position.y))
+        },
+        .Move(id,x,y) => {
+            if s.chart.drag is .Some(d) && d.0 == id {
+                s.chart.requested = Position { x:x-d.1,y:y-d.2 }
+                position(mut s)
+            }
+        },
+        .End(id) => {
+            if s.chart.drag is .Some(d) && d.0 == id {
+                s.chart.drag = .None
+                let p = s.chart.position
+                s.chart.requested = p
+                let raw = object([("x",std.json.Value.from_f64(p.x)),("y",std.json.Value.from_f64(p.y))])
+                preference(mut s,"stats-pos",raw.encode(),mut out)
+            }
+        },
+        .Hover(x,width) => {
+            s.chart.hover = .None
+            if width > 34.0 && x >= 34.0 && x < width {
+                s.chart.hover = .Some(((x-34.0)*60.0/(width-34.0)).to_u64())
+            }
+        },
+        .Leave => s.chart.hover = .None,
+    }
+}
+
+pub struct Chart {
+    pub values: Vec<f64>
+    pub max: f64
+    pub unit: str
+    pub divisor: f64
+    pub selected: Option<u64> = .None
+    pub tip: str = ""
+    pub time: str = ""
+}
+
+pub fn rate_chart(s: State) -> Chart {
+    let peak = 0.0f64
+    for kb in s.stats.rate { if kb > peak { peak = kb } }
+    let scale = chart_scale(peak)
+    let chart = Chart { values:s.stats.rate.clone(),max:scale.0,divisor:if peak >= 1024.0 { 1024.0 } else { 1.0 },unit:scale.1.clone() }
+    if s.chart.hover is .Some(slot) && slot < 60 && slot + chart.values.len() >= 60 {
+        let i = slot + chart.values.len()-60
+        chart.selected = .Some(i)
+        chart.tip = per_sec(chart.values[i])
+        chart.time = if slot == 59 { "last second" } else { "${59-slot} s ago" }
+    }
+    chart
+}

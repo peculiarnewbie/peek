@@ -1,0 +1,314 @@
+namespace peek_core
+
+@derive(Copy,Eq)
+pub enum Connection { Connecting, Live, Paused }
+
+pub struct Toolbar {
+    pub state:Connection
+    pub label:str
+    pub open:bool
+    pub home:Option<Button> = .None
+    pub apps:Vec<Button> = []
+    pub pins:Vec<Button> = []
+    pub actions:Vec<Button> = []
+    pub failure:str = ""
+}
+
+@derive(Copy,Eq)
+pub enum StatusKind { Message, Paused, Blocked }
+pub struct StatusCard {
+    pub kind:StatusKind
+    pub title:str = ""
+    pub message:str
+    pub icon:Icon = .None
+    pub action:Option<Button> = .None
+}
+
+pub struct StatsView {
+    pub title:str = "Stats"
+    pub position:Position
+    pub dragging:bool
+    pub pin:Button
+    pub close:Button
+    pub download:Button
+    pub summary:str
+    pub figures:Vec<Figure>
+    pub details:Vec<(str,str)>
+    pub chart:Chart
+    pub providers:Vec<ProviderView> = []
+}
+
+pub struct SendEntry {
+    pub combo:Chord
+    pub action:Button
+    pub windows:bool = false
+    pub note:str = ""
+}
+
+pub struct SendMenu { pub title:str = "Pressed on the machine", pub entries:Vec<SendEntry> = [], pub change:Button }
+pub enum KeyKind { Gap, Key(str), Function, Text }
+pub struct KeyView { pub kind:KeyKind, pub width:f32 }
+pub struct KeyboardRow { pub keys:Vec<KeyView> = [] }
+pub struct KeyboardView {
+    pub title:str = "Keyboard"
+    pub rows:Vec<KeyboardRow> = []
+    pub draft:Option<Editor> = .None
+    pub actions:Vec<Button> = []
+    pub function:Msg = .Control(.Fn)
+    pub text:Msg = .Control(.Dock(true))
+}
+
+pub struct ProviderPage {
+    pub id:u64
+    pub title:str
+    pub actions:Vec<Button>
+    pub status:Note
+}
+
+pub struct AppUpdates {
+    pub title:str = "App updates"
+    pub open:bool
+    pub status:AppStatus
+    pub percent:u64
+    pub headline:str
+    pub detail:str = ""
+    pub installed:str = ""
+    pub failure:str
+    pub actions:Vec<Button> = []
+}
+
+priv fn provider_icon(name:str) -> Icon {
+    match name {
+        "check" => .Check, "download" => .Download, "gear" => .Gear, "grid" => .Grid, "list" => .List,
+        "monitor" => .Monitor, "pause" => .Pause, "play" => .Play, "plus" => .Plus, "puzzle" => .Puzzle,
+        "star" => .Star, _ => .None,
+    }
+}
+
+pub fn toolbar_view(s:State, m:Machine) -> Toolbar {
+    let d = s.desktop
+    let pinned_bar = s.pref("pin") == "1"
+    let state:Connection = if !d.live { .Connecting } else if d.sleeping { .Paused } else { .Live }
+    let label = match state { .Connecting => "Connecting", .Paused => "Paused", .Live => "Live" }
+    let mon = std.num.parse_u64(s.pref("mon")) ?? 0
+    if d.live && mon < d.monitors.len() { label.push(" · ${d.monitors[mon].0}×${d.monitors[mon].1}") }
+    if d.view_only { label.push(" · view only") }
+    let bar = Toolbar { state,label,open:pinned_bar || d.bar || d.keys || !s.section.is_empty() }
+    if !s.direct { bar.home = .Some(Button { icon:.Back,title:"All machines",..destination("/",m.name,false) }) }
+    for app in shortcut_apps(m) { bar.apps.push(Button { kind:.Quiet,..button(app,app,.Frame(.Open(app.clone(),""))) }) }
+    for p in m.panels {
+        if !p.toolbar || p.view.is_null() || !pinned(s,m.id,p.name) || !advertised(m,p.name,"toolbar") { continue }
+        let disabled = text(p.view,"disabled")
+        let title = "${p.name} · ${m.name}"
+        for part in [text(p.view,"note"),disabled.clone()] { if !part.is_empty() { title.push(" · $part") } }
+        bar.pins.push(Button { kind:.Quiet,icon:provider_icon(text(p.view,"icon")),selected:yes(p.view,"active"),title,
+            enabled:!d.view_only && p.write == 0 && disabled.is_empty(),..button(p.name,text(p.view,"label"),.Provider(.Press(p.version,0))) })
+        if !p.error.is_empty() { bar.failure = "${p.name} · ${p.error}" }
+    }
+    bar.actions.push(Button { kind:.Quiet,icon:if d.sleeping { .Play } else { .Pause },
+        title:if d.sleeping { "Resume the picture" } else { "Pause the picture in this browser, keeping the connection" },
+        ..button("sleep",if d.sleeping { "Resume" } else { "Pause" },.Control(.Sleep(!d.sleeping))) })
+    let section = if s.section.is_empty() { "stream" } else { "" }
+    bar.actions.push(Button { kind:.Quiet,icon:.Sliders,selected:!s.section.is_empty(),
+        ..button("settings","Settings",.Settings(section,if s.direct { "" } else { s.current.clone() })) })
+    let open = s.pref("stats") == "open"
+    bar.actions.push(Button { kind:.Quiet,icon:.Chart,selected:open,..button("stats","Stats",.Preference("stats",if open { "off" } else { "open" })) })
+    if !d.view_only {
+        bar.actions.push(Button { kind:.Quiet,icon:.Keys,title:"Send keys: Ctrl+Alt+Del, Alt+Tab, Win…",selected:d.keys,..button("keys","Keys",.Control(.Keys)) })
+    }
+    if !s.touch {
+        bar.actions.push(Button { kind:.Quiet,icon:.Keyboard,title:"On-screen keyboard",selected:d.keyboard,..button("kbd","Keyboard",.Control(.Keyboard)) })
+    } else {
+        let direct = s.pref("touch") == "direct"
+        bar.actions.push(icon_button("touch",if direct { "Direct" } else { "Trackpad" },if direct { .Hand } else { .Trackpad },
+            .Preference("touch",if direct { "trackpad" } else { "direct" })))
+    }
+    bar.actions.push(icon_button("full",if d.fullscreen { "Exit fullscreen" } else { "Fullscreen" },if d.fullscreen { .Shrink } else { .Expand },.Control(.Fullscreen)))
+    bar.actions.push(Button { selected:pinned_bar,..icon_button("pin",if pinned_bar { "Unpin" } else { "Pin" },.Pin,.Preference("pin",if pinned_bar { "0" } else { "1" })) })
+    bar
+}
+
+pub fn send_menu(s:State, m:Machine) -> SendMenu {
+    let cfg = config(s)
+    let menu = SendMenu { change:button("change","Change these…",.Settings("keyboard",if s.direct { "" } else { m.id.clone() })) }
+    let sas = text(m.data,"sas")
+    for k in built_ins(text(m.data,"os") == "windows") {
+        if hidden_combo(field(cfg,"hideKeys"),k) { continue }
+        if text(k,"key") == "Delete" {
+            if sas.is_empty() { continue }
+            let note = if sas == "service" { "It needs peek running as a service there (peek install --service)." }
+                else if sas == "policy" { "Windows there does not take it from peek yet." } else { s.desktop.sas.clone() }
+            menu.entries.push(SendEntry { combo:chord(k),windows:true,note,
+                action:Button { enabled:sas == "ready",..button("sas","Security screen",.Control(.Send(.Sas))) } })
+        } else { menu.entries.push(SendEntry { combo:chord(k),action:button(text(k,"key"),text(k,"does"),.Control(.Send(.Combo(k.clone())))) }) }
+    }
+    let own = elements(field(cfg,"sendKeys"))
+    for i in 0u64..own.len() {
+        menu.entries.push(SendEntry { combo:chord(own[i]),action:button("own-$i",text(own[i],"does"),.Control(.Send(.Combo(own[i].clone())))) })
+    }
+    menu
+}
+
+priv fn keyboard_row(codes:[str], widths:[f32]) -> KeyboardRow {
+    let row = KeyboardRow {}
+    for i in 0u64..codes.len() {
+        let kind:KeyKind = match codes[i] { "gap" => .Gap,"fn" => .Function,"text" => .Text,_ => .Key(codes[i].clone()) }
+        row.keys.push(KeyView { kind,width:widths[i] })
+    }
+    row
+}
+
+pub fn keyboard_view(s:State) -> KeyboardView {
+    let view = KeyboardView {}
+    if s.desktop.text_dock {
+        view.draft = .Some(Editor { input:.Draft,label:"Type on the machine",value:s.desktop.draft.clone() })
+        view.actions = [button("send","Send",.Control(.SendDraft)),button("keys","Keys",.Control(.Dock(false)))]
+    } else if s.desktop.fn_keys {
+            view.rows.push(keyboard_row(["Escape","F1","F2","F3","F4","gap","NumLock","NumpadDivide","NumpadMultiply","NumpadSubtract","gap","Insert","Home","PageUp","Backspace"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0]))
+            view.rows.push(keyboard_row(["Tab","F5","F6","F7","F8","gap","Numpad7","Numpad8","Numpad9","NumpadAdd","gap","Delete","End","PageDown","gap"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0]))
+            view.rows.push(keyboard_row(["gap","F9","F10","F11","F12","gap","Numpad4","Numpad5","Numpad6","gap","gap","gap","ArrowUp","gap","gap"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0]))
+            view.rows.push(keyboard_row(["ShiftLeft","PrintScreen","ScrollLock","Pause","gap","gap","Numpad1","Numpad2","Numpad3","NumpadEnter","gap","ArrowLeft","ArrowDown","ArrowRight","ShiftRight"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0]))
+            view.rows.push(keyboard_row(["fn","ControlLeft","MetaLeft","AltLeft","Space","gap","Numpad0","NumpadDecimal","gap","gap","ControlRight","AltRight","MetaRight","text"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,2.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0]))
+        } else {
+            view.rows.push(keyboard_row(["Backquote","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9","Digit0","Minus","Equal","Backspace"],
+                [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.5]))
+            view.rows.push(keyboard_row(["Tab","KeyQ","KeyW","KeyE","KeyR","KeyT","KeyY","KeyU","KeyI","KeyO","KeyP","BracketLeft","BracketRight","Backslash"],
+                [1.5,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]))
+            view.rows.push(keyboard_row(["CapsLock","KeyA","KeyS","KeyD","KeyF","KeyG","KeyH","KeyJ","KeyK","KeyL","Semicolon","Quote","Enter"],
+                [1.75,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.75]))
+            view.rows.push(keyboard_row(["ShiftLeft","KeyZ","KeyX","KeyC","KeyV","KeyB","KeyN","KeyM","Comma","Period","Slash","ShiftRight"],
+                [2.25,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.25]))
+            view.rows.push(keyboard_row(["fn","ControlLeft","MetaLeft","AltLeft","Space","AltRight","MetaRight","ContextMenu","ControlRight","text"],
+                [1.0,1.0,1.0,1.0,5.5,1.0,1.0,1.0,1.0,1.0]))
+    }
+    view
+}
+
+priv fn per_sec(kb: f64) -> str {
+    if kb >= 1024.0 { "${std.text.fmt_f64_fixed(kb/1024.0,1)} MB/s" }
+    else { "${std.text.fmt_f64_fixed(kb,if kb < 10.0 { 1 } else { 0 })} KB/s" }
+}
+
+priv fn milliseconds(n: Option<f64>) -> str {
+    let value = n ?? return "–"
+    "${std.text.fmt_f64_fixed(value,if value < 10.0 { 1 } else { 0 })} ms"
+}
+
+pub fn stats_view(s:State) -> StatsView {
+    let t = s.stats.shown
+    let pin = s.pref("stats-pin") == "1"
+    let rate = per_sec(t.bytes_in.to_f64()/1024.0)
+    let delay = milliseconds(latency(s.stats))
+    let view = StatsView { position:s.chart.position,dragging:s.chart.drag is .Some(_),
+        pin:Button { selected:pin,..icon_button("stats-pin",if pin { "Unpin" } else { "Pin" },.Pin,.Preference("stats-pin",if pin { "0" } else { "1" })) },
+        close:icon_button("close","Close",.X,.Preference("stats","off")),
+        download:Button { enabled:s.stats.recording,icon:.Download,..button("download","Download",.Stats(s.desktop.session,.Download)) },
+        summary:"${t.frames} fps · $rate · $delay",chart:rate_chart(s),
+        figures:[Figure { label:"Frames",value:"${t.frames} fps" },Figure { label:"Receiving",value:rate },Figure { label:"Latency",value:delay }],
+        details:[("Host",milliseconds(s.stats.host)),("Round trip",milliseconds(s.stats.rtt)),("Client",milliseconds(s.stats.client)),
+            ("Received",bytes_label(s.stats.total_in)),("Sent",bytes_label(s.stats.total_out)),("First frame",milliseconds(s.stats.first)),
+            ("Sending",per_sec(t.bytes_out.to_f64()/1024.0))] }
+    let sum = 0.0f64
+    let peak = 0.0f64
+    for kb in s.stats.rate { sum += kb; if kb > peak { peak = kb } }
+    view.details.push(("Average",per_sec(sum/std.num.max(s.stats.rate.len(),1u64).to_f64())))
+    view.details.push(("Peak",per_sec(peak)))
+    view.details.push(("State",if !s.desktop.live { "offline" } else if s.desktop.sleeping { "paused" } else if s.hidden { "tab hidden" } else { "live" }))
+    view.details.push(("Frames",if t.frames == 0 { "No frames, screen unchanged" }
+        else { "${std.text.fmt_f64_fixed(t.rects.to_f64()/t.frames.to_f64(),1)} rectangles each" }))
+    view.details.append_cloned(host_details(s.stats))
+    for name in keys_of(s.desktop.pages) {
+        let page = field(s.desktop.pages,name)
+        let provider = ProviderView { name:name.clone(),title:text(page,"title"),aside:text(page,"aside") }
+        let items = elements(field(page,"items"))
+        let path = if !s.direct && s.index(s.current) is .Some(i) && shortcut_apps(s.machines[i]).contains(name) {
+            app_path(s,s.machines[i],name)
+        } else { "" }
+        for i in 0u64..items.len() {
+            if provider_item(items[i],"$name-$i",true,path,.PageItem(s.desktop.session,name.clone(),i)) is .Some(item) {
+                provider.items.push(item.clone())
+            }
+        }
+        view.providers.push(move provider)
+    }
+    view
+}
+
+pub fn provider_page(s:State, m:Machine) -> ProviderPage {
+    let page = ProviderPage { id:s.frame.id,title:"${s.page} from ${m.name}",actions:[],status:Note { text:"" } }
+    if !s.direct {
+        page.actions.push(destination("/","Machines",false))
+        let star = "${m.id}/${s.page}"
+        if !s.route.is_empty() { star.push("/${s.route}") }
+        let on = s.pref("favorite") == star
+        page.actions.push(Button { selected:on,..icon_button("star","Favorite",.Star,.Shortcut("favorite",if on { "" } else { star.clone() })) })
+    }
+    page.actions.push(button("screen","Screen",.Frame(.Open("",""))))
+    if !s.frame.error.is_empty() {
+        page.status = Note { tone:.Error,text:s.frame.error.clone() }
+        page.actions.push(button("retry","Retry",.Frame(.Renew)))
+    } else if s.frame.id == 0 { page.status = Note { tone:.Busy,text:"Opening…" } }
+    page
+}
+
+priv fn draw_desktop<V,K:Kit<V>>(s:State, m:Machine, kit:K, mut v:V) {
+    let d = s.desktop
+    if s.direct && s.pairing.open { kit.pair(mut v,pair_form(s)); return }
+    if !s.page.is_empty() { kit.provider(mut v,provider_page(s,m)); return }
+    kit.toolbar(mut v,toolbar_view(s,m))
+    if d.sleeping {
+        kit.status(mut v,StatusCard { kind:.Paused,title:"Paused",icon:.Pause,
+            message:if d.auto_slept { "Paused while this window is in the background. It resumes when you come back." }
+                else { "Nothing is being sent. Click anywhere or press Space to resume." },
+            action:.Some(button("resume","Resume",.Control(.Sleep(false)))) })
+    } else if !d.message.is_empty() {
+        let card = StatusCard { kind:.Message,message:d.message.clone() }
+        if !d.action.is_empty() {
+            let action:Control = match d.action { "Reload" => .Reload,"Pair again" => .Repair,_ => .Retry }
+            card.action = .Some(Button { kind:.Primary,..button("action",d.action,.Control(action)) })
+        }
+        kit.status(mut v,card)
+    }
+    if d.blocked {
+        kit.status(mut v,StatusCard { kind:.Blocked,icon:.Shield,
+            message:"The window in front on the host runs as administrator, so it ignores remote input. Start peek as administrator to control it." })
+    }
+    if s.pref("stats") == "open" { kit.stats(mut v,stats_view(s)) }
+    if d.keys && !d.view_only { kit.send_keys(mut v,send_menu(s,m)) }
+    if (d.keyboard || s.touch) && !d.view_only { kit.keyboard(mut v,keyboard_view(s)) }
+}
+
+pub fn app_view(s:State) -> AppUpdates {
+    let app = s.app
+    let view = AppUpdates { open:app.open,status:app.status,percent:app.percent,headline:headline(app),failure:app.failure.clone() }
+    if !app.open {
+        view.actions.push(button("updates",if app.status == .None { "App updates" } else { headline(app) },.App(.Open(true))))
+        return view
+    }
+    view.actions.push(button("done","Done",.App(.Open(false))))
+    match app.status {
+        .Available => {
+            view.detail = "${app.size} bytes to download. Your machines stay paired."
+            view.actions.push(Button { enabled:!app.checking,..button("download","Download update",.App(.Download)) })
+        },
+        .Downloading => view.actions.push(Button { enabled:!app.cancelling,..button("cancel","Cancel",.App(.Cancel)) }),
+        .Permission | .Ready | .Installer => {
+            if app.status == .Permission { view.detail = "Turn on “Allow from this source” for Peek, then come back." }
+            if app.status == .Installer { view.detail = "Android is asking you to approve the update." }
+            view.actions.push(button("install","Install update",.App(.Install)))
+            if app.status == .Ready && app.offer_notice { view.actions.push(button("notify","Notify me when it is installed",.App(.Notify))) }
+        },
+        .Installing => view.detail = "Peek closes and opens again when it is done.",
+        .None => view.detail = "You choose when to download and install an update.",
+    }
+    if app.status is .None | .Available {
+        view.actions.push(Button { enabled:!app.checking,..button("check","Check for updates",.App(.Check)) })
+    }
+    if !app.installed.is_empty() { view.installed = "Peek ${app.installed}, build ${app.installed_build}" }
+    view
+}

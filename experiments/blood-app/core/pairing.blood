@@ -1,0 +1,177 @@
+namespace peek_core
+
+pub struct Pairing {
+    pub open: bool = false
+    pub host: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub scan: u64 = 0
+    pub scan_note: str = ""
+    pub refused: bool = false
+    pub request: u64 = 0
+    priv checking: bool = false
+    priv expected: str = ""
+    priv name: str = ""
+}
+
+pub enum PairMsg { Add, Host(str), Code(str), Submit, Scan, Scanned(u64, str), CameraError(u64,bool), CameraSettings, Cancel }
+
+pub fn device_label(ua: str, android: bool) -> str {
+    if android { return "Peek app on Android" }
+    let os = "unknown"
+    for (needle, label) in [("Android","Android"), ("iPhone","iOS"), ("iPad","iOS"), ("Windows","Windows"), ("Mac OS","macOS"), ("Linux","Linux")] {
+        if ua.contains(needle) { os = label.clone(); break }
+    }
+    let browser = "browser"
+    for (needle, label) in [("Edg/","Edge"), ("Firefox/","Firefox"), ("Chrome/","Chrome"), ("Safari/","Safari")] {
+        if ua.contains(needle) { browser = label.clone(); break }
+    }
+    "$browser on $os"
+}
+
+priv fn exchange(mut s: State, mut out: Vec<Effect>) {
+    let id = s.issue()
+    s.pairing.request = id
+    s.pairing.checking = false
+    let label = if s.android { "Peek app on Android" } else { s.label.clone() }
+    let body = object([("code", string(s.pairing.code.trim())), ("label", string(label))])
+    out.push(.Http(Request { id, host: s.pairing.host.clone(), path: "/api/pair", timeout_ms: 20000,
+        post: .Some(Secret.new(body.encode())) }))
+}
+
+priv fn submit(mut s: State, mut out: Vec<Effect>) {
+    if s.pairing.code.trim().is_empty() { return }
+    s.pairing.error = ""
+    s.pairing.open = true
+    if s.direct {
+        disconnect(mut s, mut out)
+        s.pairing.host = ""
+        exchange(mut s, mut out)
+        return
+    }
+    let host = clean_host(s.pairing.host)
+    if !machine_host(host) {
+        s.pairing.error = "Enter the machine’s full Tailscale name, as `peek pair` prints it, like my-pc.tail1234.ts.net."
+        return
+    }
+    s.pairing.host = host.clone()
+    s.pairing.checking = true
+    s.pairing.request = s.issue()
+    about(mut out, s.pairing.request, host, 20000)
+}
+
+priv fn pair(mut s: State, move msg: PairMsg, mut out: Vec<Effect>) {
+    if s.pairing.request != 0 && !(msg is .Cancel) { return }
+    match msg {
+        .Add => { s.pairing.open = true; if s.path != "/" { visit(mut s,"/",true,false,mut out) } },
+        .Host(raw) => {
+            if parse_link(raw) is .Some(link) {
+                s.pairing.host = link.host.clone()
+                s.pairing.code = link.code.clone()
+            } else { s.pairing.host = raw.clone() }
+        },
+        .Code(code) => s.pairing.code = code.clone(),
+        .Submit => submit(mut s, mut out),
+        .Scan => {
+            if s.direct || s.pairing.scan != 0 { return }
+            s.pairing.scan = s.issue()
+            s.pairing.scan_note = "Point the camera at the QR code that peek pair shows."
+            s.pairing.refused = false
+            s.pairing.error = ""
+            out.push(.Scan(s.pairing.scan))
+        },
+        .Scanned(id, raw) => {
+            if id == 0 || id != s.pairing.scan { return }
+            let url = (try std.url.parse(raw.trim())).ok()
+            if url is .Some(parsed) && parsed.origin() == s.origin && parse_link(raw) is .Some(link) {
+                s.pairing.scan = 0
+                out.push(.StopScan)
+                s.pairing.host = link.host.clone()
+                s.pairing.code = link.code.clone()
+                submit(mut s, mut out)
+            } else { s.pairing.scan_note = "That QR code is not a peek pairing link. Try the one that peek pair shows." }
+        },
+        .CameraError(id, denied) => {
+            if id == 0 || id != s.pairing.scan { return }
+            s.pairing.refused = denied
+            s.pairing.scan_note = if denied { "Camera access is blocked. Allow it, or scan the code with the camera app instead." }
+                else { "No camera is available." }
+        },
+        .CameraSettings => {
+            if s.android && s.pairing.scan != 0 && s.pairing.refused {
+                s.pairing.scan = 0
+                out.push(.StopScan)
+                out.push(.CameraSettings)
+            }
+        },
+        .Cancel => {
+            if s.pairing.scan != 0 { out.push(.StopScan); s.pairing.scan = 0 }
+            else { s.pairing = Pairing {} }
+        },
+    }
+}
+
+priv fn probe_error(host: str, r: Reply, denied: bool) -> str {
+    if stopped(r.status) { return "Tailscale reached $host, but peek is not running there (HTTP ${r.status}). Start peek on that machine (or run `peek install`) and try again." }
+    if r.status == 404 || r.ok() { return "$host answered, but peek is not running on that address. Check which port `peek pair` set up on the machine." }
+    if r.timeout { return "Timed out reaching $host. Check that Tailscale is connected on this device and that no VPN or DNS setting is blocking *.ts.net." }
+    if r.status != 0 { return "$host answered with HTTP ${r.status}." }
+    if denied { return BLOCKED_HELP.clone() }
+    "Cannot reach $host. Check that Tailscale is connected on this device, that peek is running there, and that `peek pair` worked."
+}
+
+priv fn paired(mut s: State, r: Reply, mut out: Vec<Effect>) {
+    s.pairing.request = 0
+    let info = value(r)
+    let host = s.pairing.host.clone()
+    if s.pairing.checking {
+        if !r.ok() || !valid_about(info) || !is_route(text(info, "id")) {
+            s.pairing.error = probe_error(host, r, s.denied)
+            return
+        }
+        s.pairing.expected = text(info, "id")
+        s.pairing.name = text(info, "name")
+        exchange(mut s, mut out)
+        return
+    }
+    let token = text(info, "token")
+    if !r.ok() || token.is_empty() {
+        let who = if s.direct { s.machines[0].name.clone() } else { "the machine" }
+        s.pairing.error = match r.status {
+            403 if !s.direct && text(info, "error") == "origin" => "This machine does not accept this site. Start peek there with --web ${s.origin}.",
+            403 => "That code is wrong, used or expired. Run `peek pair` on $who for a new one.",
+            429 => "Too many wrong codes. Wait a minute and try again.",
+            0 => if s.direct { "$who did not answer. Try again." } else { "The machine did not answer. Try again." },
+            _ => if s.direct { "$who refused to pair (HTTP ${r.status})." } else { "The machine refused to pair (HTTP ${r.status})." },
+        }
+        return
+    }
+    if s.direct {
+        s.machines[0].token = Secret.new(token)
+        save(mut out, "token", token)
+        s.pairing = Pairing {}
+        connect(mut s, mut out)
+        return
+    }
+    let id = text(info, "id")
+    if id != s.pairing.expected {
+        s.pairing.error = "The machine changed while pairing. Try again."
+        return
+    }
+    let old: Vec<str> = []
+    for m in mut s.machines {
+        m.probe = 0
+        if m.host == host || m.id == id { old.push(m.id.clone()) }
+    }
+    for previous in old { forget(mut s, previous, previous == id, mut out) }
+    let name = text(info, "name")
+    if name.is_empty() { name = s.pairing.name.clone() }
+    s.machines.push(Machine { id: id.clone(), host, name, token: Secret.new(token),
+        reach: .Up, data: object([("added", number(r.now))]) })
+    s.pairing = Pairing {}
+    save_machines(s, mut out)
+    let i = s.machines.len() - 1
+    let name_in_path = slug(s.machines.view_of(), s.machines[i])
+    if machine_at(s, name_in_path) == id { visit(mut s, "/screen/$name_in_path", true, false, mut out) }
+    else { probe_all(mut s, mut out) }
+}

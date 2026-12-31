@@ -1,0 +1,58 @@
+namespace peek_core
+
+pub struct Fleet {
+    pub busy: bool = false
+    pub action: HostAction = .Check
+    pub message: str = ""
+    pub errors: Vec<str> = []
+    priv targets: Vec<str> = []
+}
+
+priv fn fleet_busy(s: State) -> bool {
+    s.fleet.busy || (s.machines.any { m => m.reach == .Up && m.updating.step != .Idle })
+}
+
+priv fn start_fleet(mut s: State, action: HostAction, mut out: Vec<Effect>) {
+    if s.direct || action == .Restart || fleet_busy(s) { return }
+    let targets: Vec<str> = []
+    for i in 0u64..s.machines.len() {
+        if action == .Upgrade && text(s.machines[i].data,"update").is_empty() { continue }
+        host_action(mut s,i,action,false,mut out)
+        if s.machines[i].updating.step != .Idle {
+            targets.push(s.machines[i].id.clone())
+            if action == .Check { s.machines[i].updating.message = "" }
+        }
+    }
+    if !targets.is_empty() { s.fleet = Fleet { busy:true,action,targets } }
+}
+
+priv fn finish_fleet(mut s: State) {
+    if !s.fleet.busy { return }
+    let remaining: Vec<str> = []
+    for id in s.fleet.targets {
+        let i = s.index(id) ?? continue
+        let m = s.machines[i]
+        if m.updating.step != .Idle { remaining.push(id.clone()); continue }
+        if m.reach == .Changed { s.fleet.errors.push("${m.name}: Host changed") }
+        else if !m.updating.error.is_empty() { s.fleet.errors.push("${m.name}: ${m.updating.error}") }
+    }
+    s.fleet.targets = move remaining
+    if s.fleet.targets.is_empty() {
+        s.fleet.busy = false
+        if s.fleet.errors.is_empty() {
+            s.fleet.message = if s.fleet.action == .Check { "All up to date" } else { "Updated" }
+        }
+    }
+}
+
+test "fleet progress ends after the last host and retains a failure by machine" {
+    let s = loaded("/")
+    for m in mut s.machines { m.reach = .Up; m.probe = 0 }
+    assert update(mut s,.Host("",.Check)).len() == 2 && s.fleet.busy
+    assert update(mut s,.Host("",.Check)).is_empty()
+    let _ = answer(mut s,s.machines[1].updating.request,r#"{"id":"second","protocol":4}"#)
+    assert s.fleet.busy && s.fleet.errors.len() == 1
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"id":"first","protocol":4,"update_check":true}"#)
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"t":"checked","version":"1","update":null}"#)
+    assert !s.fleet.busy && s.fleet.errors[0].starts_with("Laptop") && s.fleet.message.is_empty()
+}

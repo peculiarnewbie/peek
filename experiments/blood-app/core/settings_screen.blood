@@ -1,0 +1,326 @@
+namespace peek_core
+
+pub enum RowControl {
+    Value
+    Segmented(Vec<Button>)
+    Switch(Button)
+    Choice(Vec<Button>)
+    Presets(PresetPicker)
+    Rules(Rules)
+    Actions(Vec<Button>)
+    PairCode { id:u64, code:str, left:u64, duration:str }
+}
+
+pub struct PresetPicker {
+    pub choices:Vec<Button> = []
+    pub name:Option<Editor> = .None
+    pub actions:Vec<Button> = []
+}
+
+pub struct SettingsRow {
+    pub key:str
+    pub title:str
+    pub description:str = ""
+    pub value:str = ""
+    pub wide:bool = false
+    pub source:Option<Source> = .None
+    pub origin:str = ""
+    pub reset:Option<Button> = .None
+    pub overrides:Option<Button> = .None
+    pub control:RowControl = .Value
+}
+
+pub struct Group {
+    pub title:str = ""
+    pub note:str = ""
+    pub help:str = ""
+    pub rows:Vec<SettingsRow> = []
+    pub reach:Option<Reach> = .None
+    pub status:str = ""
+    pub tone:Tone = .Normal
+}
+
+pub struct SettingsPage {
+    pub title:str = "Settings"
+    pub sections:Vec<Button> = []
+    pub crumb:str = ""
+    pub close:Button
+    pub scope_label:str = "Changing settings for"
+    pub scopes:Vec<Button> = []
+    pub groups:Vec<Group> = []
+    pub plugins:Option<Plugins> = .None
+    pub fleet:Option<FleetView> = .None
+}
+
+priv fn row(s:State, key:str, title:str, desc:str, move control:RowControl) -> SettingsRow {
+    let source = s.settings.source(s.scope,key)
+    let r = SettingsRow { key:key.clone(),title:title.clone(),description:desc.clone(),control,source:.Some(source) }
+    if source == .Machine { r.origin = "Set for this machine" }
+    if source == .All { r.origin = if s.scope.is_empty() { "Changed" } else { "From all machines" } }
+    if source == .Machine || (source == .All && s.scope.is_empty()) {
+        let hint = if s.scope.is_empty() { "Reset to default" } else { "Use the value for all machines" }
+        r.reset = .Some(icon_button("reset",hint,.Undo,.Change(s.scope.clone(),key.clone(),.Null)))
+    }
+    let ids = s.settings.overrides(key)
+    if s.scope.is_empty() && !ids.is_empty() {
+        let id = if ids.contains(s.current) { s.current.clone() } else { ids[0].clone() }
+        let label = if ids.len() == 1 { "1 machine has its own" } else { "${ids.len()} machines have their own" }
+        if id == s.current && s.index(id) is .Some(i) { label = "${s.machines[i].name} has its own" }
+        let names:Vec<str> = []
+        for other in ids {
+            names.push(if s.index(other) is .Some(i) { s.machines[i].name.clone() } else { "a removed machine" })
+        }
+        r.overrides = .Some(Button { kind:.Quiet,title:"Set separately for ${std.text.join(names,", ")}. Click to see.",
+            ..button("overrides",label,.Settings(s.section.clone(),id)) })
+    }
+    r
+}
+
+priv fn choice(s:State, key:str, title:str, desc:str, choices:[(str,std.json.Value)]) -> SettingsRow {
+    let selected = field(s.settings.resolve(s.scope),key)
+    let buttons:Vec<Button> = []
+    for (label,value) in choices {
+        buttons.push(Button { selected:selected == value,..button(label,label,.Change(s.scope.clone(),key.clone(),value.clone())) })
+    }
+    row(s,key,title,desc,.Segmented(buttons))
+}
+
+priv fn toggle(s:State, key:str, title:str, desc:str, default_on:bool) -> SettingsRow {
+    let on = if default_on { s.pref(key) != "0" } else { s.pref(key) == "1" }
+    let action = Button { selected:on,..button(key,if on { "On" } else { "Off" },.Preference(key.clone(),if on { "0" } else { "1" })) }
+    SettingsRow { key:key.clone(),title:title.clone(),description:desc.clone(),control:.Switch(action) }
+}
+
+priv fn stream_group(s:State, device:str) -> Group {
+    let group = Group {}
+    let presets = s.settings.presets()
+    let selected = matching_preset(s.settings,s.scope)
+    let picker = PresetPicker {}
+    if selected is .None { picker.choices.push(Button { enabled:false,selected:true,..button("custom","Custom",.Nothing) }) }
+    for i in 0u64..presets.len() {
+        let name = text(presets[i],"name")
+        picker.choices.push(Button { selected:selected == .Some(i),..button("preset-$i",name,.Apply(i)) })
+    }
+    if s.naming {
+        picker.name = .Some(Editor { input:.Preset,label:"Name",value:s.preset_name.clone() })
+        picker.actions = [Button { kind:.Primary,enabled:!s.preset_name.trim().is_empty(),..button("save","Save",.Preset(s.preset_name.clone(),false)) },
+            button("cancel","Cancel",.NamePreset(false))]
+    } else if selected is .Some(i) && i >= 3 {
+        let name = text(presets[i],"name")
+        picker.actions.push(icon_button("delete","Delete the preset $name",.X,.Preset(name.clone(),true)))
+    } else if selected is .None { picker.actions.push(button("name","Save as preset",.NamePreset(true))) }
+    group.rows.push(SettingsRow { key:"presets",title:"Preset",control:.Presets(picker),
+        description:"Quality, resolution, motion and frame rate together. Yours are kept in this $device." })
+    let cfg = s.settings.resolve(s.scope)
+    let quality = quality_pair(text(cfg,"quality"))
+    group.rows.push(choice(s,"fps","Frame rate","At most, per second.",[("60",number(60)),("30",number(30)),("15",number(15)),("10",number(10))]))
+    group.rows.push(choice(s,"quality","Quality","Out of 100: ${quality.0} while changing, ${quality.1} once still.",
+        [("Fastest",string("lowest")),("Fast",string("low")),("Medium",string("med")),("High",string("high"))]))
+    let scale = choice(s,"scale","Resolution","Auto: half where the window shows the screen much smaller than it is.",
+        [("Auto",string("auto")),("Half",number(2)),("Full",number(1))])
+    let mon = std.num.parse_u64(s.pref("mon")) ?? 0
+    let current = (s.direct || s.scope == s.current) && mon < s.desktop.monitors.len()
+    if current {
+        let size = s.desktop.monitors[mon]
+        let auto = text(cfg,"scale") == "auto"
+        let factor = if auto { s.desktop.sent_scale } else { field(cfg,"scale").as_u64() ?? 1 }
+        scale.value = "${(size.0+factor-1)/factor} × ${(size.1+factor-1)/factor}"
+        if auto && factor == 2 { scale.value.push(" (half)") }
+    }
+    group.rows.push(move scale)
+    group.rows.push(choice(s,"soft","Motion","Soft: changing parts at half resolution.",[("Sharp",boolean(false)),("Soft",boolean(true))]))
+    group.rows.push(choice(s,"lossless","Lossless text","Text and flat UI exact; photos stay lossy.",[("Off",boolean(false)),("On",boolean(true))]))
+    if current && s.desktop.monitors.len() > 1 {
+        let options:Vec<Button> = []
+        for i in 0u64..s.desktop.monitors.len() { options.push(Button { selected:mon == i,..button("mon-$i","${i+1}",.Control(.Monitor(i))) }) }
+        let size = s.desktop.monitors[mon]
+        group.rows.push(SettingsRow { key:"monitor",title:"Monitor",control:.Segmented(options),
+            description:"This ${device}'s choice, kept for each machine. ${size.0} × ${size.1}." })
+    }
+    group
+}
+
+priv fn keyboard_group(s:State) -> Group {
+    let g = Group {}
+    if !s.android {
+        let desc = if s.can_lock { "In fullscreen, keys your desktop would act on (Alt+Tab, Super) go to the machine instead. Hold Esc to leave fullscreen." }
+            else { "This browser keeps your desktop's shortcuts (Super, Alt+Tab) even in fullscreen; Chrome and Edge can pass them on. A key remap can stand in for them." }
+        g.rows.push(choice(s,"lockKeys","Desktop shortcuts in fullscreen",desc,[("Stay here",boolean(false)),("Go to the machine",boolean(true))]))
+    }
+    let meta = if s.apple_keys { "Cmd" } else if s.label.ends_with("Windows") { "Win" } else { "Super" }
+    let extra = if s.apple_keys { ", and Cmd shortcuts stay with the browser" } else { "" }
+    g.rows.push(choice(s,"metaKey","The $meta key","When $meta goes to the machine. Outside fullscreen your own desktop acts on it too${extra}.",
+        [("In fullscreen",string("fullscreen")),("Always",string("always")),("Never",string("never"))]))
+    for (kind,title,desc) in [
+        (RuleKind.Key,"Key remaps","A key pressed here becomes another key on the machine. Pick a key your own desktop does not use, so it reaches the browser: Right Alt as Super, say, when your desktop takes Super for itself."),
+        (RuleKind.Shortcut,"Shortcut remaps","A combination pressed here becomes another on the machine. Its modifiers wait to be sent until it is clear the combination is not one of these."),
+        (RuleKind.BuiltIn,"Send keys menu","The toolbar's Keys menu presses these on the machine, for combinations your desktop keeps for itself, so the browser never sees them. Click one to leave it out of the menu, or to put it back."),
+        (RuleKind.Send,"Your own in the Send keys menu","Combinations of your own, after those above in the menu, each with what it does there if you like.")] {
+        g.rows.push(SettingsRow { wide:true,..row(s,rule_key(kind),title,desc,.Rules(rules_view(s,kind))) })
+    }
+    g
+}
+
+priv fn general(s:State, device:str) -> Vec<Group> {
+    let desc = "Images copied on either side, up to 8 MB."
+    if !s.origin.starts_with("https://") { desc.push(" Pasting only: this page is not HTTPS.") }
+    if s.android { desc.push(" Paste one into Send text.") }
+    if !s.current.is_empty() && !s.desktop.clipboard { desc.push(" The machine shown has the clipboard turned off.") }
+    let clip = choice(s,"clipImages","Clipboard images",desc,[("Off",boolean(false)),("On",boolean(true))])
+    let g = Group { title:"This $device",note:"the same for every machine" }
+    if !s.android { g.rows.push(toggle(s,"pause","Pause when unfocused","Stop the picture while this window is in the background.",true)) }
+    g.rows.push(toggle(s,"pin","Pin the toolbar","Keep it open instead of a dot until hovered.",false))
+    g.rows.push(toggle(s,"stats-pin","Pin the stats","Keep the stats panel open over the screen.",false))
+    g.rows.push(toggle(s,"stats-record","Keep a stats record","The last few minutes of the stream in detail, for Download in Stats. Off: nothing is kept, and the machine sends its own figures only while Stats is open.",true))
+    if s.touch {
+        let direct = s.pref("touch") == "direct"
+        g.rows.push(SettingsRow { key:"touch",title:"Touch",description:"Trackpad: a finger moves the pointer, tap to click. Direct: tap where you want to click.",
+            control:.Segmented([Button { selected:!direct,..button("trackpad","Trackpad",.Preference("touch","trackpad")) },
+                Button { selected:direct,..button("direct","Direct",.Preference("touch","direct")) }]) })
+        if !s.desktop.view_only { g.rows.push(toggle(s,"scroll-strip","Scroll strip","One finger scrolls at the right edge.",false)) }
+    }
+    [Group { rows:[clip] },g]
+}
+
+priv fn shortcut_groups(s:State, device:str) -> Vec<Group> {
+    let g = Group { title:"App icon",note:"this $device",help:"Tap the installed app icon for Machines. Long-press it for shortcuts." }
+    let fav = s.pref("favorite")
+    let value = if fav.is_empty() { "Machines" } else { "Unavailable (opens Machines)" }
+    let parts = fav.split("/")
+    if s.index(parts[0]) is .Some(i) && path_for(s,fav,true) != "/" {
+        let app = if parts.len() > 1 { if parts.len() == 3 { "${parts[1]}/${parts[2]}" } else { parts[1].clone() } } else { "Desktop" }
+        value = "${s.machines[i].name} · $app"
+    }
+    g.rows.push(SettingsRow { key:"favorite",title:"Favorite",value,description:"Tap the star on a machine or app page to set or clear it." })
+    for slot in ["shortcut-a","shortcut-b"] {
+        let options:Vec<Button> = []
+        let saved = s.pref(slot)
+        options.push(Button { selected:saved.is_empty(),..button("home","Machines",.Shortcut(slot.clone(),"")) })
+        if !saved.is_empty() && path_for(s,saved,false) == "/" {
+            options.push(Button { enabled:false,selected:true,..button("unavailable","Unavailable (opens Machines)",.Nothing) })
+        }
+        for m in s.machines {
+            let name = if (s.machines.any { other => m.id != other.id && m.name == other.name }) { "${m.name} (${m.host})" } else { m.name.clone() }
+            options.push(Button { selected:saved == m.id,..button(m.id,"$name · Desktop",.Shortcut(slot.clone(),m.id.clone())) })
+            for app in shortcut_apps(m) {
+                let key = "${m.id}/$app"
+                options.push(Button { selected:saved == key,..button(key,"$name · $app",.Shortcut(slot.clone(),key.clone())) })
+            }
+        }
+        g.rows.push(SettingsRow { key:slot.clone(),title:if slot == "shortcut-a" { "Shortcut A" } else { "Shortcut B" },wide:true,control:.Choice(options) })
+    }
+    let groups:Vec<Group> = [g,Group { title:"Toolbar shortcuts",note:"off by default, per machine",
+        help:"Pin an action to the desktop toolbar in this $device. Only pin actions from providers you trust." }]
+    for m in s.machines {
+        if !s.scope.is_empty() && s.scope != m.id { continue }
+        let group = Group { title:m.name.clone(),note:m.host.clone() }
+        for p in m.panels {
+            if !p.toolbar { continue }
+            let on = pinned(s,m.id,p.name)
+            let desc = text(p.view,"disabled")
+            if desc.is_empty() { desc = text(p.view,"note") }
+            if p.view.is_null() { desc = if p.read != 0 { "Loading…" } else { "No shortcut available." } }
+            let r = SettingsRow { key:p.name.clone(),title:p.name.clone(),description:desc,value:text(p.view,"label"),wide:true }
+            if on || !p.view.is_null() {
+                r.control = .Switch(Button { selected:on,..button(p.name,if on { "On" } else { "Off" },.Provider(.Pin(m.id.clone(),p.name.clone(),!on))) })
+            }
+            group.rows.push(move r)
+        }
+        if group.rows.is_empty() { group.help = "No providers offer toolbar shortcuts on this machine." }
+        groups.push(move group)
+    }
+    groups
+}
+
+priv fn machine_groups(s:State) -> Vec<Group> {
+    let groups:Vec<Group> = []
+    if s.machines.is_empty() { groups.push(Group { help:"No machines paired." }) }
+    for m in s.machines {
+        let g = Group { title:m.name.clone(),note:m.host.clone() }
+        let version = text(m.data,"version")
+        let available = text(m.data,"update")
+        let actions:Vec<Button> = []
+        let idle = m.updating.step == .Idle
+        if s.direct {
+            if !s.desktop.view_only && !version.is_empty() {
+                let label = if !idle { m.updating.message.clone() } else if available.is_empty() { "Check for updates" } else { "Update to $available" }
+                let verb:HostAction = if available.is_empty() { .Check } else { .Upgrade }
+                actions.push(Button { enabled:idle,..button("update",label,.Host(m.id.clone(),verb)) })
+                actions.push(Button { enabled:idle,..button("restart","Restart peek",.Host(m.id.clone(),.Restart)) })
+                if m.updating.current { g.help = "Up to date"; g.tone = .Good }
+            }
+        } else {
+            g.reach = .Some(m.reach)
+            g.status = reach_label(m.reach)
+            if !available.is_empty() {
+                if !version.is_empty() { version.push(" · ") }
+                version.push("$available available")
+                if m.reach == .Up { actions.push(Button { enabled:idle,kind:.Primary,..button("update","Update",.Host(m.id.clone(),.Upgrade)) }) }
+            }
+            if m.reach == .Up { actions.push(Button { enabled:idle,..button("restart","Restart",.Host(m.id.clone(),.Restart)) }) }
+            actions.push(destination("/screen/${slug(s.machines.view_of(),m)}","Open",false))
+            actions.push(destination(app_path(s,m,"plugins"),"Plugins",false))
+            if !m.updating.message.is_empty() { g.help = m.updating.message.clone(); g.tone = .Busy }
+        }
+        if !m.updating.error.is_empty() { g.help = m.updating.error.clone(); g.tone = .Error }
+        if !s.direct || !version.is_empty() {
+            g.rows.push(SettingsRow { key:m.id.clone(),title:"peek",value:version,control:.Actions(actions) })
+        }
+        if has(s.tile_settings,m.id) {
+            let on = yes(s.tile_settings,m.id)
+            g.rows.push(SettingsRow { key:"tiles",title:"Remember screen tiles",
+                description:"Experimental. Saves up to 128 MiB of this machine’s screen unencrypted in this browser for faster returns at full resolution. Off clears saved tiles.",
+                control:.Switch(Button { selected:on,..button("tiles",if on { "On" } else { "Off" },.Tiles(m.id.clone(),!on)) }) })
+        }
+        if m.id == s.current && s.desktop.live && !s.desktop.view_only {
+            let d = s.desktop
+            let control:RowControl = if d.offer_left == 0 {
+                .Actions([button("pair",if d.offer_expired { "Code expired: show a new one" } else { "Show a pairing code" },.Control(.Send(.PairCode)))])
+            } else {
+                let seconds = d.offer_left % 60
+                let pad = if seconds < 10 { "0" } else { "" }
+                .PairCode { id:d.offer_id,code:d.offer_code.clone(),left:d.offer_left,
+                    duration:"Works once, for ${d.offer_left/60}:$pad$seconds." }
+            }
+            g.rows.push(SettingsRow { key:"pair",title:"Pair a device",wide:true,description:d.offer_help.clone(),control })
+        }
+        groups.push(move g)
+    }
+    groups
+}
+
+pub fn settings_view(s:State) -> SettingsPage {
+    let page = SettingsPage { close:icon_button("close","Close settings",.X,.Settings("","")) }
+    for (key,title,icon) in [("stream","Stream",Icon.Picture),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
+        ("toolbar","Shortcuts",Icon.Star),("plugins","Plugins",Icon.Puzzle),("machines",if s.direct { "This machine" } else { "Machines" },Icon.Monitor)] {
+        if s.direct && key == "toolbar" { continue }
+        if key == s.section { page.crumb = title.clone() }
+        page.sections.push(Button { icon,kind:.Quiet,selected:key == s.section,..button(key,title,.Settings(key.clone(),s.scope.clone())) })
+    }
+    if !s.direct && !one_of(s.section,["machines","plugins"]) {
+        page.scopes.push(Button { selected:s.scope.is_empty(),..button("all","All machines",.Settings(s.section.clone(),"")) })
+        for m in s.machines {
+            page.scopes.push(Button { selected:m.id == s.scope,..button(m.id,m.name,.Settings(s.section.clone(),m.id.clone())) })
+        }
+    }
+    let device = if s.android { "app" } else { "browser" }
+    match s.section {
+        "stream" => page.groups.push(stream_group(s,device)),
+        "keyboard" => page.groups.push(keyboard_group(s)),
+        "general" => page.groups = general(s,device),
+        "toolbar" => page.groups = shortcut_groups(s,device),
+        "machines" => {
+            page.groups = machine_groups(s)
+            if !s.direct && !s.machines.is_empty() { page.fleet = .Some(fleet_view(s)) }
+        },
+        "plugins" if !s.direct => page.plugins = .Some(plugins_view(s)),
+        "plugins" => {
+            if !s.machines.is_empty() && (providers(s.machines[0]).any { p => text(p,"name") == "plugins" && yes(p,"frame") }) {
+                page.groups.push(Group { rows:[SettingsRow { key:"plugins",title:"Plugins",
+                    control:.Actions([button("manage","Manage plugins",.Frame(.Open("plugins","")))]) }] })
+            } else { page.groups.push(Group { help:"This machine has no plugins page (an older peek)." }) }
+        },
+        _ => {},
+    }
+    page
+}

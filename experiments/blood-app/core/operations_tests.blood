@@ -1,0 +1,188 @@
+namespace peek_core
+
+priv const HANDLE: str = "0123456789abcdef0123456789abcdef"
+priv const CATALOG: str = r#"{"t":"operations","machine":"first","installation":"original","contract":"peek.jobs.v1","viewOnly":false,"operations":{"summary":{"effect":"read","label":"Totals"},"run":{"effect":"write","label":"Run"},"upload":{"effect":"write","file":true,"label":"Save a file"}}}"#
+
+priv fn from_page(mut s: State, data: std.json.Value, activated: bool, file: Option<Upload>) -> Vec<Effect> {
+    update(mut s,.Frame(.Message { id:s.frame.id,origin:"https://desk.example.test",data:data.clone(),
+        activated,now:12345678,file:file.clone() }))
+}
+
+priv fn opened() -> State {
+    let s = loaded("/screen/desk/jobs")
+    let _ = answer(mut s,s.frame.request,r#"{"ticket":"page-ticket","path":"/p/jobs/","remote":true}"#)
+    let _ = from_page(mut s,json(r#"{"t":"peek-hello"}"#),false,.None)
+    s
+}
+
+priv fn pick_request(name: str) -> std.json.Value {
+    object([("t",string("peek-pick-machine")),("ref",string("remote:1")),("operation",string(name))])
+}
+
+priv fn invocation(args: std.json.Value) -> std.json.Value {
+    object([("t",string("peek-invoke-machine")),("ref",string("remote:2")),("handle",string(HANDLE)),("args",args.clone())])
+}
+
+priv fn picked(name: str) -> State {
+    let s = opened()
+    let _ = from_page(mut s,pick_request(name),true,.None)
+    let _ = answer(mut s,s.op.request,CATALOG)
+    let target = json(CATALOG)
+    put(mut target,"machine",string("second"))
+    let _ = answer(mut s,s.op.choices[0].request,target.encode())
+    let _ = update(mut s,.Operation(.Choose(s.op.id,"second")))
+    let _ = update(mut s,.Operation(.Random(s.op.id,HANDLE.clone(),12345678)))
+    s
+}
+
+test "only current frame and origin may navigate, and leaving requires activation" {
+    let s = opened()
+    assert s.frame.remote && s.frame.ready
+    let nav = json(r#"{"t":"peek-navigate","to":"screen"}"#)
+    assert update(mut s,.Frame(.Message { id:s.frame.id,origin:"https://other.test",data:nav.clone(),activated:true,now:0,file:.None })).is_empty()
+    assert from_page(mut s,nav,false,.None).is_empty()
+    let _ = from_page(mut s,json(r#"{"t":"peek-navigate","to":"route","route":"r_1","replace":true}"#),false,.None)
+    assert s.path == "/screen/desk/jobs/r_1" && s.frame.ready
+    let _ = from_page(mut s,nav,true,.None)
+    assert s.frame.id == 0 && s.desktop.session != 0
+}
+
+test "only trusted fixed paths get credentials and only a single use handle and value reach the page" {
+    let s = opened()
+    let pick = from_page(mut s,pick_request("summary"),true,.None)
+    assert pick[1] is .Http(src) && src.host == "desk.example.test" && src.path == "/api/operations/jobs" &&
+        src.bearer is .Some(key) && key.expose() == "one" && src.post is .Some(body) && text(json(body.expose()),"ticket") == "page-ticket"
+    let checks = answer(mut s,s.op.request,CATALOG)
+    assert checks[0] is .Http(dest) && dest.host == "book.example.test" && dest.bearer is .Some(key) &&
+        key.expose() == "two" && dest.post is .Some(body) && !has(json(body.expose()),"ticket")
+    let target = json(CATALOG)
+    put(mut target,"machine",string("second"))
+    let _ = answer(mut s,s.op.choices[0].request,target.encode())
+    assert update(mut s,.Operation(.Choose(s.op.id,"second")))[0] is .Random(_,16)
+    let selected = update(mut s,.Operation(.Random(s.op.id,HANDLE.clone(),12345678)))
+    assert selected[0] is .Post(_,v) && text(v,"value") == HANDLE && v.len() == 3
+    let _ = from_page(mut s,invocation(.Null),false,.None)
+    assert s.op.step == .Recheck
+    let _ = answer(mut s,s.op.request,CATALOG)
+    assert s.op.step == .Grant
+    let invoke = answer(mut s,s.op.request,r#"{"t":"grant","grant":"destination-secret"}"#)
+    assert invoke[0] is .Http(req) && req.post is .Some(b) && text(json(b.expose()),"grant") == "destination-secret"
+    let replies = answer(mut s,s.op.request,r#"{"t":"result","value":{"count":2},"metadata":"hidden"}"#)
+    assert replies[0] is .Post(_,v) && !has(v,"metadata") && field(field(v,"value"),"count") == number(2)
+    assert from_page(mut s,invocation(.Null),false,.None)[0] is .Post(_,v) && text(v,"error").contains("expired")
+}
+
+test "picker rejects bad declarations, foreign paths, injected addresses and missing activation" {
+    let s = opened()
+    assert from_page(mut s,pick_request("run"),false,.None)[0] is .Post(_,_)
+    assert from_page(mut s,pick_request("../jobs"),true,.None)[0] is .Post(_,_)
+    let injected = pick_request("run")
+    put(mut injected,"machine",string("other"))
+    assert from_page(mut s,injected,true,.None)[0] is .Post(_,_)
+    for patch in [r#"{"machine":"elsewhere"}"#,r#"{"contract":"another.v1"}"#,r#"{"viewOnly":true}"#,
+        r#"{"operations":{"run":{"label":"Run","effect":"read"}}}"#] {
+        let _ = from_page(mut s,pick_request("run"),true,.None)
+        let _ = answer(mut s,s.op.request,CATALOG)
+        let target = json(CATALOG)
+        put(mut target,"machine",string("second"))
+        for k in keys_of(json(patch)) { put(mut target,k,field(json(patch),k)) }
+        let _ = answer(mut s,s.op.choices[0].request,target.encode())
+        assert !s.op.choices[0].reason.is_empty()
+        assert update(mut s,.Operation(.Choose(s.op.id,"second"))).is_empty()
+        let _ = update(mut s,.Operation(.Cancel(s.op.id)))
+    }
+}
+
+test "write approval consumes the handle even on cancellation, timeout, source change or frame reload" {
+    for mode in ["cancel","expiry","reload","abort","changed","forget"] {
+        let s = picked("run")
+        let _ = from_page(mut s,invocation(.Null),false,.None)
+        assert s.op.step == .Approve
+        let id = s.op.id
+        if mode == "reload" { let _ = update(mut s,.Frame(.Loaded(s.frame.id))) }
+        if mode == "forget" { let _ = update(mut s,.Forget("second")); let _ = update(mut s,.Confirm(s.confirm_id,true)) }
+        if mode == "abort" { let _ = from_page(mut s,json(r#"{"t":"peek-cancel-machine","ref":"remote:2"}"#),false,.None) }
+        let _ = update(mut s,.Operation(.Approve(id,mode != "cancel",if mode == "expiry" { 12405678 } else { 12345678 })))
+        if mode == "changed" {
+            let source = json(CATALOG)
+            put(mut source,"installation",string("new"))
+            let _ = answer(mut s,s.op.request,source.encode())
+        }
+        assert s.op.step == .Idle
+        assert from_page(mut s,invocation(.Null),false,.None)[0] is .Post(_,v) && text(v,"error").contains("expired")
+    }
+}
+
+test "read arguments need approval and the expanded tree and UTF-8 are bounded" {
+    let s = picked("summary")
+    let _ = from_page(mut s,invocation(json(r#"{"max":3}"#)),false,.None)
+    assert s.op.step == .Approve
+    let nested = number(1)
+    for _i in 0u64..33u64 { nested = array([nested.clone()]) }
+    for args in [string(std.text.repeat("é",2048)),nested] {
+        let a = picked("summary")
+        let _ = from_page(mut a,invocation(args),false,.None)
+        assert a.op.step == .Idle
+    }
+}
+
+test "file metadata is approved before a single upload to the chosen host" {
+    let s = picked("upload")
+    let file = Upload { resource:8,name:"report.pdf",size:8192 }
+    let _ = from_page(mut s,invocation(.Null),false,.Some(file.clone()))
+    assert s.op.step == .Approve
+    let _ = update(mut s,.Operation(.Approve(s.op.id,true,12345678)))
+    let grant = answer(mut s,s.op.request,CATALOG)
+    assert grant[0] is .Http(r) && r.post is .Some(b) && text(field(json(b.expose()),"file"),"name") == "report.pdf"
+    let upload = answer(mut s,s.op.request,r#"{"t":"grant","grant":"single-use"}"#)
+    assert upload[0] is .Http(req) && req.host == "book.example.test" && req.path == "/api/operations/jobs/file" &&
+        req.post is .None && req.upload is .Some(meta) && meta.0 == 8 && meta.1 == "first" && meta.2.expose() == "single-use"
+    for bad in ["..","x/y","a:b",std.text.repeat("x",256)] {
+        assert !valid_upload(Upload { resource:1,name:bad.clone(),size:1 })
+    }
+    let read = picked("summary")
+    let _ = from_page(mut read,invocation(.Null),false,.Some(file.clone()))
+    assert read.op.step == .Idle
+}
+
+test "file operations require matching file declarations and a valid resource" {
+    let s = opened()
+    let _ = from_page(mut s,pick_request("upload"),true,.None)
+    let _ = answer(mut s,s.op.request,CATALOG)
+    let _ = answer(mut s,s.op.choices[0].request,r#"{"t":"operations","machine":"second","installation":"original","contract":"peek.jobs.v1","viewOnly":false,"operations":{"upload":{"effect":"write","label":"Save a file"}}}"#)
+    assert !s.op.choices[0].reason.is_empty() && update(mut s,.Operation(.Choose(s.op.id,"second"))).is_empty()
+    let invalid:Vec<Option<Upload>> = [.None,.Some(Upload { resource:0,name:"a",size:8 }),.Some(Upload { resource:1,name:"b",size:67108865 })]
+    for file in invalid {
+        let op = picked("upload")
+        let replies = from_page(mut op,invocation(.Null),false,file)
+        assert op.op.step == .Idle && replies.len() == 2 && replies[1] is .Post(_,v) && has(v,"error")
+    }
+}
+
+test "re-pairing the chosen destination while approving a write prevents a grant" {
+    let s = picked("run")
+    let _ = from_page(mut s,invocation(.Null),false,.None)
+    let id = s.op.id
+    replace_pairing(mut s,"second","book.example.test")
+    assert s.op.step == .Idle && update(mut s,.Operation(.Approve(id,true,12345678))).is_empty()
+}
+
+test "trusted picker names the parties, operation, checked destination and arguments" {
+    let s = opened()
+    let _ = from_page(mut s,pick_request("summary"),true,.None)
+    let _ = answer(mut s,s.op.request,CATALOG)
+    let waiting = picker_view(s)
+    assert waiting.from.contains("Desk (desk.example.test)") && waiting.contract == "peek.jobs.v1 · summary"
+    assert !waiting.choices[0].action.enabled && waiting.choices[0].action.label == "Checking…"
+    let dest = json(CATALOG)
+    put(mut dest,"machine",string("second"))
+    let _ = answer(mut s,s.op.choices[0].request,dest.encode())
+    let ready = picker_view(s)
+    assert ready.choices[0].action.label == "Read once" && ready.choices[0].host == "book.example.test"
+    let _ = update(mut s,ready.choices[0].action.msg.clone())
+    let _ = update(mut s,.Operation(.Random(s.op.id,HANDLE.clone(),12345678)))
+    let _ = from_page(mut s,invocation(number(5)),false,.None)
+    let approving = picker_view(s)
+    assert approving.title == "Send these arguments?" && approving.to.contains("Laptop") && approving.arguments == "5"
+    assert approving.approve is .Some(b) && b.label == "Allow once"
+}

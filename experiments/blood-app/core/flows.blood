@@ -1,0 +1,428 @@
+namespace peek_core
+
+priv const SAVED: str = r#"[{"id":"first","name":"Desk","host":"desk.example.test","token":"one","added":1,"extra":{"n":12345678901234567890},"providers":[{"name":"files","frame":true},{"name":"jobs","places":["toolbar","page"]},{"name":"plugins","frame":true},{"name":"../bad","frame":true},{"name":"off","frame":true},{"name":"missing","frame":true}],"plugins":{"at":1,"viewOnly":false,"remoteInstall":false,"items":[{"name":"off","on":false},{"name":"missing","on":true,"missing":["tool"]}]}},{"id":"second","name":"Laptop","host":"book.example.test","token":"two","added":2}]"#
+
+priv fn load_machines(raw: str) -> Vec<Machine> {
+    let s = State {}
+    restore_machines(mut s,raw)
+    s.machines
+}
+
+priv fn loaded(path: str) -> State {
+    let s = State {}
+    let _ = update(mut s, .Start)
+    let _ = update(mut s, .Loaded { id: 1, path: path.clone(), values: [("peek-machines", SAVED.clone())], search: "", hash: "" })
+    s
+}
+
+priv fn answer(mut s: State, id: u64, body: str) -> Vec<Effect> {
+    update(mut s, .Reply(Reply { id, status: 200, body: body.clone(), now: 12345678 }))
+}
+
+test "only exact launcher queries select saved destinations" {
+    let s = loaded("/")
+    let _ = update(mut s, .Shortcut("favorite", "first/files/Path_42-x"))
+    let _ = update(mut s, .Shortcut("shortcut-a", "second"))
+    let _ = update(mut s, .Shortcut("shortcut-b", "first/files"))
+    assert launcher_path(s, "?favorite") == "/screen/desk/files/Path_42-x"
+    assert launcher_path(s, "?shortcut=a") == "/screen/book"
+    assert launcher_path(s, "?shortcut=b") == "/screen/desk/files"
+    for q in ["", "?favorite=", "?shortcut=A", "?shortcut=first", "?shortcut=a&shortcut=b", "?shortcut=%61",
+              "?favorite&shortcut=a", "?shortcut=b&host=desk"] { assert launcher_path(s, q) == "/" }
+    let clear = update(mut s, .Shortcut("shortcut-b", ""))
+    assert clear[0] is .Remove("peek-shortcut-b")
+    assert launcher_path(s, "?shortcut=b") == "/" && launcher_path(s, "?shortcut=a") == "/screen/book"
+}
+
+test "only cached app pages can be assigned to slots" {
+    let s = loaded("/")
+    assert shortcut_apps(s.machines[0]) == ["files"] && shortcut_apps(s.machines[1]).is_empty()
+    let _ = update(mut s, .Shortcut("shortcut-a", "first"))
+    for k in ["unknown","first/jobs","first/plugins","first/../bad","first/off","first/missing","first/files/route",
+              "first/files/","second/files","first/","https://example.test"] {
+        assert update(mut s, .Shortcut("shortcut-a", k.clone())).is_empty()
+        assert s.pref("shortcut-a") == "first"
+    }
+    assert path_for(s, "second/files/route", true) == "/screen/book/files/route"
+    put(mut s.machines[0].data, "providers", array([]))
+    assert path_for(s, "first/files", false) == "/"
+}
+
+test "slug collisions, renamed host and forgetting only its own launchers" {
+    let s = loaded("/")
+    s.machines[1].host = "first.example.test"
+    assert path_for(s, "second", false) == "/"
+    s.machines[1].host = "desk.other.test"
+    let _ = update(mut s, .Shortcut("favorite", "first"))
+    let _ = update(mut s, .Shortcut("shortcut-a", "first/files"))
+    let _ = update(mut s, .Shortcut("shortcut-b", "second"))
+    assert launcher_path(s, "?shortcut=a") == "/screen/first/files"
+    assert launcher_path(s, "?shortcut=b") == "/screen/second"
+    let _ = update(mut s, .Forget("first"))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
+    assert s.pref("favorite").is_empty() && s.pref("shortcut-a").is_empty()
+    assert launcher_path(s, "?shortcut=b") == "/screen/desk"
+}
+
+test "pair, list, open, lose the connection, change a setting and forget" {
+    let s = State { android: true }
+    let _ = update(mut s, .Pair(.Host("https://peek.peculiarnewbie.com/pair?host=desk.ts.net#code=1234-ABCD-5678")))
+    let effects = update(mut s, .Pair(.Submit))
+    assert effects[0] is .Http(req) && req.host == "desk.ts.net" && req.post is .None && req.timeout_ms == 20000
+    let exchange = answer(mut s, s.pairing.request, r#"{"id":"m","name":"Desk","protocol":4}"#)
+    assert exchange[0] is .Http(req) && req.path == "/api/pair" && req.post is .Some(body) &&
+        text(json(body.expose()), "label") == "Peek app on Android"
+    let open = answer(mut s, s.pairing.request, r#"{"id":"m","token":"private"}"#)
+    assert s.path == "/screen/desk" && s.machines[0].name == "Desk"
+    assert open[0] is .Save("peek-machines", _) && open[2] is .Connect { .. }
+    let old = s.desktop.session
+    let _ = update(mut s, .Go("/"))
+    assert s.current.is_empty() && s.desktop.session == 0
+    let _ = update(mut s, .Go("/screen/desk"))
+    let session = s.desktop.session
+    assert update(mut s, .Desktop(old, .Live)).is_empty() && !s.desktop.live
+    let _ = update(mut s, .Desktop(session, .Live))
+    let fallback = s.desktop.delay
+    assert update(mut s, .Desktop(session, .FirstFrame))[0] is .Http(_)
+    assert update(mut s, .Timer(fallback, 400)).is_empty()
+    let _ = update(mut s, .Desktop(session, .Lost(1)))
+    assert !s.desktop.live && s.desktop.message == "Reconnecting…"
+    let effects2 = update(mut s, .Change("m", "fps", number(15)))
+    assert effects2[0] is .Save("peek-settings", v) && field(field(field(json(v.expose()), "machines"), "m"), "fps") == number(15)
+    assert effects2[1] is .Stream(_, .Configure(_))
+    let _ = update(mut s, .Forget("m"))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
+    assert s.machines.is_empty() && s.settings.machines.len() == 0 && s.path == "/"
+}
+
+test "out of order probes and late pairing replies cannot revive forgotten credentials" {
+    let s = loaded("/")
+    let old = s.machines[0].probe
+    let _ = update(mut s, .Probe)
+    let fresh = s.machines[0].probe
+    let saved = answer(mut s, fresh, r#"{"id":"first","protocol":4,"version":"1"}"#)
+    assert saved[0] is .Save("peek-machines", body) && body.expose().contains("12345678901234567890")
+    assert update(mut s, .Reply(Reply { id: old, status: 503 })).is_empty()
+    assert s.machines[0].reach == .Up
+    let _ = update(mut s, .Probe)
+    let pending = s.machines[0].probe
+    let _ = update(mut s, .Pair(.Host("desk.example.test")))
+    let _ = update(mut s, .Pair(.Code("code")))
+    let _ = update(mut s, .Pair(.Submit))
+    let _ = answer(mut s, s.pairing.request, r#"{"id":"new","protocol":4}"#)
+    let done = s.pairing.request
+    let _ = answer(mut s, done, r#"{"id":"new","name":"New","token":"new key"}"#)
+    assert s.index("first") is .None && s.current == "new"
+    assert answer(mut s, pending, r#"{"id":"first","protocol":4}"#).is_empty()
+    let _ = update(mut s, .Forget("new"))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
+    assert answer(mut s, done, r#"{"id":"new","token":"late"}"#).is_empty()
+    assert s.index("new") is .None
+}
+
+test "direct token and pair code are stripped before connecting only to this origin" {
+    let s = State { direct: true }
+    let _ = update(mut s, .Start)
+    let effects = update(mut s, .Loaded { id: 1, values: [], path: "/", search: "", hash: "#code=abcd" })
+    assert effects[0] is .Navigate("/", true)
+    assert effects[1] is .Http(r) && r.host == "" && r.path == "/api/pair"
+    let connected = answer(mut s, s.pairing.request, r#"{"token":"local"}"#)
+    assert connected[0] is .Save("peek-token", _)
+    assert connected[1] is .Connect { host: "", .. }
+    let session = s.desktop.session
+    let _ = update(mut s, .Desktop(session, .BadToken))
+    assert s.pairing.open && !s.pairing.error.is_empty()
+}
+
+test "only automatic sleep resumes on focus and apps keep a desktop paused" {
+    let s = loaded("/screen/desk")
+    let id = s.desktop.session
+    let _ = update(mut s, .Control(.Focused(false)))
+    assert s.desktop.auto_slept && !active(s)
+    let _ = update(mut s, .Control(.Focused(true)))
+    assert active(s)
+    let _ = update(mut s, .Control(.Sleep(true)))
+    let _ = update(mut s, .Control(.Focused(true)))
+    assert !active(s)
+    let _ = update(mut s, .Go("/screen/desk/files"))
+    let _ = update(mut s, .Control(.Sleep(false)))
+    assert !active(s) && s.desktop.session == id
+    let _ = update(mut s, .Go("/screen/desk"))
+    assert active(s) && s.desktop.session == id
+    let page = loaded("/screen/desk/files")
+    assert page.desktop.session == 0
+}
+
+priv const TOOL: str = r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{"t":"run","id":2},"icon":"play"}]}}"#
+priv const JOBS: str = r#"{"id":"first","protocol":4,"providers":[{"name":"jobs","places":["card","toolbar"]}]}"#
+priv const CARD: str = r#"{"t":"view","view":{"items":[{"kind":"button","label":"Run","do":{"run":true}}]},"again":10}"#
+
+test "toolbar discovers only advertised pins, ignores old reads and sends one explicit action" {
+    let s = loaded("/screen/desk")
+    assert update(mut s,.Provider(.Toolbar("first",false))).is_empty()
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    assert pinned(s,"first","jobs") && !pinned(s,"second","jobs")
+    let first = update(mut s,.Provider(.Toolbar("first",false)))
+    assert first.len() == 1 && first[0] is .Http(req) && req.path == "/api/provider/jobs"
+    let old = s.machines[0].panels[0].read
+    let _ = update(mut s,.Provider(.Toolbar("first",true)))
+    let now = s.machines[0].panels[0].read
+    let _ = answer(mut s,now,TOOL)
+    assert answer(mut s,old,"{}").is_empty()
+    assert text(s.machines[0].panels[0].view,"label") == "Run"
+    let pressed = update(mut s,.Provider(.Press(now,0)))
+    assert pressed[0] is .Http(r) && r.post is .Some(b) && text(json(b.expose()),"t") == "do"
+    assert update(mut s,.Provider(.Press(now,0))).is_empty()
+    let write = s.machines[0].panels[0].write
+    let _ = update(mut s,.Provider(.Toolbar("first",false)))
+    let _ = answer(mut s,s.machines[0].panels[0].read,TOOL)
+    assert answer(mut s,write,r#"{"t":"ok"}"#)[0] is .Http(_)
+    assert update(mut s,.Provider(.Press(now,0))).is_empty()
+}
+
+test "stale toolbar clicks fail after changing machine, removing a pin or provider, and forgetting" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    let _ = update(mut s,.Provider(.Toolbar("first",true)))
+    let id = s.machines[0].panels[0].read
+    let _ = answer(mut s,id,TOOL)
+    let _ = update(mut s,.Go("/screen/book"))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Go("/screen/desk"))
+    let _ = update(mut s,.Provider(.Pin("first","jobs",false)))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    put(mut s.machines[0].data,"providers",array([]))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert !pinned(s,"first","jobs") && update(mut s,.Provider(.Press(id,0))).is_empty()
+}
+
+test "toolbar drops peer actions, malformed buttons and foreign icons" {
+    let a = json(r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{},"first":{}},{"kind":"button","label":"Run","do":{},"disabled":true},{"kind":"button","label":"Stop","do":{},"disabled":"Empty","icon":"https://image.test"}]}}"#)
+    let item = toolbar_item(a)
+    assert text(item,"label") == "Stop" && !has(item,"icon") && text(item,"disabled") == "Empty"
+    put(mut a,"place",string("card"))
+    assert toolbar_item(a).is_null()
+}
+
+test "scheduled card refresh coalesces and an action beats an older read" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let first = s.machines[0].panels[0].read
+    let effects = answer(mut s,first,CARD)
+    assert effects[0] is .Save("peek-cards",v) && v.expose().contains("Run")
+    let timer = s.machines[0].panels[0].timer
+    let refresh = update(mut s,.Timer(timer,12345678))
+    assert refresh.len() == 1 && refresh[0] is .Http(req) && req.path == "/api/provider/jobs"
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert s.machines[0].panels[0].read == read
+    let _ = update(mut s,.Provider(.Press(first,0)))
+    let write = s.machines[0].panels[0].write
+    assert write != 0
+    let _ = answer(mut s,write,r#"{"t":"view","view":{"items":[{"kind":"text","text":"running"}]}}"#)
+    assert answer(mut s,read,CARD).is_empty()
+    assert s.machines[0].panels[0].view.encode().contains("running")
+}
+
+test "disappearing providers, leaving Machines and forgetting invalidate outstanding reads" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"first","protocol":4}"#)
+    assert answer(mut s,read,CARD).is_empty() && s.machines[0].panels.is_empty()
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let later = s.machines[0].panels[0].read
+    let _ = update(mut s,.Go("/plugins"))
+    assert answer(mut s,later,CARD).is_empty()
+    let _ = update(mut s,.Go("/"))
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let pending = s.machines[0].panels[0].read
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert answer(mut s,pending,CARD).is_empty()
+}
+
+test "peer cards wait for every probe, receive only records, and distinguish quiet from failed" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[1].probe,r#"{"id":"second","protocol":4,"providers":[{"name":"jobs","places":["card"],"peers":true}]}"#)
+    assert s.machines[1].panels.is_empty()
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].panels[0].read,r#"{"t":"view","view":{"items":[]},"record":{"state":"idle"}}"#)
+    assert s.machines[0].panels[0].at != 0 && !s.machines[0].panels[0].failed
+    let timer = s.machines[1].panels[0].timer
+    assert timer != 0
+    let _ = answer(mut s,s.machines[1].panels[0].read,CARD)
+    let effects = update(mut s,.Timer(timer,12346678))
+    assert effects[0] is .Http(req) && req.post is .Some(body) && body.expose().contains("idle") && !body.expose().contains("one")
+    let _ = answer(mut s,s.machines[1].panels[0].read,r#"{"t":"error"}"#)
+    assert s.machines[1].panels[0].failed
+}
+
+priv const INVENTORY: str = r#"{"t":"list","view_only":false,"remote_install":true,"items":[{"name":"screen"},{"name":"jobs","description":"Jobs","kind":"a plugin","version":"1.10.0","on":true,"from":"jobs","values":{"secret":"private"},"status":{"running":true,"ready":true,"starts":2,"ended":"exit code 1","log":["private"]}},{"name":"other","from":"https://user:private@git.test/jobs"}]}"#
+
+test "inventory summaries coalesce, forced lists supersede and runtime stays out of storage" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let old = s.machines[0].inventory.read
+    let forced = update(mut s,.Plugin(.Refresh("first")))
+    assert forced[0] is .Http(req) && req.post is .Some(b) && yes(json(b.expose()),"summary")
+    let saved = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    assert saved[0] is .Save(_,v) && !v.expose().contains("private") && !v.expose().contains("exit code")
+    assert answer(mut s,old,"{}").is_empty()
+    let item = plugin_items(s.machines[0])[0].clone()
+    assert health(s.machines[0],item) == "Ready" && can_restart(s.machines[0],item)
+    assert !can_open(s.machines[0],item)
+    let _ = update(mut s,.Plugin(.Refresh("first")))
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"error","why":"token"}"#)
+    assert !can_restart(s.machines[0],item) && s.machines[0].inventory.status == "denied"
+}
+
+test "fleet updates require a matching portable source and dotted versions" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    let c = Column { name:"jobs", kind:"a plugin", description:"", source:"jobs", latest:"2.0" }
+    assert offers(s.machines[0],c).len() == 2
+    c.source = "other"
+    assert offers(s.machines[0],c).len() == 1
+    assert newer("1.100000000000000000000000","1.10") && !newer("02.0.0","2")
+    assert !dotted("stable") && !dotted("1.0-beta") && !portable("local.tgz") && portable("@scope/jobs@1.0")
+    assert !portable("https://a:b@git.test/other") && !portable("https://git.test/pkg?secret")
+}
+
+test "install only the reviewed stage, and never after declining" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    for ok in [false,true] {
+        let _ = update(mut s,.Plugin(.Inspect { machine:"first",source:"new-package",expected:"",version:"" }))
+        let _ = answer(mut s,s.machines[0].inventory.write,r#"{"t":"inspected","name":"new-app","id":"reviewed","runs":"node index.js","version":"1.2"}"#)
+        assert s.confirm.contains("Install new-app 1.2 on Desk") && s.confirm.contains("node index.js")
+        let effects = update(mut s,.Confirm(s.confirm_id,ok))
+        if ok {
+            assert effects[0] is .Http(req) && req.post is .Some(b) && text(json(b.expose()),"id") == "reviewed"
+        } else { assert effects.is_empty() }
+    }
+}
+
+test "peer-first card actions require live confirmation, use each destination's own key and stop on refusal" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = answer(mut s,read,r#"{"t":"view","view":{"items":[{"kind":"button","label":"Wake","confirm":"Wake it?","do":"wake","first":{"peer":"second","do":"prepare"}}]}}"#)
+    assert update(mut s,.Provider(.Press(read,0))).is_empty()
+    assert s.confirm == "Wake it?"
+    let peer = update(mut s,.Confirm(s.confirm_id,true))
+    assert peer[0] is .Http(r) && r.host == "book.example.test" && r.post is .Some(b) &&
+        text(json(b.expose()),"token") == "two" && text(json(b.expose()),"t") == "peer"
+    let failure = answer(mut s,s.machines[0].panels[0].write,r#"{"t":"error"}"#)
+    assert !(failure.any { effect => effect is .Http(_) })
+    let _ = update(mut s,.Provider(.Press(read,0)))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    let action = answer(mut s,s.machines[0].panels[0].write,r#"{"t":"ok"}"#)
+    assert action[0] is .Http(r) && r.host == "desk.example.test" && r.post is .Some(b) &&
+        text(json(b.expose()),"token") == "one" && text(json(b.expose()),"do") == "wake"
+    let pending = s.machines[0].panels[0].write
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert answer(mut s,pending,CARD).is_empty()
+}
+
+test "a failed about lookup, changed machine ID and malformed storage never send credentials" {
+    let s = loaded("/")
+    let effects = answer(mut s,s.machines[0].probe,r#"{"id":"someone-else","protocol":4}"#)
+    assert s.machines[0].reach == .Changed && effects.is_empty()
+    let _ = update(mut s,.Reply(Reply { id:s.machines[1].probe,status:503 }))
+    assert s.machines[1].reach == .Stopped
+    assert load_machines(r#"[null,{"id":"a","host":"other@host.test","token":"secret"},{"id":"b","host":"host.test"}]"#).is_empty()
+    assert load_machines("{broken").is_empty()
+}
+
+test "pins survive refresh of a different provider and disabled buttons never run" {
+    let s = loaded("/screen/desk")
+    put(mut s.machines[0].data,"providers",json(r#"[{"name":"jobs","places":["toolbar"]},{"name":"extra","places":["toolbar"]}]"#))
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    assert update(mut s,.Provider(.Toolbar("first",true))).len() == 2
+    let other = s.machines[0].panels[1].read
+    let _ = answer(mut s,other,TOOL)
+    assert update(mut s,.Provider(.Toolbar("first",false))).len() == 1
+    let id = s.machines[0].panels[0].read
+    let _ = answer(mut s,id,r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{},"disabled":"Empty"}]}}"#)
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    assert s.machines[0].panels[1].version == other
+}
+
+test "a hidden list drops reports and accepts no late card media" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Hidden(true))
+    assert answer(mut s,read,CARD).is_empty()
+    assert s.machines[0].panels[0].version == 0
+}
+
+test "a host changed since pairing cannot receive an authenticated toolbar, app or desktop request" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"new","protocol":4}"#)
+    assert update(mut s,.Provider(.Toolbar("first",true))).is_empty()
+    assert update(mut s,.Plugin(.Refresh("first"))).is_empty()
+    for path in ["/screen/desk","/screen/desk/jobs"] {
+        for effect in update(mut s,.Go(path.clone())) {
+            assert !(effect is .Connect { .. })
+            if effect is .Http(req) { assert req.post is .None && req.bearer is .None }
+        }
+        assert s.current.is_empty() && s.pairing.open
+    }
+}
+
+test "only a matching public identity can clear a mismatch found by an update check" {
+    let s = loaded("/")
+    s.machines[0].reach = .Up
+    s.machines[0].probe = 0
+    let _ = update(mut s,.Host("first",.Check))
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"id":"other","protocol":4,"update_check":true}"#)
+    assert s.machines[0].reach == .Changed
+    let _ = update(mut s,.Probe)
+    let _ = update(mut s,.Reply(Reply { id:s.machines[0].probe,timeout:true }))
+    assert s.machines[0].reach == .Changed
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert s.machines[0].reach == .Up
+}
+
+test "a plugin no machine lists cannot hide unrelated cards" {
+    let s = loaded("/")
+    let _ = update(mut s,.Provider(.Filter("gone")))
+    assert selected_plugin(s).is_empty() && s.pref("plugins-picked") == "gone"
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert !s.machines[0].panels.is_empty() && s.machines[0].panels[0].read != 0
+    let _ = update(mut s,.Provider(.Filter("off")))
+    assert selected_plugin(s) == "off"
+    s.machines[0].inventory.status = "denied"
+    assert plugin_availability(s.machines[0]) == "Pair again"
+    s.machines[0].reach = .Down
+    assert plugin_availability(s.machines[0]) == "Offline"
+}
+
+test "diagnostics retry waits for the list and descriptor and stops while hidden" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"list","items":[{"name":"jobs","on":true}]}"#)
+    let _ = update(mut s,.Plugin(.Turn("first","jobs",false)))
+    let _ = answer(mut s,s.machines[0].inventory.write,r#"{"t":"ok"}"#)
+    assert s.machines[0].inventory.retry == 0
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"list","items":[]}"#)
+    assert s.machines[0].inventory.retry == 0
+    let out = answer(mut s,s.machines[0].probe,JOBS)
+    assert (out.any { e => e is .After(_,1500) })
+    let id = s.machines[0].inventory.retry
+    let _ = update(mut s,.Hidden(true))
+    assert update(mut s,.Timer(id,1000)).is_empty()
+    assert ago(90000,0) == "2 min ago" && ago(129600000,0) == "2 days ago"
+}
