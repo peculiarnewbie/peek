@@ -147,6 +147,7 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
     if !s.op.choices.is_empty() || !s.op.reference.is_empty() { refused(mut s,EXPIRED,mut out) }
     if s.review == id { s.review = ""; s.confirm = ""; s.confirm_id = 0 }
     if s.forgetting == id { s.forgetting = ""; s.confirm = ""; s.confirm_id = 0 }
+    remove_field(mut s.tile_settings,id)
     if !m.panels.is_empty() { save_cards(s,mut out) }
     for other in mut s.machines {
         for p in mut other.panels { if p.peer == id { p.write = 0; p.peer = "" } }

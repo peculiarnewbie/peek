@@ -10,6 +10,14 @@ priv fn row<V,K: Kit<V>>(s: State, kit: K, mut v: V, key: str, title: str, choic
     if source == .Machine || (source == .All && s.scope.is_empty()) {
         options.push(button("reset",if s.scope.is_empty() { "Use default" } else { "Use setting for all" },.Change(s.scope.clone(),key.clone(),.Null)))
     }
+    if s.scope.is_empty() {
+        let overrides = s.settings.overrides(key)
+        if !overrides.is_empty() {
+            let id = if overrides.contains(s.current) { s.current.clone() } else { overrides[0].clone() }
+            let label = if overrides.len() == 1 { "1 machine has its own" } else { "${overrides.len()} machines have their own" }
+            options.push(button("overrides",label,.Settings(s.section.clone(),id)))
+        }
+    }
     kit.setting(mut v,key,title,source,options.view_of())
 }
 
@@ -20,9 +28,10 @@ priv fn toggle<V,K: Kit<V>>(s: State, kit: K, mut v: V, key: str, title: str, de
 
 priv fn draw_stream<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     let presets = s.settings.presets()
+    let selected = matching_preset(s.settings,s.scope)
     for i in 0u64..presets.len() {
         let name = text(presets[i],"name")
-        kit.action(mut v,button("preset-$i",name,.Apply(i)))
+        kit.action(mut v,Button { selected:selected == .Some(i),..button("preset-$i",name,.Apply(i)) })
         if i >= 3 { kit.action(mut v,button("delete-$i","Delete $name",.Preset(name.clone(),true))) }
     }
     kit.editor(mut v,.Preset,"Preset name",s.preset_name,true)
@@ -53,6 +62,21 @@ priv fn draw_rules<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     for (key,label) in [("keyMap","Key remaps"),("shortcuts","Shortcut remaps"),("hideKeys","Send keys menu"),("sendKeys","Your own in the Send keys menu")] {
         row(s,kit,mut v,key,label,[])
         let list = elements(field(cfg,key))
+        if key == "keyMap" {
+            for (title,rules) in key_presets(s.apple_keys) {
+                let additions = elements(rules)
+                let next = list.clone()
+                next.retain { old => !(additions.any { r => text(r,"from") == text(old,"from") }) }
+                next.append_cloned(additions)
+                if next != list { kit.action(mut v,button(title,title,.Change(s.scope.clone(),key.clone(),array(next.view_of())))) }
+            }
+        }
+        if key == "shortcuts" && s.apple_keys {
+            let next = apple_editing(field(cfg,key))
+            if next.len() != list.len() {
+                kit.action(mut v,button("mac-edit","Cmd+letter as Ctrl+letter, for editing",.Change(s.scope.clone(),key.clone(),next)))
+            }
+        }
         if key == "hideKeys" {
             for entry in built_ins(true) {
                 let shown = !hidden_combo(field(cfg,key),entry)
@@ -137,6 +161,14 @@ pub fn draw_settings<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
                         if !s.direct { draw_launchers(s,m,kit,mut v) }
                         kit.note(mut v,"version",text(m.data,"version"))
                         draw_host_update(m,kit,mut v)
+                        if !s.direct {
+                            kit.action(mut v,destination("/screen/${slug(s.machines.view_of(),m)}/plugins","Plugins",false))
+                        }
+                        if has(s.tile_settings,m.id) {
+                            let enabled = yes(s.tile_settings,m.id)
+                            kit.note(mut v,"tiles-note","Experimental. Saves up to 128 MiB of this machine’s screen unencrypted in this browser. Off clears saved tiles.")
+                            kit.action(mut v,Button { selected:enabled,..button("tiles","Remember screen tiles",.Tiles(m.id.clone(),!enabled)) })
+                        }
                         kit.action(mut v,button("check","Check for updates",.Host(m.id.clone(),.Check)))
                         kit.action(mut v,button("restart","Restart peek",.Host(m.id.clone(),.Restart)))
                     }

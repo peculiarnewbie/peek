@@ -216,3 +216,51 @@ test "migrate, override even an equal value, reset, prune and save a preset" {
     s.preset("", "My preset", true)
     assert s.own.is_empty()
 }
+
+pub fn matching_preset(s: Settings, scope: str) -> Option<u64> {
+    let cfg = s.resolve(scope)
+    let list = s.presets()
+    for i in 0u64..list.len() {
+        let values = field(list[i],"values")
+        if !(keys_of(values).any { k => field(values,k) != field(cfg,k) }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn key_presets(mac: bool) -> Vec<(str,std.json.Value)> {
+    let list: Vec<(str,std.json.Value)> = [
+        ("Right Alt → Super",json(r#"[{"from":"AltRight","to":"MetaLeft"}]"#)),
+        ("Caps Lock → Ctrl",json(r#"[{"from":"CapsLock","to":"ControlLeft"}]"#)),
+        ("Menu → Super",json(r#"[{"from":"ContextMenu","to":"MetaLeft"}]"#)),
+    ]
+    if mac {
+        list.push(("Swap Cmd and Ctrl",json(r#"[{"from":"MetaLeft","to":"ControlLeft"},{"from":"MetaRight","to":"ControlRight"},{"from":"ControlLeft","to":"MetaLeft"},{"from":"ControlRight","to":"MetaRight"}]"#)))
+    }
+    list
+}
+
+priv fn apple_editing(current: std.json.Value) -> std.json.Value {
+    let rules = elements(current)
+    for code in ["KeyA","KeyB","KeyC","KeyF","KeyI","KeyK","KeyO","KeyP","KeyS","KeyU","KeyV","KeyX","KeyZ","ShiftZ"] {
+        let shift = code == "ShiftZ"
+        let key = if shift { "KeyZ" } else { code.clone() }
+        let left = if shift { json(r#"["meta","shift"]"#) } else { json(r#"["meta"]"#) }
+        let right = if shift { json(r#"["ctrl","shift"]"#) } else { json(r#"["ctrl"]"#) }
+        let from = object([("mods",left),("key",string(key))])
+        if (rules.any { r => same_combo(field(r,"from"),from) }) { continue }
+        let to = object([("mods",right),("key",string(key))])
+        rules.push(object([("from",from),("to",to)]))
+    }
+    array(rules.view_of())
+}
+
+test "preset matching ignores settings a preset does not set and editing shortcuts preserve existing choices" {
+    let s = settings_from(.Null)
+    assert matching_preset(s,"") == .Some(1)
+    s.change("m","lossless",boolean(false))
+    assert matching_preset(s,"m") == .Some(1)
+    let existing = json(r#"[{"from":{"key":"KeyC","mods":["meta"]},"to":{"key":"KeyX","mods":["ctrl"]}}]"#)
+    let editing = apple_editing(existing)
+    assert editing.len() == 14 && text(field(editing.at(0)?,"to"),"key") == "KeyX"
+    assert valid_setting("shortcuts",editing)
+}

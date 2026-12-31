@@ -5,6 +5,7 @@ pub const APP: str = "peek"
 pub const BLOCKED_HELP: str = "This browser is blocking the site from reaching devices on your network. Click the icon left of the address, allow \"Local network access\", and reload."
 
 pub struct State {
+    pub apple_keys: bool = false
     pub touch: bool = false
     pub preset_name: str = ""
     pub plugin_source: str = ""
@@ -29,6 +30,7 @@ pub struct State {
     pub settings: Settings = Settings {}
     pub section: str = ""
     pub scope: str = ""
+    pub tile_settings: std.json.Value = .Null
     pub pairing: Pairing = Pairing {}
     pub checks: std.json.Value = .Null
     pub app: AppUpdate = AppUpdate {}
@@ -93,6 +95,7 @@ pub enum Effect {
     After(u64, u64)
     Navigate(str, bool)
     ClearTiles(str)
+    RememberTiles(str,bool)
     Scan(u64)
     StopScan
     Connect { session: u64, host: str, token: Secret, cfg: std.json.Value, active: bool }
@@ -130,6 +133,9 @@ pub enum Msg {
     Launch(str)
     External(str,bool)
     Back(str)
+    Fragment(str)
+    TileStatus(str,bool)
+    Tiles(str,bool)
     Shortcut(str, str)
     Forget(str)
     Confirm(u64,bool)
@@ -176,6 +182,9 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
+    }
+    for k in keys_of(raw) {
+        if k.starts_with("peek-mon-size:") { put(mut s.prefs,k.strip_prefix("peek-") ?? "",field(raw,k)) }
     }
     set_recording(mut s.stats,s.pref("stats-record") != "0")
     if s.pref("stats") == "folded" { put(mut s.prefs, "stats", string("open")) }
@@ -372,6 +381,15 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Go(path) => visit(mut s, path, true, false, mut out),
         .History(path) => visit(mut s, path, false, false, mut out),
         .Launch(query) => launch(mut s,query,mut out),
+        .Fragment(hash) => direct_fragment(mut s,hash,mut out),
+        .TileStatus(id,on) => {
+            if s.index(id) is .Some(_) { put(mut s.tile_settings,id,boolean(on)) }
+        },
+        .Tiles(id,on) => {
+            if s.index(id) is .Some(i) && has(s.tile_settings,id) {
+                out.push(.RememberTiles(s.machines[i].host.clone(),on))
+            }
+        },
         .Back(previous) => back(mut s,previous,mut out),
         .External(raw,shared) => external(mut s,raw,shared,mut out),
         .Shortcut(k, dest) => {
@@ -446,5 +464,6 @@ pub enum Mode { Hosted, Direct, Android }
 
 pub fn State.new(mode: Mode, touch: bool, origin: str, user_agent: str) -> State {
     State { direct: mode == .Direct, android: mode == .Android, touch, origin: origin.clone(),
+        apple_keys: user_agent.contains("Mac OS") || user_agent.contains("iPhone") || user_agent.contains("iPad"),
         label: device_label(user_agent, mode == .Android) }
 }

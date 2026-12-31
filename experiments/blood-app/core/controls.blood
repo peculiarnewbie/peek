@@ -55,3 +55,36 @@ priv fn offer_timer(mut s: State, now: u64, mut out: Vec<Effect>) {
     s.desktop.offer_timer = s.issue()
     out.push(.After(s.desktop.offer_timer,1000))
 }
+
+priv fn direct_fragment(mut s: State, hash: str, mut out: Vec<Effect>) {
+    if !s.direct || s.machines.is_empty() || !hash.starts_with("#") || hash.len() <= 1 { return }
+    out.push(.Navigate("/",true))
+    close_frame(mut s,mut out)
+    s.page = ""
+    s.route = ""
+    s.pairing = Pairing {}
+    if hash.starts_with("#code=") {
+        s.pairing.code = std.url.query_param(hash.strip_prefix("#") ?? "","code") ?? ""
+        submit(mut s,mut out)
+        return
+    }
+    let token = hash.strip_prefix("#") ?? return
+    disconnect(mut s,mut out)
+    if !s.machines[0].token.raw.is_empty() && token != s.machines[0].token.raw { out.push(.ClearTiles("")) }
+    s.machines[0].token = Secret.new(token)
+    save(mut out,"token",token)
+    connect(mut s,mut out)
+}
+
+priv fn remember_size(mut s: State, index: u64, mut out: Vec<Effect>) {
+    if index >= s.desktop.monitors.len() { return }
+    let i = s.index(s.current) ?? return
+    let url = if s.direct {
+        if s.origin.starts_with("https://") { "wss://${s.origin.strip_prefix("https://") ?? ""}/ws" }
+        else { "ws://${s.origin.strip_prefix("http://") ?? ""}/ws" }
+    } else { "wss://${s.machines[i].host}/ws" }
+    let key = "mon-size:$url"
+    let size = s.desktop.monitors[index]
+    let value = "${size.0}x${size.1}"
+    if s.pref(key) != value { preference(mut s,key,value,mut out) }
+}

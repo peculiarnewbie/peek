@@ -40,7 +40,7 @@ pub enum DesktopMsg {
     BadToken
     BadOrigin
     Outdated
-    Welcome { monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool }
+    Welcome { monitor: u64, monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool }
     Blocked(bool)
     Fullscreen(bool)
     Sas(bool)
@@ -155,7 +155,10 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
         s.desktop.message = ""
     }
     match event {
-        .Live => visibility(s, mut out),
+        .Live => {
+            visibility(s, mut out)
+            if !s.page.is_empty() && s.frame.request == 0 { ticket(mut s,mut out) }
+        },
         .Page(name,data) => from_provider(mut s,name,data),
         .PairOffer { code,link,expires,now } => {
             if !s.desktop.live || s.desktop.view_only { return }
@@ -198,10 +201,14 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
                 else { "$name runs a different version of peek than this site. Update peek there, or open its own page meanwhile." }
             s.desktop.action = if s.direct { "Reload" } else { "Retry" }
         },
-        .Welcome { monitors, view_only, clipboard } => {
+        .Welcome { monitor, monitors, view_only, clipboard } => {
             s.desktop.monitors = monitors.clone()
             s.desktop.view_only = view_only
             s.desktop.clipboard = clipboard
+            if monitor < monitors.len() {
+                put(mut s.prefs,"mon",string("$monitor"))
+                remember_size(mut s,monitor,mut out)
+            }
         },
         .Blocked(v) => s.desktop.blocked = v,
         .Fullscreen(v) => s.desktop.fullscreen = v,

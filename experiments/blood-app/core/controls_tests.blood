@@ -92,3 +92,15 @@ test "Stats watches the current page providers only while active" {
     let _ = update(mut s,.Go("/screen/desk/files"))
     assert s.desktop.watching.is_empty()
 }
+
+test "remember the active monitor size on its own socket and discard stale messages after a direct key change" {
+    let s = State.new(.Direct,false,"http://192.168.0.2:9182","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-token","old")],path:"/",search:"",hash:"" })
+    let session = s.desktop.session
+    let hello = update(mut s,.Desktop(session,.Welcome { monitor:1,monitors:[(800,600),(1920,1080)],view_only:true,clipboard:false }))
+    assert hello[0] is .Save("peek-mon-size:ws://192.168.0.2:9182/ws",size) && size.expose() == "1920x1080"
+    let effects = update(mut s,.Fragment("#new"))
+    assert effects[0] is .Navigate("/",true) && effects[1] is .Disconnect(_) && effects[2] is .ClearTiles("")
+    assert update(mut s,.Desktop(session,.BadToken)).is_empty() && !s.pairing.open
+}
