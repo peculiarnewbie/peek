@@ -6,6 +6,7 @@
 #include <time.h>
 
 static JavaVM *vm;
+JavaVM *peek_vm(void) { return vm; }
 static jclass activity;
 static jfieldID current, options;
 static jmethodID command, place, present, shutdown, read_pref;
@@ -96,4 +97,10 @@ uint64_t peek_read(uint64_t owner, const uint8_t *key, size_t n, uint8_t *out, s
     (*e)->DeleteLocalRef(e, name);
     (*e)->DeleteLocalRef(e, data);
     return size;
+}
+
+uint64_t peek_wall(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec * 1000uLL + t.tv_nsec / 1000000;
 }

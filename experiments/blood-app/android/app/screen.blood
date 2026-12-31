@@ -1,84 +1,139 @@
-/// Stand-in until core supplies the list and toolbar. No connection state lives here.
 namespace peek_phone
 
-@derive(Copy, Eq)
-enum Msg { None, Open, Back, Mode, Send, Erase, Escape, Tab, Ctrl }
+enum Target { Input(peek_core.Input), Rule(peek_core.RuleTarget) }
+enum Msg {
+    Core(peek_core.Msg)
+    Focus(ui.Id,Target,ui.android.Editor)
+    Back
+    Stroke(str)
+    Link(str)
+}
+
+struct Thumb { key:str, id:ui.ImageId, w:f32, h:f32 }
+priv fn thumb_key(jpeg:str) -> str { std.enc.hex_str(std.crypto.sha256(jpeg)) }
 
 struct Panel {
-    ask: Msg = .None
+    images:Vec<Thumb> = []
+    stamps:Vec<(u64,str)> = []
+    shared: peek_core.State
+    mail: Vec<peek_core.Msg> = []
     open: bool = false
-    test_host: bool = false
-    status: str = ""
-    direct: bool = false
-    ctrl: bool = false
+    cover: bool = false
+    dock: f32 = 0.0
     edge: ui.android.Insets = ui.android.Insets.zero()
-    draft: ui.android.Editor = ui.android.Editor {
-        placeholder: "Send text", hint_rgb: 0x999999, keyboard: .Text, action: .Send, size: 14.0, height: 38.0, line_height: 20.0,
-    }
+    editor: ui.android.Editor = ui.android.Editor {}
+    field: ui.Id = ui.Id.none()
+    target: Target = .Input(.Draft)
     image: ui.ImageId = ui.ImageId.none()
     box: peek_stream.Box = peek_stream.Box { left: 0.0, top: 0.0, w: 1.0, h: 1.0 }
+    icons:Vec<ui.ImageId> = []
+    qr:ui.ImageId = ui.ImageId.none()
+    qr_id:u64 = 0
+    link:str = ""
+    previous: str = ""
 }
 
 const BAR: f32 = 48.0
 const DOCK: f32 = 52.0
 
-priv fn draft_id() -> ui.Id { ui.key("screen").child("dock").child("text") }
 priv fn color(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
-priv fn label(size: f32, c: u32) -> ui.Style {
+priv fn font(size: f32, c: u32) -> ui.Style {
     ui.Style { color: .Some(color(c)), font: ui.Font { size_pt: size, line_height: size + 6.0 } }
 }
 
-priv fn button(mut v: ui.View<Msg>, key: str, title: str, msg: Msg) {
-    let style = v.style(ui.Style {
-        bg: .Some(color(0x282827)), pressed_bg: .Some(color(0x40403e)), radius: 9.0,
-        pad: ui.Insets.xy(9.0, 8.0), ..label(13.0, 0xf0efec)
-    })
-    v.button_box(key, title, .Hug, .Fixed { pt: 36.0 }, style, msg)
+priv fn covered(s:peek_core.State) -> bool {
+    !s.section.is_empty() || s.desktop.keys || s.desktop.sleeping || s.desktop.blocked || !s.page.is_empty() ||
+        !s.desktop.message.is_empty() || s.pref("stats") == "open" || !s.confirm.is_empty()
+}
+
+priv fn dock_height(s:peek_core.State) -> f32 {
+    if s.desktop.view_only { 0.0 } else if s.desktop.text_dock { DOCK } else { 192.0 }
+}
+
+priv fn back(s:Panel) -> peek_core.Msg {
+    if !s.shared.section.is_empty() || s.shared.app.open || !s.shared.confirm.is_empty() || s.shared.pairing.scan != 0 {
+        return .Back("")
+    }
+    if s.shared.pairing.open { return .Pair(.Cancel) }
+    if s.shared.desktop.keys { return .Control(.Keys) }
+    if s.open && s.shared.pref("stats") == "open" { return .Preference("stats","off") }
+    if s.open && !s.shared.desktop.text_dock { return .Control(.Dock(true)) }
+    .Back(s.previous.clone())
 }
 
 impl ui.App<Msg> for Panel {
-    fn on(mut s: Panel, m: Msg, mut _cmds: ui.Cmds<Msg>) { s.ask = m }
+    fn on(mut s: Panel, m: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match m {
+            .Core(msg) => s.mail.push(msg.clone()),
+            .Back => s.mail.push(back(s)),
+            .Link(href) => s.link = href.clone(),
+            .Focus(id,target,editor) => { s.field = id; s.target = target.clone(); s.editor = editor.clone() },
+            .Stroke(code) => {
+                s.mail.push(.Control(.Send(.Key(code.clone(),true))))
+                s.mail.push(.Control(.Send(.Key(code.clone(),false))))
+            },
+        }
+    }
     fn draw(s: Panel, mut v: ui.View<Msg>) {
         let edge = s.edge
-        let pad = ui.Insets { left: edge.left + 8.0, top: edge.top, right: edge.right + 8.0, bottom: edge.bottom }
-        if !s.open {
-            let page = v.style(ui.Style { bg: .Some(color(0x0d0d0d)) })
-            v.col("list", ui.Box { h: .Fill, style: page, pad, gap: 14.0 }) { mut v =>
-                v.spacer("top", .Fill, .Fixed { pt: 38.0 })
-                v.text("peek", "peek", v.style(label(25.0, 0xf0efec)))
-                v.text("title", "Machines", v.style(label(16.0, 0xc3c2b7)))
-                if s.test_host {
-                    let tile = v.style(ui.Style { bg: .Some(color(0x191918)), pressed_bg: .Some(color(0x282827)), radius: 14.0, ..label(16.0, 0xf0efec) })
-                    v.button_box("test", "Input recorder    ·    peek.test:19321", .Fill, .Fixed { pt: 118.0 }, tile, .Open)
-                } else { v.text("empty", "No paired machines", v.style(label(14.0, 0x898781))) }
-            }
-            return
-        }
-        v.key(.Escape, ui.Mods {}, .Back)
-        v.col("screen", ui.Box { h: .Fill, pad }) { mut v =>
-            v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0 }) { mut v =>
-                button(mut v, "back", "Back", .Back)
-                v.text("status", s.status, v.style(label(13.0, 0xc3c2b7)))
-                v.space()
-                button(mut v, "mode", if s.direct { "Direct" } else { "Trackpad" }, .Mode)
-            }
-            if s.image.is_none() { v.space() }
-            else {
-                let b = s.box
-                v.col("stage", ui.Box { h: .Fill, pad: ui.Insets { left: b.left.to_f32() - 8.0, top: b.top.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
-                    v.image("desktop", ui.Size { w: b.w.to_f32(), h: b.h.to_f32() }, s.image)
+        let pad = ui.Insets { left:edge.left,top:edge.top,right:edge.right,bottom:edge.bottom }
+        let state = s.shared
+        let full = state.app.open || !state.confirm.is_empty() || state.pairing.scan != 0 || state.op.step is .Choose | .Approve
+        let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
+        let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
+        let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x191918)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
+        let kit = Adapter { images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        v.key(.Escape,ui.Mods {},.Back)
+        v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
+            if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
+            else if screen && s.cover && state.index(state.current) is .Some(i) {
+                // Keep the keyboard and the toolbar in their usual slots.
+                // Only the controls over the picture scroll.
+                toolbar(kit,mut v,peek_core.toolbar_view(state,state.machines[i]))
+                let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
+                let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
+                let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
+                let pad = ui.Insets.xy(8.0,4.0)
+                if !centered && !state.desktop.keys && state.pref("stats") == "open" {
+                    let p = state.chart.position
+                    pad.left = p.x.to_f32()
+                    pad.right = 0.0
+                    pad.top = std.num.clamp(p.y.to_f32()-BAR,0.0,std.num.max(0.0,v.height()-edge.top-edge.bottom-BAR-s.dock-64.0))
                 }
+                v.col("over",ui.Box { h:.Fill,pad,style,align }) { mut v =>
+                    if centered { v.space() }
+                    let box = panel(mut v)
+                    let limit = if centered { 380.0f32 } else { 280.0f32 }
+                    let height = if centered { 166.0f32 } else { 295.0f32 }
+                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets.all(10.0) }) { mut v =>
+                        // The title receives two-axis drags outside the scrolling details.
+                        if state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
+                        v.scroll("details",ui.Box { h:.Fill }) { mut v =>
+                            v.col("body",ui.Box { gap:8.0 }) { mut v =>
+                                peek_core.draw(state,kit,mut v)
+                            }
+                        }
+                    }
+                    if centered { v.space() }
+                }
+                if state.desktop.sleeping {
+                    v.on_click(.Core(.Control(.Sleep(false))))
+                    v.key(.Space,ui.Mods {},.Core(.Control(.Sleep(false))))
+                }
+                if !state.desktop.view_only { keyboard(kit,mut v,peek_core.keyboard_view(state)) }
             }
-            v.row("dock", ui.Box { h: .Fixed { pt: DOCK }, align: .Center, gap: 4.0 }) { mut v =>
-                button(mut v, "esc", "Esc", .Escape)
-                button(mut v, "tab", "Tab", .Tab)
-                button(mut v, "ctrl", if s.ctrl { "Ctrl •" } else { "Ctrl" }, .Ctrl)
-                s.draft.declare(mut v, "text", "Send text", ui.Style {
-                    border_w: 1.0, border: .Some(color(0x383837)), radius: 8.0, pad: ui.Insets.xy(8.0, 8.0), ..label(14.0, 0xf0efec)
-                })
-                button(mut v, "delete", "⌫", .Erase)
-                button(mut v, "send", "Send", .Send)
+            else if screen { peek_core.draw(state,kit,mut v) }
+            else if !state.page.is_empty() && !full { peek_core.draw(state,kit,mut v) }
+            else {
+                let key = if full { "dialog" } else if screen { "desktop" } else if state.pairing.open { "pair" } else { state.path.clone() }
+                v.scroll(key,ui.Box { h:.Fill }) { mut v =>
+                    let pad = if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(16.0,20.0) }
+                    v.col("page",ui.Box { gap:14.0,pad }) { mut v =>
+                        if state.pairing.open && !full { kit.pair(mut v,peek_core.pair_form(state)) }
+                        else { peek_core.draw(state,kit,mut v) }
+                    }
+                }
             }
         }
     }

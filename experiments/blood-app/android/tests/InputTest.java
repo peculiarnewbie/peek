@@ -19,7 +19,12 @@ public final class InputTest extends Instrumentation {
     private MainActivity app;
     private long down;
 
-    @Override public void onCreate(Bundle args) { start(); }
+    private int scanY, cardY = 700;
+    @Override public void onCreate(Bundle args) {
+        if (args != null) scanY = Integer.parseInt(args.getString("scanY","0"));
+        if (args != null) cardY = Integer.parseInt(args.getString("cardY","700"));
+        start();
+    }
 
     private void touch(int action, int... xy) {
         runOnMainSync(() -> {
@@ -82,16 +87,65 @@ public final class InputTest extends Instrumentation {
         }
     }
 
+    private static String qr(Bundle result) {
+        String link="https://peek.peculiarnewbie.com/pair?host=peek.test%3A19321#code=ABCD-EFGH-2345";
+        byte[] pixels=QrImage.render(link);
+        var y=ByteBuffer.allocate(256*256);
+        for(int i=0;i<pixels.length;i+=4)y.put(pixels[i]);
+        String url=new QrDecoder().read(y.flip(),256,256,256);
+        if(!link.equals(url))throw new IllegalStateException("QR");
+        result.putString("qr","decoded");
+        return url;
+    }
+
+    private void cache(Bundle result) throws Exception {
+        java.io.File path=java.io.File.createTempFile("tile-",null,app.getCacheDir());
+        try(var file=new java.io.RandomAccessFile(path,"rw")){
+            byte[] block=new byte[16384];
+            long[] times=new long[15];
+            for(int j=0;j<times.length;j++){
+                long start=System.nanoTime();
+                for(int i=0;i<510;i++){
+                    file.seek(i*16384L);
+                    if(j==0) file.write(block); else file.readFully(block);
+                    var crc=new java.util.zip.CRC32();
+                    crc.update(block);
+                    if(crc.getValue()==0)throw new IllegalStateException();
+                }
+                if(j==0)file.getFD().sync();
+                times[j]=(System.nanoTime()-start)/1000;
+            }
+            result.putLong("tiles_sync_us",times[0]);
+            Arrays.sort(times,1,times.length);
+            result.putLong("tiles_read_us",times[7]);
+        } finally { path.delete(); }
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
             app = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             SystemClock.sleep(1300);
-            tap(500,700);
+            if (scanY != 0) {
+                String url = qr(result);
+                byte[] fixture = new org.json.JSONObject().put("kind","code").put("url",url)
+                        .toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                runOnMainSync(() -> app.scannedFixture = fixture);
+                tap(500,scanY);
+                SystemClock.sleep(1600);
+                if (app.scannedFixture != null) throw new IllegalStateException("Scan control missed");
+                result.putString("status","delivered");
+                finish(-1,result);
+                return;
+            }
+            tap(500,cardY);
             SystemClock.sleep(800);
             tap(450,1100);
-            tap(942,175);
+            tap(540,175);
+            SystemClock.sleep(300);
+            tap(715,175);
+            SystemClock.sleep(300);
             tap(600,1100);
             // Scroll, then a separate pinch past the automatic scale threshold.
             for (boolean zoom : new boolean[]{false,true}) {
@@ -105,11 +159,12 @@ public final class InputTest extends Instrumentation {
                 touch(1,410,1100);
                 SystemClock.sleep(400);
             }
-            tap(175,2190);
+            qr(result);
+            cache(result);
             tap(530,2190);
             SystemClock.sleep(800);
             runOnMainSync(() -> {
-                EditText edit = (EditText)app.getCurrentFocus();
+                if (!(app.getCurrentFocus() instanceof EditText edit)) return;
                 InputConnection c = edit.onCreateInputConnection(new EditorInfo());
                 c.setComposingText("pe",1);
                 c.setComposingText("peek",1);
@@ -117,6 +172,7 @@ public final class InputTest extends Instrumentation {
                 c.finishComposingText();
             });
             SystemClock.sleep(600);
+            if (!(app.getCurrentFocus() instanceof EditText)) throw new IllegalStateException("No focused editor");
             runOnMainSync(() -> ((EditText)app.getCurrentFocus()).onEditorAction(EditorInfo.IME_ACTION_SEND));
             SystemClock.sleep(500);
             codecs(result);

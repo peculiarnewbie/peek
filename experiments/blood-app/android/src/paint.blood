@@ -50,6 +50,11 @@ priv fn tile(mut pic: Picture, t: peek_stream.Tile, put: bool) -> bool {
 }
 
 pub fn paint(mut pic: Picture, f: peek_stream.Frame) -> bool {
+    compose(mut pic,f,[],false)
+}
+
+priv fn compose(mut pic: Picture, f: peek_stream.Frame, blocks:[u8], files:bool) -> bool {
+    let offset:u64 = 0
     let w = f.head.width
     if pic.width != w || pic.height != f.head.height {
         pic.width = w
@@ -59,8 +64,14 @@ pub fn paint(mut pic: Picture, f: peek_stream.Frame) -> bool {
     for op in f.ops {
         match op {
             .Reset => { pic.atlas = [] },
-            .Put(t) => { if !tile(mut pic, t, true) { return false } },
-            .Get(t) => { if !tile(mut pic, t, false) { return false } },
+            .Put(t) => { if !(files && t.file) && !tile(mut pic, t, true) { return false } },
+            .Get(t) => {
+                if files && t.file {
+                    let r = t.dst
+                    blit(mut pic.rgba,r.y*w+r.x,w,blocks,offset/4,64,r.w,r.h)
+                    offset += peek_stream.TILE_BYTES
+                } else if !tile(mut pic,t,false) { return false }
+            },
             .Copy { dst: r, sx, sy } => {
                 // memmove within each scanline and visit bottom first for a downward move.
                 for i in 0..r.h {

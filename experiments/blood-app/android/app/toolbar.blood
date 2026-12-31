@@ -1,0 +1,113 @@
+namespace peek_phone
+
+priv fn small(mut v:ui.View<Msg>,b:peek_core.Button,title:str,size:f32) {
+    let bg = if b.selected { 0x333332u32 } else { 0x191918u32 }
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(bg)),radius:9.0,pad:ui.Insets.xy(1.0,6.0),..font(size,0xf0efec) })
+    v.button_box(b.key,title,.Fill,.Hug,style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
+    v.describe_label(b.label)
+}
+
+priv fn symbol(kit:Adapter,mut v:ui.View<Msg>,i:peek_core.Icon,size:f32) {
+    let ix = slot(i)
+    if ix < kit.icons.len() && !kit.icons[ix].is_none() {
+        v.image("symbol",ui.Size { w:size,h:size },kit.icons[ix])
+    } else { v.text("symbol",glyph(i),v.style(font(size,0xc3c2b7))) }
+}
+
+priv fn icon(kit:Adapter,mut v:ui.View<Msg>,b:peek_core.Button,i:peek_core.Icon) {
+    let style = v.style(ui.Style { radius:8.0,bg:if b.selected { .Some(color(0x383837)) } else { .None },
+        pressed_bg:.Some(color(0x383837)) })
+    v.row(b.key,ui.Box { w:.Fixed {pt:33.0},h:.Fixed {pt:36.0},align:.Center,justify:.Center,style }) { mut v =>
+        symbol(kit,mut v,i,18.0)
+    }
+    if b.enabled { v.on_click(.Core(b.msg.clone())) }
+    v.describe_label(if b.title.is_empty() { b.label.clone() } else { b.title.clone() })
+}
+
+priv fn glyph(i:peek_core.Icon) -> str {
+    match i {
+        .Pause => "Ⅱ", .Play => "▶", .Sliders => "☷", .Chart => "▥", .Expand => "⛶", .Shrink => "↙",
+        .Pin => "⚐", .X => "×", .Chev => "›", .Shield => "◇", .Trackpad => "▤", .Hand => "☝",
+        .Keyboard => "⌨", .Backspace => "⌫", .Enter => "↵", .Monitor => "▣", .Back => "‹", .Plus => "+",
+        .Qr => "⊞", .Copy => "▧", .Check => "✓", .Star => "☆", .Undo => "↶", .Picture => "▧", .Gear => "⚙",
+        .Puzzle => "◆", .Keys => "⌘", .Download => "↓", .Out => "↗", .Grid => "⊞", .List => "☰", .None => "·",
+    }
+}
+
+priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
+    let bg = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x191918)),radius:22.0 })
+    v.row("bar",ui.Box { h:.Fixed {pt:BAR},align:.Center }) { mut v =>
+        v.space()
+        v.row("pill",ui.Box { w:.Hug,style:bg,align:.Center,pad:ui.Insets.xy(4.0,1.0) }) { mut v =>
+            let dot = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x191918)),radius:18.0,..font(13.0,if p.state == .Live { 0x2fbc46 } else { 0xfab219 }) })
+            v.button_box("toggle","●",.Fixed {pt:30.0},.Fixed {pt:32.0},dot,.Core(.Control(.Bar)))
+            v.describe_label(p.label)
+            if p.open {
+                if p.home is .Some(b) { icon(kit,mut v,b,.Back) }
+                for b in p.actions { icon(kit,mut v,b,b.icon) }
+            }
+        }
+        v.space()
+    }
+    if p.open && (!p.apps.is_empty() || !p.pins.is_empty()) {
+        v.row("pins",ui.Box { gap:2.0 }) { mut v => actions(mut v,p.apps);actions(mut v,p.pins) }
+    }
+    line(mut v,"error",p.failure,.Error)
+    if kit.overlay { return }
+    if kit.image.is_none() { v.space() }
+    else {
+        let b = kit.box
+        v.col("stage",ui.Box { h:.Fill,pad:ui.Insets { left:b.left.to_f32(),top:b.top.to_f32(),right:0.0,bottom:0.0 } }) { mut v =>
+            v.image("desktop",ui.Size { w:b.w.to_f32(),h:b.h.to_f32() },kit.image)
+        }
+    }
+}
+
+priv fn cap(code:str) -> str {
+    match code {
+        "Backspace" => "⌫", "Enter" | "NumpadEnter" => "↵", "Space" => " ",
+        "MetaLeft" | "MetaRight" => "Win", "ShiftRight" | "ShiftLeft" => "⇧",
+        "ControlLeft" | "ControlRight" => "Ctrl", "AltLeft" | "AltRight" => "Alt",
+        "CapsLock" => "Caps", "ContextMenu" => "☰", "PrintScreen" => "Prt",
+        "ScrollLock" => "Scr", "PageUp" => "Pg↑", "PageDown" => "Pg↓", "NumLock" => "Num",
+        "NumpadDivide" => "/", "NumpadMultiply" => "*", "NumpadSubtract" => "-",
+        "NumpadAdd" => "+", "NumpadDecimal" => ".", "Insert" => "Ins", "Delete" => "Del",
+        _ => if code.starts_with("Numpad") { code[6..].clone() } else { peek_stream.key_label(code,.Other) },
+    }
+}
+
+priv fn keyboard(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
+    if p.draft is .Some(e) {
+        v.row("dock",ui.Box { h:.Fixed {pt:DOCK},pad:ui.Insets.xy(6.0,0.0),gap:4.0,align:.Center }) { mut v =>
+            if p.actions.len() > 1 { icon(kit,mut v,p.actions[1],.Keyboard) }
+            edit(kit,mut v,e)
+            v.row("erase",ui.Box { w:.Fixed {pt:34.0},h:.Fixed {pt:36.0},align:.Center,justify:.Center }) { mut v =>
+                symbol(kit,mut v,.Backspace,18.0)
+            }
+            v.on_click(.Stroke("Backspace"))
+            v.describe_label("Backspace")
+            if !p.actions.is_empty() { icon(kit,mut v,p.actions[0],.Enter) }
+        }
+        return
+    }
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x282827)),radius:5.0,pad:ui.Insets.all(0.0),..font(10.0,0xf0efec) })
+    for i in 0u64..p.rows.len() {
+        let units = 0.0f32
+        for k in p.rows[i].keys { units += k.width }
+        let unit = (kit.width - p.rows[i].keys.len().to_f32()) / units
+        v.row_ix(i,ui.Box { h:.Fixed {pt:38.0},gap:1.0,pad:ui.Insets.xy(0.0,1.0) }) { mut v =>
+            for k in p.rows[i].keys {
+                let w = ui.Sizing.fixed(k.width*unit)
+                match k.kind {
+                    .Key(code) => {
+                        v.button_box(code,cap(code),w,.Fill,style,.Stroke(code.clone()))
+                        v.describe_label(peek_stream.key_label(code,.Other))
+                    },
+                    .Gap => v.space(),
+                    .Function => v.button_box("fn","Fn",w,.Fill,style,.Core(p.function.clone())),
+                    .Text => v.button_box("text","Abc",w,.Fill,style,.Core(p.text.clone())),
+                }
+            }
+        }
+    }
+}

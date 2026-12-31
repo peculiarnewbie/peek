@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     entry: "peek_phone.main"
     deps: [
-        Dep { name: "peek_android" }, Dep { name: "peek_stream" },
+        Dep { name: "peek_core" }, Dep { name: "peek_android" }, Dep { name: "peek_stream" },
         Dep {
             name: "ui"
             source: .Blood
@@ -16,12 +16,12 @@ Package {
     ffi: Ffi {
         symbols: [
             "blood_android_open", "blood_android_close", "blood_android_event",
-            "blood_android_snapshot", "blood_android_editor", "blood_android_register_view",
+            "blood_android_reader", "blood_android_snapshot", "blood_android_editor", "blood_android_register_view",
             "JNI_OnLoad", "peek_*",
         ]
         common: Link {
             c_sources: [
-                "bridge.c", "codec.c",
+                "bridge.c", "codec.c", "jobs.c",
                 "android/host/native_activity.c",
                 "android/host/vulkan_android.c",
                 "android/host/vulkan_text_android.c",

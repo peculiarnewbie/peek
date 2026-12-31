@@ -19,13 +19,14 @@ const r=await rig(19321,['sh','-ec',`
   umask 077
   mkdir -p "$PEEK_CONFIG_DIR"
   printf '%064d' 0 > "$PEEK_CONFIG_DIR/token"
+  printf cafecafe00001111 > "$PEEK_CONFIG_DIR/host-id"
   exec "$@"
 `,'test',resolve(binary),'--bind','127.0.0.1','--no-clipboard']);
 try {
   adb('settings put system accelerometer_rotation 0; settings put system user_rotation 0');
   adb('input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard');
   await sleep(800);
-  const result=adb('am instrument -w dev.peek.blood/.InputTest');
+  const result=adb('am instrument -w -e cardY 1360 dev.peek.blood/.InputTest');
   assert(result.includes('status=delivered'),result);
   console.log(result.split('\n').filter(line=>line.includes('_us=')).join('\n'));
   await until('composition commit',()=>r.log.some(l=>l.startsWith('typed')),3000);
