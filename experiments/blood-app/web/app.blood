@@ -61,7 +61,7 @@ priv fn effect(page:Page, mut c:web.Cmds<Ui>, e:peek_core.Effect) {
         .Copy(id,t) => emit(mut c,"copy","$id,${q(t)}"),
         .Capture(id,k) => emit(mut c,"capture","$id,${q(k)}"),
         .Clock(id) => emit(mut c,"clock","$id"),
-        .Qr(id,t) => emit(mut c,"qr","$id,${q(t.expose())}"),
+        .Qr(id,t) => emit(mut c,"qr","$id,${q(pairing_path(t.expose()))}"),
         .Load(id) => emit(mut c,"load","$id"),
         .Save(k,v) => {
             if !page.plugin || k != "peek-token" { emit(mut c,"store","${q(k)},${q(v.expose())}") }

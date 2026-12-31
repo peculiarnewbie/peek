@@ -304,7 +304,7 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
     // A development build may split the viewer across ES modules and
     // WebAssembly. Only serve these known assets from --client DIR.
     if from_disk {
-        for name in ["desktop.js","app.js","tiles.js","qr.js","desktop.wasm","app.wasm","tiles.wasm"] {
+        for name in ["desktop.js","app.js","tiles.js","desktop.wasm","app.wasm","tiles.wasm"] {
             let mime = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript" }
             files.push(("/$name",name.clone(),mime))
         }

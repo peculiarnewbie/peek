@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {rig,here} from '../../blood-host/tests/rig';
 const r=await rig(19587,[join(here,'../peek-blood'),'--client',join(import.meta.dir,'../.out/site'),'--bind','127.0.0.1','--view-only']);
 try {
-  for (const name of ['','app.js','app.wasm','desktop.js','desktop.wasm','tiles.js','tiles.wasm','qr.js']) {
+  for (const name of ['','app.js','app.wasm','desktop.js','desktop.wasm','tiles.js','tiles.wasm']) {
     const url=r.base+'/'+name;
     const response=await fetch(url);
     assert.equal(response.status,200);

@@ -54,7 +54,7 @@ def wasm(name, files):
 
 live = ["desktop", "paint", "profile", "input", "commands"]
 wasm("desktop", live)
-ui = ["app","kit"]
+ui = ["app","kit","qr"]
 wasm("app", ui)
 if "--compare" in sys.argv:
     wasm("combined", live + ui)
@@ -86,16 +86,13 @@ for name in ["app","bus"]:
     shutil.copy2(HERE / (name+".js"),OUT)
 for name in ["app","desktop","tiles"]:
     run("bun", "build", (OUT if name == "app" else HERE) / (name+".js"), "--minify", "--target=browser",
-        "--external", "./app.js", "--external", "./desktop.js", "--external", "./qr.js",
+        "--external", "./app.js", "--external", "./desktop.js",
         "--external", "./blood-motion.js", "--external", "./blood-net.js", "--outfile", SITE / (name+".js"))
 source = (CLIENT / "src/components/Icons.tsx").read_text()
 sprite = '<svg width="0" height="0" style="position:absolute" aria-hidden="true">'+source[source.index('<symbol'):source.index('</svg>')]+'</svg>'
 css = (CLIENT / "src/styles.css").read_text() + (CLIENT / "src/components/MachinePicker.css").read_text() + (HERE / "extras.css").read_text()
 html = (HERE / "index.html").read_text().replace("<!--sprite-->",sprite).replace("</style>",css+"</style>")
-client_root = Path(os.environ.get("PEEK_BUILD_ROOT", CLIENT.parent)) / "client"
-qr = client_root / "node_modules/uqr/dist/index.mjs"
-if not qr.exists(): sys.exit("Install the client dependencies with bun install in client/")
-run("bun","build",qr,"--minify","--target=browser","--outfile",SITE/"qr.js")
+(SITE/"qr.js").unlink(missing_ok=True)
 for old in SITE.glob("blood-*.min.js"): old.unlink()
 (SITE / "index.html").write_text(html.replace("<!--welcome-->",""))
 (SITE / "plugin.html").write_text(html.replace("<!--welcome-->","").replace('data-mode="direct"','data-mode="plugin"').replace('<link rel="manifest" href="manifest.webmanifest">',''))
@@ -123,7 +120,7 @@ manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts
     for name,query in [("Favorite","favorite"),("Shortcut A","shortcut=a"),("Shortcut B","shortcut=b")]]
 (HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
 names = {}
-for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","qr.js","app.js"]:
+for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app.js"]:
     body = (SITE / file).read_bytes()
     if file.endswith(".js"):
         for before,after in names.items():

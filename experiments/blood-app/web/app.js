@@ -182,10 +182,19 @@ const service={
       vars['--'+key]=css.getPropertyValue('--'+key).trim();
     post(id,{t:'theme',vars});
   },
-  async qr(id,value) {
-    const {renderSVG}=await import(moduleURL('qr.js'));
+  qr(id,path) {
     const el=$('[data-qr="'+id+'"]');
-    if (el) el.innerHTML=renderSVG(value,{border:2});
+    if (!el || !path) return;
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg'), code=document.createElementNS(ns,'path');
+    svg.setAttribute('viewBox','-4 -4 73 73');
+    svg.setAttribute('shape-rendering','crispEdges');
+    svg.setAttribute('role','img');
+    svg.setAttribute('aria-label','Pairing QR code');
+    code.setAttribute('d',path);
+    code.setAttribute('fill','black');
+    svg.append(code);
+    el.replaceChildren(svg);
   },
   context(id,session) {
     const d=new Date(), pad=n=>String(n).padStart(2,'0'), canvas=$('#screen');
