@@ -146,3 +146,114 @@ test "only automatic sleep resumes on focus and apps keep a desktop paused" {
     let page = loaded("/screen/desk/files")
     assert page.desktop.session == 0
 }
+
+priv const TOOL: str = r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{"t":"run","id":2},"icon":"play"}]}}"#
+priv const JOBS: str = r#"{"id":"first","protocol":4,"providers":[{"name":"jobs","places":["card","toolbar"]}]}"#
+priv const CARD: str = r#"{"t":"view","view":{"items":[{"kind":"button","label":"Run","do":{"run":true}}]},"again":10}"#
+
+test "toolbar discovers only advertised pins, ignores old reads and sends one explicit action" {
+    let s = loaded("/screen/desk")
+    assert update(mut s,.Provider(.Toolbar("first",false))).is_empty()
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    assert pinned(s,"first","jobs") && !pinned(s,"second","jobs")
+    let first = update(mut s,.Provider(.Toolbar("first",false)))
+    assert first.len() == 1 && first[0] is .Http(req) && req.path == "/api/provider/jobs"
+    let old = s.machines[0].panels[0].read
+    let _ = update(mut s,.Provider(.Toolbar("first",true)))
+    let now = s.machines[0].panels[0].read
+    let _ = answer(mut s,now,TOOL)
+    assert answer(mut s,old,"{}").is_empty()
+    assert text(s.machines[0].panels[0].view,"label") == "Run"
+    let pressed = update(mut s,.Provider(.Press(now,0)))
+    assert pressed[0] is .Http(r) && r.post is .Some(b) && text(json(b.expose()),"t") == "do"
+    assert update(mut s,.Provider(.Press(now,0))).is_empty()
+    let write = s.machines[0].panels[0].write
+    let _ = update(mut s,.Provider(.Toolbar("first",false)))
+    let _ = answer(mut s,s.machines[0].panels[0].read,TOOL)
+    assert answer(mut s,write,r#"{"t":"ok"}"#)[0] is .Http(_)
+    assert update(mut s,.Provider(.Press(now,0))).is_empty()
+}
+
+test "stale toolbar clicks fail after changing machine, removing a pin or provider, and forgetting" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    let _ = update(mut s,.Provider(.Toolbar("first",true)))
+    let id = s.machines[0].panels[0].read
+    let _ = answer(mut s,id,TOOL)
+    let _ = update(mut s,.Go("/screen/book"))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Go("/screen/desk"))
+    let _ = update(mut s,.Provider(.Pin("first","jobs",false)))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    put(mut s.machines[0].data,"providers",array([]))
+    assert update(mut s,.Provider(.Press(id,0))).is_empty()
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(true))
+    assert !pinned(s,"first","jobs") && update(mut s,.Provider(.Press(id,0))).is_empty()
+}
+
+test "toolbar drops peer actions, malformed buttons and foreign icons" {
+    let a = json(r#"{"t":"view","place":"toolbar","view":{"items":[{"kind":"button","label":"Run","do":{},"first":{}},{"kind":"button","label":"Run","do":{},"disabled":true},{"kind":"button","label":"Stop","do":{},"disabled":"Empty","icon":"https://image.test"}]}}"#)
+    let item = toolbar_item(a)
+    assert text(item,"label") == "Stop" && !has(item,"icon") && text(item,"disabled") == "Empty"
+    put(mut a,"place",string("card"))
+    assert toolbar_item(a).is_null()
+}
+
+test "scheduled card refresh coalesces and an action beats an older read" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let first = s.machines[0].panels[0].read
+    let effects = answer(mut s,first,CARD)
+    assert effects[0] is .Save("peek-cards",v) && v.expose().contains("Run")
+    let timer = s.machines[0].panels[0].timer
+    let refresh = update(mut s,.Timer(timer,12345678))
+    assert refresh.len() == 1 && refresh[0] is .Http(req) && req.path == "/api/provider/jobs"
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert s.machines[0].panels[0].read == read
+    let _ = update(mut s,.Provider(.Press(first,0)))
+    let write = s.machines[0].panels[0].write
+    assert write != 0
+    let _ = answer(mut s,write,r#"{"t":"view","view":{"items":[{"kind":"text","text":"running"}]}}"#)
+    assert answer(mut s,read,CARD).is_empty()
+    assert s.machines[0].panels[0].view.encode().contains("running")
+}
+
+test "disappearing providers, leaving Machines and forgetting invalidate outstanding reads" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let read = s.machines[0].panels[0].read
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"first","protocol":4}"#)
+    assert answer(mut s,read,CARD).is_empty() && s.machines[0].panels.is_empty()
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let later = s.machines[0].panels[0].read
+    let _ = update(mut s,.Go("/plugins"))
+    assert answer(mut s,later,CARD).is_empty()
+    let _ = update(mut s,.Go("/"))
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let pending = s.machines[0].panels[0].read
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(true))
+    assert answer(mut s,pending,CARD).is_empty()
+}
+
+test "peer cards wait for every probe, receive only records, and distinguish quiet from failed" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[1].probe,r#"{"id":"second","protocol":4,"providers":[{"name":"jobs","places":["card"],"peers":true}]}"#)
+    assert s.machines[1].panels.is_empty()
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].panels[0].read,r#"{"t":"view","view":{"items":[]},"record":{"state":"idle"}}"#)
+    assert s.machines[0].panels[0].at != 0 && !s.machines[0].panels[0].failed
+    let timer = s.machines[1].panels[0].timer
+    assert timer != 0
+    let _ = answer(mut s,s.machines[1].panels[0].read,CARD)
+    let effects = update(mut s,.Timer(timer,12346678))
+    assert effects[0] is .Http(req) && req.post is .Some(body) && body.expose().contains("idle") && !body.expose().contains("one")
+    let _ = answer(mut s,s.machines[1].panels[0].read,r#"{"t":"error"}"#)
+    assert s.machines[1].panels[0].failed
+}

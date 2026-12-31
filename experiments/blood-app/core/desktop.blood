@@ -106,6 +106,7 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
         s.section = ""
         s.current = id.clone()
     }
+    if s.path == "/" && dest != "/" { stop_cards(mut s) }
     s.path = dest.clone()
     s.page = if !id.is_empty() && parts.len() >= 2 { parts[1].clone() } else { "" }
     s.route = if !id.is_empty() && parts.len() == 3 { parts[2].clone() } else { "" }
@@ -130,6 +131,7 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
         .Live => visibility(s, mut out),
         .FirstFrame => {
             s.desktop.ready = true
+            if !s.direct { refresh_toolbar(mut s,i,false,mut out) }
             if s.desktop.delay != 0 { discover(mut s, mut out) }
         },
         .Lost(n) => {

@@ -1,0 +1,302 @@
+namespace peek_core
+
+/// One independent read, write and refresh deadline per provider and place.
+pub struct Panel {
+    pub name: str
+    pub toolbar: bool
+    pub view: std.json.Value = .Null
+    pub version: u64 = 0
+    pub at: u64 = 0
+    pub failed: bool = false
+    pub error: str = ""
+    pub write: u64 = 0
+    priv read: u64 = 0
+    priv timer: u64 = 0
+    priv due: u64 = 0
+    priv queued: bool = false
+    priv peer: str = ""
+    priv pending: std.json.Value = .Null
+}
+
+pub enum ProviderMsg {
+    Pin(str, str, bool)
+    Toolbar(str, bool)
+    Press(u64, u64)
+    Filter(str)
+}
+
+priv fn post(mut out: Vec<Effect>, id: u64, m: Machine, path: str, body: std.json.Value, ms: u64) {
+    let data = body.clone()
+    put(mut data, "token", string(m.token.raw))
+    out.push(.Http(Request { id, host: m.host.clone(), path: path.clone(), timeout_ms: ms, post: .Some(Secret.new(data.encode())) }))
+}
+
+pub fn advertised(m: Machine, name: str, place: str) -> bool {
+    if !is_provider(name) { return false }
+    for p in providers(m) {
+        if text(p, "name") == name && elements(field(p, "places")).contains(string(place)) { return true }
+    }
+    false
+}
+
+pub fn pinned(s: State, id: str, name: str) -> bool { elements(field(s.pins,id)).contains(string(name)) }
+
+priv fn with_peers(s: State, i: u64, name: str, body: std.json.Value) -> std.json.Value {
+    let data = body.clone()
+    for p in providers(s.machines[i]) {
+        if text(p, "name") != name || !yes(p, "peers") { continue }
+        let peers: Vec<std.json.Value> = []
+        for other in s.machines {
+            if other.id == s.machines[i].id { continue }
+            let records = field(other.data, "records")
+            if !has(records, name) && !(providers(other).any { o => text(o,"name") == name }) { continue }
+            peers.push(object([("id",string(other.id)),("name",string(other.name)),
+                ("up",boolean(other.reach == .Up)),("record",field(records,name))]))
+        }
+        put(mut data, "peers", array(peers.view_of()))
+        break
+    }
+    data
+}
+
+priv fn read_panel(mut s: State, i: u64, name: str, bar: bool, invalidated: bool, mut out: Vec<Effect>) {
+    let place = if bar { "toolbar" } else { "card" }
+    if !advertised(s.machines[i], name, place) { return }
+    let filter = s.pref("plugins-picked")
+    if !bar && (s.hidden || s.path != "/" || s.machines[i].reach != .Up || (!filter.is_empty() && filter != name)) { return }
+    let j = s.machines[i].panels.len()
+    for k in 0u64..j {
+        let p = s.machines[i].panels[k]
+        if p.name == name && p.toolbar == bar { j = k; break }
+    }
+    if j == s.machines[i].panels.len() { s.machines[i].panels.push(Panel { name: name.clone(), toolbar: bar }) }
+    if !bar {
+        if s.machines[i].panels[j].write != 0 { return }
+        if s.machines[i].panels[j].read != 0 {
+            if invalidated { s.machines[i].panels[j].queued = true }
+            return
+        }
+    }
+    let id = s.issue()
+    s.machines[i].panels[j].read = id
+    let body = object([("t",string("view")),("place",string(place))])
+    if !bar { body = with_peers(s, i, name, body) }
+    post(mut out, id, s.machines[i], "/api/provider/$name", body, if bar { 8000 } else { 6000 })
+}
+
+priv fn refresh_toolbar(mut s: State, i: u64, all: bool, mut out: Vec<Effect>) {
+    for p in providers(s.machines[i]) {
+        let name = text(p, "name")
+        if all || pinned(s, s.machines[i].id, name) { read_panel(mut s, i, name, true, false, mut out) }
+    }
+}
+
+priv fn refresh_cards(mut s: State, i: u64, peers: bool, mut out: Vec<Effect>) {
+    for p in providers(s.machines[i]) {
+        if yes(p, "peers") == peers { read_panel(mut s, i, text(p, "name"), false, false, mut out) }
+    }
+}
+
+priv fn save_cards(s: State, mut out: Vec<Effect>) {
+    let cards = std.json.object()
+    for m in s.machines {
+        let by_name = std.json.object()
+        let any = false
+        for panel in m.panels {
+            if panel.toolbar { continue }
+            let view = clean_view(panel.view, false)
+            if field(view,"items").len() == 0 { continue }
+            by_name.push(panel.name, view)
+            any = true
+        }
+        if any { cards.push(m.id, by_name.finish()) }
+    }
+    save(mut out, "cards", cards.finish().encode())
+}
+
+priv fn restore_cards(mut s: State, raw: std.json.Value) {
+    for m in mut s.machines {
+        let cards = field(raw,m.id)
+        for name in keys_of(cards) {
+            if !is_provider(name) { continue }
+            let view = clean_view(field(cards,name), false)
+            if field(view,"items").len() > 0 { m.panels.push(Panel { name: name.clone(), toolbar: false, view }) }
+        }
+    }
+}
+
+priv fn stop_cards(mut s: State) {
+    for m in mut s.machines {
+        for p in mut m.panels {
+            if !p.toolbar { p = Panel { name: p.name.clone(), toolbar: false, view: clean_view(p.view, false) } }
+        }
+    }
+}
+
+priv fn reconcile_panels(mut s: State, i: u64, mut out: Vec<Effect>) {
+    let count = s.machines[i].panels.len()
+    let j = count
+    while j > 0 {
+        j -= 1
+        let p = s.machines[i].panels[j]
+        if s.machines[i].reach != .Up || !advertised(s.machines[i], p.name, if p.toolbar { "toolbar" } else { "card" }) {
+            let _ = s.machines[i].panels.remove(j) ?? return
+        }
+    }
+    if s.machines[i].panels.len() != count { save_cards(s, mut out) }
+}
+
+priv fn schedule_panel(mut s: State, i: u64, j: u64, now: u64, ms: u64, mut out: Vec<Effect>) {
+    if s.hidden || s.path != "/" || ms == 0 { return }
+    let delay = std.num.clamp(ms, 1000u64, 60000u64)
+    let due = now + delay
+    if s.machines[i].panels[j].timer != 0 && s.machines[i].panels[j].due <= due { return }
+    let id = s.issue()
+    s.machines[i].panels[j].timer = id
+    s.machines[i].panels[j].due = due
+    out.push(.After(id, delay))
+}
+
+priv fn panel_timer(mut s: State, id: u64, mut out: Vec<Effect>) {
+    for i in 0u64..s.machines.len() {
+        for j in 0u64..s.machines[i].panels.len() {
+            if s.machines[i].panels[j].timer != id { continue }
+            s.machines[i].panels[j].timer = 0
+            let name = s.machines[i].panels[j].name.clone()
+            read_panel(mut s, i, name, false, true, mut out)
+            return
+        }
+    }
+}
+
+priv fn keep_record(mut s: State, i: u64, name: str, record: std.json.Value, now: u64, mut out: Vec<Effect>) {
+    let records = field(s.machines[i].data,"records")
+    let kept = persistent_record(record)
+    if (try records.get(name)).ok() == kept { return }
+    edit(mut records, name, kept)
+    put(mut s.machines[i].data, "records", records)
+    save_machines(s, mut out)
+    for k in 0u64..s.machines.len() {
+        if k == i || s.machines[k].reach != .Up { continue }
+        if !(providers(s.machines[k]).any { p => text(p,"name") == name && yes(p,"peers") }) { continue }
+        for j in 0u64..s.machines[k].panels.len() {
+            if !s.machines[k].panels[j].toolbar && s.machines[k].panels[j].name == name {
+                schedule_panel(mut s, k, j, now, 1000, mut out)
+            }
+        }
+    }
+}
+
+priv fn send_action(mut s: State, i: u64, j: u64, action: std.json.Value, mut out: Vec<Effect>) {
+    let id = s.issue()
+    let name = s.machines[i].panels[j].name.clone()
+    let body = object([("t",string("do")),("do",action.clone())])
+    if !s.machines[i].panels[j].toolbar { body = with_peers(s, i, name, body) }
+    s.machines[i].panels[j].write = id
+    s.machines[i].panels[j].peer = ""
+    post(mut out, id, s.machines[i], "/api/provider/$name", body, 12000)
+}
+
+priv fn panel_reply(mut s: State, i: u64, j: u64, r: Reply, mut out: Vec<Effect>) {
+    let p = s.machines[i].panels[j].clone()
+    let writing = p.write == r.id
+    let data = value(r)
+    let ok = r.ok() && data.is_object() && text(data,"t") != "error"
+    if writing {
+        s.machines[i].panels[j].write = 0
+        if ok && !p.peer.is_empty() {
+            if s.index(p.peer) is .Some(_) { send_action(mut s, i, j, p.pending, mut out) }
+            return
+        }
+        if !ok { s.machines[i].panels[j].error = "The machine refused the action." }
+        if p.toolbar {
+            if ok && pinned(s,s.machines[i].id,p.name) { read_panel(mut s,i,p.name,true,true,mut out) }
+            return
+        }
+        schedule_panel(mut s,i,j,r.now,1000,mut out)
+        if !ok { return }
+    } else { s.machines[i].panels[j].read = 0 }
+    let good = ok && text(data,"t") == "view" && field(data,"view").is_object()
+    let view = if !good { std.json.Value.Null } else if p.toolbar { toolbar_item(data) }
+        else { clean_view(field(data,"view"), true) }
+    s.machines[i].panels[j].view = move view
+    s.machines[i].panels[j].version = if good { r.id } else { 0 }
+    s.machines[i].panels[j].at = r.now
+    s.machines[i].panels[j].failed = !good
+    s.machines[i].panels[j].queued = false
+    if p.toolbar { return }
+    save_cards(s, mut out)
+    if !good { s.machines[i].panels[j].timer = 0; return }
+    if has(data,"record") { keep_record(mut s,i,p.name,field(data,"record"),r.now,mut out) }
+    let again = field(data,"again").as_f64() ?? 0.0
+    if again > 0.0 { schedule_panel(mut s,i,j,r.now,(again * 1000.0).to_u64(),mut out) }
+    if p.queued { schedule_panel(mut s,i,j,r.now,1000,mut out) }
+}
+
+priv fn press(mut s: State, version: u64, index: u64, approved: bool, mut out: Vec<Effect>) {
+    if version == 0 { return }
+    for i in 0u64..s.machines.len() {
+        for j in 0u64..s.machines[i].panels.len() {
+            if s.machines[i].panels[j].version != version { continue }
+            let p = s.machines[i].panels[j].clone()
+            let id = s.machines[i].id.clone()
+            if p.write != 0 || !advertised(s.machines[i],p.name,if p.toolbar { "toolbar" } else { "card" }) { return }
+            if p.toolbar {
+                if s.current != id || !pinned(s,id,p.name) { return }
+            } else if s.path != "/" || s.machines[i].reach != .Up { return }
+            let item = if p.toolbar { p.view.clone() } else { field(p.view,"items").at(index) ?? return }
+            if text(item,"kind") == "open" {
+                let path = "/screen/${slug(s.machines.view_of(),s.machines[i])}/${p.name}"
+                if has(item,"route") { path.push("/${text(item,"route")}") }
+                visit(mut s,path,true,false,mut out)
+                return
+            }
+            if text(item,"kind") != "button" || !text(item,"disabled").is_empty() { return }
+            if !approved && !text(item,"confirm").is_empty() {
+                if !s.confirm.is_empty() { return }
+                s.confirm = text(item,"confirm")
+                s.pressing = .Some((version,index))
+                return
+            }
+            s.machines[i].panels[j].error = ""
+            s.machines[i].panels[j].read = 0
+            s.machines[i].panels[j].timer = 0
+            if has(item,"first") {
+                let first = field(item,"first")
+                let peer = text(first,"peer")
+                let k = s.index(peer) ?? return
+                let from = object([("id",string(id)),("name",string(s.machines[i].name))])
+                let body = object([("t",string("peer")),("from",from),("do",field(first,"do"))])
+                let request = s.issue()
+                s.machines[i].panels[j].write = request
+                s.machines[i].panels[j].peer = peer
+                s.machines[i].panels[j].pending = field(item,"do")
+                post(mut out,request,s.machines[k],"/api/provider/${p.name}",body,12000)
+            } else { send_action(mut s,i,j,field(item,"do"),mut out) }
+            return
+        }
+    }
+}
+
+priv fn provider(mut s: State, move msg: ProviderMsg, mut out: Vec<Effect>) {
+    match msg {
+        .Press(version,index) => press(mut s,version,index,false,mut out),
+        .Filter(name) => {
+            if !name.is_empty() && !is_provider(name) { return }
+            stop_cards(mut s)
+            preference(mut s,"plugins-picked",name,mut out)
+            probe_all(mut s,mut out)
+        },
+        .Pin(id,name,on) => {
+            if !is_provider(name) || s.index(id) is .None { return }
+            let list = elements(field(s.pins,id))
+            list.retain { n => n != string(name) }
+            if on { list.push(string(name)) }
+            if list.is_empty() { remove_field(mut s.pins,id) } else { put(mut s.pins,id,array(list.view_of())) }
+            save(mut out,"toolbar-pins",s.pins.encode())
+        },
+        .Toolbar(id,all) => {
+            if s.index(id) is .Some(i) { refresh_toolbar(mut s,i,all,mut out) }
+        },
+    }
+}

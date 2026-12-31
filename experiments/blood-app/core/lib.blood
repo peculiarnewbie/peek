@@ -24,6 +24,7 @@ pub struct State {
     pub pairing: Pairing = Pairing {}
     pub desktop: Desktop = Desktop {}
     pub confirm: str = ""
+    priv pressing: Option<(u64,u64)> = .None
     priv forgetting: str = ""
     priv serial: u64 = 0
     priv loading: u64 = 0
@@ -80,6 +81,7 @@ pub enum Msg {
     Timer(u64, u64)
     Pair(PairMsg)
     Probe
+    Provider(ProviderMsg)
     Go(str)
     History(str)
     Launch(str)
@@ -148,6 +150,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
         return
     }
     s.machines = load_machines(text(raw, "peek-machines"))
+    restore_cards(mut s, json(text(raw,"peek-cards")))
     let pins = json(text(raw, "peek-toolbar-pins"))
     s.pins = object([])
     for id in keys_of(pins) {
@@ -178,11 +181,20 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
         if r.ok() && valid_about(info) && (s.direct || text(info, "id") == s.current) {
             learn(mut s.machines[i], info)
             if s.direct { s.machines[i].name = text(info, "name") }
-            else { save_machines(s, mut out) }
+            else {
+                save_machines(s, mut out)
+                if s.desktop.ready { refresh_toolbar(mut s,i,false,mut out) }
+            }
         }
         return
     }
     for i in 0u64..s.machines.len() {
+        for j in 0u64..s.machines[i].panels.len() {
+            if s.machines[i].panels[j].read == r.id || s.machines[i].panels[j].write == r.id {
+                panel_reply(mut s,i,j,r,mut out)
+                return
+            }
+        }
         if s.machines[i].probe == r.id { probed(mut s, i, r, mut out); return }
     }
 }
@@ -211,10 +223,12 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         },
         .Reply(r) => reply(mut s, r, mut out),
         .Timer(id, _) => {
+            if id != 0 { panel_timer(mut s,id,mut out) }
             if id != 0 && id == s.poll { probe_all(mut s, mut out) }
             if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
         },
         .Pair(p) => pair(mut s, move p, mut out),
+        .Provider(p) => provider(mut s,move p,mut out),
         .Probe => probe_all(mut s, mut out),
         .Go(path) => visit(mut s, path, true, false, mut out),
         .History(path) => visit(mut s, path, false, false, mut out),
@@ -226,7 +240,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             }
         },
         .Forget(id) => {
-            if !s.direct && s.index(id) is .Some(i) {
+            if s.confirm.is_empty() && !s.direct && s.index(id) is .Some(i) {
                 s.confirm = "Forget ${s.machines[i].name}? Pairing it again needs a new code."
                 s.forgetting = id.clone()
             }
@@ -235,6 +249,10 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             let id = s.forgetting.clone()
             s.forgetting = ""
             s.confirm = ""
+            if s.pressing is .Some(selection) {
+                s.pressing = .None
+                if ok { press(mut s,selection.0,selection.1,true,mut out) }
+            }
             if ok && s.index(id) is .Some(_) {
                 forget(mut s, id, false, mut out)
                 save_machines(s, mut out)
@@ -243,6 +261,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Settings(section, scope) => {
             s.section = section.clone()
             s.scope = scope.clone()
+            if section == "toolbar" && s.index(scope) is .Some(i) { refresh_toolbar(mut s,i,true,mut out) }
             s.desktop.keys = false
             if s.desktop.session != 0 {
                 if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }

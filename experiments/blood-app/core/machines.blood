@@ -23,6 +23,7 @@ pub struct Machine {
     /// Everything else the client keeps, including fields from newer versions.
     pub data: std.json.Value
     priv token: Secret
+    pub panels: Vec<Panel> = []
     priv probe: u64 = 0
 }
 
@@ -141,6 +142,10 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
     let i = s.index(id) ?? return
     if s.direct { return }
     let m = s.machines.remove(i) ?? return
+    if !m.panels.is_empty() { save_cards(s,mut out) }
+    for other in mut s.machines {
+        for p in mut other.panels { if p.peer == id { p.write = 0; p.peer = "" } }
+    }
     out.push(.ClearTiles("wss://${m.host}/ws"))
     if !replacing {
         for k in ["favorite", "shortcut-a", "shortcut-b"] {
@@ -181,5 +186,12 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         let before = s.machines[i].data.clone()
         learn(mut s.machines[i], info)
         if before != s.machines[i].data { save_machines(s, mut out) }
+    }
+    reconcile_panels(mut s,i,mut out)
+    if reach == .Up { refresh_cards(mut s,i,false,mut out) }
+    if !(s.machines.any { m => m.probe != 0 }) {
+        for j in 0u64..s.machines.len() {
+            if s.machines[j].reach == .Up { refresh_cards(mut s,j,true,mut out) }
+        }
     }
 }
