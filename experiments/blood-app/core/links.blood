@@ -1,0 +1,164 @@
+namespace peek_core
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn identifier(value: str, max: u64, extra: str) -> bool {
+    if value.is_empty() || value.len() > max { return false }
+    let bytes: [u8] = value
+    let other: [u8] = extra
+    for c in bytes {
+        if letter(c) || digit(c) { continue }
+        let found = false
+        for b in other { if b == c { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn is_route(value: str) -> bool { identifier(value, 96, "_-") }
+pub fn is_provider(value: str) -> bool {
+    identifier(value, 32, "-") && std.text.ascii_lower_str(value) == value
+}
+
+pub fn clean_host(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    let rest = s.strip_prefix("https://") ?? s.strip_prefix("http://") ?? s.clone()
+    let parts = rest.split("/")
+    parts[0].strip_suffix(".") ?? parts[0].clone()
+}
+
+/// A DNS name and optional port. No user info, IPs, path, query or fragment.
+pub fn machine_host(host: str) -> bool {
+    if host.len() > 260 { return false }
+    let parts = host.split(":")
+    if parts.len() > 2 { return false }
+    if parts.len() == 2 {
+        let port: [u8] = parts[1]
+        for c in port { if !digit(c) { return false } }
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if n == 0 || n > 65535 { return false }
+    }
+    let labels = parts[0].split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if !identifier(label, 63, "-") || label.starts_with("-") || label.ends_with("-") { return false }
+    }
+    let last: [u8] = labels[labels.len() - 1]
+    letter(last[0])
+}
+
+pub struct PairLink { pub host: str, pub code: str, pub name: str }
+
+pub fn parse_link(raw: str) -> Option<PairLink> {
+    let url = std.url.parse(raw.trim()) ?? return .None
+    let query = url.query ?? return .None
+    let fragment = url.fragment ?? return .None
+    let host = std.url.query_param(query, "host") ?? return .None
+    let code = std.url.query_param(fragment, "code") ?? return .None
+    if host.is_empty() || code.is_empty() { return .None }
+    .Some(PairLink { host, code, name: std.url.query_param(query, "name") ?? "" })
+}
+
+priv fn valid_code(code: str) -> bool {
+    let bytes: [u8] = code
+    let count = 0u64
+    let dash = false
+    for c in bytes {
+        if c == '-' && (count == 4 || count == 8) && !dash { dash = true }
+        else if digit(c) || letter(c) { count += 1; dash = false }
+        else { return false }
+    }
+    count == 12
+}
+
+pub enum Intent { Pair(PairLink), Visit(str) }
+
+/// External Android intents must match the raw authority and path before URL normalization.
+pub fn intent(raw: str, shared: bool) -> Option<Intent> {
+    if units(raw) > 2048 { return .None }
+    let rest = raw.trim().strip_prefix("https://peek.peculiarnewbie.com") ?? return .None
+    let path = rest.split("#")[0].split("?")[0].clone()
+    if path == "/pair" || path == "/pair/" {
+        let link = parse_link(raw) ?? return .None
+        if !machine_host(link.host) || !valid_code(link.code) { return .None }
+        return .Some(.Pair(move link))
+    }
+    if shared { return .None }
+    let parts = screen_parts(path)
+    if path == "/plugins" || path == "/plugins/" { return .Some(.Visit(move path)) }
+    if !parts.is_empty() && is_route(parts[0]) {
+        let rebuilt = "/screen/${std.text.join(parts, "/")}"
+        if path == rebuilt || path == "$rebuilt/" { return .Some(.Visit(move path)) }
+    }
+    .None
+}
+
+pub fn screen_parts(path: str) -> Vec<str> {
+    let tail = path.strip_prefix("/screen/") ?? return []
+    let parts = (tail.strip_suffix("/") ?? tail.clone()).split("/")
+    if parts[0].is_empty() || (parts.len() > 1 && !is_provider(parts[1])) { return [] }
+    if parts.len() > 2 && (parts.len() != 3 || !is_route(parts[2])) { parts.truncate(2) }
+    parts
+}
+
+@derive(Eq)
+pub enum Navigation { Screen, Settings, Route { route: str, replace: bool } }
+
+pub fn page_navigation(msg: std.json.Value) -> Option<Navigation> {
+    if text(msg, "t") != "peek-navigate" { return .None }
+    let to = text(msg, "to")
+    if msg.len() == 2 {
+        if to == "screen" { return .Some(.Screen) }
+        if to == "settings" { return .Some(.Settings) }
+    }
+    if to != "route" || msg.len() != 4 { return .None }
+    let replace = field(msg, "replace").as_bool() ?? return .None
+    let value = msg.get("route") ?? return .None
+    if value.is_null() { return .Some(.Route { route: "", replace }) }
+    let route = value.as_str() ?? return .None
+    if !is_route(route) { return .None }
+    .Some(.Route { route, replace })
+}
+
+test "only a single bounded page token in bookmarks" {
+    assert screen_parts("/").is_empty()
+    assert screen_parts("/screen/desk") == ["desk"]
+    assert screen_parts("/screen/desk/jobs%2Felsewhere").is_empty()
+    assert screen_parts("/screen/desk/jobs/job_42-A/") == ["desk", "jobs", "job_42-A"]
+    for tail in ["other/part", "%2Fother", "/other"] {
+        assert screen_parts("/screen/desk/jobs/$tail") == ["desk", "jobs"]
+    }
+    assert is_route(std.text.repeat("a", 96))
+    for bad in ["", ".", "..", "/", "../app", "%23", "a?b", "a#b", std.text.repeat("a", 97)] {
+        assert !is_route(bad)
+        assert page_navigation(object([("t", string("peek-navigate")), ("to", string("route")),
+            ("route", string(bad)), ("replace", boolean(false))])) is .None
+    }
+}
+
+test "no caller supplied machine or extra fields in page navigation" {
+    assert page_navigation(json(r#"{"t":"peek-navigate","to":"screen"}"#)) is .Some(.Screen)
+    assert page_navigation(json(r#"{"t":"peek-navigate","to":"settings"}"#)) is .Some(.Settings)
+    assert page_navigation(json(r#"{"t":"peek-navigate","to":"route","route":null,"replace":true}"#)) is .Some(.Route { replace: true, .. })
+    for bad in elements(json(r#"[null,{},["screen"],{"t":"peek-navigate","to":"settings","name":"other"},{"t":"peek-navigate","to":"screen","machine":"elsewhere"},{"t":"peek-navigate","to":"route","route":"ok","replace":"true"},{"t":"peek-navigate","to":"route","route":"ok","replace":true,"do":{}},{"t":"peek-navigate","to":"url","url":"https://example.com"}]"#)) {
+        assert page_navigation(bad) is .None
+    }
+}
+
+test "typed, pasted, scanned and shared addresses" {
+    assert clean_host(" HTTPS://Desk.A.TS.net./x ") == "desk.a.ts.net"
+    assert machine_host("a.b:65535")
+    for bad in ["a", "x@y.z", "a.b#x", "a.b?x", "a.b:0", "a.b:65536", "a.b:", "a.-x", "1.2.3.4", "a.b/path", "a.b\\x", "a..b"] {
+        assert !machine_host(bad)
+    }
+    let base = "https://peek.peculiarnewbie.com"
+    let link = "$base/pair?name=Demo+Box&host=desk.ts.net%3A8443#code=abcd-1234-WXYZ"
+    let .Some(pair) = parse_link(link) else { assert false; return }
+    assert pair.host == "desk.ts.net:8443" && pair.name == "Demo Box"
+    assert intent(link, true) is .Some(.Pair(_))
+    assert intent("$base/screen/a/b/c", false) is .Some(.Visit(_))
+    assert intent("$base/screen/a/b/c", true) is .None
+    assert intent("$base/screen/a/b/c/more", false) is .None
+    assert intent("$base@other/pair?host=a.b#code=123456789012", false) is .None
+    assert intent("$base/pair?host=user%40a.b#code=123456789012", true) is .None
+}
