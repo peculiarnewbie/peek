@@ -68,6 +68,8 @@ for name in ("stream", "core", "android"):
     if name == "android":
         shutil.copytree(src / "src", dst / "src")
 package = fresh(stage / "phone")
+from icons import generate
+generate(package, PEEK.parents[1] / "client/src/components/Icons.tsx")
 for f in (APP / "app").iterdir():
     if f.suffix in (".blood", ".c"):
         shutil.copy2(f, package)
@@ -134,6 +136,8 @@ for file in ("xml/shortcuts.xml", "xml/data_extraction.xml", "values/strings.xml
     (res / file).write_text(data.replace("dev.peek.app", "dev.peek.blood").replace(
         "dev.peach.core.PeekActivity", "dev.peek.blood.MainActivity"))
 if test:
+    if "--next-test" in sys.argv:
+        manifest = manifest.replace('versionCode="1" android:versionName="0.1"', 'versionCode="2" android:versionName="0.1.1"')
     manifest = manifest.replace("<application ", '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>'
                                 '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><application ')
     if "--instrument" in sys.argv:

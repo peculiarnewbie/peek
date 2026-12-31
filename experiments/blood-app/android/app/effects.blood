@@ -46,7 +46,11 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
         .CameraSettings => Host.command(owner,40,0,0,[],[]),
         .Fullscreen(on) => Host.command(owner,41,s.session,if on { 1 } else { 0 },[],[]),
         .App(id,action) => Host.command(owner,42,id,0,action,[]),
-        .Capture(id,key) => Host.command(owner,43,id,0,key,[]),
+        .Capture(id,key) => {
+            s.capture = key.clone()
+            s.capture_first = .Null
+            Host.command(owner,43,id,0,key,[])
+        },
         .Qr(id,link) => Host.command(owner,44,id,0,link.expose(),[]),
         .Frame { id,origin,path,ticket } => {
             let link = "$origin$path#ticket=${ticket.expose()}"
@@ -56,9 +60,12 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
         .Theme(id) => Host.command(owner,46,id,0,r#"{"t":"theme","dark":true}"#,[]),
         .CloseFrame(id) => Host.command(owner,47,id,0,[],[]),
         .Navigate(path,replace) => {
-            if !replace && s.path != path { s.history.push(s.path.clone()) }
+            if !s.history.is_empty() && s.history[s.history.len()-1] == path {
+                s.history.truncate(s.history.len()-1)
+            } else if !replace && s.path != path { s.history.push(s.path.clone()) }
             s.path = path.clone()
             if path == "/" { s.history.clear() }
+            s.panel.previous = if s.history.is_empty() { "" } else { s.history[s.history.len()-1].clone() }
         },
         .Connect { session,host,token,cfg,active:on } => connect(mut s,session,host,token,cfg,on),
         .Disconnect(id) => { if s.session == id { disconnect(mut s) } },
@@ -70,6 +77,8 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
 
 priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
     if s.panel.mail.is_empty() { return }
+    let previous = s.panel.shared.recording
+    let aside = s.panel.shared.op.step is .Choose | .Approve
     while !s.panel.mail.is_empty() {
         let batch = std.mem.take(mut s.panel.mail)
         for msg in batch {
@@ -78,6 +87,12 @@ priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
             if before != s.panel.shared.section { blur(mut s) }
             for item in effects { effect(mut s,item) }
         }
+    }
+    if previous != 0 && s.panel.shared.recording == 0 { Host.command(s.owner,43,0,0,[],[]) }
+    let next = s.panel.shared.op.step is .Choose | .Approve
+    if aside != next { Host.command(s.owner,48,0,if next { 1 } else { 0 },[],[]) }
+    if s.panel.target is .Input(.Draft) && s.panel.shared.desktop.draft.is_empty() && !s.panel.editor.value.is_empty() {
+        s.panel.editor.set("",0,0)
     }
     if s.panel.open {
         let direct = s.panel.shared.pref("touch") == "direct"
@@ -105,6 +120,14 @@ priv fn callback(mut s: Screen, kind:i32, bytes:[u8]) needs { Host, ui.WindowHos
             body:std.bytes.to_str(b[4..]) ?? "",now }))
         return
     }
+    if kind == 44 && b.len() == 256*256*4 && id == s.panel.shared.desktop.offer_id {
+        let key = ui.WindowHost.image(s.handle,s.panel.qr.raw.to_u64(),b,256,256)
+        s.panel.qr = ui.ImageId { raw:key.to_u32() }
+        s.panel.qr_id = id
+        s.surface.inner.window.invalidate()
+        return
+    }
+    if kind == 56 { capture(mut s,id,b); return }
     let text = std.bytes.to_str(b) ?? ""
     if kind == 32 { post(mut s,.Timer(id,now)) }
     else if kind == 33 { post(mut s,.Operation(.Random(id,text,now))) }
@@ -135,4 +158,31 @@ priv fn callback(mut s: Screen, kind:i32, bytes:[u8]) needs { Host, ui.WindowHos
         post(mut s,.Frame(.Message { id,origin:peek_core.text(event,"origin"),data,activated:peek_core.yes(event,"touched"),now,file:upload }))
     } else if kind == 50 || kind == 51 { post(mut s,.External(text,kind==51)) }
     else if kind == 52 { post(mut s,.Launch(text)) }
+    else if kind == 53 { post(mut s,.App(.Progress(id,peek_core.field(peek_core.json(text),"percent").as_u64() ?? 0))) }
+    else if kind == 54 {
+        let info = peek_core.json(text)
+        post(mut s,.App(.Installer(id,peek_core.text(info,"status")=="asked",peek_core.has(info,"error"))))
+    } else if kind == 55 { post(mut s,.App(.Notice(peek_core.yes(peek_core.json(text),"offer")))) }
+}
+
+priv fn capture(mut s:Screen,id:u64,b:[u8]) {
+    if id == 0 || id != s.panel.shared.recording || b.len() != 8 { return }
+    let key = peek_android.code(std.bytes.load_u32_le(b,0))
+    if key.is_empty() { return }
+    if key == "Escape" { post(mut s,.Captured(id,.Null)); return }
+    let simple = s.capture == "keyMap" || s.capture == "key"
+    let mods:Vec<std.json.Value> = []
+    let mask = std.bytes.load_u32_le(b,4)
+    if !simple {
+        if peek_stream.modifier(key) is .Some(_) { return }
+        for (bit,name) in [(4096u32,"ctrl"),(2u32,"alt"),(1u32,"shift"),(65536u32,"meta")] {
+            if mask & bit != 0 { mods.push(peek_core.string(name)) }
+        }
+    }
+    let value = if simple { peek_core.string(key) }
+        else { peek_core.object([("key",peek_core.string(key)),("mods",peek_core.array(mods.view_of()))]) }
+    if s.capture == "shortcuts" || s.capture == "keyMap" {
+        if s.capture_first.is_null() { s.capture_first = value; return }
+        post(mut s,.Captured(id,peek_core.object([("from",s.capture_first.clone()),("to",value)])))
+    } else { post(mut s,.Captured(id,value)) }
 }

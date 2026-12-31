@@ -1,6 +1,9 @@
 namespace peek_phone
 
 struct Adapter {
+    icons:Vec<ui.ImageId>
+    qr:ui.ImageId
+    qr_id:u64
     field:ui.Id
     editor:ui.android.Editor
     dialog:bool
@@ -15,7 +18,7 @@ priv fn line(mut v:ui.View<Msg>,key:str,text:str,tone:peek_core.Tone) {
     if text.is_empty() { return }
     let color = match tone { .Normal => 0xf0efecu32,.Good => 0x37ce55u32,.Warning => 0xfab219u32,
         .Error => 0xff857bu32,.Busy => 0x88bcffu32,.Quiet => 0xaaa9a3u32 }
-    let style = v.style(ui.Style { color:.Some(ui.Color.from_rgb(color,1.0)),font:ui.Font { size_pt:14.0,line_height:20.0 } })
+    let style = v.style(ui.Style { color:.Some(ui.Color.from_rgb(color,1.0)),font:ui.Font { size_pt:if tone==.Quiet { 12.5 } else { 14.0 },line_height:if tone==.Quiet { 18.0 } else { 20.0 } } })
     v.text_box(key,text,.Fill,.Hug,style)
 }
 priv fn heading(mut v:ui.View<Msg>,key:str,text:str) {
@@ -26,10 +29,15 @@ priv fn heading(mut v:ui.View<Msg>,key:str,text:str) {
 priv fn tap(mut v:ui.View<Msg>,b:peek_core.Button) {
 
     let bg = if b.kind == .Primary { 0x217335u32 } else if b.selected { 0x333332u32 } else { 0x292927u32 }
-    let style = v.style(ui.Style { bg:.Some(ui.Color.from_rgb(bg,1.0)),radius:8.0,pad:ui.Insets.xy(8.0,7.0),..font(13.0,if b.enabled { 0xf0efec } else { 0x8d8c84 }) })
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(ui.Color.from_rgb(bg,1.0)),radius:8.0,pad:ui.Insets.xy(8.0,7.0),..font(13.0,if b.enabled { 0xf0efec } else { 0x8d8c84 }) })
     let text = b.label.clone()
     v.button_box(b.key,text,.Fill,.Hug,style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
 }
+priv fn compact(mut v:ui.View<Msg>,b:peek_core.Button) {
+    let style = v.style(ui.Style { radius:8.0,bg:.Some(color(0x2c2c2b)),pad:ui.Insets.xy(12.0,7.0),..font(13.0,0xf0efec) })
+    v.button_box(b.key,b.label,.Hug,.Hug,style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
+}
+
 priv fn actions(mut v:ui.View<Msg>,list:Vec<peek_core.Button>) {
     for b in list { tap(mut v,b) }
 }
@@ -58,17 +66,18 @@ priv fn paragraph(p:peek_core.Paragraph) -> str {
     }
     text
 }
-priv fn head(mut v:ui.View<Msg>,h:peek_core.Header) {
+priv fn head(kit:Adapter,mut v:ui.View<Msg>,h:peek_core.Header) {
     v.row("head",ui.Box { gap:6.0,align:.Center,h:.Fixed {pt:40.0} }) { mut v =>
-        v.text("brand","▣  ${h.title}",v.style(font(22.0,0xf0efec)))
-        for b in h.actions { icon(mut v,b,if b.icon == .Plus { "+" } else { "☷" }) }
+        symbol(kit,mut v,.Monitor,24.0)
+        v.text("brand",h.title,v.style(ui.Style { font:ui.Font { size_pt:22.0,line_height:29.0,face:1,explicit_face:true } }))
+        for b in h.actions { icon(kit,mut v,b,b.icon) }
         v.space()
         for link in h.links { tap(mut v,link) }
     }
     if !h.tabs.is_empty() {
         v.row("tabs",ui.Box { gap:4.0 }) { mut v =>
             for b in h.tabs { small(mut v,b,b.label,13.0) }
-            for b in h.layout { icon(mut v,b,if b.icon == .List { "☰" } else { "⊞" }) }
+            for b in h.layout { icon(kit,mut v,b,b.icon) }
         }
     }
     line(mut v,"banner",h.banner,.Error)
@@ -114,7 +123,7 @@ priv fn cell(mut v:ui.View<Msg>,c:peek_core.PluginCell) {
     }
 }
 priv fn fleet(mut v:ui.View<Msg>,p:peek_core.FleetView) {
-    tap(mut v,p.check)
+    v.row("check",ui.Box {w:.Hug}) { mut v => compact(mut v,p.check) }
     if p.upgrade is .Some(b) { tap(mut v,b) }
     line(mut v,"progress",p.progress.text,p.progress.tone)
     for e in p.errors { line(mut v,e,e,.Error) }
@@ -173,9 +182,14 @@ priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
             .Choice(options) | .Actions(options) => actions(mut v,options),
             .Segmented(options) => v.row("options",ui.Box { gap:4.0 }) { mut v => actions(mut v,options) },
             .Switch(b) => tap(mut v,b),
-            .PairCode { code,duration,.. } => line(mut v,"code","$code · $duration",.Good),
+            .PairCode { id,code,duration,.. } => {
+                line(mut v,"code","$code · $duration",.Good)
+                if kit.qr_id == id && !kit.qr.is_none() { v.image("qr",ui.Size { w:200.0,h:200.0 },kit.qr) }
+            },
             .Presets(p) => {
-                if p.name is .Some(e) { edit(kit,mut v,e) } else { actions(mut v,p.choices) }
+                if p.name is .Some(e) { edit(kit,mut v,e) }
+                else if p.choices.len() <= 4 { v.row("presets",ui.Box { gap:3.0 }) { mut v => actions(mut v,p.choices) } }
+                else { actions(mut v,p.choices) }
                 actions(mut v,p.actions)
             },
             .Rules(rules) => {
@@ -195,9 +209,13 @@ priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
 impl peek_core.Kit<ui.View<Msg>> for Adapter {
     fn welcome(kit:Self,mut v:ui.View<Msg>,p:peek_core.Welcome) {
         if kit.dialog { return }
-        head(mut v,p.header)
+        head(kit,mut v,p.header)
         for i in 0u64..p.intro.len() { line(mut v,"intro-$i",paragraph(p.intro[i]),.Normal) }
-        line(mut v,"command",p.command,.Normal);tap(mut v,p.copy)
+        let box = panel(mut v)
+        v.row("command",ui.Box { gap:6.0,align:.Center,pad:ui.Insets.xy(12.0,5.0),style:box.style }) { mut v =>
+            v.text("code",p.command,v.style(font(13.0,0xc3c2b7)))
+            v.space();icon(kit,mut v,p.copy,p.copy.icon)
+        }
         for i in [0u64,2u64] {
             v.row_ix(i,ui.Box { gap:16.0 }) { mut v =>
                 for j in i..i+2 {
@@ -213,22 +231,22 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     fn pair(kit:Self,mut v:ui.View<Msg>,f:peek_core.PairForm) { pair(kit,mut v,f) }
     fn machines(kit:Self,mut v:ui.View<Msg>,p:peek_core.MachineList) {
         if kit.dialog { return }
-        head(mut v,p.header); fleet(mut v,p.fleet)
+        head(kit,mut v,p.header); fleet(mut v,p.fleet)
         for e in p.errors { line(mut v,e,e,.Error) }
         if !p.filters.is_empty() { line(mut v,"filter",p.filters_title,.Quiet); for f in p.filters { tap(mut v,peek_core.Button { label:"${f.action.label} ${f.tally}",..f.action.clone() }) } }
         for c in p.cards {
             let box = panel(mut v)
             v.col(c.host,box) { mut v =>
                 v.row("card",ui.Box { gap:9.0,align:.Center }) { mut v =>
-                    icon(mut v,c.open,"▣")
+                    icon(kit,mut v,c.open,.Monitor)
                     v.col("who",ui.Box { w:.Fill,gap:3.0 }) { mut v =>
                         line(mut v,"name",c.name,.Normal)
                         line(mut v,"host",c.host,.Quiet)
                         line(mut v,"reach","●  ${c.status}",if c.reach == .Up { .Good } else { .Warning })
                     }
                     if c.open.enabled { v.on_click(.Core(c.open.msg.clone())); v.describe_label(c.name) }
-                    icon(mut v,c.favorite,if c.favorite.selected { "★" } else { "☆" })
-                    icon(mut v,c.forget,"×")
+                    icon(kit,mut v,c.favorite,.Star)
+                    icon(kit,mut v,c.forget,.X)
                 }
                 if c.update is .Some(u) {
                     line(mut v,"update",u.message.text,u.message.tone)
@@ -245,20 +263,21 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn plugins(kit:Self,mut v:ui.View<Msg>,p:peek_core.Plugins) {
         if kit.dialog { return }
-        head(mut v,p.header);plugins(kit,mut v,p);line(mut v,"foot",p.header.footer,.Quiet)
+        head(kit,mut v,p.header);plugins(kit,mut v,p);line(mut v,"foot",p.header.footer,.Quiet)
     }
     fn settings(kit:Self,mut v:ui.View<Msg>,p:peek_core.SettingsPage) {
         if kit.dialog { return }
         v.row("top",ui.Box { pad:ui.Insets.xy(16.0,8.0),align:.Center }) { mut v =>
             v.text("title","${p.title} / ${p.crumb}",v.style(font(15.0,0xf0efec)))
             v.space()
-            icon(mut v,p.close,"×")
+            icon(kit,mut v,p.close,.X)
         }
         v.scroll(p.crumb,ui.Box { h:.Fill }) { mut v =>
             v.col("items",ui.Box { pad:ui.Insets.all(16.0),gap:14.0 }) { mut v =>
         if !p.scopes.is_empty() {
             line(mut v,"scope",p.scope_label,.Quiet)
-            v.col("scopes",ui.Box { gap:4.0 }) { mut v => actions(mut v,p.scopes) }
+            if p.scopes.len() <= 3 { v.row("scopes",ui.Box { gap:4.0 }) { mut v => actions(mut v,p.scopes) } }
+            else { v.col("scopes",ui.Box { gap:4.0 }) { mut v => actions(mut v,p.scopes) } }
         }
         if p.fleet is .Some(f) { fleet(mut v,f) }
         for i in 0u64..p.groups.len() {
@@ -273,7 +292,14 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
             }
         }
         v.row("sections",ui.Box { gap:2.0,pad:ui.Insets.xy(5.0,8.0) }) { mut v =>
-            for b in p.sections { small(mut v,b,b.label,10.0) }
+            for b in p.sections {
+                let style = v.style(ui.Style { radius:8.0,bg:.Some(color(if b.selected { 0x30302e } else { 0x191918 })) })
+                v.col(b.key,ui.Box { w:.Fill,align:.Center,gap:2.0,style,pad:ui.Insets.xy(0.0,5.0) }) { mut v =>
+                    symbol(kit,mut v,b.icon,16.0)
+                    v.text("label",b.label,v.style(font(10.5,0xf0efec)))
+                }
+                v.on_click(.Core(b.msg.clone()));v.describe_label(b.label)
+            }
         }
     }
     fn toolbar(kit:Self,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
@@ -305,7 +331,14 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn provider(kit:Self,mut v:ui.View<Msg>,p:peek_core.ProviderPage) {
         if kit.dialog { return }
-        heading(mut v,"page",p.title); actions(mut v,p.actions);line(mut v,"message",p.status.text,p.status.tone) }
+        v.row("provider",ui.Box { h:.Fixed {pt:52.0},pad:ui.Insets.xy(8.0,0.0),gap:3.0,align:.Center }) { mut v =>
+            for b in p.actions {
+                if b.icon == .None { compact(mut v,b) } else { icon(kit,mut v,b,b.icon) }
+            }
+            v.describe_label(p.title)
+        }
+        line(mut v,"message",p.status.text,p.status.tone)
+    }
     fn picker(kit:Self,mut v:ui.View<Msg>,p:peek_core.Picker) {
         heading(mut v,"picker",p.title);line(mut v,"from",p.from,.Normal);line(mut v,"to",p.to,.Normal)
         line(mut v,"args",p.arguments,.Normal);line(mut v,"file",p.file,.Normal)

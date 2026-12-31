@@ -286,6 +286,7 @@ public final class MainActivity extends Activity {
             case 41 -> ui.post(() -> full(id,at != 0));
             case 42 -> ui.post(() -> feed.call(id,text(data)));
             case 43 -> ui.post(() -> recording = id);
+            case 44 -> new Thread(() -> event(id,44,QrImage.render(text(data))),"Pair QR").start();
             case 45 -> ui.post(() -> pages.open(id,text(data)));
             case 46 -> ui.post(() -> pages.post(id,text(data)));
             case 47 -> ui.post(() -> pages.close(id));

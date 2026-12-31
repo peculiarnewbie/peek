@@ -20,6 +20,9 @@ struct Panel {
     target: Target = .Input(.Draft)
     image: ui.ImageId = ui.ImageId.none()
     box: peek_stream.Box = peek_stream.Box { left: 0.0, top: 0.0, w: 1.0, h: 1.0 }
+    icons:Vec<ui.ImageId> = []
+    qr:ui.ImageId = ui.ImageId.none()
+    qr_id:u64 = 0
     previous: str = ""
 }
 
@@ -72,7 +75,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }

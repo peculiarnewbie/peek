@@ -2,15 +2,25 @@ namespace peek_phone
 
 priv fn small(mut v:ui.View<Msg>,b:peek_core.Button,title:str,size:f32) {
     let bg = if b.selected { 0x333332u32 } else { 0x191918u32 }
-    let style = v.style(ui.Style { bg:.Some(color(bg)),radius:9.0,pad:ui.Insets.xy(1.0,6.0),..font(size,0xf0efec) })
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(bg)),radius:9.0,pad:ui.Insets.xy(1.0,6.0),..font(size,0xf0efec) })
     v.button_box(b.key,title,.Fill,.Hug,style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
     v.describe_label(b.label)
 }
 
-priv fn icon(mut v:ui.View<Msg>,b:peek_core.Button,glyph:str) {
-    let style = v.style(ui.Style { radius:9.0,pressed_bg:.Some(color(0x383837)),
-        ..font(17.0,if b.selected { 0x61cd68 } else { 0xc3c2b7 }) })
-    v.button_box(b.key,glyph,.Fixed {pt:32.0},.Fixed {pt:35.0},style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
+priv fn symbol(kit:Adapter,mut v:ui.View<Msg>,i:peek_core.Icon,size:f32) {
+    let ix = slot(i)
+    if ix < kit.icons.len() && !kit.icons[ix].is_none() {
+        v.image("symbol",ui.Size { w:size,h:size },kit.icons[ix])
+    } else { v.text("symbol",glyph(i),v.style(font(size,0xc3c2b7))) }
+}
+
+priv fn icon(kit:Adapter,mut v:ui.View<Msg>,b:peek_core.Button,i:peek_core.Icon) {
+    let style = v.style(ui.Style { radius:8.0,bg:if b.selected { .Some(color(0x383837)) } else { .None },
+        pressed_bg:.Some(color(0x383837)) })
+    v.row(b.key,ui.Box { w:.Fixed {pt:33.0},h:.Fixed {pt:36.0},align:.Center,justify:.Center,style }) { mut v =>
+        symbol(kit,mut v,i,18.0)
+    }
+    if b.enabled { v.on_click(.Core(b.msg.clone())) }
     v.describe_label(if b.title.is_empty() { b.label.clone() } else { b.title.clone() })
 }
 
@@ -25,16 +35,16 @@ priv fn glyph(i:peek_core.Icon) -> str {
 }
 
 priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
-    let bg = v.style(ui.Style { bg:.Some(color(0x191918)),radius:22.0 })
+    let bg = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x191918)),radius:22.0 })
     v.row("bar",ui.Box { h:.Fixed {pt:BAR},align:.Center }) { mut v =>
         v.space()
         v.row("pill",ui.Box { w:.Hug,style:bg,align:.Center,pad:ui.Insets.xy(4.0,1.0) }) { mut v =>
-            let dot = v.style(font(13.0,if p.state == .Live { 0x2fbc46 } else { 0xfab219 }))
+            let dot = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x191918)),radius:18.0,..font(13.0,if p.state == .Live { 0x2fbc46 } else { 0xfab219 }) })
             v.button_box("toggle","●",.Fixed {pt:30.0},.Fixed {pt:32.0},dot,.Core(.Control(.Bar)))
             v.describe_label(p.label)
             if p.open {
-                if p.home is .Some(b) { icon(mut v,b,"‹") }
-                for b in p.actions { icon(mut v,b,glyph(b.icon)) }
+                if p.home is .Some(b) { icon(kit,mut v,b,.Back) }
+                for b in p.actions { icon(kit,mut v,b,b.icon) }
             }
         }
         v.space()
@@ -55,15 +65,18 @@ priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
 priv fn keyboard(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
     if p.draft is .Some(e) {
         v.row("dock",ui.Box { h:.Fixed {pt:DOCK},pad:ui.Insets.xy(6.0,0.0),gap:4.0,align:.Center }) { mut v =>
-            if p.actions.len() > 1 { icon(mut v,p.actions[1],"⌨") }
+            if p.actions.len() > 1 { icon(kit,mut v,p.actions[1],.Keyboard) }
             edit(kit,mut v,e)
-            v.button_box("erase","⌫",.Fixed {pt:35.0},.Fixed {pt:34.0},v.style(font(15.0,0xc3c2b7)),.Stroke("Backspace"))
+            v.row("erase",ui.Box { w:.Fixed {pt:34.0},h:.Fixed {pt:36.0},align:.Center,justify:.Center }) { mut v =>
+                symbol(kit,mut v,.Backspace,18.0)
+            }
+            v.on_click(.Stroke("Backspace"))
             v.describe_label("Backspace")
-            if !p.actions.is_empty() { icon(mut v,p.actions[0],"↵") }
+            if !p.actions.is_empty() { icon(kit,mut v,p.actions[0],.Enter) }
         }
         return
     }
-    let style = v.style(ui.Style { bg:.Some(color(0x282827)),radius:5.0,pad:ui.Insets.all(0.0),..font(10.0,0xf0efec) })
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x282827)),radius:5.0,pad:ui.Insets.all(0.0),..font(10.0,0xf0efec) })
     for i in 0u64..p.rows.len() {
         v.row_ix(i,ui.Box { h:.Fixed {pt:38.0},gap:1.0 }) { mut v =>
             for k in p.rows[i].keys {
