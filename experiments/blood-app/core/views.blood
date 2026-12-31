@@ -254,6 +254,7 @@ priv fn press(mut s: State, version: u64, index: u64, approved: bool, mut out: V
             if text(item,"kind") != "button" || !text(item,"disabled").is_empty() { return }
             if !approved && !text(item,"confirm").is_empty() {
                 if !s.confirm.is_empty() { return }
+                s.confirm_id = s.issue()
                 s.confirm = text(item,"confirm")
                 s.pressing = .Some((version,index))
                 return

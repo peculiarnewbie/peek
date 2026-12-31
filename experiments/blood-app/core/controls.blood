@@ -36,6 +36,7 @@ priv fn page_item(mut s: State, session: u64, name: str, index: u64, mut out: Ve
         let command = StreamCommand.Provider(name.clone(),field(item,"do"))
         if !text(item,"confirm").is_empty() {
             if !s.confirm.is_empty() { return }
+            s.confirm_id = s.issue()
             s.confirm = text(item,"confirm")
             s.page_action = .Some((session,command.clone()))
         } else { out.push(.Stream(session,move command)) }

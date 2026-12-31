@@ -53,7 +53,7 @@ test "slug collisions, renamed host and forgetting only its own launchers" {
     assert launcher_path(s, "?shortcut=a") == "/screen/first/files"
     assert launcher_path(s, "?shortcut=b") == "/screen/second"
     let _ = update(mut s, .Forget("first"))
-    let _ = update(mut s, .Confirm(true))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
     assert s.pref("favorite").is_empty() && s.pref("shortcut-a").is_empty()
     assert launcher_path(s, "?shortcut=b") == "/screen/desk"
 }
@@ -85,7 +85,7 @@ test "pair, list, open, lose the connection, change a setting and forget" {
     assert effects2[0] is .Save("peek-settings", v) && field(field(field(json(v.expose()), "machines"), "m"), "fps") == number(15)
     assert effects2[1] is .Stream(_, .Configure(_))
     let _ = update(mut s, .Forget("m"))
-    let _ = update(mut s, .Confirm(true))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
     assert s.machines.is_empty() && s.settings.machines.len() == 0 && s.path == "/"
 }
 
@@ -109,7 +109,7 @@ test "out of order probes and late pairing replies cannot revive forgotten crede
     assert s.index("first") is .None && s.current == "new"
     assert answer(mut s, pending, r#"{"id":"first","protocol":4}"#).is_empty()
     let _ = update(mut s, .Forget("new"))
-    let _ = update(mut s, .Confirm(true))
+    let _ = update(mut s, .Confirm(s.confirm_id,true))
     assert answer(mut s, done, r#"{"id":"new","token":"late"}"#).is_empty()
     assert s.index("new") is .None
 }
@@ -189,7 +189,7 @@ test "stale toolbar clicks fail after changing machine, removing a pin or provid
     put(mut s.machines[0].data,"providers",array([]))
     assert update(mut s,.Provider(.Press(id,0))).is_empty()
     let _ = update(mut s,.Forget("first"))
-    let _ = update(mut s,.Confirm(true))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
     assert !pinned(s,"first","jobs") && update(mut s,.Provider(.Press(id,0))).is_empty()
 }
 
@@ -238,7 +238,7 @@ test "disappearing providers, leaving Machines and forgetting invalidate outstan
     let _ = answer(mut s,s.machines[0].probe,JOBS)
     let pending = s.machines[0].panels[0].read
     let _ = update(mut s,.Forget("first"))
-    let _ = update(mut s,.Confirm(true))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
     assert answer(mut s,pending,CARD).is_empty()
 }
 
@@ -298,7 +298,7 @@ test "install only the reviewed stage, and never after declining" {
         let _ = update(mut s,.Plugin(.Inspect { machine:"first",source:"new-package",expected:"",version:"" }))
         let _ = answer(mut s,s.machines[0].inventory.write,r#"{"t":"inspected","name":"new-app","id":"reviewed","runs":"node index.js","version":"1.2"}"#)
         assert s.confirm.contains("Install new-app 1.2 on Desk") && s.confirm.contains("node index.js")
-        let effects = update(mut s,.Confirm(ok))
+        let effects = update(mut s,.Confirm(s.confirm_id,ok))
         if ok {
             assert effects[0] is .Http(req) && req.post is .Some(b) && text(json(b.expose()),"id") == "reviewed"
         } else { assert effects.is_empty() }

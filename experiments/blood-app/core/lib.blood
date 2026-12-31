@@ -36,6 +36,7 @@ pub struct State {
     pub frame: Frame = Frame {}
     pub op: Operation = Operation {}
     pub desktop: Desktop = Desktop {}
+    pub confirm_id: u64 = 0
     pub confirm: str = ""
     priv review: str = ""
     priv pressing: Option<(u64,u64)> = .None
@@ -127,9 +128,11 @@ pub enum Msg {
     Go(str)
     History(str)
     Launch(str)
+    External(str,bool)
+    Back(str)
     Shortcut(str, str)
     Forget(str)
-    Confirm(bool)
+    Confirm(u64,bool)
     Settings(str, str)
     Change(str, str, std.json.Value)
     Preset(str, bool)
@@ -170,7 +173,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     let raw = storage.finish()
     s.settings = settings_from(raw)
     s.prefs = object([])
-    for k in ["pause","pin","stats","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
@@ -183,7 +186,9 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
             if hash.starts_with("#code=") {
                 s.pairing.code = std.url.query_param(hash.strip_prefix("#") ?? "", "code") ?? ""
             } else {
+                let previous = token.clone()
                 token = hash.strip_prefix("#") ?? ""
+                if !previous.is_empty() && previous != token { out.push(.ClearTiles("")) }
                 if !token.is_empty() { save(mut out, "token", token) }
             }
         }
@@ -194,7 +199,6 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
         return
     }
     s.checks = json(text(raw,"peek-update-checks"))
-    if s.android && path == "/" && search == "?updates" { app_event(mut s,.Open(true),mut out) }
     s.machines = load_machines(text(raw, "peek-machines"))
     restore_cards(mut s, json(text(raw,"peek-cards")))
     let pins = json(text(raw, "peek-toolbar-pins"))
@@ -213,7 +217,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
             return
         }
     }
-    if path == "/" && !search.is_empty() { visit(mut s, launcher_path(s, search), true, true, mut out) }
+    if path == "/" && !search.is_empty() { launch(mut s, search, mut out) }
     else { visit(mut s, path, false, false, mut out) }
 }
 
@@ -262,8 +266,60 @@ priv fn change(mut s: State, scope: str, values: std.json.Value, mut out: Vec<Ef
     }
 }
 
+priv fn confirm(mut s: State, dialog: u64, ok: bool, mut out: Vec<Effect>) {
+    if dialog == 0 || dialog != s.confirm_id { return }
+    s.confirm_id = 0
+    let id = s.forgetting.clone()
+    s.forgetting = ""
+    s.confirm = ""
+    if s.page_action is .Some(pending) {
+        if ok && pending.0 == s.desktop.session && s.desktop.live { out.push(.Stream(pending.0,pending.1.clone())) }
+        s.page_action = .None
+    }
+    if !s.review.is_empty() { reviewed(mut s,ok,mut out) }
+    if s.pressing is .Some(selection) {
+        s.pressing = .None
+        if ok { press(mut s,selection.0,selection.1,true,mut out) }
+    }
+    if ok && s.index(id) is .Some(_) {
+        forget(mut s, id, false, mut out)
+        save_machines(s, mut out)
+    }
+}
+
+priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
+    if id != 0 {
+        if id == s.copy_id { s.copy_id = 0; s.copied = false }
+        if id == s.desktop.offer_timer { offer_timer(mut s,now,mut out) }
+        if id == s.app.look {
+            s.app.look = 0
+            if s.current.is_empty() && s.section.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
+        }
+        if id == s.app.timer {
+            s.app.timer = 0
+            if s.current.is_empty() && s.section.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
+        }
+        if id == s.frame.timer { ticket(mut s,mut out) }
+        if id == s.frame.changed { s.frame.changed = 0; discover(mut s,mut out) }
+        if id == s.op.id && !s.op.reference.is_empty() { refused(mut s,"Request cancelled.",mut out) }
+        panel_timer(mut s,id,mut out)
+        for i in 0u64..s.machines.len() {
+            if id == s.machines[i].updating.timer { host_timer(mut s,i,now,mut out) }
+            if s.machines[i].inventory.retry != id { continue }
+            s.machines[i].inventory.retry = 0
+            if s.hidden { continue }
+            inventory(mut s,i,true,0,mut out)
+            s.machines[i].probe = s.issue()
+            about(mut out,s.machines[i].probe,s.machines[i].host,5000)
+        }
+    }
+    if id != 0 && id == s.poll { probe_all(mut s, mut out) }
+    if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
+}
+
 pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
     let out: Vec<Effect> = []
+    let watch = m is .Desktop(_,_) | .Preference(_,_) | .Hidden(_) | .Control(_) | .Reply(_) | .Frame(_) | .Go(_) | .History(_) | .Back(_)
     match m {
         .Copy => { s.copy_id = s.issue(); out.push(.Copy(s.copy_id,COMMAND.clone())) },
         .Copied(id,ok) => {
@@ -297,31 +353,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             }
         },
         .Reply(r) => reply(mut s, r, mut out),
-        .Timer(id, now) => {
-            if id != 0 {
-                if id == s.copy_id { s.copy_id = 0; s.copied = false }
-                if id == s.desktop.offer_timer { offer_timer(mut s,now,mut out) }
-                if id == s.app.timer {
-                    s.app.timer = 0
-                    if s.current.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
-                }
-                if id == s.frame.timer { ticket(mut s,mut out) }
-                if id == s.frame.changed { s.frame.changed = 0; discover(mut s,mut out) }
-                if id == s.op.id && !s.op.reference.is_empty() { refused(mut s,"Request cancelled.",mut out) }
-                panel_timer(mut s,id,mut out)
-                for i in 0u64..s.machines.len() {
-                    if id == s.machines[i].updating.timer { host_timer(mut s,i,now,mut out) }
-                    if s.machines[i].inventory.retry != id { continue }
-                    s.machines[i].inventory.retry = 0
-                    if s.hidden { continue }
-                    inventory(mut s,i,true,0,mut out)
-                    s.machines[i].probe = s.issue()
-                    about(mut out,s.machines[i].probe,s.machines[i].host,5000)
-                }
-            }
-            if id != 0 && id == s.poll { probe_all(mut s, mut out) }
-            if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
-        },
+        .Timer(id,now) => timer(mut s,id,now,mut out),
         .Pair(p) => pair(mut s, move p, mut out),
         .Frame(f) => frame(mut s,move f,mut out),
         .Operation(o) => operation(mut s,move o,mut out),
@@ -339,7 +371,9 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Probe => probe_all(mut s, mut out),
         .Go(path) => visit(mut s, path, true, false, mut out),
         .History(path) => visit(mut s, path, false, false, mut out),
-        .Launch(query) => visit(mut s, launcher_path(s, query), true, true, mut out),
+        .Launch(query) => launch(mut s,query,mut out),
+        .Back(previous) => back(mut s,previous,mut out),
+        .External(raw,shared) => external(mut s,raw,shared,mut out),
         .Shortcut(k, dest) => {
             if one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
                 (dest.is_empty() || path_for(s, dest, k == "favorite") != "/") {
@@ -348,28 +382,12 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         },
         .Forget(id) => {
             if s.confirm.is_empty() && !s.direct && s.index(id) is .Some(i) {
+                s.confirm_id = s.issue()
                 s.confirm = "Forget ${s.machines[i].name}? Pairing it again needs a new code."
                 s.forgetting = id.clone()
             }
         },
-        .Confirm(ok) => {
-            let id = s.forgetting.clone()
-            s.forgetting = ""
-            s.confirm = ""
-            if s.page_action is .Some(pending) {
-                if ok && pending.0 == s.desktop.session && s.desktop.live { out.push(.Stream(pending.0,pending.1.clone())) }
-                s.page_action = .None
-            }
-            if !s.review.is_empty() { reviewed(mut s,ok,mut out) }
-            if s.pressing is .Some(selection) {
-                s.pressing = .None
-                if ok { press(mut s,selection.0,selection.1,true,mut out) }
-            }
-            if ok && s.index(id) is .Some(_) {
-                forget(mut s, id, false, mut out)
-                save_machines(s, mut out)
-            }
-        },
+        .Confirm(id,ok) => confirm(mut s,id,ok,mut out),
         .Settings(section, scope) => {
             s.recording = 0
             s.section = section.clone()
@@ -395,7 +413,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
         },
         .Preference(key, v) => {
-            if one_of(key, ["pause","pin","stats","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
+            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
                 if key == "stats-record" { set_recording(mut s.stats,v != "0") }
             }
@@ -410,6 +428,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Hidden(v) => {
             s.hidden = v
             if v { refused(mut s,"Request cancelled.",mut out) }
+            else if s.android { app_event(mut s,.Returned,mut out) }
             context(mut out,s)
             if v { s.poll = 0 } else { probe_all(mut s, mut out) }
             visibility(s, mut out)
@@ -417,6 +436,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .AccessDenied(v) => s.denied = v,
         .Nothing => {},
     }
+    if watch { watch_pages(mut s,mut out) }
+    if s.loading == 0 { watch_updates(mut s,mut out) }
     out
 }
 

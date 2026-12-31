@@ -49,3 +49,46 @@ test "stale clipboard and scanner results cannot act on new forms" {
     let _ = update(mut s,.Pair(.Cancel))
     assert update(mut s,.Pair(.Scanned(scan,"https://x.test/?host=desk.test#code=123"))).is_empty()
 }
+
+test "a late confirmation cannot authorize a different question" {
+    let s = loaded("/")
+    let _ = update(mut s,.Forget("first"))
+    let first = s.confirm_id
+    let _ = update(mut s,.Back(""))
+    let _ = update(mut s,.Forget("second"))
+    assert first != s.confirm_id && first != 0
+    assert update(mut s,.Confirm(first,true)).is_empty()
+    assert s.machines.len() == 2 && !s.confirm.is_empty()
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert s.machines.len() == 1 && s.machines[0].id == "first"
+}
+
+test "Android initial checks wait until the list stays visible and Back unwinds overlays first" {
+    let s = State.new(.Android,true,"https://peek.peculiarnewbie.com","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-machines",SAVED.clone())],path:"/",search:"",hash:"" })
+    let timer = s.app.look
+    assert timer != 0 && !s.app.checking
+    let _ = update(mut s,.External("https://peek.peculiarnewbie.com/screen/desk",false))
+    assert update(mut s,.Timer(timer,2500)).is_empty() && !s.app.checking
+    let _ = update(mut s,.Settings("general","first"))
+    let _ = update(mut s,.Back(""))
+    assert s.section.is_empty() && s.current == "first"
+    let _ = update(mut s,.Back(""))
+    assert s.current.is_empty() && !can_go_back(s)
+    let _ = update(mut s,.Timer(s.app.look,5000))
+    assert s.app.checking
+}
+
+test "Stats watches the current page providers only while active" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Desktop(s.desktop.session,.Live))
+    let _ = update(mut s,.Preference("stats","open"))
+    assert s.desktop.watching == ["jobs"]
+    let _ = update(mut s,.Hidden(true))
+    assert s.desktop.watching.is_empty()
+    let _ = update(mut s,.Hidden(false))
+    assert s.desktop.watching == ["jobs"]
+    let _ = update(mut s,.Go("/screen/desk/files"))
+    assert s.desktop.watching.is_empty()
+}

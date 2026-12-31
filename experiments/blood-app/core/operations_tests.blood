@@ -100,7 +100,7 @@ test "write approval consumes the handle even on cancellation, timeout, source c
         assert s.op.step == .Approve
         let id = s.op.id
         if mode == "reload" { let _ = update(mut s,.Frame(.Loaded(s.frame.id))) }
-        if mode == "forget" { let _ = update(mut s,.Forget("second")); let _ = update(mut s,.Confirm(true)) }
+        if mode == "forget" { let _ = update(mut s,.Forget("second")); let _ = update(mut s,.Confirm(s.confirm_id,true)) }
         if mode == "abort" { let _ = from_page(mut s,json(r#"{"t":"peek-cancel-machine","ref":"remote:2"}"#),false,.None) }
         let _ = update(mut s,.Operation(.Approve(id,mode != "cancel",if mode == "expiry" { 12405678 } else { 12345678 })))
         if mode == "changed" {

@@ -4,6 +4,7 @@ pub struct Desktop {
     pub draft: str = ""
     pub text_dock: bool = true
     pub fn_keys: bool = false
+    pub watching: Vec<str> = []
     pub pages: std.json.Value = .Null
     pub offer_code: str = ""
     pub offer_left: u64 = 0
@@ -53,6 +54,7 @@ pub enum StreamCommand {
     Sas
     Key(str, bool)
     PairCode
+    Watch(Vec<str>)
     Provider(str,std.json.Value)
     Type(str)
 }
@@ -121,11 +123,13 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
     let changed = id != s.current || next_page != s.page
     if changed { close_frame(mut s,mut out) }
     if id != s.current {
+        if s.desktop.fullscreen && id.is_empty() { out.push(.Fullscreen(false)) }
         disconnect(mut s, mut out)
         s.section = ""
         s.current = id.clone()
     }
     if s.path == "/" && dest != "/" { stop_cards(mut s) }
+    if dest != s.path { s.section = ""; s.recording = 0 }
     s.path = dest.clone()
     s.page = next_page
     s.route = if !id.is_empty() && parts.len() == 3 { parts[2].clone() } else { "" }

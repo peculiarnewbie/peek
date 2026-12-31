@@ -11,7 +11,7 @@ pub enum Reach { Checking, Up, Down, Stopped, Changed }
 pub fn reach_label(r: Reach) -> str {
     match r {
         .Checking => "Checking…", .Up => "Online", .Down => "Offline",
-        .Stopped => "peek stopped", .Changed => "Machine changed",
+        .Stopped => "peek stopped", .Changed => "Host changed · pair again",
     }
 }
 
@@ -145,8 +145,8 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
     if s.direct { return }
     let m = s.machines.remove(i) ?? return
     if !s.op.choices.is_empty() || !s.op.reference.is_empty() { refused(mut s,EXPIRED,mut out) }
-    if s.review == id { s.review = ""; s.confirm = "" }
-    if s.forgetting == id { s.forgetting = ""; s.confirm = "" }
+    if s.review == id { s.review = ""; s.confirm = ""; s.confirm_id = 0 }
+    if s.forgetting == id { s.forgetting = ""; s.confirm = ""; s.confirm_id = 0 }
     if !m.panels.is_empty() { save_cards(s,mut out) }
     for other in mut s.machines {
         for p in mut other.panels { if p.peer == id { p.write = 0; p.peer = "" } }
@@ -171,7 +171,6 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
 
 priv fn probe_all(mut s: State, mut out: Vec<Effect>) {
     if s.direct || !s.current.is_empty() || s.hidden { return }
-    if s.android && s.app.timer == 0 { app_event(mut s,.Check,mut out) }
     s.poll = s.issue()
     out.push(.After(s.poll, 10000))
     for i in 0u64..s.machines.len() {

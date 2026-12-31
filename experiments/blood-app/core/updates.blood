@@ -141,6 +141,7 @@ pub struct AppUpdate {
     pub checked_at: u64 = 0
     pub failure: str = ""
     priv request: u64 = 0
+    priv look: u64 = 0
     priv info: u64 = 0
     priv timer: u64 = 0
     priv returning: bool = false
@@ -189,6 +190,7 @@ priv fn app_event(mut s: State, move msg: AppMsg, mut out: Vec<Effect>) {
             if open { native_call(mut s,"info",mut out) }
         },
         .Check if !s.app.checking && s.app.status is .None | .Available | .Ready => {
+            s.app.look = 0
             s.app.checking = true
             s.app.failure = ""
             native_call(mut s,"check",mut out)

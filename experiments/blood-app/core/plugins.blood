@@ -258,6 +258,7 @@ priv fn plugin_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         }
         let verb = if p.version.is_empty() { "Install" } else { "Update" }
         let deps = if yes(data,"dependencies") { "It also installs npm dependencies. " } else { "" }
+        s.confirm_id = s.issue()
         s.confirm = "$verb $name $version on ${s.machines[i].name}?\n\n${deps}It runs \"${text(data,"runs")}\" there, with peek's rights on that machine (SYSTEM under the Windows service), so install only what you trust.\n\nFrom: $source"
         s.review = s.machines[i].id.clone()
         s.machines[i].inventory.changing = name

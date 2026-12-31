@@ -252,8 +252,8 @@ pub fn draw<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
     if !s.confirm.is_empty() {
         kit.part(mut v,.Confirm,"confirm","Confirm") { mut v =>
             kit.note(mut v,"question",s.confirm)
-            kit.action(mut v,button("no","Cancel",.Confirm(false)))
-            kit.action(mut v,button("yes","Continue",.Confirm(true)))
+            kit.action(mut v,button("no","Cancel",.Confirm(s.confirm_id,false)))
+            kit.action(mut v,button("yes","Continue",.Confirm(s.confirm_id,true)))
         }
     }
     if s.op.step is .Choose | .Approve { draw_picker(s,kit,mut v) }
