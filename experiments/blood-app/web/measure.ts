@@ -6,6 +6,14 @@ import {setup,pair} from './rig';
 import {root,rig,sleep,until} from '../../blood-host/tests/rig';
 const hook = `(() => {
   const P = CanvasRenderingContext2D.prototype;
+  const heaps=[];
+  window.wasmMiB=()=>heaps.reduce((total,ref)=>total+(ref.deref()?.buffer.byteLength||0),0)/1048576;
+  const instantiate=WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming=async(...args)=>{
+    const result=await instantiate(...args);
+    if (result.instance.exports.memory) heaps.push(new WeakRef(result.instance.exports.memory));
+    return result;
+  };
   const timings = window.timings = {first:0,arrivals:[],cost:[],video:0,bytes:0,opens:0};
   for(const method of ['putImageData','fillRect','drawImage']) {
     const original = P[method];
@@ -38,6 +46,12 @@ const hook = `(() => {
     }
   };
   if (window.VideoDecoder) {
+    const configure=VideoDecoder.prototype.configure;
+    VideoDecoder.prototype.configure=function(cfg){
+      timings.codec=cfg.codec;
+      timings.size=[cfg.codedWidth,cfg.codedHeight];
+      return configure.call(this,cfg);
+    };
     const real=VideoDecoder.prototype.decode;
     VideoDecoder.prototype.decode=function(chunk){timings.video++;return real.call(this,chunk)};
   }
@@ -114,7 +128,7 @@ try {
         await p.close();
       }
     } else if (Bun.argv.includes('frames')) {
-      for (let i=0;i<2;i++) for (const site of i?sites.toReversed():sites) {
+      for (let i=0;i<Number(process.env.SCENES||2);i++) for (const site of i%2?sites.toReversed():sites) {
         const p = await page(false);
         await p.go(address(site)); await p.until('window.timings?.first'); await sleep(400);
         const idle=await cpu(), startIdle=performance.now();
@@ -132,8 +146,9 @@ try {
           const c = await cpu(), start = performance.now();
           for(let j=6;j<46;j++) await step(j);
           const elapsed = performance.now()-start, used = await cpu()-c;
-          const {cost,video} = await p.evaluate('timings');
-          console.log(JSON.stringify({scene,site,n:cost.length,video,ms:median(cost),cpu:used/cost.length,interval:elapsed/cost.length,pss:await memory()}));
+          const {cost,video,codec,size} = await p.evaluate('timings');
+          const wasm=await p.evaluate('wasmMiB()');
+          console.log(JSON.stringify({scene,site,n:cost.length,video,codec,size,wasm,ms:median(cost),cpu:used/cost.length,interval:elapsed/cost.length,pss:await memory()}));
         }
         await p.close();
       }
