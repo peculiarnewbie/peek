@@ -1,0 +1,46 @@
+namespace peek_core
+
+test "list exposes every card role and a safe removal action for an unusable pairing" {
+    let s = restored([("peek-machines",MIXED.clone())])
+    let page = machines_view(s)
+    assert page.cards.len() == 1 && page.unavailable.len() == 1
+    let c = page.cards[0]
+    assert c.open.kind == .Link && c.open.href == "/screen/a" && c.reach == .Checking
+    assert c.favorite.icon == .Star && c.forget.icon == .X
+    let _ = update(mut s,c.favorite.msg.clone())
+    assert machines_view(s).cards[0].favorite.selected
+    let _ = update(mut s,page.unavailable[0].forget.msg.clone())
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert machines_view(s).unavailable.is_empty() && s.machines.len() == 1
+}
+
+test "provider items expose typed content, bounded meters and local destinations" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"first","protocol":4,"providers":[{"name":"jobs","frame":true,"places":["card"]}]}"#)
+    let _ = answer(mut s,s.machines[0].panels[0].read,r#"{"t":"view","place":"card","view":{"items":[{"kind":"text","text":"note","tone":"hint"},{"kind":"button","label":"Stop","disabled":"Busy","do":1},{"kind":"open","label":"Run","route":"one"},{"kind":"tiles","tiles":[{"label":"Count","value":4}]},{"kind":"meters","meters":[{"label":"CPU","text":"100%","fraction":2}]}]}}"#)
+    let v = machines_view(s).cards[0].providers[0]
+    assert v.timestamp == 12345678 && !v.stale
+    assert v.items[0] is .Text(note) && note.tone == .Quiet
+    assert v.items[1] is .Action(b,_) && !b.enabled && b.title == "Busy"
+    assert v.items[2] is .Open(b) && b.href == "/screen/desk/jobs/one"
+    assert v.items[3] is .Tiles(items) && items[0].value == "4"
+    assert v.items[4] is .Meters(meters) && meters[0].fraction == 1.0
+}
+
+test "typed settings, rule editors and dock geometry can be consumed without key dispatch" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Settings("stream","first"))
+    let page = settings_view(s)
+    assert page.sections.len() == 6 && page.scopes.len() == 3
+    assert page.groups[0].rows[0].control is .Presets(_)
+    assert page.groups[0].rows[1].control is .Segmented(options) && options[0].selected
+    let _ = update(mut s,page.sections[1].msg.clone())
+    let keyboard = settings_view(s)
+    assert keyboard.groups[0].rows[2].control is .Rules(rules) && rules.kind == .Key
+    assert keyboard.groups[0].rows[4].control is .Rules(rules) && rules.built_in.len() == 8
+    s.desktop.text_dock = false
+    for layer in [false,true] {
+        s.desktop.fn_keys = layer
+        assert keyboard_view(s).rows.len() == 5
+    }
+}

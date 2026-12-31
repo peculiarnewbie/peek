@@ -11,6 +11,9 @@ pub struct State {
     pub preset_name: str = ""
     pub plugin_source: str = ""
     pub copied: bool = false
+    pub naming: bool = false
+    pub can_lock: bool = false
+    priv editing: Option<(RuleTarget,bool)> = .None
     pub recording: u64 = 0
     priv record_key: str = ""
     priv copy_id: u64 = 0
@@ -120,6 +123,9 @@ pub enum Msg {
     Copy
     Copied(u64,bool)
     Edit(Input,str)
+    NamePreset(bool)
+    CanLock(bool)
+    Rule(RuleTarget,RuleEdit)
     Capture(str)
     Captured(u64,std.json.Value)
     Approve(u64)
@@ -376,7 +382,11 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             .Draft => s.desktop.draft = raw.clone(),
             .Host | .Code => {},
         },
+        .NamePreset(on) => { s.naming = on; s.preset_name = "" },
+        .CanLock(on) => s.can_lock = on,
+        .Rule(target,edit) => edit_rule(mut s,target,edit,mut out),
         .Capture(key) => {
+            s.editing = .None
             if s.section == "keyboard" && one_of(key,["keyMap","shortcuts","sendKeys"]) {
                 s.recording = s.issue()
                 s.record_key = key.clone()
@@ -463,6 +473,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         },
         .Change(scope, key, v) => change(mut s, scope, object([(key.clone(), v.clone())]), mut out),
         .Preset(name, delete) => {
+            s.naming = false
             s.settings.preset(s.scope, name, delete)
             save(mut out, "presets", array(s.settings.own.view_of()).encode())
         },

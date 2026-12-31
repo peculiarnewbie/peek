@@ -63,7 +63,7 @@ priv fn submit(mut s: State, mut out: Vec<Effect>) {
 priv fn pair(mut s: State, move msg: PairMsg, mut out: Vec<Effect>) {
     if s.pairing.request != 0 && !(msg is .Cancel) { return }
     match msg {
-        .Add => s.pairing.open = true,
+        .Add => { s.pairing.open = true; if s.path != "/" { visit(mut s,"/",true,false,mut out) } },
         .Host(raw) => {
             if parse_link(raw) is .Some(link) {
                 s.pairing.host = link.host.clone()

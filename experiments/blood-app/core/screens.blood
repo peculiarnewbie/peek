@@ -1,12 +1,18 @@
-/// Platforms choose layout, accessibility and styling. They receive the public
-/// presentation of a machine, never the stored object or its pairing key.
+/// Keys identify siblings. The platform chooses appearance from typed fields only.
 namespace peek_core
 
 @derive(Copy,Eq)
-pub enum Part {
-    Welcome, Pair, Machines, Plugins, Card, Plugin, Toolbar, Settings, Section,
-    Stats, Status, Keyboard, SendKeys, Picker, Confirm, Frame, Scanner, AppUpdates
+pub enum Icon {
+    None, Pause, Play, Sliders, Chart, Expand, Shrink, Pin, X, Chev, Shield,
+    Trackpad, Hand, Keyboard, Backspace, Enter, Monitor, Back, Plus, Qr, Copy,
+    Check, Star, Undo, Picture, Gear, Puzzle, Keys, Download, Out, Grid, List
 }
+
+@derive(Copy,Eq)
+pub enum Tone { Normal, Quiet, Good, Warning, Error, Busy }
+
+@derive(Copy,Eq)
+pub enum ButtonKind { Primary, Secondary, Quiet, Icon, Tag, Link }
 
 @derive(Copy,Eq)
 pub enum Input { Host, Code, Preset, Draft, PluginSource }
@@ -18,29 +24,123 @@ pub struct Button {
     pub enabled: bool = true
     pub selected: bool = false
     pub href: str = ""
+    pub title: str = ""
+    pub tone: Tone = .Normal
+    pub kind: ButtonKind = .Secondary
+    pub icon: Icon = .None
+}
+
+pub struct Editor {
+    pub input: Input
+    pub label: str
+    pub value: str
+    pub enabled: bool = true
+}
+
+pub struct Note { pub text: str, pub tone: Tone = .Normal }
+pub struct Figure { pub label: str, pub value: str }
+pub struct Meter { pub label: str, pub text: str, pub fraction: f64 }
+
+pub enum Item {
+    Text(Note)
+    Action(Button,str)
+    Open(Button)
+    Tiles(Vec<Figure>)
+    Meters(Vec<Meter>)
+    Thumbnail { jpeg:str, alt:str }
+}
+
+pub struct ProviderView {
+    pub name: str
+    pub title: str = ""
+    pub aside: str = ""
+    pub items: Vec<Item> = []
+    pub stale: bool = false
+    pub timestamp: u64 = 0
+    pub report: str = ""
+    pub error: str = ""
+}
+
+pub struct Header {
+    pub title: str = "peek"
+    pub actions: Vec<Button> = []
+    pub links: Vec<Button> = []
+    pub tabs: Vec<Button> = []
+    pub layout: Vec<Button> = []
+    pub banner: str = ""
+    pub footer: str
+}
+
+pub struct PairForm {
+    pub title: str
+    pub help: str
+    pub machine: Option<Editor> = .None
+    pub code: Editor
+    pub submit: Button
+    pub scan: Option<Button> = .None
+    pub cancel: Option<Button> = .None
+    pub error: str
+}
+
+pub struct Welcome {
+    pub header: Header
+    pub intro: Vec<str>
+    pub links: Vec<Button>
+    pub command: str
+    pub copy: Button
+    pub figures: Vec<Figure>
+    pub measured: Button
+    pub form: PairForm
+}
+
+pub struct Dialog { pub title:str, pub question:str, pub cancel:Button, pub accept:Button }
+pub struct Scanner { pub id:u64, pub title:str, pub note:Note, pub cancel:Button, pub settings:Option<Button> = .None }
+pub struct Picker {
+    pub title:str
+    pub from:str
+    pub to:str = ""
+    pub arguments:str = ""
+    pub file:str = ""
+    pub choices:Vec<Button> = []
+    pub approve:Option<Button> = .None
+    pub cancel:Button
 }
 
 pub trait Kit<V> {
-    fn part(kit: Self, mut v: V, kind: Part, key: str, title: str, body: |mut V| -> ())
-    fn note(kit: Self, mut v: V, key: str, content: str)
-    fn action(kit: Self, mut v: V, move button: Button)
-    fn editor(kit: Self, mut v: V, input: Input, label: str, value: str, enabled: bool)
-    fn setting(kit: Self, mut v: V, key: str, title: str, source: Source, options: [Button])
-    fn item(kit: Self, mut v: V, key: str, item: std.json.Value, enabled: bool, move msg: Msg)
-    fn keyboard_row(kit: Self, mut v: V, row: u64, codes: [str], widths: [f32])
-    fn chart(kit: Self, mut v: V, samples: [f64])
-    fn embed(kit: Self, mut v: V, id: u64, title: str)
+    fn welcome(kit:Self, mut v:V, page:Welcome)
+    fn machines(kit:Self, mut v:V, page:MachineList)
+    fn plugins(kit:Self, mut v:V, page:Plugins)
+    fn pair(kit:Self, mut v:V, form:PairForm)
+    fn settings(kit:Self, mut v:V, page:SettingsPage)
+    fn toolbar(kit:Self, mut v:V, bar:Toolbar)
+    fn status(kit:Self, mut v:V, card:StatusCard)
+    fn stats(kit:Self, mut v:V, view:StatsView)
+    fn send_keys(kit:Self, mut v:V, menu:SendMenu)
+    fn keyboard(kit:Self, mut v:V, view:KeyboardView)
+    fn provider(kit:Self, mut v:V, page:ProviderPage)
+    fn picker(kit:Self, mut v:V, view:Picker)
+    fn dialog(kit:Self, mut v:V, view:Dialog)
+    fn scanner(kit:Self, mut v:V, view:Scanner)
+    fn app_updates(kit:Self, mut v:V, view:AppUpdates)
 }
 
-priv fn button(key: str, label: str, move msg: Msg) -> Button {
+priv fn button(key:str, label:str, move msg:Msg) -> Button {
     Button { key:key.clone(),label:label.clone(),msg }
 }
 
-priv fn destination(path: str, label: str, selected: bool) -> Button {
-    Button { key:path.clone(),label:label.clone(),href:path.clone(),selected,msg:.Go(path.clone()) }
+priv fn icon_button(key:str, label:str, icon:Icon, move msg:Msg) -> Button {
+    Button { kind:.Icon,icon,title:label.clone(),..button(key,label,move msg) }
 }
 
-pub fn changed(input: Input, move raw: str) -> Msg {
+priv fn destination(path:str, label:str, selected:bool) -> Button {
+    Button { key:path.clone(),label:label.clone(),kind:.Link,href:path.clone(),selected,msg:.Go(path.clone()) }
+}
+
+priv fn link(path:str, label:str) -> Button {
+    Button { msg:.Nothing,..destination(path,label,false) }
+}
+
+pub fn changed(input:Input, move raw:str) -> Msg {
     match input {
         .Host => .Pair(.Host(move raw)),
         .Code => .Pair(.Code(move raw)),
@@ -48,258 +148,98 @@ pub fn changed(input: Input, move raw: str) -> Msg {
     }
 }
 
-priv fn draw_pair<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
-    let busy = s.pairing.request != 0
-    kit.part(mut v,.Pair,"pair",if s.direct { "Pair this browser" } else { "Add a machine" }) { mut v =>
-        kit.note(mut v,"instructions","Run peek pair on the machine and enter its code here.")
-        if !s.direct {
-            if s.can_scan { kit.action(mut v,button("scan","Scan QR code",.Pair(.Scan))) }
-            kit.editor(mut v,.Host,"my-pc.tail1234.ts.net or pairing link",s.pairing.host,!busy)
-        }
-        kit.editor(mut v,.Code,"Code",s.pairing.code,!busy)
-        let ready = !busy && !s.pairing.code.trim().is_empty() && (s.direct || !clean_host(s.pairing.host).is_empty())
-        kit.action(mut v,Button { enabled:ready,..button("submit",if busy { "Pairing…" } else { "Pair" },.Pair(.Submit)) })
-        if !s.direct && !s.machines.is_empty() { kit.action(mut v,button("cancel","Cancel",.Pair(.Cancel))) }
-        if !s.pairing.error.is_empty() { kit.note(mut v,"error",s.pairing.error) }
+priv fn header(s:State, empty:bool) -> Header {
+    let h = Header { footer:if s.android { "The list of machines and their keys stay in this app." }
+        else { "The list of machines and their keys stay in this browser. Nothing about them is stored on this site." } }
+    if !s.android {
+        h.links = [link("/docs/","Docs"),link("/changelog/","Changelog"),link("https://github.com/peculiarnewbie/peek","GitHub")]
     }
-}
-
-pub fn draw_welcome<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
-    kit.part(mut v,.Welcome,"welcome","peek") { mut v =>
-        kit.note(mut v,"intro","peek is a small, fast remote desktop, tailored for short sessions.")
-        kit.note(mut v,"connect","Run it on Windows or Linux on Wayland. This device connects straight to each machine over Tailscale.")
-        kit.note(mut v,"commands",COMMAND)
-        kit.action(mut v,button("copy",if s.copied { "Copied" } else { "Copy commands" },.Copy))
-        draw_pair(s,kit,mut v)
-    }
-}
-
-priv fn draw_launchers<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
-    let slug_name = slug(s.machines.view_of(),m)
-    let star = s.pref("favorite") == m.id
-    let next = if star { "" } else { m.id.clone() }
-    kit.action(mut v,destination("/screen/$slug_name",m.name,false))
-    kit.note(mut v,"host",m.host)
-    kit.note(mut v,"reach",reach_label(m.reach))
-    kit.action(mut v,Button { selected:star,..button("star",if star { "Remove favorite" } else { "Make favorite" },.Shortcut("favorite",next)) })
-    kit.action(mut v,button("forget","Forget ${m.name}",.Forget(m.id.clone())))
-    for app in shortcut_apps(m) { kit.action(mut v,destination("/screen/$slug_name/$app",app,false)) }
-}
-
-priv fn draw_host_update<V,K: Kit<V>>(m: Machine, kit: K, mut v: V) {
-    let available = text(m.data,"update")
-    if !m.updating.message.is_empty() { kit.note(mut v,"updating",m.updating.message) }
-    if !m.updating.error.is_empty() { kit.note(mut v,"update-error",m.updating.error) }
-    if !available.is_empty() && m.updating.step == .Idle {
-        kit.note(mut v,"version","peek $available is available")
-        if m.reach == .Up { kit.action(mut v,button("upgrade","Update",.Host(m.id.clone(),.Upgrade))) }
-    }
-}
-
-priv fn draw_panel<V,K: Kit<V>>( from: Machine, p: Panel, about_id: str, kit: K, mut v: V) -> bool {
-    let found = false
-    let items = elements(field(p.view,"items"))
-    let stale = p.version == 0 || p.failed || from.reach != .Up
-    for i in 0u64..items.len() {
-        let item = items[i]
-        if text(item,"about") != about_id || (stale && text(item,"kind") == "thumbnail") { continue }
-        let kind = text(item,"kind")
-        let enabled = !stale && p.write == 0 && text(item,"disabled").is_empty() &&
-            (kind != "open" || shortcut_apps(from).contains(p.name))
-        kit.item(mut v,"${from.id}/${p.name}/$i",item,enabled,.Provider(.Press(p.version,i)))
-        found = true
-    }
-    if !p.error.is_empty() && found { kit.note(mut v,"error-${p.name}",p.error) }
-    found
-}
-
-priv fn draw_cards<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
-    let names: Vec<str> = []
-    let filter = selected_plugin(s)
-    for from in s.machines {
-        for p in from.panels {
-            if !p.toolbar && (filter.is_empty() || filter == p.name) && !names.contains(p.name) { names.push(p.name.clone()) }
-        }
-    }
-    names.sort()
-    for name in names {
-        for panel in m.panels {
-            if !panel.toolbar && panel.name == name { let _ = draw_panel(m,panel,"",kit,mut v) }
-        }
-        for other in s.machines {
-            if other.id == m.id { continue }
-            let found = false
-            for panel in other.panels {
-                if !panel.toolbar && panel.name == name { found = draw_panel(other,panel,m.id,kit,mut v) }
-            }
-            if found { break }
-        }
-    }
-}
-
-priv fn draw_plugin<V,K: Kit<V>>(s: State, m: Machine, c: Column, kit: K, mut v: V) {
-    kit.part(mut v,.Plugin,"${m.id}/${c.name}",m.name) { mut v =>
-        let item = plugin_items(m).find { x => text(x,"name") == c.name } ?? std.json.Value.Null
-        let blocked = plugin_availability(m)
-        if !blocked.is_empty() {
-            kit.note(mut v,"health",blocked)
-            if has(m.data,"plugins") {
-                let last = if item.is_null() { "Not installed" } else if yes(item,"on") { "On" } else { "Off" }
-                kit.note(mut v,"last","Last seen · $last")
-            }
-        } else if item.is_null() { kit.note(mut v,"health","Not installed") }
-        else {
-            kit.note(mut v,"health","${health(m,item)} ${text(item,"version")}")
-            if yes(item,"linked") { kit.note(mut v,"linked","Linked") }
-            for dep in elements(field(item,"missing")) {
-                if dep.as_str() is .Some(name) { kit.note(mut v,"need-$name","Needs $name") }
-            }
-            if can_open(m,item) { kit.action(mut v,destination("/screen/${slug(s.machines.view_of(),m)}/${c.name}","Open",false)) }
-            if can_restart(m,item) { kit.action(mut v,button("restart","Restart",.Plugin(.Restart(m.id.clone(),c.name.clone())))) }
-        }
-        if blocked.is_empty() {
-            if yes(field(m.data,"plugins"),"viewOnly") { kit.note(mut v,"access","View-only") }
-            else if item.is_null() && !yes(field(m.data,"plugins"),"remoteInstall") { kit.note(mut v,"access","Install locally") }
-        }
-        for offer in offers(m,c) {
-            let label = match offer {
-                .Turn(_,_,on) => if on { "Turn on" } else { "Turn off" },
-                .Inspect { version,.. } => if version.is_empty() { "Install" } else { "Update to $version" },
-                _ => "",
-            }
-            kit.action(mut v,Button { enabled:m.inventory.changing.is_empty(),..button(label,label,.Plugin(offer.clone())) })
-        }
-        if !m.inventory.error.is_empty() { kit.note(mut v,"error",m.inventory.error) }
-    }
-}
-
-pub fn draw_machines<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+    if empty { return h }
+    if !s.pairing.open { h.actions.push(Button { kind:.Quiet,icon:.Plus,..button("add","Add a machine",.Pair(.Add)) }) }
+    h.actions.push(Button { kind:.Quiet,icon:.Sliders,..button("settings","Settings",.Settings("stream","")) })
     let plugins = s.path.starts_with("/plugins")
-    let cols = columns(s)
-    kit.part(mut v,if plugins { .Plugins } else { .Machines },"devices","peek") { mut v =>
-        kit.action(mut v,destination("/","Machines",!plugins))
-        kit.action(mut v,destination("/plugins","Plugins",plugins))
-        kit.action(mut v,button("add","Add a machine",.Pair(.Add)))
-        kit.action(mut v,button("settings","Settings",.Settings("stream","")))
-        if s.pairing.open { draw_pair(s,kit,mut v) }
-        if s.denied { kit.note(mut v,"blocked",BLOCKED_HELP) }
-        if plugins {
-            let grid = s.pref("plugins-layout") == "grid"
-            kit.action(mut v,button("layout",if grid { "List" } else { "Grid" },.Preference("plugins-layout",if grid { "plugin" } else { "grid" })))
-            if grid {
-                for m in s.machines {
-                    kit.part(mut v,.Card,m.id,m.name) { mut v =>
-                        for c in cols { kit.note(mut v,c.name,c.name); draw_plugin(s,m,c,kit,mut v) }
-                    }
-                }
-            } else {
-                for c in cols {
-                    kit.part(mut v,.Section,c.name,c.name) { mut v =>
-                        kit.note(mut v,"description",c.description)
-                        for m in s.machines { draw_plugin(s,m,c,kit,mut v) }
-                    }
-                }
-            }
-            kit.editor(mut v,.PluginSource,"Plugin source",s.plugin_source,true)
-            for m in s.machines {
-                if yes(field(m.data,"plugins"),"remoteInstall") && !yes(field(m.data,"plugins"),"viewOnly") {
-                    kit.action(mut v,Button { enabled:portable(s.plugin_source) && m.reach == .Up,
-                        ..button("inspect-${m.id}","Review on ${m.name}",.Plugin(.Inspect { machine:m.id.clone(),
-                            source:s.plugin_source.clone(),expected:"",version:"" })) })
-                }
-            }
-        } else {
-            kit.action(mut v,button("check","Check for updates",.Host("",.Check)))
-            if (s.machines.any { m => m.reach == .Up && !text(m.data,"update").is_empty() }) {
-                kit.action(mut v,button("all","Update all",.Host("",.Upgrade)))
-            }
-            let listed = s.pref("machines-view") == "list"
-            kit.action(mut v,button("layout",if listed { "Grid" } else { "List" },.Preference("machines-view",if listed { "grid" } else { "list" })))
-            kit.action(mut v,button("every","All plugins",.Provider(.Filter(""))))
-            let filter = selected_plugin(s)
-            let known = 0u64
-            for m in s.machines { if has(m.data,"plugins") { known += 1 } }
-            for c in cols {
-                let count = 0u64
-                for m in s.machines {
-                    if (plugin_items(m).any { item => yes(item,"on") && text(item,"name") == c.name }) { count += 1 }
-                }
-                let selected = filter == c.name
-                let next = if selected { "" } else { c.name.clone() }
-                kit.action(mut v,Button { selected,..button("filter-${c.name}","${c.name} $count/$known",.Provider(.Filter(next))) })
-            }
-            for m in s.machines {
-                kit.part(mut v,.Card,m.id,m.name) { mut v =>
-                    draw_launchers(s,m,kit,mut v)
-                    draw_host_update(m,kit,mut v)
-                    if filter.is_empty() {
-                        for item in plugin_items(m) {
-                            let name = text(item,"name")
-                            if is_provider(name) && !shortcut_apps(m).contains(name) {
-                                kit.action(mut v,button("compare-$name","Compare $name",.Provider(.Filter(name))))
-                            }
-                        }
-                    } else {
-                        for c in cols { if c.name == filter { draw_plugin(s,m,c,kit,mut v) } }
-                    }
-                    for provider in providers(m) {
-                        if text(provider,"name") == "plugins" && yes(provider,"frame") {
-                            kit.action(mut v,destination("/screen/${slug(s.machines.view_of(),m)}/plugins","Manage plugins",false))
-                            break
-                        }
-                    }
-                    draw_cards(s,m,kit,mut v)
-                }
-            }
-        }
-        kit.note(mut v,"footer","The list of machines and their keys stay on this device.")
+    h.tabs = [destination("/","Machines",!plugins),destination("/plugins","Plugins",plugins)]
+    if !plugins {
+        let list = s.pref("machines-view") == "list"
+        h.layout = [Button { selected:!list,..icon_button("grid","Grid",.Grid,.Preference("machines-view","grid")) },
+            Button { selected:list,..icon_button("list","List",.List,.Preference("machines-view","list")) }]
     }
+    if s.denied { h.banner = BLOCKED_HELP.clone() }
+    h
 }
 
-priv fn draw_picker<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+pub fn pair_form(s:State) -> PairForm {
+    let busy = s.pairing.request != 0
+    let ready = !busy && !s.pairing.code.trim().is_empty() && (s.direct || !clean_host(s.pairing.host).is_empty())
+    let form = PairForm { title:"Add a machine",
+        help:"On the machine, run peek pair (or, without installing peek, npx @peculiarnewbie/peek pair). Open the link it shows on this device (or scan its QR code), or enter its name and code here.",
+        code:Editor { input:.Code,label:"Code",value:s.pairing.code.clone(),enabled:!busy },
+        submit:Button { kind:.Primary,enabled:ready,..button("submit",if busy { "Pairing…" } else { "Pair" },.Pair(.Submit)) },
+        error:s.pairing.error.clone() }
+    if s.direct {
+        let name = if s.machines.is_empty() { "this machine" } else { s.machines[0].name.clone() }
+        form.title = "Pair this browser"
+        form.help = "Run peek pair on $name, the machine this page comes from, and enter the code it shows. A browser already paired with it can show one too, under Settings."
+    } else {
+        form.machine = .Some(Editor { input:.Host,label:"my-pc.tail1234.ts.net or pairing link",value:s.pairing.host.clone(),enabled:!busy })
+        if s.can_scan { form.scan = .Some(Button { icon:.Qr,..button("scan","Scan QR code",.Pair(.Scan)) }) }
+        if !s.machines.is_empty() || !s.slots.is_empty() { form.cancel = .Some(Button { kind:.Quiet,..button("cancel","Cancel",.Pair(.Cancel)) }) }
+    }
+    form
+}
+
+pub fn welcome_view(s:State) -> Welcome {
+    Welcome { header:header(s,true),form:pair_form(s),command:COMMAND.clone(),
+        intro:["peek is a small, fast remote desktop, tailored for short sessions.",
+            "It also lets a machine show its vitals, sleep and wake, share folders, and run plugins: programs on the machine that show up in your browser through peek.",
+            "Run it on a computer (Windows, or Linux on Wayland) on your Tailscale network and pair this browser with it once. Its screen is then a click away, with mouse, keyboard and clipboard.",
+            "This site only serves the page: your browser connects straight to each machine over Tailscale."],
+        links:[link("/docs/#apps","plugins"),link("https://tailscale.com","Tailscale")],
+        copy:icon_button("copy","Copy commands",if s.copied { .Check } else { .Copy },.Copy),
+        figures:[Figure { value:"140 ms",label:"to a whole full-screen frame over Tailscale, from idle" },
+            Figure { value:"22 ms",label:"the same on the machine itself" },
+            Figure { value:"0.02%",label:"of a CPU core while nobody looks" },
+            Figure { value:"18 MB",label:"of memory, in a 4.6 MB program" }],
+        measured:link("/docs/#numbers","How these were measured") }
+}
+
+priv fn picker_view(s:State) -> Picker {
     let op = s.op
-    kit.part(mut v,.Picker,"picker",op.label) { mut v =>
-        let i = s.index(s.current) ?? return
-        kit.note(mut v,"from","${s.page} on ${s.machines[i].name} · ${op.mode}")
-        if op.step == .Choose {
-            for c in op.choices {
-                let j = s.index(c.machine) ?? continue
-                kit.action(mut v,Button { enabled:c.reason.is_empty(),..button(c.machine,"${s.machines[j].name} ${c.reason}",
-                    .Operation(.Choose(op.id,c.machine.clone()))) })
-            }
-        } else {
-            let j = s.index(op.target) ?? return
-            kit.note(mut v,"to","On ${s.machines[j].name} (${s.machines[j].host})")
-            if !op.args.is_null() { kit.note(mut v,"args",op.args.encode()) }
-            if op.file is .Some(f) { kit.note(mut v,"file","${f.name} · ${f.size} bytes") }
-            kit.action(mut v,button("approve","Allow",.Approve(op.id)))
+    let view = Picker { title:op.label.clone(),from:s.page.clone(),cancel:button("cancel","Cancel",.Operation(.Cancel(op.id))) }
+    if s.index(s.current) is .Some(i) { view.from = "${s.page} on ${s.machines[i].name} · ${op.mode}" }
+    if op.step == .Choose {
+        for c in op.choices {
+            let i = s.index(c.machine) ?? continue
+            view.choices.push(Button { enabled:c.reason.is_empty(),title:c.reason.clone(),
+                ..button(c.machine,s.machines[i].name,.Operation(.Choose(op.id,c.machine.clone()))) })
         }
-        kit.action(mut v,button("cancel","Cancel",.Operation(.Cancel(op.id))))
+    } else if s.index(op.target) is .Some(i) {
+        view.to = "On ${s.machines[i].name} (${s.machines[i].host})"
+        if !op.args.is_null() { view.arguments = op.args.encode() }
+        if op.file is .Some(f) { view.file = "${f.name} · ${f.size} bytes" }
+        view.approve = .Some(Button { kind:.Primary,..button("approve","Allow",.Approve(op.id)) })
     }
+    view
 }
 
-pub fn draw<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
-    if !s.current.is_empty() { draw_desktop(s,kit,mut v) }
-    else if s.machines.is_empty() { draw_welcome(s,kit,mut v) }
-    else { draw_machines(s,kit,mut v) }
-    if !s.section.is_empty() { draw_settings(s,kit,mut v) }
+pub fn draw<V,K: Kit<V>>(s:State, kit:K, mut v:V) {
+    if s.index(s.current) is .Some(i) { draw_desktop(s,s.machines[i],kit,mut v) }
+    else if s.machines.is_empty() && s.slots.is_empty() { kit.welcome(mut v,welcome_view(s)) }
+    else if s.path.starts_with("/plugins") { kit.plugins(mut v,plugins_view(s)) }
+    else { kit.machines(mut v,machines_view(s)) }
+    if !s.section.is_empty() { kit.settings(mut v,settings_view(s)) }
     if s.pairing.scan != 0 {
-        kit.part(mut v,.Scanner,"scanner","Scan a pairing QR code") { mut v =>
-            kit.embed(mut v,s.pairing.scan,"Camera")
-            kit.note(mut v,"aim",s.pairing.scan_note)
-            if s.android && s.pairing.refused {
-                kit.action(mut v,button("settings","Open Android’s settings",.Pair(.CameraSettings)))
-            }
-            kit.action(mut v,button("cancel","Cancel",.Pair(.Cancel)))
-        }
+        let scan = Scanner { id:s.pairing.scan,title:"Scan a pairing QR code",
+            note:Note { text:s.pairing.scan_note.clone(),tone:if s.pairing.refused { .Error } else { .Normal } },
+            cancel:button("cancel","Cancel",.Pair(.Cancel)) }
+        if s.android && s.pairing.refused { scan.settings = .Some(button("settings","Open Android’s settings",.Pair(.CameraSettings))) }
+        kit.scanner(mut v,scan)
     }
     if !s.confirm.is_empty() {
-        kit.part(mut v,.Confirm,"confirm","Confirm") { mut v =>
-            kit.note(mut v,"question",s.confirm)
-            kit.action(mut v,button("no","Cancel",.Confirm(s.confirm_id,false)))
-            kit.action(mut v,button("yes","Continue",.Confirm(s.confirm_id,true)))
-        }
+        kit.dialog(mut v,Dialog { title:"Confirm",question:s.confirm.clone(),
+            cancel:button("no","Cancel",.Confirm(s.confirm_id,false)),
+            accept:Button { kind:.Primary,..button("yes","Continue",.Confirm(s.confirm_id,true)) } })
     }
-    if s.op.step is .Choose | .Approve { draw_picker(s,kit,mut v) }
-    if s.android && s.current.is_empty() && s.section.is_empty() { draw_app(s,kit,mut v) }
+    if s.op.step is .Choose | .Approve { kit.picker(mut v,picker_view(s)) }
+    if s.android && s.current.is_empty() && s.section.is_empty() { kit.app_updates(mut v,app_view(s)) }
 }

@@ -5,6 +5,13 @@ pub const COMMAND: str = "npx @peculiarnewbie/peek pair"
 priv fn captured(mut s: State, id: u64, rule: std.json.Value, mut out: Vec<Effect>) {
     if id == 0 || id != s.recording || s.section != "keyboard" { return }
     s.recording = 0
+    if s.editing is .Some(target) {
+        let edit:RuleEdit = if target.1 { .From(chord(rule)) } else { .To(chord(rule)) }
+        let row = target.0.clone()
+        s.editing = .None
+        if !rule.is_null() { edit_rule(mut s,row,edit,mut out) }
+        return
+    }
     let key = s.record_key.clone()
     if !valid_rules(key,array([rule.clone()])) { return }
     let list = elements(field(s.settings.resolve(s.scope),key))
@@ -45,6 +52,8 @@ priv fn page_item(mut s: State, session: u64, name: str, index: u64, mut out: Ve
 
 priv fn offer_timer(mut s: State, now: u64, mut out: Vec<Effect>) {
     if now >= s.desktop.offer_until {
+        s.desktop.offer_expired = true
+        s.desktop.offer_help = ""
         s.desktop.offer_id = 0
         s.desktop.offer_timer = 0
         s.desktop.offer_code = ""

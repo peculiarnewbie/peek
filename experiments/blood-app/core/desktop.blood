@@ -6,6 +6,8 @@ pub struct Desktop {
     pub fn_keys: bool = false
     pub watching: Vec<str> = []
     pub pages: std.json.Value = .Null
+    pub offer_help: str = ""
+    pub offer_expired: bool = false
     pub offer_code: str = ""
     pub offer_left: u64 = 0
     pub offer_id: u64 = 0
@@ -169,6 +171,8 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
         .Page(name,data) => from_provider(mut s,name,data),
         .PairOffer { code,link,expires,now } => {
             if !s.desktop.live || s.desktop.view_only { return }
+            s.desktop.offer_expired = false
+            s.desktop.offer_help = "Scan it on the other device, or enter this code to pair with $name."
             s.desktop.offer_id = s.issue()
             s.desktop.offer_code = code.clone()
             s.desktop.offer_until = now + std.num.min(expires,86400u64)*1000
