@@ -53,12 +53,26 @@ priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
         v.row("pins",ui.Box { gap:2.0 }) { mut v => actions(mut v,p.apps);actions(mut v,p.pins) }
     }
     line(mut v,"error",p.failure,.Error)
+    if kit.overlay { return }
     if kit.image.is_none() { v.space() }
     else {
         let b = kit.box
         v.col("stage",ui.Box { h:.Fill,pad:ui.Insets { left:b.left.to_f32(),top:b.top.to_f32(),right:0.0,bottom:0.0 } }) { mut v =>
             v.image("desktop",ui.Size { w:b.w.to_f32(),h:b.h.to_f32() },kit.image)
         }
+    }
+}
+
+priv fn cap(code:str) -> str {
+    match code {
+        "Backspace" => "⌫", "Enter" | "NumpadEnter" => "↵", "Space" => " ",
+        "MetaLeft" | "MetaRight" => "Win", "ShiftRight" | "ShiftLeft" => "⇧",
+        "ControlLeft" | "ControlRight" => "Ctrl", "AltLeft" | "AltRight" => "Alt",
+        "CapsLock" => "Caps", "ContextMenu" => "☰", "PrintScreen" => "Prt",
+        "ScrollLock" => "Scr", "PageUp" => "Pg↑", "PageDown" => "Pg↓", "NumLock" => "Num",
+        "NumpadDivide" => "/", "NumpadMultiply" => "*", "NumpadSubtract" => "-",
+        "NumpadAdd" => "+", "NumpadDecimal" => ".", "Insert" => "Ins", "Delete" => "Del",
+        _ => if code.starts_with("Numpad") { code[6..].clone() } else { peek_stream.key_label(code,.Other) },
     }
 }
 
@@ -78,13 +92,20 @@ priv fn keyboard(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
     }
     let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(0x282827)),radius:5.0,pad:ui.Insets.all(0.0),..font(10.0,0xf0efec) })
     for i in 0u64..p.rows.len() {
-        v.row_ix(i,ui.Box { h:.Fixed {pt:38.0},gap:1.0 }) { mut v =>
+        let units = 0.0f32
+        for k in p.rows[i].keys { units += k.width }
+        let unit = (kit.width - p.rows[i].keys.len().to_f32()) / units
+        v.row_ix(i,ui.Box { h:.Fixed {pt:38.0},gap:1.0,pad:ui.Insets.xy(0.0,1.0) }) { mut v =>
             for k in p.rows[i].keys {
+                let w = ui.Sizing.fixed(k.width*unit)
                 match k.kind {
-                    .Key(code) => v.button_box(code,peek_stream.key_label(code,.Other),.Fill,.Fill,style,.Stroke(code.clone())),
+                    .Key(code) => {
+                        v.button_box(code,cap(code),w,.Fill,style,.Stroke(code.clone()))
+                        v.describe_label(peek_stream.key_label(code,.Other))
+                    },
                     .Gap => v.space(),
-                    .Function => v.button_box("fn","Fn",.Fill,.Fill,style,.Core(p.function.clone())),
-                    .Text => v.button_box("text","Abc",.Fill,.Fill,style,.Core(p.text.clone())),
+                    .Function => v.button_box("fn","Fn",w,.Fill,style,.Core(p.function.clone())),
+                    .Text => v.button_box("text","Abc",w,.Fill,style,.Core(p.text.clone())),
                 }
             }
         }

@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private volatile long generation;
     private WebSocket socket;
     private boolean captured;
+    private boolean covered;
     private float density;
     private final RectF stage = new RectF();
 
@@ -275,6 +276,7 @@ public final class MainActivity extends Activity {
             });
             case 16 -> { if (Build.TEST) Log.i("Peek", "frame Vulkan"); }
             case 18 -> ui.post(() -> paste(id));
+            case 24 -> ui.post(() -> { covered = at != 0; if (covered) captured = false; });
             case 30 -> requests.start(id,at,text(data));
             case 31 -> getPreferences(0).edit().remove(text(data)).apply();
             case 32 -> ui.postAtTime(() -> event(id,32,null),at);
@@ -382,7 +384,7 @@ public final class MainActivity extends Activity {
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
             if (Build.TEST) Log.i("Peek", "down " + e.getEventTime());
-            captured = stage.contains(e.getX(), e.getY());
+            captured = !covered && stage.contains(e.getX(), e.getY());
         }
         if (!captured) return super.dispatchTouchEvent(e);
         if (a == MotionEvent.ACTION_CANCEL) motion(3, 0, 0, 0);
@@ -399,7 +401,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
-        if (!stage.contains(e.getX(), e.getY())) return super.dispatchGenericMotionEvent(e);
+        if (covered || !stage.contains(e.getX(), e.getY())) return super.dispatchGenericMotionEvent(e);
         if (e.getActionMasked() == MotionEvent.ACTION_SCROLL)
             motion(4, 0, e.getAxisValue(MotionEvent.AXIS_HSCROLL)*40, -e.getAxisValue(MotionEvent.AXIS_VSCROLL)*40);
         else if (e.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE)
@@ -409,7 +411,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
-        if ((recording != 0 || !stage.isEmpty()) && !(getCurrentFocus() instanceof EditText) && !e.isSystem() &&
+        if ((recording != 0 || (!covered && !stage.isEmpty())) && !(getCurrentFocus() instanceof EditText) && !e.isSystem() &&
                 e.getKeyCode() != KeyEvent.KEYCODE_BACK && e.getAction() != KeyEvent.ACTION_MULTIPLE) {
             if (recording != 0) {
                 if (e.getAction() == KeyEvent.ACTION_DOWN)

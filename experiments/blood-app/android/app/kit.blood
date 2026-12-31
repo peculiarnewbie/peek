@@ -1,6 +1,8 @@
 namespace peek_phone
 
 struct Adapter {
+    width:f32
+    overlay:bool
     icons:Vec<ui.ImageId>
     qr:ui.ImageId
     qr_id:u64
@@ -303,7 +305,7 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         }
     }
     fn toolbar(kit:Self,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
-        if kit.dialog { return }
+        if kit.dialog || kit.overlay { return }
         toolbar(kit,mut v,p)
     }
     fn status(kit:Self,mut v:ui.View<Msg>,c:peek_core.StatusCard) {
@@ -316,11 +318,21 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn stats(kit:Self,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         if kit.dialog { return }
-        heading(mut v,"stats",p.summary);tap(mut v,p.pin);tap(mut v,p.close)
-        for f in p.figures { line(mut v,f.label,"${f.label} · ${f.value}",.Normal) }
+        v.row("stats",ui.Box { gap:3.0,align:.Center }) { mut v =>
+            line(mut v,"title",p.title,.Normal)
+            icon(kit,mut v,p.pin,.Pin);icon(kit,mut v,p.close,.X)
+        }
+        v.row("figures",ui.Box { gap:4.0 }) { mut v =>
+            for f in p.figures {
+                v.col(f.label,ui.Box { w:.Fill }) { mut v =>
+                    line(mut v,"name",f.label,.Quiet)
+                    line(mut v,"value",f.value,.Normal)
+                }
+            }
+        }
         let chart = p.chart
         line(mut v,"rate",chart.unit,.Quiet)
-        let bar = v.style(ui.Style { bg:.Some(color(0x339545)) })
+        let bar = v.style(ui.Style { bg:.Some(color(0x3987e5)) })
         v.row("rate-chart",ui.Box { h:.Fixed { pt:56.0 },gap:1.0,align:.End }) { mut v =>
             for i in 0..60u64 {
                 let n = i + chart.values.len()
@@ -336,10 +348,18 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn send_keys(kit:Self,mut v:ui.View<Msg>,p:peek_core.SendMenu) {
         if kit.dialog { return }
-        heading(mut v,"menu",p.title);for entry in p.entries { tap(mut v,peek_core.Button { label:label(entry.combo),..entry.action.clone() }) };tap(mut v,p.change)
+        line(mut v,"menu",p.title,.Quiet)
+        for entry in p.entries {
+            v.row(entry.action.key,ui.Box { gap:5.0,align:.Center }) { mut v =>
+                compact(mut v,peek_core.Button { label:label(entry.combo),..entry.action.clone() })
+                line(mut v,"note",entry.note,.Quiet)
+            }
+            if entry.action.enabled { v.on_click(.Core(entry.action.msg.clone())) }
+        }
+        tap(mut v,p.change)
     }
     fn keyboard(kit:Self,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
-        if kit.dialog { return }
+        if kit.dialog || kit.overlay { return }
         keyboard(kit,mut v,p)
     }
     fn provider(kit:Self,mut v:ui.View<Msg>,p:peek_core.ProviderPage) {

@@ -74,12 +74,33 @@ impl ui.App<Msg> for Panel {
         let full = state.app.open || !state.confirm.is_empty() || state.pairing.scan != 0 || state.op.step is .Choose | .Approve
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
-        let page = v.style(ui.Style { bg:if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x191918)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
+        let kit = Adapter { width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
-            else if screen && !s.cover { peek_core.draw(state,kit,mut v) }
+            else if screen && s.cover && state.index(state.current) is .Some(i) {
+                // Keep the hardware keyboard and the toolbar in their usual slots.
+                // Only the controls over the picture scroll.
+                toolbar(kit,mut v,peek_core.toolbar_view(state,state.machines[i]))
+                let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
+                let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
+                let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
+                v.col("over",ui.Box { h:.Fill,pad:ui.Insets.xy(8.0,4.0),style,align }) { mut v =>
+                    if centered { v.space() }
+                    let box = panel(mut v)
+                    let limit = if centered { 380.0f32 } else { 280.0f32 }
+                    let height = if centered { 166.0f32 } else { 295.0f32 }
+                    v.scroll("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style }) { mut v =>
+                        v.col("body",ui.Box { gap:8.0,pad:ui.Insets.all(10.0) }) { mut v =>
+                            peek_core.draw(state,kit,mut v)
+                        }
+                    }
+                    if centered { v.space() }
+                }
+                if !state.desktop.view_only { keyboard(kit,mut v,peek_core.keyboard_view(state)) }
+            }
+            else if screen { peek_core.draw(state,kit,mut v) }
             else if !state.page.is_empty() && !full { peek_core.draw(state,kit,mut v) }
             else {
                 let key = if full { "dialog" } else if screen { "desktop" } else if state.pairing.open { "pair" } else { state.path.clone() }

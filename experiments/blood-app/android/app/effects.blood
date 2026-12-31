@@ -115,6 +115,7 @@ priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
         if overlay != s.panel.cover || s.panel.dock != dock_h {
             s.panel.dock = dock_h
             s.panel.cover = overlay
+            command(s,24,if overlay { 1 } else { 0 })
             let size = s.view.canvas
             layout(mut s,size)
         }

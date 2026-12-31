@@ -122,7 +122,7 @@ priv fn place(mut s: Screen) needs { Host } {
     let b = peek_stream.shown(s.view)
     s.panel.box = b
     let c = s.pointer.cursor
-    Host.place(s.owner, e.left, e.top + BAR, if s.panel.cover { 0.0 } else { s.view.width.to_f32() }, s.view.height.to_f32(),
+    Host.place(s.owner, e.left, e.top + BAR, s.view.width.to_f32(), s.view.height.to_f32(),
         b.left.to_f32(), b.top.to_f32(), b.w.to_f32(), b.h.to_f32(), c.x.to_f32(), c.y.to_f32())
     if s.vulkan { s.surface.inner.window.invalidate() }
 }
