@@ -1,6 +1,8 @@
 namespace peek_phone
 
 struct Adapter {
+    age:u64
+    latency:(Option<f64>,Option<f64>,Option<f64>)
     menu:str
     images:Vec<Thumb>
     stamps:Vec<(u64,str)>
@@ -111,10 +113,19 @@ priv fn provider(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.ProviderView) {
                     .Open(b) => tap(mut v,b),
                     .Action(b,n) => { tap(mut v,b);line(mut v,"note",n,.Quiet) },
                     .Tiles(tiles) => {
-                        for t in tiles { line(mut v,t.label,"${t.label}   ${t.value}",.Normal) }
+                        figures(mut v,tiles,false)
                     },
                     .Meters(meters) => {
-                        for m in meters { line(mut v,m.label,"${m.label}   ${m.text}",.Normal) }
+                        for m in meters {
+                            v.row(m.label,ui.Box { gap:8.0,align:.Center }) { mut v =>
+                                copy(mut v,"label",m.label,12.0,17.0,INK_2,false)
+                                v.canvas("meter",ui.Size { w:100.0,h:6.0 }) { mut pen,_time =>
+                                    pen.line(at(3.0,3.0),at(97.0,3.0),stroke(RAISED,6.0))
+                                    if m.fraction>0.0 { pen.line(at(3.0,3.0),at(3.0+94.0*std.num.min(1.0f64,m.fraction).to_f32(),3.0),stroke(BLUE,6.0)) }
+                                }
+                                copy(mut v,"value",m.text,12.0,17.0,INK,false)
+                            }
+                        }
                     },
                     .Thumbnail { jpeg,alt } => {
                         let key = thumb_key(jpeg)
@@ -238,7 +249,7 @@ priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
 }
 priv fn stats_header(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
     v.row("stats",ui.Box { gap:3.0,align:.Center }) { mut v =>
-        line(mut v,"title",p.title,.Normal)
+        copy(mut v,"title",p.title,13.0,34.0,INK,true)
         v.on_drag { e =>
             let event:peek_core.ChartMsg = match e.kind {
                 .Start => .Start(1,e.x.to_f64(),e.y.to_f64()),
@@ -353,34 +364,7 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn stats(kit:Self,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         if kit.dialog { return }
-        v.row("figures",ui.Box { gap:4.0 }) { mut v =>
-            for f in p.figures {
-                v.col(f.label,ui.Box { w:.Fill }) { mut v =>
-                    line(mut v,"name",f.label,.Quiet)
-                    line(mut v,"value",f.value,.Normal)
-                }
-            }
-        }
-        let chart = p.chart
-        line(mut v,"rate",chart.unit,.Quiet)
-        let bar = v.style(ui.Style { bg:.Some(color(0x3987e5)) })
-        v.row("rate-chart",ui.Box { h:.Fixed { pt:56.0 },gap:1.0,align:.End }) { mut v =>
-            for i in 0..60u64 {
-                let n = i + chart.values.len()
-                let h = if n < 60 || chart.max <= 0.0 { 0.0f32 } else {
-                    (54.0*chart.values[n-60]/chart.max).to_f32()
-                }
-                v.col("bar-$i",ui.Box { w:.Fill,h:.Fixed {pt:h},style:bar }) { mut _v => }
-            }
-        }
-        v.on_drag { e =>
-            if e.kind is .Cancel | .End { .Some(.Core(.Chart(.Leave))) }
-            else { .Some(.Core(.Chart(.Hover((e.x-e.rect.x+34.0).to_f64(),(e.rect.w+34.0).to_f64())))) }
-        }
-        if !chart.tip.is_empty() { line(mut v,"tip","${chart.time} · ${chart.tip}",.Quiet) }
-        for (k,t) in p.details { line(mut v,k,"$k · $t",.Normal) }
-        for item in p.providers { provider(kit,mut v,item) }
-        tap(mut v,p.download)
+        stats(kit,mut v,p)
     }
     fn send_keys(kit:Self,mut v:ui.View<Msg>,p:peek_core.SendMenu) {
         if kit.dialog { return }

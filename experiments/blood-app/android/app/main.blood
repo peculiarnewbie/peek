@@ -61,7 +61,7 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
     needs { ui.WindowHost, ui.AndroidViewHost, Host } {
     s.handle = handle
     s.now = Host.now()
-    if !s.started { s.started = true; post(mut s,.Start); dispatch(mut s) }
+    if !s.started { s.started = true; s.panel.opened = s.now; post(mut s,.Start); dispatch(mut s) }
     s.surface.inner.window.prefer(if reduce_motion { .Instant } else { .Full })
     if ev.kind == ui.android.EV_EDGES {
         if ui.android.Edges.decode(data) is .Some(edges) {
@@ -110,7 +110,8 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
         s.surface.show(handle)
     }
     let editing: u32 = if active(s).is_none() { 0 } else { 1 }
-    s.surface.view_requests(handle, editing, false) | (if peek_core.can_go_back(s.panel.shared) || s.panel.shared.pairing.open { ui.android.REQ_BACK } else { 0u32 })
+    let capture = if s.panel.dragging { ui.android.REQ_CAPTURE } else { 0u32 }
+    s.surface.view_requests(handle, editing, false) | capture | (if peek_core.can_go_back(s.panel.shared) || s.panel.shared.pairing.open { ui.android.REQ_BACK } else { 0u32 })
 }
 
 @export("blood_android_event")

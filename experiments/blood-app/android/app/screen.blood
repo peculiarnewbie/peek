@@ -30,6 +30,9 @@ struct Panel {
     icons:Vec<ui.ImageId> = []
     qr:ui.ImageId = ui.ImageId.none()
     qr_id:u64 = 0
+    opened:u64 = 0
+    age:u64 = 0
+    dragging:bool = false
     menu:str = ""
     link:str = ""
     previous: str = ""
@@ -68,7 +71,10 @@ impl ui.App<Msg> for Panel {
     fn on(mut s: Panel, m: Msg, mut _cmds: ui.Cmds<Msg>) {
         match m {
             .Menu(key) => s.menu = key.clone(),
-            .Core(msg) => { s.menu = "";s.mail.push(msg.clone()) },
+            .Core(msg) => { if msg is .Chart(.Start(_,_,_)) { s.dragging = true }
+                if msg is .Chart(.End(_)) { s.dragging = false }
+                if !(msg is .Chart(_)) { s.menu = "" }
+                s.mail.push(msg.clone()) },
             .Back => { if !s.menu.is_empty() { s.menu = "" } else { s.mail.push(back(s)) } },
             .Link(href) => s.link = href.clone(),
             .Focus(id,target,editor) => { s.field = id; s.target = target.clone(); s.editor = editor.clone() },
@@ -86,7 +92,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x1a1a19)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { age:s.age,latency:(state.stats.host,state.stats.rtt,state.stats.client),menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
@@ -108,12 +114,12 @@ impl ui.App<Msg> for Panel {
                     if centered { v.space() }
                     let box = panel(mut v)
                     let limit = if centered { 380.0f32 } else { 280.0f32 }
-                    let height = if centered { 166.0f32 } else { 295.0f32 }
-                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets.all(10.0) }) { mut v =>
+                    let height = if centered { 166.0f32 } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
+                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets {left:11.0,right:11.0,top:2.0,bottom:2.0} }) { mut v =>
                         // The title receives two-axis drags outside the scrolling details.
                         if state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
                         v.scroll("details",ui.Box { h:.Fill }) { mut v =>
-                            v.col("body",ui.Box { gap:8.0 }) { mut v =>
+                            v.col("body",ui.Box { gap:if state.desktop.keys { 1.0 } else { 12.0 } }) { mut v =>
                                 peek_core.draw(state,kit,mut v)
                             }
                         }

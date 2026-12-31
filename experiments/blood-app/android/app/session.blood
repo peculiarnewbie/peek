@@ -118,6 +118,7 @@ priv fn host_message(mut s: Screen, body: str) needs { Host } {
 }
 
 priv fn report(mut s:Screen,t:peek_stream.Sample) {
+    s.panel.age = s.now-s.panel.opened
     let tick = totals(t,s.client_us,s.now)
     s.client_us = 0
     post(mut s,.Stats(s.session,.Tick(move tick)))
