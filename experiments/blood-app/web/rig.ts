@@ -37,6 +37,14 @@ export async function setup(rust=false, secure=false, hosted=false) {
       asset('/'+name,readFileSync(file),Bun.file(file).type);
     }
   }
+  let shipping=false;
+  if (hosted && Bun.main.endsWith('/measure.ts')) {
+    const dist=resolve('client/.cloudflare/output/v0/workers/default/assets');
+    for (const name of ['index.html','sw.js',...readdirSync(join(dist,'assets')).map(n=>'assets/'+n)]) {
+      const file=join(dist,name);
+      asset('/ship/'+name,readFileSync(file),Bun.file(file).type);
+    }
+  }
   const r = await rig(port,[host,...(hosted?['--web',web]:[]),...(rust?['--no-clipboard']:[]),'--bind','127.0.0.1']);
   try {
     const html = await (await fetch(r.base+'/')).bytes();
@@ -96,7 +104,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
             body:req.method==='POST'?await req.arrayBuffer():undefined,redirect:'error'});
         }
         const path=url.pathname==='/' || (hosted && /^\/(screen\/|pair|plugins)/.test(url.pathname))?'/index.html':url.pathname;
-        const file = assets.get(path);
+        const file = assets.get((shipping?'/ship':'')+path);
         if (file) return new Response(file.body,{headers:{'content-encoding':'br','content-type':file.type,
           'cache-control':url.pathname.endsWith('.html')?'no-cache':'max-age=3600'}});
         return new Response(null,{status:404});
@@ -132,6 +140,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
     return {r,host,inputs,offers,videos,images,base:scheme+'://127.0.0.1:'+server.port,
       url:(path:string) => scheme+'://127.0.0.1:'+server.port+'/'+path+'.html#'+r.token,
       get counts(){return {opens,frames,acks,total,hits,video};},
+      shipping(value:boolean) { shipping=value; },
       replay() { replay=true; },
       holdDesktop(until:Promise<void>) { hold=until; },
       send(data:string|Uint8Array) { for (const ws of sockets) ws.send(data); },
@@ -139,4 +148,15 @@ export async function setup(rust=false, secure=false, hosted=false) {
       stop:async()=>{server.stop(true); await r.stop();},
     };
   } catch(e) { await r.stop(); throw e; }
+}
+
+// Obtain a disposable browser credential from an isolated host. The local
+// secret never crosses the relay or appears in page JavaScript.
+export async function pair(r:Awaited<ReturnType<typeof rig>>,origin:string) {
+  const key=readFileSync(r.dir+'/config/local-secret','utf8').trim();
+  const {code}=await (await fetch(r.base+'/api/pair-code',{method:'POST',headers:{Authorization:'Bearer '+key}})).json();
+  const auth=await (await fetch(r.base+'/api/pair',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({code,label:'Test'})})).json();
+  if (!auth.token) throw Error('pairing failed');
+  return {token:auth.token,id:auth.id};
 }

@@ -2,7 +2,7 @@
 // Hook the same canvas methods in each page, including the shipping preview.
 import {readFileSync} from 'node:fs';
 import {chromium} from '../../blood-web/browser';
-import {setup} from './rig';
+import {setup,pair} from './rig';
 import {sleep,until} from '../../blood-host/tests/rig';
 const hook = `(() => {
   const P = CanvasRenderingContext2D.prototype;
@@ -44,9 +44,10 @@ const hook = `(() => {
 })()`;
 const results:any[] = [];
 const median = (nums:number[]) => { nums.sort((a,b)=>a-b); return (nums[Math.floor(nums.length/2)]+nums[Math.floor((nums.length-1)/2)])/2; };
-const t = await setup(Bun.argv.includes('rust'));
+const hosted=Bun.argv.includes('hosted');
+const t = await setup(Bun.argv.includes('rust'),hosted,hosted);
 try {
-  const browser = await chromium(['--disable-gpu']);
+  const browser = await chromium(['--disable-gpu','--ignore-certificate-errors','--host-resolver-rules=MAP desk.localhost 127.0.0.1']);
   let docId = '', clock = 0, bytes: {time:number,n:number}[] = [];
   browser.on(({method,params}) => {
     if (method === 'Network.requestWillBeSent' && params.type === 'Document') {
@@ -65,6 +66,7 @@ try {
   const page = async (slow:boolean) => {
     const p = await browser.page({width:1920,height:1080});
     await p.call('Page.addScriptToEvaluateOnNewDocument',{source:hook});
+    await p.call('Network.setBypassServiceWorker',{bypass:true});
     if (slow) {
       await p.call('Network.emulateNetworkConditions',{offline:false,latency:150,downloadThroughput:200000,uploadThroughput:93750});
       await p.call('Emulation.setCPUThrottlingRate',{rate:4});
@@ -73,10 +75,40 @@ try {
   };
   const sites = Bun.argv.includes('compare')?['ship','combined','index','preview']:['ship','index'];
   try {
-    if (Bun.argv.includes('frames')) {
+    if (hosted) {
+      const machines=[{host:'desk.localhost:'+new URL(t.base).port,name:'Desk',added:Date.now(),...await pair(t.r,t.base)}];
+      for (let i=0;i<Number(process.env.LOADS||10);i++) for (const site of i%2?sites.toReversed():sites) {
+        t.shipping(site==='ship');
+        const p=await page(false);
+        await p.call('Network.setBypassServiceWorker',{bypass:true});
+        await p.call('Page.addScriptToEvaluateOnNewDocument',{source:`(()=>{
+          localStorage.setItem('peek-machines',JSON.stringify(${JSON.stringify(machines)}));
+          const mo=new MutationObserver(()=>{
+            if(!document.querySelector('.dopen')) return;
+            mo.disconnect();
+            requestAnimationFrame(()=>setTimeout(()=>timings.list=performance.now(),0));
+          });
+          mo.observe(document,{childList:true,subtree:true});
+        })()`});
+        await p.go(t.base+'/');
+        await p.until('window.timings?.list',8000);
+        await p.evaluate('timings.click=performance.now();document.querySelector(".dopen").click()');
+        await p.until('window.timings?.present',8000);
+        const row=await p.evaluate(`(()=>{
+          const size=t=>[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')]
+            .reduce((n,r)=>n+(r.responseEnd<=t && r.transferSize?r.encodedBodySize:0),0);
+          return {list:timings.list,click:timings.present-timings.click,listBytes:size(timings.list),total:size(timings.present)};
+        })()`);
+        console.log(JSON.stringify({site,...row,pss:await memory()}));
+        await p.close();
+      }
+    } else if (Bun.argv.includes('frames')) {
       for (let i=0;i<2;i++) for (const site of i?sites.toReversed():sites) {
         const p = await page(false);
         await p.go(t.url(site)); await p.until('window.timings?.first'); await sleep(400);
+        const idle=await cpu(), startIdle=performance.now();
+        await sleep(2000);
+        console.log(JSON.stringify({scene:'idle',site,cpu:100*(await cpu()-idle)/(performance.now()-startIdle),pss:await memory()}));
         for (const scene of ['scroll','anim']) {
           const step = async (j:number) => {
             const before = t.counts.acks;
