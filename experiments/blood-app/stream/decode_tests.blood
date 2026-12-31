@@ -160,3 +160,54 @@ test "random packets, cache sections and all five part types never trap" {
         for fmt in 0..5u64 { let _ = valid(single(fmt.to_u8(), b)) }
     }
 }
+
+test "all frame limits, unsigned sequence, trailing data and oversized palette work" {
+    let b = packet(0, 0, [])
+    b.put_u32_le(1, 0xffffffff)
+    assert header(b)?.seq == 0xffffffff
+    for pair in [(0u16,1u16),(1,0),(8193,1),(1,8193),(5001,5000)] {
+        b.put_u16_le(5, pair.0)
+        b.put_u16_le(7, pair.1)
+        assert !valid(b)
+    }
+    b.put_u16_le(5, 5000)
+    b.put_u16_le(7, 5000)
+    assert valid(b)
+    b.put_u16_le(9, 4097)
+    assert !valid(b)
+    b.put_u16_le(9, 3)
+    for _ in 0..3u64 { b.push_bytes([0,0,0,0,136,19,136,19,1,0,0,0,5]) }
+    assert !valid(b)
+    let part = single(1, [1])
+    part.push(1)
+    assert !valid(part)
+    part.put_u32_le(26, 0xffffffff)
+    assert !valid(part)
+    assert !valid(packet(32, 0, [0,1,32,0,0]))
+    assert !valid(packet(32, 0, [4,0,0,1,32]))
+    assert !valid(packet(32, 0, [8,0,0,0,0]))
+    let f = Frame { head: Header { width: 100, height: 100 } }
+    let area: u64 = 50_000_000
+    assert (try palette([0,0,0,0,1,1,1,1,1,1], false, mut f, mut area)) is .Err(_)
+}
+
+test "palette with twelve colors at half scale is dense and has no row padding" {
+    let raw: Vec<u8> = [0,0,0,0,32,16,12]
+    for i in 0..12u64 { raw.push_bytes([(i * 20).to_u8(), (255 - i * 15).to_u8(), (i * 37 % 255).to_u8()]) }
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let i = (x * 2 + y * 3) % 12
+            raw.push((i + 16 * ((i + 1) % 12)).to_u8())
+        }
+    }
+    let f = Frame { head: Header { width: 32, height: 16 } }
+    let area: u64 = 0
+    palette(raw, false, mut f, mut area)?
+    assert f.used == 512
+    for y in 0..16u64 {
+        for x in 0..32u64 {
+            let i = ((x + y * 3) % 12).to_u32()
+            assert f.pixels[y * 32 + x] == 0xff000000u32 + i * 20 + ((255 - i * 15) << 8) + ((i * 37 % 255) << 16)
+        }
+    }
+}

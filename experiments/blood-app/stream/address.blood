@@ -161,3 +161,46 @@ test "only the selected authority receives a percent-encoded token" {
     assert p.address == "ws://[::1]:9182/api/frame/screen-x/ws" && !p.wire.contains("token") && !p.wire.contains("clipurl")
     assert remembered("1280x720") == Size { w: 1280, h: 720 }
 }
+
+/// A local login transition. Store the token in "token" only in the origin
+/// that supplied it. Pair consumes a code and must not start a socket.
+pub enum Login {
+    Pair(str)
+    Connect { target: Target, store_token: Option<str>, clear_tiles: bool, remove_fragment: bool }
+}
+
+pub fn page_login(origin: str, fragment: str, stored: str) -> Login fails { std.Malformed } {
+    if !valid_origin(origin) || (fragment != "" && !fragment.starts_with("#")) { fail std.Malformed { at: 0 } }
+    if fragment.starts_with("#code=") {
+        let code = std.enc.percent_decode_bytes(fragment[6..])?
+        return .Pair(std.bytes.to_str(code)?)
+    }
+    let take = fragment.len() > 1
+    let token = if take { fragment[1..].clone() } else { stored.clone() }
+    let clear_tiles = take && stored != "" && token != stored
+    let target = local(origin, token, "")?
+    let store_token: Option<str> = if take { .Some(move token) } else { .None }
+    .Connect { target: move target, store_token: move store_token, clear_tiles, remove_fragment: take }
+}
+
+pub fn cache_hint(value: str) -> u8 {
+    if value == "warm" { 2 } else if value == "on" { 1 } else { 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset { Saver, Balanced, Crisp }
+
+pub fn preset(mut c: Config, level: Preset) {
+    c.quality = match level { .Saver => .Low, .Balanced => .Med, .Crisp => .High }
+    c.resolution = flag(level == .Crisp)
+    c.soft = level == .Saver
+    c.fps = if c.soft { 30 } else { 60 }
+}
+
+test "pairing code never becomes a token and a new token clears old tiles" {
+    assert page_login("https://a.test", "#code=A%2DB", "old")? is .Pair(code) && code == "A-B"
+    let login = page_login("http://localhost:9182", "#new", "old")?
+    assert login is .Connect { clear_tiles, remove_fragment, .. } && clear_tiles && remove_fragment
+    let empty = page_login("http://localhost:9182", "", "")?
+    assert empty is .Connect { store_token, .. } && store_token is .None
+}
