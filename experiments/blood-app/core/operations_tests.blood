@@ -166,3 +166,23 @@ test "re-pairing the chosen destination while approving a write prevents a grant
     replace_pairing(mut s,"second","book.example.test")
     assert s.op.step == .Idle && update(mut s,.Operation(.Approve(id,true,12345678))).is_empty()
 }
+
+test "trusted picker names the parties, operation, checked destination and arguments" {
+    let s = opened()
+    let _ = from_page(mut s,pick_request("summary"),true,.None)
+    let _ = answer(mut s,s.op.request,CATALOG)
+    let waiting = picker_view(s)
+    assert waiting.from.contains("Desk (desk.example.test)") && waiting.contract == "peek.jobs.v1 · summary"
+    assert !waiting.choices[0].action.enabled && waiting.choices[0].action.label == "Checking…"
+    let dest = json(CATALOG)
+    put(mut dest,"machine",string("second"))
+    let _ = answer(mut s,s.op.choices[0].request,dest.encode())
+    let ready = picker_view(s)
+    assert ready.choices[0].action.label == "Read once" && ready.choices[0].host == "book.example.test"
+    let _ = update(mut s,ready.choices[0].action.msg.clone())
+    let _ = update(mut s,.Operation(.Random(s.op.id,HANDLE.clone(),12345678)))
+    let _ = from_page(mut s,invocation(number(5)),false,.None)
+    let approving = picker_view(s)
+    assert approving.title == "Send these arguments?" && approving.to.contains("Laptop") && approving.arguments == "5"
+    assert approving.approve is .Some(b) && b.label == "Allow once"
+}

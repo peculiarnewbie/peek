@@ -8,7 +8,7 @@ pub enum RowControl {
     Presets(PresetPicker)
     Rules(Rules)
     Actions(Vec<Button>)
-    PairCode { id:u64, code:str, left:u64 }
+    PairCode { id:u64, code:str, left:u64, duration:str }
 }
 
 pub struct PresetPicker {
@@ -250,7 +250,12 @@ priv fn machine_groups(s:State) -> Vec<Group> {
             let d = s.desktop
             let control:RowControl = if d.offer_left == 0 {
                 .Actions([button("pair",if d.offer_expired { "Code expired: show a new one" } else { "Show a pairing code" },.Control(.Send(.PairCode)))])
-            } else { .PairCode { id:d.offer_id,code:d.offer_code.clone(),left:d.offer_left } }
+            } else {
+                let seconds = d.offer_left % 60
+                let pad = if seconds < 10 { "0" } else { "" }
+                .PairCode { id:d.offer_id,code:d.offer_code.clone(),left:d.offer_left,
+                    duration:"Works once, for ${d.offer_left/60}:$pad$seconds." }
+            }
             g.rows.push(SettingsRow { key:"pair",title:"Pair a device",wide:true,description:d.offer_help.clone(),control })
         }
         groups.push(move g)

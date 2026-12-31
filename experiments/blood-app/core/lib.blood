@@ -223,7 +223,8 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
                 if !token.is_empty() { save(mut out, "token", token) }
             }
         }
-        s.machines = [Machine { id: "own", name: "this machine", host: "", data: object([]), token: Secret.new(token) }]
+        let host = if (try std.url.parse(s.origin)).ok() is .Some(url) { url.host.clone() } else { "this machine" }
+        s.machines = [Machine { id: "own", name: host, host: "", data: object([]), token: Secret.new(token) }]
         s.current = "own"
         if !s.pairing.code.is_empty() { pair(mut s, .Submit, mut out) }
         else { connect(mut s, mut out) }
@@ -271,7 +272,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
         if r.ok() && valid_about(info) {
             s.machines[i].reach = .Up
             learn(mut s.machines[i], info)
-            if s.direct { s.machines[i].name = text(info, "name") }
+            if s.direct { if !text(info,"name").is_empty() { s.machines[i].name = text(info, "name") } }
             else {
                 save_machines(s, mut out)
                 if s.desktop.ready { refresh_toolbar(mut s,i,false,mut out) }

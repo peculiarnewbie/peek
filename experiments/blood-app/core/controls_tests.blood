@@ -18,7 +18,7 @@ test "pair code expires, draft clears on send and provider refusals last until n
     let s = loaded("/screen/desk")
     let id = s.desktop.session
     let _ = update(mut s,.Desktop(id,.Live))
-    let qr = update(mut s,.Desktop(id,.PairOffer { code:"code",link:Secret.new("pair"),expires:10,now:200 }))
+    let qr = update(mut s,.Desktop(id,.PairOffer { data:json(r#"{"code":"1234-ABCD-5678","expires":10,"host":"desk.home.ts.net","own":"https://desk.home.ts.net/#code=1234-ABCD-5678"}"#),now:200 }))
     assert qr[0] is .Qr(_,_) && s.desktop.offer_left == 10
     let _ = update(mut s,.Timer(s.desktop.offer_timer,10200))
     assert s.desktop.offer_code.is_empty()
@@ -114,4 +114,24 @@ test "scanning refuses foreign pairing origins, stays open and then accepts a lo
     assert s.pairing.scan == id && s.pairing.request == 0
     let effects = update(mut s,.Pair(.Scanned(id,"https://peek.example/pair?host=box.test#code=123")))
     assert effects[0] is .StopScan && effects[1] is .Http(r) && r.host == "box.test"
+}
+
+test "pairing help distinguishes missing Serve, the machine page, the site and failure" {
+    let s = loaded("/screen/desk")
+    let id = s.desktop.session
+    let _ = update(mut s,.Desktop(id,.Live))
+    let data = json(r#"{"code":"1234-ABCD-5678","expires":90,"serve_unset":true}"#)
+    let result = update(mut s,.Desktop(id,.PairOffer { data:data.clone(),now:1000 }))
+    assert result.len() == 1 && result[0] is .After(_,_) && s.desktop.offer_help.contains("Serve is not set up on Desk")
+    let prior = s.desktop.offer_timer
+    put(mut data,"host",string("desk.home.ts.net"))
+    put(mut data,"own",string("https://desk.home.ts.net/#code=1234-ABCD-5678"))
+    put(mut data,"web",string("https://peek.example.test"))
+    put(mut data,"link",string("https://peek.example.test/pair?host=desk.home.ts.net&name=Desk#code=1234-ABCD-5678"))
+    let qr = update(mut s,.Desktop(id,.PairOffer { data:data.clone(),now:2000 }))
+    assert qr[0] is .Qr(_,link) && link.expose() == text(data,"link")
+    assert s.desktop.offer_help.contains("https://peek.example.test") && !s.desktop.offer_help.contains("#code")
+    assert update(mut s,.Timer(prior,91000)).is_empty() && s.desktop.offer_left == 90
+    let _ = update(mut s,.Desktop(id,.PairOffer { data:json(r#"{"error":"secret"}"#),now:92000 }))
+    assert s.desktop.offer_left == 0 && !s.desktop.offer_help.contains("secret")
 }

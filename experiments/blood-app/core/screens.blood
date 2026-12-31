@@ -97,13 +97,20 @@ pub struct Welcome {
 
 pub struct Dialog { pub title:str, pub question:str, pub cancel:Button, pub accept:Button }
 pub struct Scanner { pub id:u64, pub title:str, pub note:Note, pub cancel:Button, pub settings:Option<Button> = .None }
+pub struct Destination { pub name:str, pub host:str, pub operation:str, pub action:Button }
 pub struct Picker {
+    pub brand:str
+    pub icon:Icon
+    pub operation:str
+    pub contract:str
+    pub help:str
+    pub empty:str = ""
     pub title:str
     pub from:str
     pub to:str = ""
     pub arguments:str = ""
     pub file:str = ""
-    pub choices:Vec<Button> = []
+    pub choices:Vec<Destination> = []
     pub approve:Option<Button> = .None
     pub cancel:Button
 }
@@ -212,19 +219,32 @@ pub fn welcome_view(s:State) -> Welcome {
 
 priv fn picker_view(s:State) -> Picker {
     let op = s.op
-    let view = Picker { title:op.label.clone(),from:s.page.clone(),cancel:button("cancel","Cancel",.Operation(.Cancel(op.id))) }
-    if s.index(s.current) is .Some(i) { view.from = "${s.page} on ${s.machines[i].name} · ${op.mode}" }
-    if op.step == .Choose {
+    let choosing = op.step == .Choose
+    let writing = op.mode == "write"
+    let view = Picker { brand:"peek · ${s.page}",icon:if choosing { .Monitor } else { .Shield },
+        title:if choosing { "Choose a machine" } else if writing { "Allow this change?" } else { "Send these arguments?" },
+        operation:op.label.clone(),contract:"${op.contract} · ${op.name}",from:"Requested by ${s.page}",help:"",
+        cancel:button("cancel","Cancel",.Operation(.Cancel(op.id))) }
+    if s.index(s.current) is .Some(i) { view.from.push(" on ${s.machines[i].name} (${s.machines[i].host})") }
+    if choosing {
+        view.help = if writing { "Choose where to make the change. You’ll review it before it runs." }
+            else { "Choose where to read once. This app will receive the result." }
         for c in op.choices {
             let i = s.index(c.machine) ?? continue
-            view.choices.push(Button { enabled:c.reason.is_empty(),title:c.reason.clone(),
-                ..button(c.machine,s.machines[i].name,.Operation(.Choose(op.id,c.machine.clone()))) })
+            let enabled = c.reason.is_empty()
+            let label = if !enabled { c.reason.clone() } else if writing { "Choose" } else { "Read once" }
+            view.choices.push(Destination { name:s.machines[i].name.clone(),host:s.machines[i].host.clone(),
+                operation:if enabled { c.label.clone() } else { "" },
+                action:Button { enabled,..button(c.machine,label,.Operation(.Choose(op.id,c.machine.clone()))) } })
         }
+        if view.choices.is_empty() { view.empty = "Pair another machine with this app to continue." }
     } else if s.index(op.target) is .Some(i) {
-        view.to = "On ${s.machines[i].name} (${s.machines[i].host})"
+        view.to = "on ${s.machines[i].name} (${s.machines[i].host})"
+        if writing { view.help = "This can change the destination. " }
+        view.help.push("The requesting app will receive the result.")
         if !op.args.is_null() { view.arguments = op.args.encode() }
-        if op.file is .Some(f) { view.file = "${f.name} · ${f.size} bytes" }
-        view.approve = .Some(Button { kind:.Primary,..button("approve","Allow",.Approve(op.id)) })
+        if op.file is .Some(f) { view.file = "Send ${f.name} (${f.size} bytes) to this machine." }
+        view.approve = .Some(Button { kind:.Primary,..button("approve","Allow once",.Approve(op.id)) })
     }
     view
 }

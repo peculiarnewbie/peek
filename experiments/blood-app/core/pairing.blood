@@ -136,12 +136,13 @@ priv fn paired(mut s: State, r: Reply, mut out: Vec<Effect>) {
     }
     let token = text(info, "token")
     if !r.ok() || token.is_empty() {
+        let who = if s.direct { s.machines[0].name.clone() } else { "the machine" }
         s.pairing.error = match r.status {
             403 if !s.direct && text(info, "error") == "origin" => "This machine does not accept this site. Start peek there with --web ${s.origin}.",
-            403 => "That code is wrong, used or expired. Run `peek pair` on the machine for a new one.",
+            403 => "That code is wrong, used or expired. Run `peek pair` on $who for a new one.",
             429 => "Too many wrong codes. Wait a minute and try again.",
-            0 => "The machine did not answer. Try again.",
-            _ => "The machine refused to pair (HTTP ${r.status}).",
+            0 => if s.direct { "$who did not answer. Try again." } else { "The machine did not answer. Try again." },
+            _ => if s.direct { "$who refused to pair (HTTP ${r.status})." } else { "The machine refused to pair (HTTP ${r.status})." },
         }
         return
     }
