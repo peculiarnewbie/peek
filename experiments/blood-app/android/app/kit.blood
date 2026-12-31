@@ -278,10 +278,11 @@ priv fn stats_header(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
 
 priv fn machine(kit:Adapter,mut v:ui.View<Msg>,c:peek_core.MachineCard,listed:bool) {
     let box = panel(mut v)
+    if kit.width >= 700.0 && !listed { box.max_w = 374.0 }
     if listed { box.pad = ui.Insets.xy(8.0,4.0); box.gap = 4.0 }
     v.col(c.host,box) { mut v =>
         v.row("card",ui.Box { gap:12.0 }) { mut v =>
-            if !listed {
+            if !listed && kit.scale <= 1.3 {
                 let style = v.style(ui.Style { bg:.Some(color(RAISED)),radius:10.0 })
                 v.row("tile",ui.Box { style,w:.Fixed {pt:40.0},h:.Fixed {pt:40.0},align:.Center,justify:.Center }) { mut v =>
                     symbol(kit,mut v,.Monitor,20.0)
@@ -303,8 +304,11 @@ priv fn machine(kit:Adapter,mut v:ui.View<Msg>,c:peek_core.MachineCard,listed:bo
             }
         }
         if c.update is .Some(u) {
-            line(mut v,"update",u.message.text,u.message.tone)
-            if u.upgrade is .Some(b) { tap(mut v,b) }
+            rule(mut v,"update-line")
+            v.row("update",ui.Box { gap:8.0,align:.Center }) { mut v =>
+                line(mut v,"status",u.message.text,u.message.tone)
+                if u.upgrade is .Some(b) { tap(mut v,b) }
+            }
         }
         for item in c.providers { provider(kit,mut v,item) }
         if c.comparison is .Some(info) { cell(mut v,info) }
@@ -344,7 +348,14 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         if kit.dialog { return }
         head(kit,mut v,p.header); fleet(mut v,p.fleet)
         for e in p.errors { line(mut v,e,e,.Error) }
-        if !p.filters.is_empty() { line(mut v,"filter",p.filters_title,.Quiet); for f in p.filters { tap(mut v,peek_core.Button { label:"${f.action.label} ${f.tally}",..f.action.clone() }) } }
+        if !p.filters.is_empty() {
+            let choices:Vec<peek_core.Button> = []
+            for f in p.filters { choices.push(peek_core.Button { label:"${f.action.label} ${f.tally}",..f.action.clone() }) }
+            v.col("filter",ui.Box { gap:6.0 }) { mut v =>
+                line(mut v,"title",p.filters_title,.Quiet)
+                chips(mut v,choices,kit.width-32.0,false)
+            }
+        }
         if !p.listed && kit.width >= 700.0 && p.cards.len() > 1 {
             for i in 0u64..((p.cards.len()+1)/2) {
                 v.row_ix(i,ui.Box { gap:12.0 }) { mut v =>
@@ -374,6 +385,14 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn status(kit:Self,mut v:ui.View<Msg>,c:peek_core.StatusCard) {
         if kit.dialog { return }
+        if c.kind == .Blocked {
+            v.row("blocked",ui.Box { gap:10.0,pad:ui.Insets.xy(3.0,9.0) }) { mut v =>
+                symbol(kit,mut v,.Shield,16.0)
+                copy(mut v,"text",c.message,13.0*kit.scale,18.0*kit.scale,INK_2,false)
+            }
+            v.describe_live_polite()
+            return
+        }
         if c.kind == .Paused {
             v.col("paused",ui.Box { align:.Center,gap:8.0 }) { mut v =>
                 v.text("icon","Ⅱ",v.style(label_style(20.0,28.0,BLUE,true)))
@@ -458,13 +477,16 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         }
         if p.approve is .Some(b) { tap(mut v,b) }
     }
-    fn dialog(_kit:Self,mut v:ui.View<Msg>,p:peek_core.Dialog) {
-        let box = panel(mut v)
-        v.col("confirm",box) { mut v =>
-            heading(mut v,"title",p.title)
-            copy(mut v,"question",p.question,14.0,21.0,INK_2,false)
+    fn dialog(kit:Self,mut v:ui.View<Msg>,p:peek_core.Dialog) {
+        let style = v.style(ui.Style { bg:.Some(color(0x424242)),radius:2.0,shadow_blur:18.0,shadow_alpha:0.45 })
+        v.col("confirm",ui.Box { style,gap:20.0,pad:ui.Insets { left:24.0,right:16.0,top:20.0,bottom:12.0 } }) { mut v =>
+            copy(mut v,"question",p.question,16.0*kit.scale,20.0*kit.scale,0xffffff,false)
             v.row("buttons",ui.Box { gap:8.0,align:.Center }) { mut v =>
-                v.space();tap(mut v,p.cancel);tap(mut v,p.accept)
+                v.space()
+                for b in [p.cancel.clone(),p.accept.clone()] {
+                    let item = v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.xy(8.0,6.0),..label_style(14.0,20.0,0x73e69f,true) })
+                    v.button_box(b.key,std.text.ascii_upper_str(b.label),.Hug,.Hug,item,action(b))
+                }
             }
         }
         v.describe_dialog()
@@ -489,7 +511,7 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         }
         v.row("head",ui.Box { align:.Center }) { mut v =>
             copy(mut v,"title",p.title,20.0,28.0,INK,true)
-            for b in p.actions { if b.key=="done" { tap(mut v,b) } }
+            for b in p.actions { if b.key=="done" { tap(mut v,peek_core.Button { kind:.Quiet,..b.clone() }) } }
         }
         let box = panel(mut v)
         box.gap = 12.0
@@ -504,8 +526,15 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
                     pen.line(at(3.0,3.0),at(3.0+1.94*n,3.0),stroke(BLUE,6.0))
                 }
             }
-            for b in p.actions { if b.key!="done" { tap(mut v,b) } }
+            for b in p.actions {
+                if b.key=="done" { continue }
+                let style = v.style(ui.Style { text_align:.Some(.Center),radius:8.0,pad:ui.Insets.xy(10.0,13.0),
+                    bg:.Some(color(if b.key=="cancel" || b.key=="notify" { RAISED } else { BLUE })),
+                    opacity:if b.enabled { 1.0 } else { 0.5 },..label_style(13.0,18.0,0xffffff,true) })
+                v.button_box(b.key,b.label,.Fill,.Hug,style,action(b))
+            }
         }
+        line(mut v,"version",p.installed,.Quiet)
     }
 }
 

@@ -28,6 +28,9 @@ struct Screen {
     arrived: u64 = 0
     decoded: u64 = 0
     client_us: u64 = 0
+    measure: bool = false
+    parsed: u64 = 0
+    queued_at: u64 = 0
     capture: str = ""
     capture_first: std.json.Value = .Null
     history: Vec<str> = []
@@ -83,6 +86,7 @@ priv fn enqueue(mut s: Screen, b: [u8]) -> bool needs { Host } {
             if !ok { return false }
         }
     }
+    if s.measure { s.queued_at = Host.micros() }
     Host.dispatch(s.worker)
 }
 
@@ -97,6 +101,7 @@ priv fn receive(mut s: Screen, b: [u8]) needs { Host, ui.WindowHost } {
     s.arrived = Host.micros()
     s.received = b.len()
     let effects = peek_stream.receive(mut s.stream, id, s.now, mut s.decoder, b, mut s.frame)
+    if s.measure { s.parsed = Host.micros() }
     run(mut s, move effects, b)
 }
 
@@ -160,6 +165,11 @@ priv fn publish(mut s:Screen,seq:u32) needs { Host,ui.WindowHost } {
     if !present(mut s) { send(mut s,.Fail(.Frame)); return }
     let done = Host.micros()
     record(mut s,done)
+    if s.measure && !s.frame.images.is_empty() {
+        let marks = "parse=${s.parsed-s.arrived} prepare=${s.queued_at-s.parsed} decode=${s.decoded-s.queued_at} publish=${done-s.decoded}"
+        Host.command(s.owner,27,0,0,marks,[])
+        s.measure = false
+    }
     s.now = done/1000
     send(mut s,.Drawn(seq))
 }

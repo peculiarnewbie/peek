@@ -110,8 +110,9 @@ impl ui.App<Msg> for Panel {
                 toolbar(kit,mut v,peek_core.toolbar_view(state,state.machines[i]))
                 let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
                 let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
-                let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
-                let pad = ui.Insets.xy(if state.desktop.keys { 18.0 } else if centered { 0.0 } else { 8.0 },8.0)
+                let warning = state.desktop.blocked && !centered && !state.desktop.keys && state.pref("stats")!="open"
+                let align:ui.Align = if centered || warning { .Center } else if state.desktop.keys { .End } else { .Start }
+                let pad = ui.Insets.xy(if state.desktop.keys { 18.0 } else if warning { 4.0 } else if centered { 0.0 } else { 8.0 },8.0)
                 if !centered && !state.desktop.keys && state.pref("stats") == "open" {
                     let p = state.chart.position
                     pad.left = p.x.to_f32()
@@ -119,10 +120,10 @@ impl ui.App<Msg> for Panel {
                     pad.top = std.num.clamp(p.y.to_f32()-BAR,0.0,std.num.max(0.0,v.height()-edge.top-edge.bottom-BAR-s.dock-64.0))
                 }
                 v.col("over",ui.Box { h:.Fill,pad,style,align }) { mut v =>
-                    if centered { v.space() }
+                    if centered || warning { v.space() }
                     let box = panel(mut v)
-                    let limit = if centered { 384.0f32 } else if state.desktop.keys { 270.0f32 } else { 280.0f32 }
-                    let height = if state.desktop.sleeping { 150.0f32 } else if centered { 166.0f32 } else if state.desktop.blocked { 126.0f32 } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
+                    let limit = if centered || warning { 384.0f32 } else if state.desktop.keys { 270.0f32 } else { 280.0f32 }
+                    let height = if state.desktop.sleeping { 150.0f32 } else if centered { 166.0f32 } else if warning { 80.0f32*kit.scale } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
                     v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets {left:11.0,right:11.0,top:if state.desktop.sleeping { 21.0 } else { 2.0 },bottom:2.0} }) { mut v =>
                         // The title receives two-axis drags outside the scrolling details.
                         if !centered && !state.desktop.keys && state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
@@ -145,9 +146,13 @@ impl ui.App<Msg> for Panel {
             else {
                 let key = if full { "dialog" } else if screen { "desktop" } else if state.pairing.open { "pair" } else { state.path.clone() }
                 v.scroll(key,ui.Box { h:.Fill }) { mut v =>
-                    let pad = if full { ui.Insets.all(16.0) } else if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(std.num.max(16.0f32,(kit.width-760.0)/2.0),28.0) }
+                    let pad = if !state.confirm.is_empty() {
+                        let side = std.num.max(25.0f32,(kit.width-420.0)/2.0)
+                        let height = if state.confirm.len() > 100 { 280.0f32 } else { 120.0f32 }
+                        ui.Insets { left:side,top:std.num.max(16.0f32,(v.height()-edge.top-edge.bottom-height)/2.0),right:side,bottom:16.0 }
+                    } else if full { ui.Insets.all(16.0) } else if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(std.num.max(16.0f32,(kit.width-760.0)/2.0),28.0) }
                     v.col("page",ui.Box { gap:if state.machines.is_empty() { 18.0 } else { 14.0 },pad }) { mut v =>
-                        if state.pairing.open && !full { kit.pair(mut v,peek_core.pair_form(state)) }
+                        if state.pairing.open && !full && state.path.starts_with("/plugins") { kit.pair(mut v,peek_core.pair_form(state)) }
                         else { peek_core.draw(state,kit,mut v) }
                     }
                 }

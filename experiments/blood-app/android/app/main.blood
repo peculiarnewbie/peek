@@ -19,7 +19,7 @@ pub fn open(_snapshot: [u8]) -> u64 needs { Host } {
     let shared = peek_core.State.new(.Android,true,site,"Android")
     let s = Screen {
         owner, stream:move stream, surface:ui.android.Surface.new<Msg>(2048,.Dark),
-        panel:Panel { shared:move shared }, vulkan:options & 2 != 0,
+        panel:Panel { shared:move shared }, vulkan:options & 2 != 0,measure:options & 4 != 0,
     }
     match std.hot.try_box_new<Screen>(move s) { .Ok(raw) => raw, .Err(_) => { Host.release(owner); 0u64 } }
 }

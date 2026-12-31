@@ -76,7 +76,8 @@ public final class MainActivity extends Activity {
             Os.setenv("BLOOD_PIPELINE_CACHE", new File(getCodeCacheDir(), "pipelines").getPath(), true);
         } catch (ErrnoException ignored) {}
         boolean vulkan = Build.TEST && getIntent().getBooleanExtra("vulkan", false);
-        options = (Build.TEST ? 1 : 0) | (vulkan ? 2 : 0);
+        options = (Build.TEST ? 1 : 0) | (vulkan ? 2 : 0)
+                | (Build.TEST && getIntent().getBooleanExtra("timing",false) ? 4 : 0);
         current = this;
         System.loadLibrary("peek");
         getWindow().setDecorFitsSystemWindows(false);
@@ -300,6 +301,7 @@ public final class MainActivity extends Activity {
                 }
             });
             case 26 -> ui.post(() -> controls = at*density);
+            case 27 -> { if (Build.TEST) Log.i("Peek","first microseconds " + text(data)); }
             case 30 -> requests.start(id,at,text(data));
             case 31 -> getPreferences(0).edit().remove(text(data)).apply();
             case 32 -> ui.postAtTime(() -> event(id,32,null),at);
