@@ -19,9 +19,10 @@ public final class InputTest extends Instrumentation {
     private MainActivity app;
     private long down;
 
-    private int scanY;
+    private int scanY, cardY = 700;
     @Override public void onCreate(Bundle args) {
         if (args != null) scanY = Integer.parseInt(args.getString("scanY","0"));
+        if (args != null) cardY = Integer.parseInt(args.getString("cardY","700"));
         start();
     }
 
@@ -138,7 +139,7 @@ public final class InputTest extends Instrumentation {
                 finish(-1,result);
                 return;
             }
-            tap(500,700);
+            tap(500,cardY);
             SystemClock.sleep(800);
             tap(450,1100);
             tap(540,175);
@@ -163,7 +164,7 @@ public final class InputTest extends Instrumentation {
             tap(530,2190);
             SystemClock.sleep(800);
             runOnMainSync(() -> {
-                EditText edit = (EditText)app.getCurrentFocus();
+                if (!(app.getCurrentFocus() instanceof EditText edit)) return;
                 InputConnection c = edit.onCreateInputConnection(new EditorInfo());
                 c.setComposingText("pe",1);
                 c.setComposingText("peek",1);
@@ -171,6 +172,7 @@ public final class InputTest extends Instrumentation {
                 c.finishComposingText();
             });
             SystemClock.sleep(600);
+            if (!(app.getCurrentFocus() instanceof EditText)) throw new IllegalStateException("No focused editor");
             runOnMainSync(() -> ((EditText)app.getCurrentFocus()).onEditorAction(EditorInfo.IME_ACTION_SEND));
             SystemClock.sleep(500);
             codecs(result);
