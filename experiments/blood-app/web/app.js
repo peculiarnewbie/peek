@@ -5,7 +5,7 @@ import {send,effects} from './bus.js';
 const $ = selector => document.querySelector(selector);
 const direct=document.body.dataset.mode!=='hosted', plugin=document.body.dataset.mode==='plugin';
 const requests=new Map(), uploads=new Map();
-let desktop, loading, session, fragment, frame, capture, camera, nextFile=0;
+let desktop, loading, session, fragment, frame, capture, camera, pendingLink, nextFile=0;
 const dispatch=(t,fields={})=>send({t,now:Date.now(),...fields});
 const moduleURL=name=>new URL(name,import.meta.url);
 function storage() {
@@ -128,6 +128,7 @@ const service={
   load(id) {
     dispatch('load',{id,path:location.pathname,search:location.search,hash:fragment,data:storage()});
     fragment='';
+    if (pendingLink) { dispatch('go',{value:pendingLink}); pendingLink=undefined; }
   },
   store(key,value) {
     try { if (value===null) localStorage.removeItem(key); else localStorage.setItem(key,value); } catch {}
@@ -350,6 +351,7 @@ export async function mount(live,hash,ex) {
   const [exports]=await Promise.all([ex??WebAssembly.instantiateStreaming(fetch(moduleURL('app.wasm'))).then(r=>r.instance.exports),preloadFeatures('host')]);
   if (!ex) exports.__wasm_call_ctors?.();
   effects((name,...args)=>service[name](...args));
+  $('#app').removeEventListener('click',earlyLink,true);
   mountIsland($('#app'),createRuntime(exports),1,'peek');
   events();
   const touch=matchMedia('(pointer:coarse)').matches;
@@ -363,4 +365,40 @@ export async function mount(live,hash,ex) {
   }).catch(()=>{});
   if (!plugin && isSecureContext) navigator.serviceWorker?.register('/sw.js').catch(()=>{});
 }
-if (!direct) void mount(null,location.hash);
+// With a service worker the complete app is already cached. On a cold
+// visit let Blood draw the saved list while the interactive module loads.
+// The only early action is following a link. Keep modified clicks native.
+async function firstList() {
+  if (location.pathname!=='/' || location.search || location.hash || navigator.serviceWorker?.controller) return;
+  const values={};
+  for (const key of ['peek-machines','peek-cards','peek-machines-view','peek-favorite','peek-plugins-picked'])
+    values[key]=localStorage.getItem(key);
+  if (!values['peek-machines'] || values['peek-machines']==='[]') return;
+  const root=$('#app');
+  const data=new TextEncoder().encode(JSON.stringify(values));
+  const {instance:{exports:ex}}=await WebAssembly.instantiateStreaming(fetch(moduleURL('list.wasm')), {env:{
+    peek_list_html(p,n) {
+      root.innerHTML=new TextDecoder().decode(new Uint8Array(ex.memory.buffer,p,n));
+      for (const b of root.querySelectorAll('button')) b.disabled=true;
+      root.addEventListener('click',earlyLink,true);
+    },
+  }});
+  ex.__wasm_call_ctors?.();
+  const p=ex.blood_alloc(data.length,16);
+  new Uint8Array(ex.memory.buffer,p,data.length).set(data);
+  ex.peek_list(p,data.length);
+  // Avoid competing with the layout of the saved list. The full module
+  // replaces it once it can handle commands and start discovery.
+  if (root.querySelector('.dopen') && !document.hidden) await new Promise(resolve=>{
+    const next=()=>{ document.removeEventListener('visibilitychange',next);resolve(); };
+    requestAnimationFrame(next);
+    document.addEventListener('visibilitychange',next);
+  });
+}
+function earlyLink(e) {
+  const a=e.target.closest('a.dopen');
+  if (!a || a.origin!==location.origin || e.button || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  e.preventDefault();
+  pendingLink=a.pathname;
+}
+if (!direct) void firstList().catch(()=>{}).then(()=>mount(null,location.hash));

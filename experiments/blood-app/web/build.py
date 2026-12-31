@@ -55,17 +55,21 @@ def specialize(direct):
 def wasm(name, files):
     if "--only" in sys.argv and name not in sys.argv and not (name == "hosted" and "app" in sys.argv): return
     if "app" in files: specialize(name != "hosted")
+    if name == "list":
+        specialize(False)
+        shutil.copy2(HERE / "list_core.in", work / "core/list_core.blood")
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
     package = (HERE / "package.blood").read_text().replace("ffi: Ffi {", 'ffi: Ffi { common: Link { ld_flags: ["--allow-undefined"] }')
     (dest / "package.blood").write_text(package)
     for file in files:
-        shutil.copy2(HERE / (file + ".blood"), dest)
+        shutil.copy2(HERE / (file + (".in" if file == "list" else ".blood")), dest / (file+".blood"))
     cmd = [BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
            "--opt", "z", "--lto", "full"]
-    target = OUT / "hosted.wasm" if name == "hosted" else SITE / (name + ".wasm")
+    target = (OUT if name in ("hosted","list") else SITE) / (name + ".wasm")
     run(*cmd, "-o", target, cwd=dest)
+    (work / "core/list_core.blood").unlink(missing_ok=True)
     if "--profile" in sys.argv and name in ["app", "hosted", "desktop"]:
         named = OUT / (name+".named.wasm")
         run(*cmd, "--symbols", "-o", named, cwd=dest)
@@ -76,6 +80,7 @@ wasm("desktop", live)
 ui = ["app","kit","qr"]
 wasm("app", ui)
 wasm("hosted", ui)
+wasm("list", ["kit","list"])
 if "--compare" in sys.argv:
     wasm("combined", live + ui)
 wasm("tiles", ["tiles"])
@@ -141,8 +146,9 @@ manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts
     for name,query in [("Favorite","favorite"),("Shortcut A","shortcut=a"),("Shortcut B","shortcut=b")]]
 (HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
 names = {}
-for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app.js"]:
-    body = (OUT / "hosted.wasm" if file == "app.wasm" else SITE / file).read_bytes()
+for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","list.wasm","app.wasm","app.js"]:
+    source = {"app.wasm":OUT/"hosted.wasm", "list.wasm":OUT/"list.wasm"}.get(file,SITE/file)
+    body = source.read_bytes()
     if file.endswith(".js"):
         for before,after in names.items():
             body = body.replace(('"'+before+'"').encode(),('"'+after+'"').encode())
@@ -151,7 +157,7 @@ for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app
     names[file] = name
     (HOSTED/"assets"/name).write_bytes(body)
 home = html.replace('data-mode="direct"','data-mode="hosted" class="home"')
-home = home.replace('<link rel="preload" data-desktop href="desktop.wasm"', '<link rel="preload" href="/assets/'+names["app.wasm"]+'"')
+home = home.replace('<link rel="preload" data-desktop href="desktop.wasm" as="fetch" crossorigin>', '')
 home = home.replace('src="desktop.js"','src="/assets/'+names["app.js"]+'"').replace("<!--welcome-->",welcome.read_text())
 home = home.replace('href="manifest.webmanifest"', 'href="/manifest.webmanifest"').replace('href="icon.svg"','href="/icon.svg"')
 (HOSTED / "index.html").write_text(home)
