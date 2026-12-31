@@ -1,20 +1,43 @@
 // A host beside a made-up compositor, for tests: nothing here can reach the
 // real desktop. The host runs in bwrap without /dev/uinput, and its Wayland
 // socket is the fake one.
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export const here = import.meta.dir;
 export const root = resolve(here, '../../..');
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-export async function until<T>(what: string, f: () => Promise<T> | T, ms = 10000): Promise<NonNullable<T>> {
+export async function until<T>(what: string, f: () => Promise<T> | T, ms = 10000, tick = 20): Promise<NonNullable<T>> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     try { const v = await f(); if (v) return v as NonNullable<T>; } catch { /* not yet */ }
-    await sleep(20);
+    await sleep(tick);
   }
   throw new Error(`timed out: ${what}`);
+}
+
+// The standalone CLI suites start and restart hosts themselves. Run the
+// entire suite with a private compositor and without the real input device.
+export async function isolateCli() {
+  if (process.env.PEEK_TEST_WRAPPED === Bun.main) return;
+  const dir = mkdtempSync(join(tmpdir(), 'peek-cli-'));
+  const socket = join(dir,'wl');
+  const fake = Bun.spawn(['python3',join(here,'fake_compositor.py'),socket],{stdin:'pipe',stdout:'ignore',stderr:'inherit'});
+  let code = 1;
+  try {
+    await until('test socket',()=>existsSync(socket));
+    const child = Bun.spawn(['bwrap','--dev-bind','/','/','--dev','/dev','--die-with-parent',process.execPath,...Bun.argv.slice(1)], {
+      env:{...process.env,PEEK_TEST_WRAPPED:Bun.main,WAYLAND_DISPLAY:socket,DISPLAY:'',PEEK_CONFIG_DIR:dir},
+      stdout:'inherit',stderr:'inherit'
+    });
+    code = await child.exited;
+  } finally {
+    fake.kill();
+    await fake.exited;
+    rmSync(dir,{recursive:true,force:true});
+  }
+  process.exit(code);
 }
 
 export type Rig = Awaited<ReturnType<typeof rig>>;
@@ -56,6 +79,7 @@ export async function rig(port: number, command: string[]) {
     WAYLAND_DISPLAY: join(dir, 'wl'),
   };
   const driArgs = process.env.PEEK_TEST_VAAPI === '1' ? ['--dev-bind', '/dev/dri', '/dev/dri'] : [];
+  const start = performance.now();
   const host = Bun.spawn(['bwrap', '--dev-bind', '/', '/', '--dev', '/dev', ...driArgs, '--die-with-parent', ...command, '--port', String(port)],
     { env, stdout: 'ignore', stderr: Bun.file(join(dir, 'host.log')) });
   const base = `http://127.0.0.1:${port}`;
@@ -66,14 +90,14 @@ export async function rig(port: number, command: string[]) {
     rmSync(dir, { recursive: true, force: true });
   };
   try {
-    await until('the host', () => fetch(`${base}/.well-known/peek`));
+    await until('the host', () => fetch(`${base}/.well-known/peek`), 10000, 2);
   } catch (e) {
     console.log(readFileSync(join(dir, 'host.log'), 'utf8'));
     await stop();
     throw e;
   }
   return {
-    port, base, dir, log, env, stop,
+    port, base, dir, log, env, stop, startupMs:performance.now()-start,
     token: readFileSync(join(dir, 'config/token'), 'utf8').trim(),
     hostLog: () => readFileSync(join(dir, 'host.log'), 'utf8').trim(),
     /** The host's own process, inside bwrap. */

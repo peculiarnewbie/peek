@@ -1,7 +1,7 @@
 // peek-blood end to end: is what peek's own client draws, in headless
 // Chromium, what the screen shows, and does what a viewer does arrive?
 //
-//   bun tests/e2e.ts [part ...]     parts run side by side, but for `slow`
+//   bun tests/e2e.ts [part ...]     parts run serially
 //
 // Every part has a host and a compositor of its own (tests/rig.ts).
 import { createHash } from 'node:crypto';
@@ -12,7 +12,7 @@ import { here, link, rig, root, sleep, until, view, AS_CLIENT, type Rig } from '
 
 const COPIES = 16, RECALLS = 32;
 const CDP = 9330;
-const blood = [join(here, '../peek-blood'), '--client', join(root, 'client/dist')];
+const blood = [join(here, '../peek-blood')];
 let failures = 0;
 type Check = (what: string, ok: boolean, detail?: unknown) => void;
 
@@ -479,7 +479,7 @@ const go = async (name: string) => {
   await r.stop();
   console.log(`${name}\n  ${lines.join('\n  ')}`);
 };
-await Promise.all(wanted.filter(n => n !== 'slow').map(go));
+for (const name of wanted) if (name !== 'slow') await go(name);
 // Its link is made of timers, so it runs when nothing else does.
 if (wanted.includes('slow')) await go('slow');
 chromium?.kill();
