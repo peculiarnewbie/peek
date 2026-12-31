@@ -22,7 +22,7 @@ const cases = [
 ];
 const pixels = new Uint32Array(4096), colors = new Uint32Array(128);
 function reference(b: Uint8Array, raw: boolean, verify = false) {
-  let sum = 0, ops = 0, count = 0;
+  let sum = 0, ops = 0, count = 0, hash = 0;
   const batch = (bytes: Uint8Array) => {
     for (let p = 0; p < bytes.length;) {
       const x = bytes[p] + bytes[p+1]*256, y = bytes[p+2] + bytes[p+3]*256;
@@ -35,7 +35,7 @@ function reference(b: Uint8Array, raw: boolean, verify = false) {
       } else {
         p = unpackPaletteTile(bytes, p, w, h, n, pixels, colors);
         count += w*h;
-        if (verify) for (let i=0;i<h;i++) for (let j=0;j<w;j++) sum += pixels[64*i+j];
+        if (verify) for (let i=0;i<h;i++) for (let j=0;j<w;j++) hash = (Math.imul(hash, 31) + pixels[64*i+j]) >>> 0;
       }
     }
   };
@@ -65,7 +65,7 @@ function reference(b: Uint8Array, raw: boolean, verify = false) {
     }
     if (p !== b.length) throw Error('trailing');
   }
-  return sum + ops + count;
+  return sum + ops + count + hash;
 }
 
 const work = mkdtempSync(tmpdir() + '/peek-stream-');
@@ -104,7 +104,9 @@ fn run(b: [u8], raw: bool, n: u32) -> u64 {
     if n != 1 { return sum }
     let h = f.head
     if !raw { sum += h.seq.to_u64() + h.width + h.height + h.count + h.host_us.to_u64() + h.quality.to_u64() + h.flags.to_u64() }
-    for i in 0..f.used { sum += f.pixels[i].to_u64() }
+    let hash: u64 = 0
+    for i in 0..f.used { hash = (hash * 31 + f.pixels[i].to_u64()) & 0xffffffff }
+    sum += hash
     for op in f.ops {
         match op {
             .Copy { dst, sx, sy } => { sum += dst.x + dst.y + dst.w + dst.h + sx + sy },
@@ -125,6 +127,8 @@ pub fn main() fails { std.sys.IoError } {
         let ns = [${cases.map(t=>t.n+'u32')}]
         for i in 0..ns.len() {
             let b = fixture(i.to_u32())
+            let check = run(b, i == 1, 1)
+            std.sys.Stdio.write_out("$i 0 $check\\n")?
             for _ in 0..7u64 {
                 let start = std.sys.Clock.now()
                 let answer = run(b, i == 1, ns[i])
@@ -150,7 +154,8 @@ pub fn bench(i: u32, n: u32) -> u64 { run(fixture(i), i == 1, n) }
   const bench = instance.exports.bench as (i:number,n:number)=>bigint;
   for(const [i,{name,bytes,n}] of cases.entries()) {
     const check = reference(bytes,i===1,true), actual = Number(bench(i,1));
-    if (check !== actual) throw Error(name+' mismatch '+check+' vs '+actual);
+    const nativeCheck = times.find(t=>t[0]===i && t[1]===0)?.[2];
+    if (check !== actual || check !== nativeCheck) throw Error(name+' mismatch '+check+' vs '+actual+' vs '+nativeCheck);
     const js:number[]=[], wa:number[]=[];
     for (let k=0;k<8;k++) {
       let start = performance.now();
@@ -159,18 +164,43 @@ pub fn bench(i: u32, n: u32) -> u64 { run(fixture(i), i == 1, n) }
       start = performance.now(); sink += Number(bench(i,n));
       wa.push((performance.now()-start)*1000/n);
     }
-    const native = times.filter(t=>t[0]===i).map(t=>t[1]/n/1000);
+    const native = times.filter(t=>t[0]===i && t[1]>0).map(t=>t[1]/n/1000);
     console.log(name,'us native, wasm, TS',...[median(native),median(wa.slice(1)),median(js.slice(1))].map(x=>x.toFixed(2)));
   }
   if(!sink) throw Error('no data');
-  for(const include of [false,true]) {
+  const probes = {
+    empty: 'b.len()',
+    decoder: `let f = Frame {}
+    let d = Decoder {}
+    decode(mut d, b, mut f) ?? return 0
+    f.ops.len() + f.used`,
+    stream: `let t = local("https://host.test", "sample", "") ?? return 0
+    let s = stream(move t, Config {}, Features {})
+    let opened = update(mut s, Msg { id: 0, now: 0, event: .Start })
+    let ready = update(mut s, Msg { id: 1, now: 1, event: .Opened })
+    let data = std.bytes.to_str(b) ?? ""
+    let messages = update(mut s, Msg { id: 1, now: 2, event: .Text(data.clone()) })
+    let d = Decoder {}
+    let f = Frame {}
+    let frame = receive(mut s, 1, 3, mut d, b, mut f)
+    let k = Keyboard {}
+    let keys = key(mut k, Key { code: data.clone(), down: true }, 4)
+    let p = Pointer {}
+    let ev = PointerEvent.Down { id: 0, at: Point { x: b.len().to_f64() } }
+    let a = pointer(mut p, mut s.view, mut k, ev, 5)
+    let index = restore(b, b.len()) ?? Index {}
+    let info = inventory(index)
+    let name = key_label(data, .Other)
+    opened.len() + ready.len() + messages.len() + frame.len() + keys.messages.len() + a.messages.len() + info.len() + name.len()`,
+  };
+  for(const [name,body] of Object.entries(probes)) {
     write('runner.blood',`namespace peek_stream
 @export("parse")
 pub fn parse(b: [u8]) -> u64 {
-    ${include ? 'let f = Frame {}\n    let d = Decoder {}\n    decode(mut d, b, mut f) ?? return 0\n    f.ops.len() + f.used' : 'b.len()'}
+    ${body}
 }`);
     build([...wasm,'--opt','z','--lto','full']);
     const bytes = readFileSync(work+'/bench.wasm');
-    console.log(include?'decoder':'empty', bytes.length, brotliCompressSync(bytes).length);
+    console.log(name, bytes.length, brotliCompressSync(bytes).length);
   }
 } finally { rmSync(work,{recursive:true,force:true}); }
