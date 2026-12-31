@@ -264,6 +264,7 @@ priv fn operation_reply(mut s: State, r: Reply, mut out: Vec<Effect>) -> bool {
 }
 
 priv fn operation(mut s: State, move msg: OperationMsg, mut out: Vec<Effect>) {
+    if s.direct { return }
     if s.hidden || s.op.id == 0 { return }
     match msg {
         .Choose(id,target) if id == s.op.id && s.op.step == .Choose => {

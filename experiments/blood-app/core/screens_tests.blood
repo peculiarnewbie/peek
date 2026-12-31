@@ -79,3 +79,13 @@ test "direct view-only controls do not issue host changes and successful upgrade
     let back = answer(mut s,s.machines[0].updating.request,r#"{"protocol":4,"id":"desk","instance":"new","version":"2"}"#)
     assert back[0] is .Reload
 }
+
+test "a machine page ignores hosted plugin, picker and shortcut actions" {
+    let s = State.new(.Direct,false,"http://localhost","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,path:"/",values:[],search:"",hash:"" })
+    assert update(mut s,.Plugin(.Refresh("own"))).is_empty()
+    assert update(mut s,.Shortcut("favorite","")).is_empty()
+    assert update(mut s,.Launch("?favorite")).is_empty()
+    assert s.current == "own" && s.machines[0].inventory.read == 0
+}

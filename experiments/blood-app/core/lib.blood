@@ -258,7 +258,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     if r.id == 0 { return }
     s.now = std.num.max(s.now,r.now)
     if r.id == s.frame.request { frame_reply(mut s,r,mut out); return }
-    if operation_reply(mut s,r,mut out) { return }
+    if !s.direct && operation_reply(mut s,r,mut out) { return }
     if r.id == s.pairing.request { paired(mut s, r, mut out); return }
     if r.id == s.desktop.discover {
         s.desktop.discover = 0
@@ -282,6 +282,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     }
     for i in 0u64..s.machines.len() {
         if s.machines[i].updating.request == r.id { host_reply(mut s,i,r,mut out); return }
+        if s.direct { continue }
         if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); after_change(mut s,i,mut out); return }
         if s.machines[i].inventory.write == r.id { plugin_reply(mut s,i,r,mut out); return }
         for j in 0u64..s.machines[i].panels.len() {
@@ -433,7 +434,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Back(previous) => back(mut s,previous,mut out),
         .External(raw,shared) => external(mut s,raw,shared,mut out),
         .Shortcut(k, dest) => {
-            if one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
+            if !s.direct && one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
                 (dest.is_empty() || path_for(s, dest, k == "favorite") != "/") {
                 preference(mut s, k, dest, mut out)
             }

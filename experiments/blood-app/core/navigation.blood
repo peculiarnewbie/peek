@@ -26,6 +26,7 @@ priv fn back(mut s: State, previous: str, mut out: Vec<Effect>) {
 }
 
 priv fn launch(mut s: State, search: str, mut out: Vec<Effect>) {
+    if s.direct { return }
     dismiss(mut s,mut out)
     let target = launcher_path(s,search)
     visit(mut s,target,true,true,mut out)

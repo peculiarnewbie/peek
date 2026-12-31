@@ -148,7 +148,7 @@ priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
                     }
                 },
                 "peek-pick-machine" | "peek-invoke-machine" | "peek-cancel-machine" => {
-                    if s.frame.remote && s.frame.ready && !s.hidden { receive(mut s,data,activated,now,file,mut out) }
+                    if !s.direct && s.frame.remote && s.frame.ready && !s.hidden { receive(mut s,data,activated,now,file,mut out) }
                 },
                 _ => {},
             }
