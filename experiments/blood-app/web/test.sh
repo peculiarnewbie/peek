@@ -30,6 +30,7 @@ for part in "$@"; do
     cache) nice bun cache.ts; nice bun cache.ts rust ;;
     preview) nice bun preview.ts ;;
     selection) nice bun selection.ts ;;
+    split) nice bun measure.ts compare fast ;;
     loads) nice bun measure.ts compare ;;
     frames) nice bun measure.ts frames ;;
     *) echo "Unknown part $part" >&2; exit 1 ;;

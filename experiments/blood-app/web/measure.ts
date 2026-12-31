@@ -127,7 +127,8 @@ try {
       }
     } else {
       const count = Number(process.env.LOADS || 10);
-      for(const slow of [false,true]) for(let i=0;i<count;i++) for(const site of i%2?sites.toReversed():sites) {
+      const conditions=Bun.argv.includes("fast")?[false]:[false,true];
+      for(const slow of conditions) for(let i=0;i<count;i++) for(const site of i%2?sites.toReversed():sites) {
         const p = await page(slow);
         for(const warm of [false,true]) {
           if (warm) { await p.go('about:blank'); await p.until('location.href==="about:blank"'); }
@@ -156,7 +157,7 @@ try {
         }
         await p.close();
       }
-      for (const slow of [false,true]) for (const warm of [false,true]) for (const site of sites) {
+      for (const slow of conditions) for (const warm of [false,true]) for (const site of sites) {
         const rows=results.filter(r=>r.slow===slow && r.warm===warm && r.site===site);
         console.error(site,slow?'slow':'fast',warm?'warm':'cold',...['present','first','received','total','ws','pss'].map(k=>median(rows.map(r=>r[k])).toFixed(1)),Math.max(...rows.map(r=>r.present)).toFixed(1));
       }
