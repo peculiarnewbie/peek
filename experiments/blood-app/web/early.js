@@ -58,7 +58,7 @@
       },()=>preview.remove());
     },
     peek_show(on) { if (on) document.querySelector('#stage').append(preview); else preview.remove(); },
-    peek_pause() { if (socket.readyState===1) socket.send('{"t":"vis","v":false}'); },
+    peek_pause(p,n) { if (socket.readyState===1) socket.send(dec.decode(bytes(p,n))); },
     peek_cancel:cancel,
   };
   const mod = new WebAssembly.Module(Uint8Array.fromBase64('BOOT_BYTES'));

@@ -114,6 +114,9 @@ const browser = {
   peek_store(p,n,q,m) {
     try { if (m) localStorage.setItem(text(p,n),text(q,m)); else localStorage.removeItem(text(p,n)); } catch {}
   },
+  peek_since_reload() {
+    try { return Date.now()-Number(sessionStorage.getItem('peek-reloaded')); } catch { return 0; }
+  },
   peek_reload() {
     try { sessionStorage.setItem('peek-reloaded',Date.now()); location.reload(); } catch {}
   },
@@ -185,8 +188,8 @@ function decode(promise,video) {
 }
 const paint = {
   peek_begin(seq,w,h) {
-    frame = pool.pop() ?? {images:[],gets:[],puts:[]};
-    Object.assign(frame,{seq,w,h,id:generation,left:0});
+    frame = pool.pop() ?? {images:[],gets:[],puts:[],blits:[]};
+    frame.seq=seq; frame.w=w; frame.h=h; frame.id=generation; frame.left=frame.blit=0;
     frames.set(seq,frame);
   },
   peek_bitmap(p,n,webp) {
@@ -239,11 +242,20 @@ const paint = {
     ctx.fillRect(x,y,w,h);
   },
   peek_pixels(x,y,w,h,p,n) {
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer,p,n*4),w,h),x,y);
+    // Frame storage is pooled. Reuse each wrapper while its backing slice
+    // stays put. memory.grow detaches the old views.
+    const i = frame.blit++, memory = wasm.memory.buffer;
+    let image = frame.blits[i];
+    if (!image || image.data.buffer !== memory || image.data.byteOffset !== p ||
+        image.width !== w || image.height !== h) {
+      image = frame.blits[i] = new ImageData(new Uint8ClampedArray(memory,p,n*4),w,h);
+    }
+    ctx.putImageData(image,x,y);
   },
   peek_done() {
     if (ctx.isContextLost?.()) throw Error('canvas');
     const f = frame;
+    if (f.blits.length > f.blit) f.blits.length = f.blit;
     queueMicrotask(() => {
       if (frames.get(f.seq) !== f) return;
       reply(f.id,6,f.seq);
@@ -331,6 +343,7 @@ function listen() {
   for (const [type,kind] of Object.entries({pointerdown:20,pointermove:21,pointerup:22,pointercancel:23,lostpointercapture:23})) {
     stage.addEventListener(type,e => {
       if (type === 'lostpointercapture' && !captured.has(e.pointerId)) return;
+      if (e.pointerType !== 'touch' && e.target !== canvas && !captured.has(e.pointerId)) return;
       if (kind === 20) {
         canvas.focus({preventScroll:true});
         try { stage.setPointerCapture(e.pointerId); captured.add(e.pointerId); } catch {}
@@ -373,13 +386,11 @@ async function start() {
   const candidate = enc.encode(window.peekEarly?.wire ?? "");
   const data = new Uint8Array(origin.length+fragment.length+candidate.length);
   data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); load(data);
-  let recent = false;
-  try { recent = Date.now()-Number(sessionStorage.getItem('peek-reloaded')) < 10000; } catch {}
   const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
     !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
     !!(navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
     !document.hidden<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
-    /Win/.test(navigator.platform)<<7 | recent<<8;
+    /Win/.test(navigator.platform)<<7;
   handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,
     scratch+origin.length+fragment.length,candidate.length,window.peekEarly?.start ?? 0,flags,
     stage.clientWidth,stage.clientHeight,devicePixelRatio,performance.now());

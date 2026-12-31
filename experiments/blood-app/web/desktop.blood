@@ -12,6 +12,7 @@ extern service Browser {
     fn probe(id: u64) = "peek_probe"
     fn forget() = "peek_forget"
     fn first() = "peek_first"
+    fn since_reload() -> f64 = "peek_since_reload"
     fn reload() = "peek_reload"
     fn status(text: [u8], wake: bool) = "peek_status"
     fn store(key: [u8], value: [u8]) = "peek_store"
@@ -164,7 +165,6 @@ pub fn start(origin: [u8], hash: [u8], candidate: [u8], started: f64, flags: u32
     let features = peek_stream.Features {
         atlas: flags & 1 != 0, video: if flags & 2 != 0 { 1 } else { 0 },
         storage: flags & 8 != 0, hint: peek_stream.cache_hint(read(peek_stream.cache_key(target))),
-        reload: flags & 256 == 0,
     }
     let monitor = peek_stream.remembered(read(peek_stream.monitor_key(target)))
     let d = Desktop { s: peek_stream.stream(move target, c, features), pause: read("pause") != "0", now: now.to_u64() }
@@ -223,7 +223,10 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
     match kind {
         1 => send(mut d, .Opened),
         2 => send(mut d, .Text(std.bytes.to_str(data) ?? return)),
-        3 => send(mut d, .Closed(n)),
+        3 => {
+            if n == 4426 { d.s.features.reload = Browser.since_reload() > 10000.0 }
+            send(mut d, .Closed(n))
+        },
         4 => send(mut d, .H264(n != 0)),
         5 => send(mut d, .Ready(n)),
         6 => {

@@ -8,7 +8,7 @@ extern service Early {
     fn read(key: [u8], mut value: [u8]) -> u32 = "peek_early_read"
     fn bitmap(start: u32, n: u32, w: u32, h: u32) = "peek_preview"
     fn show(on: bool) = "peek_show"
-    fn pause() = "peek_pause"
+    fn pause(msg: [u8]) = "peek_pause"
     fn cancel() = "peek_cancel"
 }
 
@@ -27,7 +27,7 @@ priv fn boot_effects(move list: Vec<peek_stream.BootEffect>) needs { Early } {
             .Preview { start, len, size } => Early.bitmap(start.to_u32(), len.to_u32(), size.w.to_u32(), size.h.to_u32()),
             .Show => Early.show(true),
             .Hide => Early.show(false),
-            .Pause => Early.pause(),
+            .Pause => Early.pause(r#"{"t":"vis","v":false}"#),
             .Cancel => Early.cancel(),
         }
     }
