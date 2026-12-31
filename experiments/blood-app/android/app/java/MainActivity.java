@@ -81,7 +81,14 @@ public final class MainActivity extends Activity {
         view = new BloodView(this, BloodView.Blending.SRGB,
                 vulkan ? BloodView.SurfaceMode.OPAQUE : BloodView.SurfaceMode.TRANSLUCENT);
         view.setDarkStatusBarIcons(false);
-        FrameLayout root = new FrameLayout(this);
+        FrameLayout root = new FrameLayout(this) {
+            @Override public boolean dispatchKeyEventPreIme(KeyEvent e) {
+                // BloodView uses Tab for focus before Activity.dispatchKeyEvent.
+                // Let it navigate normally in forms and in the native editor.
+                if (e.getKeyCode() == KeyEvent.KEYCODE_TAB && forwardKey(e)) return true;
+                return super.dispatchKeyEventPreIme(e);
+            }
+        };
         if (!vulkan) {
             ((SurfaceView)view.getChildAt(0)).setZOrderOnTop(true);
             display = new Display();
@@ -404,7 +411,11 @@ public final class MainActivity extends Activity {
             boolean mouse = e.getToolType(i) == MotionEvent.TOOL_TYPE_MOUSE;
             int kind = mouse ? 5 : a == MotionEvent.ACTION_MOVE ? 1 :
                     a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP ? 2 : 0;
-            motion(kind, mouse ? e.getButtonState() : e.getPointerId(i),
+            int buttons = e.getButtonState();
+            // A touch-class mouse can omit the button mask on down and drag.
+            if (mouse && buttons == 0 && (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE))
+                buttons = MotionEvent.BUTTON_PRIMARY;
+            motion(kind, mouse ? buttons : e.getPointerId(i),
                     (e.getX(i)-stage.left)/density, (e.getY(i)-stage.top)/density);
         }
         if (a == MotionEvent.ACTION_CANCEL || a == MotionEvent.ACTION_UP) captured = false;
@@ -422,6 +433,10 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        return forwardKey(e) || super.dispatchKeyEvent(e);
+    }
+
+    private boolean forwardKey(KeyEvent e) {
         if ((recording != 0 || (!covered && !stage.isEmpty())) && !(getCurrentFocus() instanceof EditText) && !e.isSystem() &&
                 e.getKeyCode() != KeyEvent.KEYCODE_BACK && e.getAction() != KeyEvent.ACTION_MULTIPLE) {
             if (recording != 0) {
@@ -433,6 +448,6 @@ public final class MainActivity extends Activity {
                     buffer(12).putInt(e.getKeyCode()).putInt(e.getMetaState()).putInt(e.getRepeatCount()).array());
             return true;
         }
-        return super.dispatchKeyEvent(e);
+        return false;
     }
 }
