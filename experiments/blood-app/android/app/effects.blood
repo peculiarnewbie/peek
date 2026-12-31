@@ -57,7 +57,7 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
             Host.command(owner,45,id,0,link,[])
         },
         .Post(id,data) => Host.command(owner,46,id,0,data.encode(),[]),
-        .Theme(id) => Host.command(owner,46,id,0,r#"{"t":"theme","dark":true}"#,[]),
+        .Theme(id) => Host.command(owner,46,id,0,r##"{"t":"theme","vars":{"--page":"#0d0d0d","--surface":"rgba(26, 26, 25, .94)","--raised":"#2c2c2a","--ink":"#f0efec","--ink-2":"#c3c2b7","--muted":"#898781","--line":"rgba(255,255,255,.10)","--s1":"#3987e5","--good":"#0ca30c","--warning":"#fab219","--sans":"system-ui, sans-serif"}}"##,[]),
         .CloseFrame(id) => Host.command(owner,47,id,0,[],[]),
         .Navigate(path,replace) => {
             if !s.history.is_empty() && s.history[s.history.len()-1] == path {

@@ -162,6 +162,9 @@ for name in ("Downloads", "FileName", "QrDecoder", "QrOverlay", "PluginWebView",
     if name == "Routes":
         src = src.split("    private static String value(")[0] + "}\n"
     if name == "PluginWebView":
+        src = src.replace("final WebView web;", "final WebView web; String origin;")
+        src = src.replace("Set.of(pageOrigin);", "Set.of(pageOrigin); entry.origin = pageOrigin;")
+        src = src.replace('evaluateJavascript("window.__peekReceive', 'evaluateJavascript("location.origin===" + JSONObject.quote(entry.origin) + " && window.__peekReceive')
         src = src.replace("if (!mainFrame) return;", "if (!mainFrame || frames.get(id) != entry) return;")
         src = src.replace("Object data = new JSONTokener", "if (message.getData().length() > 65536) return; Object data = new JSONTokener")
         src = src.replace("Handed handed = new Handed", 'if (file.optLong("size",-1) < 0 || file.optLong("size") > 67108864 || !entry.files.isEmpty()) return; Handed handed = new Handed')

@@ -44,6 +44,8 @@ public final class MainActivity extends Activity {
     final Feed feed = new Feed(this);
     final TileStore tiles = new TileStore(this);
     private QrOverlay scan;
+    // Set only by the optional in-process instrumentation. No Intent interface.
+    byte[] scannedFixture;
     private long scanId;
     private boolean aside;
     private long recording;
@@ -211,6 +213,11 @@ public final class MainActivity extends Activity {
         ((SurfaceView)view.getChildAt(0)).setZOrderOnTop(id == 0 && display != null);
         scan = null;
         if (id == 0) return;
+        if (Build.TEST && scannedFixture != null) {
+            event(id,38,scannedFixture);
+            scannedFixture = null;
+            return;
+        }
         scan = new QrOverlay(this,(kind,obj) -> {
             if (id == scanId) event(id,38,obj.toString().getBytes(UTF_8));
         });
