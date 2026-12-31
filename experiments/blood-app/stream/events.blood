@@ -1,0 +1,269 @@
+namespace peek_stream
+
+fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(data)
+    doc.skip_value()?
+    if !doc.at_end() { return }
+    let m = std.json.Cursor.new(data)
+    let kind = m.field("t")?.as_str()?
+    if kind == "hello" {
+        let mon = m.field("mon")?.as_u64()?
+        let screen = m.field("monitors")?.index(mon)?
+        let size = Size { w: screen.field("w")?.as_u64()?, h: screen.field("h")?.as_u64()? }
+        let view_only = m.bool_or("viewOnly", true)?
+        let clip = m.bool_or("clipboard", false)?
+        let viewport = m.u64_or("viewport", 0)?
+        let cache = m.u64_or("pcache", 0)?
+        if size.w == 0 || size.h == 0 { return }
+        if s.files.mode != 0 && !s.files.supported {
+            if cache == 1 { s.files.supported = true; negotiate(mut s, mut out) }
+            else { cancel_files(mut s, mut out) }
+        }
+        if mon != s.config.mon {
+            out.push(.HidePreview)
+            bind_hint(mut s, 0, mut out)
+        }
+        s.config.mon = mon
+        s.monitor = size
+        s.view_only = view_only
+        s.clipboard = clip
+        bind_hint(mut s, viewport, mut out)
+        out.push(.Store { key: monitor_key(s.target), value: "${size.w}x${size.h}" })
+        check_scale(mut s, mut out, true)
+    } else if kind == "pong" {
+        if s.stats.pending && m.field("n")?.as_u64()? == s.stats.ping.to_u64() {
+            s.stats.current.rtt_ms += elapsed(s.now, s.stats.sent_at).to_f64()
+            s.stats.current.pongs += 1
+            s.stats.pending = false
+        }
+        return
+    } else if kind == "blocked" {
+        let on = m.bool_or("v", false)?
+        s.blocked = on && !s.view_only
+        if on { out.push(.HidePreview) }
+    } else if kind == "clip" {
+        let text = m.field("s")?.as_str()?
+        if s.clipboard && text.len() <= 1048576 { out.push(.Clipboard(move text)) }
+        return
+    } else if kind == "clipimg" {
+        let id = m.field("id")?.as_str()?
+        if s.clipboard && s.config.images && !s.target.plugin && id != "" && id != "." && id != ".." {
+            let component = ""
+            std.enc.push_percent(mut component, id, .Component)
+            let url = s.target.base
+            out.push(.Fetch("http${url[2..url.len() - 3]}/api/clip/$component"))
+        }
+        return
+    } else if kind != "cur" && kind != "stat" && kind != "sas" && kind != "paircode" && kind != "from" { return }
+    out.push(.Host(data.clone()))
+}
+
+fn paint(mut s: Stream, mut out: Vec<Effect>) {
+    if s.pending.len() == 0 || !s.pending[0].ready { return }
+    if s.pending[0].hits {
+        let at = later(s.now, 3000)
+        s.files.recall = .Some(at)
+        out.push(.Schedule(at))
+    }
+    out.push(.Paint(s.pending[0].head.seq))
+}
+
+fn ready(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
+    for i in 0..s.pending.len() {
+        if s.pending[i].head.seq == seq && !s.pending[i].ready {
+            s.pending[i].ready = true
+            if i == 0 { paint(mut s, mut out) }
+            return
+        }
+    }
+}
+
+fn drawn(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
+    if s.pending.len() == 0 || !s.pending[0].ready || s.pending[0].head.seq != seq { return }
+    let p = s.pending.remove(0) ?? return
+    s.files.recall = .None
+    send(mut s, mut out, "{\"t\":\"ack\",\"s\":$seq}")
+    if s.started is .Some(start) {
+        out.push(.First { elapsed: elapsed(s.preview ?? s.now, start), live: s.now })
+        s.started = .None
+        s.preview = .None
+        out.push(.HidePreview)
+    }
+    s.stats.last = p.head
+    s.stats.last_bytes = p.bytes
+    s.stats.current.frames += 1
+    s.stats.current.rects += p.head.count
+    s.stats.current.host_ms += p.head.host_us.to_f64() / 1000.0
+    s.stats.current.draw_ms += elapsed(s.now, p.arrived).to_f64()
+    if s.hints.level != 0 && !s.hints.armed && p.hello == s.generation {
+        s.hints.armed = true
+        if s.hints.level == 2 && !s.hints.watch {
+            s.hints.watch = true
+            out.push(.Watch(true))
+        }
+        changed(mut s, mut out)
+    }
+    if s.files.supported && !s.files.opening { open_files(mut s, mut out) }
+    if p.puts {
+        if !s.files.active || s.files.outstanding >= 8 {
+            out.push(.ClearTiles(s.target.base.clone()))
+            recover(mut s, .File, mut out)
+            return
+        }
+        s.files.outstanding += 1
+        out.push(.Snapshot(seq))
+    }
+    paint(mut s, mut out)
+}
+
+/// A successful call leaves platform decode jobs in f. Keep f and b until
+/// Drawn or Forget. Clipboard data never enters the picture queue.
+pub fn receive(mut s: Stream, id: u64, now: u64, mut d: Decoder, b: [u8], mut f: Frame) -> Vec<Effect> {
+    if id != s.id || s.phase != .Open { return [] }
+    if b.len() > 0 && b[0] == 2 {
+        count_in(mut s, b.len())
+        if !s.clipboard || !s.config.images || b.len() <= 1 || b.len() > 8388609 { return [] }
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(b[1..b.len()])
+        return [.Image(move bytes)]
+    }
+    decode(mut d, b, mut f) ?? return update(mut s, Msg { id, now, event: .Fail(if f.video { Failure.Video } else { Failure.Frame }) })
+    update(mut s, Msg { id, now, event: .Arrived { head: f.head, bytes: b.len(), file_hits: f.file_hits, file_puts: f.file_puts } })
+}
+
+pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    if msg.id != s.id { return [] }
+    s.now = std.num.max(s.now, msg.now)
+    match msg.event {
+        .Start => {
+            if s.phase == .Connecting || s.phase == .Open { drop_socket(mut s, mut out) }
+            s.started = .None
+            begin(mut s, mut out)
+        },
+        .Stop => {
+            drop_socket(mut s, mut out)
+            s.id += 1
+            s.started = .None
+            s.attempts = 0
+            s.retry = 250
+            s.extras = true
+            s.recovered = .None
+        },
+        .Opened => { if s.phase == .Connecting { opened(mut s, mut out) } },
+        .Closed(code) => { if s.phase == .Open || s.phase == .Connecting { closed(mut s, code, mut out) } },
+        .Fail(reason) => { recover(mut s, reason, mut out) },
+        .H264(ok) => {
+            if ok && s.phase == .Open && s.extras && s.features.video == 1 {
+                s.features.video = 2
+                send(mut s, mut out, "{\"t\":\"cfg\",\"vid\":2}")
+            }
+        },
+        .Text(data) => {
+            if s.phase == .Open {
+                count_in(mut s, data.len())
+                host(mut s, data, mut out) ?? return []
+            }
+        },
+        .Set(c) => {
+            let old = s.config
+            if c.mon != old.mon {
+                clear_hint(mut s, mut out)
+                bind_hint(mut s, 0, mut out)
+                out.push(.HidePreview)
+                s.monitor = Size {}
+            }
+            s.config = c
+            if s.phase == .Connecting { s.reconcile = true }
+            if s.phase == .Open {
+                if old.images != c.images { send(mut s, mut out, "{\"t\":\"clipimg\",\"on\":${c.images}}") }
+                if c.stats && !old.stats { out.push(.Schedule(later(s.now, 500))) }
+                subscriptions(mut s, mut out)
+                if old.mon != c.mon || old.quality != c.quality || old.resolution != c.resolution ||
+                    old.fps != c.fps || old.lossless != c.lossless || old.soft != c.soft { configure(mut s, mut out) }
+            }
+        },
+        .Visibility { active, awake } => {
+            let resume = awake && !s.awake
+            s.awake = awake
+            s.active = active && awake
+            if s.phase == .Waiting && resume {
+                s.retry = 250
+                begin(mut s, mut out)
+            } else if s.phase == .Open {
+                sampling(mut s, mut out)
+                visible(mut s, mut out)
+                if s.active { changed(mut s, mut out) }
+                else {
+                    s.hints.down.clear()
+                    s.hints.moved = .None
+                    clear_hint(mut s, mut out)
+                    out.push(.HidePreview)
+                }
+            }
+        },
+        .Layout(v) => {
+            s.view = v.clone()
+            check_scale(mut s, mut out, false)
+            changed(mut s, mut out)
+        },
+        .Animate => {
+            if s.hints.queued {
+                s.hints.queued = false
+                hint(mut s, mut out)
+                s.hints.refresh = false
+            }
+        },
+        .Contact(e) => { contact(mut s, e, mut out) },
+        .Arrived { head, bytes, file_hits, file_puts } => {
+            if s.phase == .Open {
+                count_in(mut s, bytes)
+                if (file_hits || file_puts) && !s.files.active { recover(mut s, .File, mut out) }
+                else if s.pending.len() >= 32 { recover(mut s, .Frame, mut out) }
+                else {
+                    s.pending.push(Pending { head, bytes, arrived: s.now, hello: s.generation, puts: file_puts, hits: file_hits })
+                    out.push(.Decode(head.seq))
+                }
+            }
+        },
+        .Ready(seq) => { ready(mut s, seq, mut out) },
+        .Drawn(seq) => { drawn(mut s, seq, mut out) },
+        .Tick => { tick(mut s, mut out) },
+        .Input(data) => {
+            if s.active && !s.view_only && !s.blocked { send(mut s, mut out, data.clone()) }
+        },
+        .PasteImage(b) => {
+            if s.active && !s.view_only && !s.blocked && s.clipboard && s.config.images && b.len() > 0 && b.len() <= 8388608 {
+                binary(mut s, mut out, 1, b)
+            }
+        },
+        .Copied(b) => {
+            if s.phase == .Open && s.clipboard && s.config.images && b.len() > 0 && b.len() <= 8388608 {
+                count_in(mut s, b.len())
+                out.push(.Image(b.clone()))
+            }
+        },
+        .Tiles(b) => {
+            if s.files.opening && !s.files.active && s.files.offer is .None && b.len() <= 81920 && b.len() % 10 == 0 {
+                s.files.offer = .Some(b.clone())
+                negotiate(mut s, mut out)
+            }
+        },
+        .Saved => { if s.files.outstanding > 0 { s.files.outstanding -= 1 } },
+        .Committed => {
+            if s.files.active && s.features.hint == 1 {
+                s.features.hint = 2
+                out.push(.Store { key: cache_key(s.target), value: "warm" })
+            }
+        },
+        .StorageLost { corrupt } => {
+            if s.files.mode != 0 {
+                let active = s.files.active
+                cancel_files(mut s, mut out)
+                if corrupt { out.push(.ClearTiles(s.target.base.clone())); s.features.hint = 0 }
+                if active { recover(mut s, .File, mut out) }
+            }
+        },
+    }
+    move out
+}

@@ -1,0 +1,170 @@
+namespace peek_stream
+
+priv fn step(mut s: Stream, now: u64, move event: Event) -> Vec<Effect> {
+    let id = s.id
+    update(mut s, Msg { id, now, event: move event })
+}
+
+priv fn session(hint: u8) -> Stream fails { std.Malformed } {
+    let t = local("https://a.test", "secret", "")?
+    let s = stream(move t, Config { resolution: 1, stats: true, images: true }, Features { storage: true, hint, video: 1 })
+    let _ = step(mut s, 0, .Start)
+    let _ = step(mut s, 1, .Opened)
+    move s
+}
+
+priv fn writes(out: Vec<Effect>, part: str) -> bool {
+    for e in out { if e is .Write(data) && data.contains(part) { return true } }
+    false
+}
+
+priv fn arrival(seq: u32) -> Event {
+    .Arrived { head: Header { seq, count: 1, host_us: 1500 }, bytes: 100, file_hits: false, file_puts: false }
+}
+
+const HELLO: str = r#"{"t":"hello","monitors":[{"w":1920,"h":1080}],"mon":0,"clipboard":true,"viewOnly":false,"viewport":2,"pcache":1}"#
+
+test "out of order completion paints and ACKs strictly in order" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    assert s.monitor.w == 1920 && !s.view_only && s.clipboard
+    assert step(mut s, 3, arrival(3))[0] is .Decode(3)
+    let _ = step(mut s, 4, arrival(4))
+    assert step(mut s, 5, .Ready(4)).len() == 0
+    assert step(mut s, 6, .Drawn(4)).len() == 0
+    assert step(mut s, 7, .Ready(3))[0] is .Paint(3)
+    let effects = step(mut s, 8, .Drawn(3))
+    assert effects[0] is .Write(ack) && ack == r#"{"t":"ack","s":3}"#
+    assert effects[1] is .First { elapsed, .. } && elapsed == 8
+    assert effects[3] is .Watch(true)
+    assert effects[effects.len() - 1] is .Paint(4)
+    assert writes(step(mut s, 9, .Drawn(4)), "\"s\":4")
+    assert s.stats.current.frames == 2
+}
+
+test "failed picture invalidates queued work, first clock survives and retries cool down" {
+    let s = session(0)?
+    let _ = step(mut s, 10, arrival(1))
+    let _ = step(mut s, 11, arrival(2))
+    let old = s.id
+    let _ = step(mut s, 12, .Fail(.Atlas))
+    assert s.phase == .Waiting && s.pending.len() == 0 && s.delay == 0
+    let _ = step(mut s, 13, .Tick)
+    let _ = step(mut s, 14, .Opened)
+    assert update(mut s, Msg { id: old, now: 20, event: .Drawn(1) }).len() == 0
+    assert s.started == .Some(0)
+    let _ = step(mut s, 15, .Fail(.Frame))
+    assert s.delay == 250 && !s.extras
+    assert step(mut s, 264, .Tick).len() == 0
+    let _ = step(mut s, 265, .Tick)
+    let _ = step(mut s, 266, .Fail(.Frame))
+    assert s.delay == 500
+    let _ = step(mut s, 767, .Tick)
+    let _ = step(mut s, 10768, .Fail(.Frame))
+    assert s.delay == 0
+    let _ = step(mut s, 10769, .Stop)
+    assert step(mut s, 10770, .Tick).len() == 0 && s.extras
+}
+
+test "close codes, paused retry and video fallback" {
+    let s = session(0)?
+    assert writes(step(mut s, 2, .H264(true)), "\"vid\":2")
+    let _ = step(mut s, 3, .Fail(.Video))
+    assert s.features.video == 0 && s.extras
+    let _ = step(mut s, 4, .Tick)
+    let _ = step(mut s, 5, .Closed(1006))
+    assert s.due == 255
+    let _ = step(mut s, 6, .Visibility { active: false, awake: false })
+    assert step(mut s, 300, .Tick).len() == 0
+    let _ = step(mut s, 301, .Visibility { active: true, awake: true })
+    assert s.phase == .Connecting
+    let _ = step(mut s, 302, .Closed(4401))
+    assert s.phase == .Origin
+    let _ = step(mut s, 303, .Start)
+    let _ = step(mut s, 304, .Closed(4426))
+    assert s.phase == .Outdated && s.reloaded == .Some(304)
+    let _ = step(mut s, 305, .Start)
+    let o = step(mut s, 306, .Closed(4403))
+    assert s.phase == .Auth && o[o.len() - 1] is .ClearToken
+    assert o[o.len() - 2] is .ClearTiles(a) && a == "wss://a.test/ws"
+}
+
+test "first visit opens the worker after ACK, returning visit offers once before vis" {
+    let s = session(1)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    assert !s.files.opening
+    let _ = step(mut s, 3, arrival(1))
+    let _ = step(mut s, 4, .Ready(1))
+    let o = step(mut s, 5, .Drawn(1))
+    assert o[0] is .Write(_) && s.files.opening && s.files.timeout == 3005
+    assert step(mut s, 6, .Tiles([]))[0] is .Binary(b) && b == [3u8]
+    let _ = step(mut s, 7, .Committed)
+    assert s.features.hint == 2
+    let warm = session(2)?
+    assert step(mut warm, 2, .Tiles([])).len() == 0 && warm.files.waiting
+    let list = step(mut warm, 3, .Text(HELLO))
+    assert list[0] is .Binary(b) && b == [3u8]
+    assert list[1] is .Write(data) && data.contains("vis")
+    assert step(mut warm, 4, .Tiles([])).len() == 0
+    let _ = step(mut warm, 5, .StorageLost { corrupt: true })
+    assert warm.phase == .Waiting && !warm.extras && warm.features.hint == 0
+}
+
+test "warm timeout and unsupported hosts resume without an inventory" {
+    let s = session(2)?
+    assert writes(step(mut s, 100, .Tick), "vis")
+    assert step(mut s, 101, .Tiles([])).len() == 0
+    let _ = step(mut s, 102, .Text(HELLO))
+    assert !s.files.active
+    let t = session(2)?
+    assert writes(step(mut t, 3, .Text(r#"{"t":"hello","monitors":[{"w":10,"h":10}],"mon":0}"#)), "vis")
+    assert !t.files.opening
+}
+
+test "viewport waits for this hello, coalesces, pulses and releases immediately" {
+    let s = session(0)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, arrival(1))
+    let _ = step(mut s, 3, .Text(HELLO))
+    let _ = step(mut s, 4, .Ready(1))
+    let _ = step(mut s, 5, .Drawn(1))
+    assert !s.hints.armed
+    let v = View {}
+    layout(mut v, s.monitor, 960.0, 540.0, 1.0)
+    zoom(mut v, 2.0, Point {}, Point {})
+    let _ = step(mut s, 6, .Layout(v.clone()))
+    let _ = step(mut s, 7, arrival(2))
+    let _ = step(mut s, 8, .Ready(2))
+    let _ = step(mut s, 9, .Drawn(2))
+    assert s.hints.watch && s.hints.queued
+    assert step(mut s, 10, .Layout(move v)).len() == 0
+    assert writes(step(mut s, 11, .Animate), "[0,0,8,8]")
+    for id in 1..3u64 { let _ = step(mut s, 12, .Contact(.Down { id, touch: true, primary: id == 1 })) }
+    let _ = step(mut s, 13, .Contact(.Move(1)))
+    assert writes(step(mut s, 14, .Animate), "\"drag\":true")
+    assert step(mut s, 213, .Contact(.Move(2))).len() == 0
+    let _ = step(mut s, 214, .Contact(.Move(2)))
+    assert writes(step(mut s, 215, .Animate), "\"drag\":true")
+    assert step(mut s, 216, .Contact(.Up(1))).len() == 0
+    assert writes(step(mut s, 217, .Contact(.Up(2))), "\"drag\":false")
+    assert writes(step(mut s, 218, .Visibility { active: false, awake: false }), "\"r\":null")
+}
+
+test "stats, clipboard and scale debounce" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    let _ = step(mut s, 3, .Set(Config { images: true, stats: true }))
+    assert s.subscribed == 2
+    let v = View {}
+    layout(mut v, s.monitor, 1920.0, 1080.0, 1.0)
+    let _ = step(mut s, 4, .Layout(move v))
+    assert !writes(step(mut s, 253, .Tick), "scale")
+    assert writes(step(mut s, 254, .Tick), "\"scale\":1")
+    assert writes(step(mut s, 501, .Tick), "ping")
+    let _ = step(mut s, 511, .Text(r#"{"t":"pong","n":1}"#))
+    assert s.stats.current.rtt_ms == 10.0
+    assert step(mut s, 512, .PasteImage([137,80]))[0] is .Binary(b) && b == [1u8,137,80]
+    assert step(mut s, 513, .Text(r#"{"t":"clipimg","id":"a/b"}"#))[0] is .Fetch(url) && url == "https://a.test/api/clip/a%2Fb"
+    let _ = step(mut s, 1001, .Tick)
+    assert s.stats.rates.len() == 1 && s.stats.current.pongs == 0
+}

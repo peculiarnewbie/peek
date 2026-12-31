@@ -56,6 +56,8 @@ pub struct Frame {
     pub pixels: Vec<u32> = []
     pub used: u64 = 0
     pub copies: u64 = 0
+    pub file_hits: bool = false
+    pub file_puts: bool = false
     pub video: bool = false
     pub lossless: bool = false
     pub moving_webp: bool = false
@@ -97,6 +99,7 @@ fn cache_ops(b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std
     let cols = (f.head.width + size - 1) / size
     if p + 2 > b.len() { fail std.Malformed { at: p } }
     let n = word(b, p)
+    if file && n > 0 { if put { f.file_puts = true } else { f.file_hits = true } }
     p += 2
     if n > 8192 || p + step * n > b.len() { fail std.Malformed { at: p } }
     for _ in 0..n {
@@ -172,6 +175,8 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
     f.lossless = false
     f.moving_webp = false
     f.copies = 0
+    f.file_hits = false
+    f.file_puts = false
     let h = header(b)?
     f.head = h
     let p: u64 = 17

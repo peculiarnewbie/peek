@@ -111,6 +111,7 @@ pub struct Features {
     /// 0 disabled, 1 on, 2 warm.
     pub hint: u8 = 0
     pub reload: bool = true
+    pub viewport: u8 = 2
 }
 
 pub struct Request {

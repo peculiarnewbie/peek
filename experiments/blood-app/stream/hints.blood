@@ -1,0 +1,110 @@
+namespace peek_stream
+
+@derive(Copy)
+pub enum Contact {
+    Down { id: u64, touch: bool, primary: bool }
+    Move(u64)
+    Up(u64)
+    Reset
+}
+
+@derive(Copy, Eq)
+struct Hint {
+    mon: u64
+    size: Size
+    cells: [u64; 4]
+    drag: bool
+}
+
+struct Hints {
+    level: u8 = 0
+    armed: bool = false
+    watch: bool = false
+    queued: bool = false
+    refresh: bool = false
+    last: Option<Hint> = .None
+    last_at: u64 = 0
+    moved: Option<u64> = .None
+    down: Vec<(u64,bool)> = []
+}
+
+fn clear_hint(mut s: Stream, mut out: Vec<Effect>) {
+    if s.hints.last is .Some(last) {
+        send(mut s, mut out, "{\"t\":\"viewport\",\"mon\":${last.mon},\"w\":${last.size.w},\"h\":${last.size.h},\"r\":null,\"drag\":false}")
+        s.hints.last = .None
+    }
+}
+
+fn hint(mut s: Stream, mut out: Vec<Effect>) {
+    if !s.hints.armed { return }
+    let v = s.view.canvas
+    let r: Option<[u64; 4]> = if s.active && s.config.lossless && s.subscribed == 1 { eligible(s.view, s.monitor) } else { .None }
+    let .Some(cells) = r else { clear_hint(mut s, mut out); return }
+    let drag = s.hints.moved is .Some(at) && elapsed(s.now, at) < 380 && s.hints.down.len() > 0
+    let next = Hint { mon: s.config.mon, size: v, cells, drag }
+    if s.hints.last == .Some(next) && !(drag && s.hints.refresh) { return }
+    s.hints.last = .Some(next)
+    s.hints.last_at = s.now
+    send(mut s, mut out, "{\"t\":\"viewport\",\"mon\":${next.mon},\"w\":${v.w},\"h\":${v.h},\"r\":[${cells[0]},${cells[1]},${cells[2]},${cells[3]}],\"drag\":$drag}")
+}
+
+fn changed(mut s: Stream, mut out: Vec<Effect>) {
+    if !s.hints.armed || s.hints.queued { return }
+    s.hints.queued = true
+    out.push(.Animate)
+}
+
+fn bind_hint(mut s: Stream, level: u64, mut out: Vec<Effect>) {
+    s.generation += 1
+    let offered = if s.extras && level <= 2 { std.num.min(level.to_u8(), s.features.viewport) } else { 0 }
+    if offered == 2 && s.hints.watch {
+        s.hints.armed = false
+        s.hints.last = .None
+        s.hints.queued = false
+        s.hints.refresh = false
+    } else {
+        if s.hints.watch { out.push(.Watch(false)) }
+        s.hints = Hints { level: offered }
+    }
+}
+
+fn release_contact(mut s: Stream, mut out: Vec<Effect>) {
+    s.hints.moved = .None
+    s.hints.refresh = false
+    if s.hints.last is .Some(last) && last.drag { hint(mut s, mut out) }
+}
+
+fn contact(mut s: Stream, event: Contact, mut out: Vec<Effect>) {
+    if !s.hints.watch || !s.active { return }
+    match event {
+        .Down { id, touch, primary } => {
+            if touch && primary {
+                s.hints.down.retain({ p => !p.1 })
+                if s.hints.down.len() == 0 { release_contact(mut s, mut out) }
+            }
+            for p in s.hints.down { if p.0 == id { return } }
+            s.hints.down.push((id,touch))
+        },
+        .Move(id) => {
+            let found = false
+            for p in s.hints.down { if p.0 == id { found = true } }
+            if !found { return }
+            s.hints.moved = .Some(s.now)
+            if s.hints.last is .Some(last) {
+                if !last.drag { changed(mut s, mut out) }
+                else if elapsed(s.now, s.hints.last_at) >= 200 {
+                    s.hints.refresh = true
+                    changed(mut s, mut out)
+                }
+            }
+        },
+        .Up(id) => {
+            s.hints.down.retain({ p => p.0 != id })
+            if s.hints.down.len() == 0 { release_contact(mut s, mut out) }
+        },
+        .Reset => {
+            s.hints.down.clear()
+            release_contact(mut s, mut out)
+        },
+    }
+}
