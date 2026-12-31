@@ -1,0 +1,683 @@
+namespace peek_web
+@derive(Copy)
+pub struct Adapter { plugin:bool = false }
+priv fn icon(mut v:web.View<peek_core.Msg>, i:peek_core.Icon) {
+    let name = match i { .None => return, .Pause => "pause",.Play => "play",.Sliders => "sliders",.Chart => "chart",.Expand => "expand",.Shrink => "shrink",.Pin => "pin",.X => "x",.Chev => "chev",.Shield => "shield",.Trackpad => "trackpad",.Hand => "hand",.Keyboard => "keyboard",.Backspace => "backspace",.Enter => "enter",.Monitor => "monitor",.Back => "back",.Plus => "plus",.Qr => "qr",.Copy => "copy",.Check => "check",.Star => "star",.Undo => "undo",.Picture => "picture",.Gear => "gear",.Puzzle => "puzzle",.Keys => "keys",.Download => "download",.Out => "out",.Grid => "grid",.List => "list", }
+    v.el("svg",class:"i") { v => v.el("use") { v => v.attr("href","#i-$name") } }
+}
+priv fn action(mut v:web.View<peek_core.Msg>, b:peek_core.Button, cls:str) {
+    let tag = if b.kind == .Link { "a" } else { "button" }
+    let title = if b.title.is_empty() { b.label.clone() } else { b.title.clone() }
+    v.el(tag,class:cls,key:b.key,title:title,disabled:!b.enabled) { v =>
+        v.attr("data-action",b.key)
+        if b.kind == .Link { v.attr("href",b.href) }
+        else if b.enabled { v.on_click(b.msg.clone()) }
+        if b.kind != .Link && b.kind != .Primary { v.aria(.Pressed(b.selected)) }
+        if b.kind == .Icon || cls == "tb" { v.aria(.Label(b.label.clone())) }
+        if b.icon != .Out { icon(mut v,b.icon) }
+        if b.kind != .Icon {
+            if b.icon == .None || (b.kind == .Link && b.icon != .Back) { v.text(b.label) }
+            else { v.span { v => v.text(b.label) } }
+        }
+        if b.icon == .Out && b.kind != .Icon { icon(mut v,b.icon) }
+    }
+}
+priv fn buttons(mut v:web.View<peek_core.Msg>, buttons:Vec<peek_core.Button>, cls:str) {
+    for b in buttons { action(mut v,b,cls) }
+}
+priv fn editor(mut v:web.View<peek_core.Msg>, e:peek_core.Editor, cls:str) {
+    let input = e.input
+    v.field(e.label,e.label,e.value,class:cls,placeholder:e.label,disabled:!e.enabled,autocomplete:if input == .Code { "one-time-code" } else { "off" }) { move raw => peek_core.changed(input,move raw) }
+}
+priv fn header(mut v:web.View<peek_core.Msg>, h:peek_core.Header) {
+    v.header(class:"dhead") { v =>
+        v.h1 { v =>
+            v.el("img") { v => v.attr("src","/icon.svg"); v.attr("alt",""); v.attr("width","28"); v.attr("height","28") }
+            v.text(h.title)
+        }
+        v.nav(class:"dnav") { v => buttons(mut v,h.actions,"tb"); buttons(mut v,h.links,"tb") }
+    }
+    if !h.banner.is_empty() { v.cls_text("p","err banner",h.banner) }
+    if !h.tabs.is_empty() {
+        v.div(class:"dtabs-row") { v =>
+            v.div(class:"dtabs",role:"tablist") { v => buttons(mut v,h.tabs,"tb") }
+            if !h.layout.is_empty() { v.div(class:"dtabs wide-layout") { v => buttons(mut v,h.layout,"tb icon") } }
+        }
+    }
+}
+priv fn paragraph(mut v:web.View<peek_core.Msg>, p:peek_core.Paragraph) {
+    for part in p.parts {
+        match part {
+            .Text(t) => v.text(t), .Strong(t) => v.el("strong") { v => v.text(t) },
+            .Code(t) => v.code { v => v.text(t) }, .Link(b) => v.link(b.href) { v => v.text(b.label) },
+        }
+    }
+}
+priv fn pair(mut v:web.View<peek_core.Msg>, f:peek_core.PairForm) {
+    v.section(class:"dadd panel") { v =>
+        v.div(class:"label") { v => v.span { v => v.text(f.title) } }
+        v.p(class:"hint") { v => paragraph(mut v,f.help) }
+        if f.scan is .Some(b) { action(mut v,b,"btn alt scan") }
+        v.el("form") { v =>
+            if f.machine is .Some(e) { editor(mut v,e,"field") }
+            v.div(class:"mform-row") { v => editor(mut v,f.code,"field"); action(mut v,f.submit,"btn") }
+        }
+        if !f.error.is_empty() { v.cls_text("p","err",f.error) }
+        if f.cancel is .Some(b) { action(mut v,b,"tb cancel") }
+    }
+}
+priv fn provider(mut v:web.View<peek_core.Msg>, p:peek_core.ProviderView) {
+    v.div(class:if p.stale { "dviews stale" } else { "dviews" }) { v =>
+        for item in p.items {
+            match item {
+                .Text(note) => v.cls_text("p",match note.tone { .Error => "vtext wrong",.Quiet => "vtext quiet",.Busy => "vtext busy",_ => "vtext" },note.text),
+                .Action(b,note) => v.div(class:"vrow") { v =>
+                    action(mut v,b,if b.kind == .Primary { "btn small" } else { "btn small alt" })
+                    if !note.is_empty() { v.cls_text("span","vtext quiet",note) }
+                },
+                .Open(b) => v.div(class:"vrow") { v => action(mut v,b,"btn small alt") },
+                .Tiles(tiles) => v.div(class:"tiles") { v =>
+                    for f in tiles {
+                        v.div(class:"tile") { v =>
+                            v.cls_text("div","k",f.label)
+                            v.div(class:"v") { v =>
+                                if (try f.value.split_once(" ")).ok() is .Some(pair) {
+                                    v.text(pair.before); v.el("small") { v => v.text(pair.after) }
+                                } else { v.text(f.value) }
+                            }
+                        }
+                    }
+                },
+                .Meters(ms) => v.div(class:"meters") { v =>
+                    for m in ms {
+                        v.span { v => v.text(m.label) }
+                        v.div(class:"meter") { v => v.div { v => v.attr("style","width:${m.fraction*100.0}%") } }
+                        v.span { v => v.text(m.text) }
+                    }
+                },
+                .Thumbnail { jpeg,alt } => v.el("figure",class:"thumbnail") { v =>
+                    v.el("img") { v => v.attr("data-jpeg",jpeg);v.attr("alt",alt);v.attr("width","320");v.attr("height","200");v.attr("loading","lazy") }
+                },
+            }
+        }
+        if !p.error.is_empty() { v.cls_text("p","vtext wrong",p.error) }
+        if !p.report.is_empty() { v.cls_text("small","pasof",p.report) }
+    }
+}
+priv fn cell(mut v:web.View<peek_core.Msg>, c:peek_core.PluginCell, layout:str, name:str, manage:bool) {
+    v.div(class:layout) { v =>
+        v.div(class:"pinfo") { v =>
+            if !name.is_empty() { v.el("b") { v => v.text(name) } }
+            v.cls_text("span",if c.health.tone == .Good { "ready" } else if c.health.tone == .Warning { "warn" } else { "" },c.health.text)
+            for piece in [c.version.clone(),c.linked.clone()] { if !piece.is_empty() { v.span { v => v.text(piece) } } }
+            if !c.detail.is_empty() { v.el("small") { v => v.text(c.detail) } }
+        }
+        v.div(class:"pcontrols") { v =>
+            for b in c.actions { action(mut v,b,if b.kind == .Link { "tb plink launch" } else { "pbtn" }) }
+            if manage && c.manage is .Some(b) { action(mut v,b,"tb plink") }
+        }
+    }
+}
+priv fn upgrade(mut v:web.View<peek_core.Msg>, c:peek_core.MachineCard) {
+    if c.update is .Some(u) {
+        v.div(class:"dupdate") { v => v.div(class:"vrow") { v =>
+            v.cls_text("p",if u.message.tone == .Error { "vtext wrong" } else { "vtext quiet" },u.message.text)
+            if u.upgrade is .Some(b) { action(mut v,b,"btn small") }
+        } }
+    }
+}
+priv fn card(mut v:web.View<peek_core.Msg>, c:peek_core.MachineCard, listed:bool) {
+    let down = c.reach != .Up && c.reach != .Checking
+    v.div(class:if down { "dcard down" } else { "dcard" }) { v =>
+        v.div(class:"dtop") { v =>
+            v.link(c.open.href,class:"dopen") { v =>
+                v.span(class:"dicon") { v => icon(mut v,c.open.icon) }
+                v.cls_text("span","dname",c.name); v.cls_text("span","dhost",c.host)
+                v.span(class:"dstate") { v =>
+                    v.leaf("span",class:if c.reach == .Up { "mdot up" } else if down { "mdot down" } else { "mdot" })
+                    v.text(c.status)
+                }
+            }
+            if listed { upgrade(mut v,c) }
+            v.div(class:"dacts") { v =>
+                action(mut v,c.favorite,if c.favorite.selected { "dfav tb icon on" } else { "dfav tb icon" })
+                action(mut v,c.forget,"dforget tb icon")
+            }
+        }
+        v.div(class:"dmain") { v =>
+            for p in c.providers { provider(mut v,p) }
+            if !listed { upgrade(mut v,c) }
+            if c.comparison is .Some(item) { cell(mut v,item,"pruntime pruntime-card",item.plugin,true) }
+            else if !c.tags.is_empty() {
+                v.div(class:if c.last_seen.is_empty() { "dplugins" } else { "dplugins stale" }) { v =>
+                    for b in c.tags { action(mut v,b,if b.kind == .Tag { "ptag" } else if b.icon == .Out { "tb plink ptag launch" } else { "tb plink" }) }
+                    if !c.last_seen.is_empty() { v.cls_text("span","pasof",c.last_seen) }
+                }
+            }
+        }
+    }
+}
+priv fn fleet(mut v:web.View<peek_core.Msg>,p:peek_core.FleetView) {
+    v.div(class:"fleet-updates") { v =>
+        v.div(class:"vrow") { v =>
+            action(mut v,p.check,"btn small alt flip")
+            if p.upgrade is .Some(b) { action(mut v,b,"btn small") }
+            if !p.progress.text.is_empty() { v.cls_text("p","vtext quiet",p.progress.text) }
+        }
+        for e in p.errors { v.cls_text("p","vtext wrong",e) }
+    }
+}
+priv fn plugin_rows(mut v:web.View<peek_core.Msg>, p:peek_core.Plugins) {
+    v.section(class:"plugins") { v =>
+        v.div(class:"phead") { v =>
+            v.cls_text("p","hint",p.hint)
+            v.div(class:"phead-right") { v =>
+                if !p.refreshing.is_empty() { v.cls_text("span","vtext quiet busy pbusy",p.refreshing) }
+                v.div(class:"dtabs pseg") { v => buttons(mut v,p.layout,"tb") }
+            }
+        }
+        if !p.targets.is_empty() {
+            v.el("details",class:"pinstall") { v =>
+                v.el("summary") { v => v.text(p.install) }
+                editor(mut v,p.source,"sinput"); buttons(mut v,p.targets,"btn small")
+            }
+        }
+        for error in p.errors { v.cls_text("p","err banner",error) }
+        for why in p.empty { v.cls_text("p","hint small pmiss",why) }
+        if p.grid && !p.rows.is_empty() {
+            v.div(class:"panel pgrid-wrap") { v =>
+                v.table(class:"pgrid") { v =>
+                    v.thead { v => v.tr { v =>
+                        v.th { v => v.text(p.machine_title) }
+                        for row in p.rows { v.th { v => v.text(row.name); v.el("small") { v => v.text(row.count) } } }
+                    } }
+                    v.tbody { v =>
+                        for i in 0u64..p.rows[0].cells.len() {
+                            v.tr { v =>
+                                let c = p.rows[0].cells[i]
+                                v.th { v => v.cls_text("div","pmname",c.machine); if c.manage is .Some(b) { action(mut v,b,"tb plink") } }
+                                for row in p.rows { v.td { v => cell(mut v,row.cells[i],"pruntime pruntime-grid","",false) } }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            v.div(class:"prows") { v =>
+                for row in p.rows {
+                    v.div(class:"panel prow") { v =>
+                        v.div(class:"ptop") { v =>
+                            v.cls_text("span","pic",std.text.ascii_upper_str(row.name[0..1].clone()))
+                            v.div(class:"pwhat") { v =>
+                                v.el("b") { v => v.text(row.name) }
+                                v.cls_text("span","psrc",row.source)
+                                if !row.description.is_empty() { v.p { v => v.text(row.description) } }
+                            }
+                            v.cls_text("span","pcount",row.count)
+                        }
+                        for c in row.cells { cell(mut v,c,"pruntime pruntime-row",c.machine,true) }
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn choose(mut v:web.View<peek_core.Msg>, options:Vec<peek_core.Button>,label:str = "Choose a value",shortcut:bool = false) {
+    v.select(class:if shortcut { "sselect app-shortcut" } else { "sselect" },label:label) { v =>
+        v.on_change { move val =>
+            let i = std.num.parse_u64(val) ?? return peek_core.Msg.Nothing
+            if i < options.len() && options[i].enabled { options[i].msg.clone() } else { .Nothing }
+        }
+        for i in 0u64..options.len() { v.option("$i",options[i].label,options[i].selected) }
+    }
+}
+priv fn key_picker(mut v:web.View<peek_core.Msg>, r:peek_core.RuleEditor, c:peek_core.Chord, from:bool) {
+    if r.target.kind != .Key {
+        for mod in ["ctrl","alt","shift","meta"] {
+            let next = c.clone()
+            let on = c.mods.contains(mod)
+            if on { next.mods.retain { x => x != mod } } else { next.mods.push(mod.clone()) }
+            let edit:peek_core.RuleEdit = if from { .From(next) } else { .To(next) }
+            v.el("button",class:"modchip") { v => v.aria(.Pressed(on)); v.on_click(.Rule(r.target.clone(),edit.clone())); v.text(mod) }
+        }
+    }
+    v.select(class:"keysel",label:if from { r.from_label.clone() } else { r.to_label.clone() }) { v =>
+        v.on_change { move key =>
+            let next = peek_core.Chord { key,mods:c.mods.clone() }
+            peek_core.Msg.Rule(r.target.clone(),if from { .From(next) } else { .To(next) })
+        }
+        for k in peek_stream.KEYS {
+            if r.target.kind == .Shortcut && from && peek_stream.modifier(k.0) is .Some(_) { continue }
+            v.option(k.0,peek_stream.key_label(k.0,.Other),k.0 == c.key)
+        }
+    }
+}
+priv fn rules(mut v:web.View<peek_core.Msg>, rules:peek_core.Rules) {
+    v.div(class:"rules") { v =>
+        for r in rules.rows {
+            v.div(class:"rule") { v =>
+                if r.from is .Some(c) {
+                    v.cls_text("span","side",r.from_label)
+                    key_picker(mut v,r,c,true)
+                    if r.listen_from is .Some(b) { action(mut v,b,"press") }
+                }
+                v.cls_text("span","side",r.to_label)
+                key_picker(mut v,r,r.to,false); action(mut v,r.listen_to,"press")
+                if rules.kind == .Send {
+                    v.field("does",r.description_hint,r.description,class:"sinput",placeholder:r.description_hint) { move raw => peek_core.Msg.Rule(r.target.clone(),.Description(move raw)) }
+                }
+                if r.earlier is .Some(b) { action(mut v,b,"tb") }
+                if r.later is .Some(b) { action(mut v,b,"tb") }
+                action(mut v,r.remove,"tb icon")
+            }
+        }
+        v.div(class:"rule-add") { v =>
+            for b in rules.additions { action(mut v,b,if b.kind == .Tag { "chip" } else { "btn small alt" }) }
+            for entry in rules.built_in {
+                v.el("button",class:"modchip",title:entry.action.label) { v =>
+                    v.aria(.Pressed(entry.action.selected)); v.on_click(entry.action.msg.clone())
+                    v.text(label(entry.combo))
+                    if entry.windows { v.cls_text("span","only"," · Windows") }
+                }
+            }
+        }
+    }
+}
+priv fn settings_row(mut v:web.View<peek_core.Msg>, r:peek_core.SettingsRow) {
+    v.div(class:if r.wide { "srow wide" } else { "srow" }) { v =>
+        v.attr("data-setting",r.key)
+        v.div(class:"srow-text") { v =>
+            v.div(class:"srow-head") { v =>
+                v.cls_text("span","srow-title",r.title)
+                if !r.origin.is_empty() { v.cls_text("span","origin",r.origin) }
+                if r.overrides is .Some(b) { action(mut v,b,"origin over") }
+                if r.reset is .Some(b) { action(mut v,b,"reset") }
+                if !r.value.is_empty() { v.cls_text("span","val",r.value) }
+            }
+            if !r.description.is_empty() { v.cls_text("p","srow-desc",r.description) }
+        }
+        v.div(class:"srow-ctl") { v =>
+            match r.control {
+                .Value => {},
+                .Choice(opts) => choose(mut v,opts,r.title,r.key.starts_with("shortcut-")),
+                .Switch(b) => v.div(class:"seg",role:"radiogroup",label:r.title) { v =>
+                    for on in [false,true] {
+                        v.el("button",role:"radio") { v =>
+                            v.aria(.Checked(b.selected == on))
+                            if b.enabled && b.selected != on {
+                                v.attr("data-action",b.key)
+                                v.on_click(b.msg.clone())
+                            }
+                            v.text(if on { "On" } else { "Off" })
+                        }
+                    }
+                },
+                .Actions(actions) => buttons(mut v,actions,"btn small alt"),
+                .PairCode { id,code,duration,.. } => v.div(class:"pair") { v =>
+                    if id != 0 { v.div(class:"qr") { v => v.attr("data-qr","$id") } }
+                    v.code { v => v.text(code) }; v.cls_text("p","hint small",duration)
+                },
+                .Rules(list) => rules(mut v,list),
+                .Segmented(opts) => v.div(class:"seg",role:"radiogroup") { v =>
+                    for b in opts { v.el("button",role:"radio") { v => v.aria(.Checked(b.selected));v.on_click(b.msg.clone());v.text(b.label) } }
+                },
+                .Presets(p) => v.div(class:"preset-pick") { v =>
+                    if p.name is .Some(e) { editor(mut v,e,"sinput") } else { choose(mut v,p.choices) }
+                    for b in p.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "btn small alt" }) }
+                },
+            }
+        }
+    }
+}
+
+priv fn machine_group(mut v:web.View<peek_core.Msg>,g:peek_core.Group,reach:peek_core.Reach) {
+    v.div(class:"sm-machine") { v =>
+        v.div(class:"sm-head") { v =>
+            v.leaf("span",class:if reach == .Up { "mdot up" } else if reach == .Checking { "mdot" } else { "mdot down" })
+            v.cls_text("span","sm-name",g.title)
+            v.cls_text("span","sm-host",g.note)
+            v.cls_text("span","sm-status",g.status)
+        }
+        for r in g.rows {
+            if r.key == "tiles" || r.key == "pair" { settings_row(mut v,r); continue }
+            if !r.value.is_empty() { v.cls_text("p","vtext sm-version",r.value) }
+            if r.control is .Actions(list) {
+                v.div(class:"vrow sm-actions") { v =>
+                    for b in list { action(mut v,b,if b.kind == .Primary { "btn small" } else { "btn small alt" }) }
+                }
+            }
+            if !g.help.is_empty() { v.cls_text("p",if g.tone == .Error { "vtext wrong" } else { "vtext busy" },g.help) }
+        }
+    }
+}
+
+impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
+    fn welcome(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Welcome) {
+        v.main(id:"devices",class:"static") { v =>
+            header(mut v,p.header)
+            v.section(class:"intro") { v =>
+                for line in p.intro { v.p(class:"hint lead") { v => paragraph(mut v,line) } }
+                v.div(class:"cmds") { v => v.code { v => v.text(p.command) }; action(mut v,p.copy,"cmd-copy") }
+                v.dl(class:"figures") { v =>
+                    for f in p.figures { v.div { v => v.dt { v => v.text(f.value) }; v.dd { v => v.text(f.label) } } }
+                }
+                action(mut v,p.measured,"figures-how")
+            }
+            pair(mut v,p.form); v.cls_text("p","hint small foot",p.header.footer)
+        }
+    }
+    fn machines(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.MachineList) {
+        v.main(id:"devices") { v =>
+            header(mut v,p.header)
+            fleet(mut v,p.fleet)
+            for e in p.errors { v.cls_text("p","vtext wrong",e) }
+            if !p.filters.is_empty() {
+                v.div(class:"pfilter") { v =>
+                    v.span { v => v.text(p.filters_title) }
+                    for f in p.filters {
+                        let b = f.action
+                        v.el("button",class:if b.selected { "pill sel" } else { "pill" },key:b.key) { v =>
+                            v.on_click(b.msg.clone())
+                            v.text(b.label)
+                            if !f.tally.is_empty() { v.text(" "); v.el("em") { v => v.text(f.tally) } }
+                        }
+                    }
+                }
+            }
+            v.div(class:if p.listed { "dgrid list" } else { "dgrid" }) { v =>
+                for c in p.cards { card(mut v,c,p.listed) }
+                for c in p.unavailable {
+                    v.div(class:"dcard down") { v => v.text(c.name);v.cls_text("p","err",c.reason); action(mut v,c.forget,"tb icon") }
+                }
+            }
+            if p.form is .Some(f) { pair(mut v,f) }
+            v.cls_text("p","hint small foot",p.header.footer)
+        }
+    }
+    fn plugins(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Plugins) {
+        v.main(id:"devices") { v => header(mut v,p.header); plugin_rows(mut v,p); v.cls_text("p","hint small foot",p.header.footer) }
+    }
+    fn pair(kit:Self,mut v:web.View<peek_core.Msg>,f:peek_core.PairForm) {
+        v.div(id:"pairhere") { v => v.div(class:"card panel") { v =>
+            icon(mut v,.Monitor); v.cls_text("div","t",f.title); v.div(class:"s") { v => paragraph(mut v,f.help) }
+            v.el("form",class:"mform-row") { v => editor(mut v,f.code,"field"); action(mut v,f.submit,"btn") }
+            if !f.error.is_empty() { v.cls_text("p","err",f.error) }
+        } }
+    }
+    fn settings(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.SettingsPage) {
+        v.div(id:"settings-back") { v => v.attr("style","z-index:7"); v.on_click(p.close.msg.clone()) }
+        v.div(id:"settings",class:"panel",role:"dialog",label:p.title) { v =>
+            v.attr("style","z-index:8")
+            v.nav(id:"s-nav") { v =>
+                for b in p.sections {
+                    if kit.plugin && (b.key == "plugins" || b.key == "machines") { continue }
+                    v.el("button",class:"s-tab") { v =>
+                        if b.selected { v.attr("aria-current","page") }
+                        v.on_click(b.msg.clone()); icon(mut v,b.icon); v.span { v => v.text(b.label) }
+                    }
+                }
+            }
+            v.div(id:"s-main") { v =>
+                v.div(id:"s-head") { v =>
+                    v.span { v => v.text("${p.title} ");v.cls_text("span","crumb","/ ${p.crumb}") }
+                    action(mut v,p.close,"tb icon")
+                }
+                v.div(id:"s-body") { v =>
+                    if !p.scopes.is_empty() { v.div(class:"scope") { v => v.span { v => v.text(p.scope_label) }; choose(mut v,p.scopes) } }
+                    if p.fleet is .Some(f) { fleet(mut v,f) }
+                    let shortcuts = p.sections.any { b => b.selected && b.key == "toolbar" }
+                    for i in 0u64..p.groups.len() {
+                        let g = p.groups[i]
+                        if g.reach is .Some(reach) { machine_group(mut v,g,reach); continue }
+                        if shortcuts && i >= 2 {
+                            v.div(class:"toolbar-settings-machine") { v =>
+                                v.div(class:"toolbar-settings-head") { v =>
+                                    v.el("strong") { v => v.text(g.title) }; v.span { v => v.text(g.note) }
+                                }
+                                if !g.help.is_empty() { v.cls_text("p","vtext quiet",g.help) }
+                                for row in g.rows { v.div(class:"toolbar-settings-provider") { v => settings_row(mut v,row) } }
+                            }
+                            continue
+                        }
+                        if !g.title.is_empty() { v.h3(class:"sgroup") { v => v.text(g.title); v.span { v => v.text(g.note) } } }
+                        if !g.status.is_empty() { v.cls_text("p","sm-status",g.status) }
+                        if !g.help.is_empty() { v.cls_text("p",if shortcuts && i == 1 { "srow-desc toolbar-settings-intro" } else { "srow-desc" },g.help) }
+                        for r in g.rows { settings_row(mut v,r) }
+                    }
+                    if p.plugins is .Some(plugins) { v.div(class:"sp-hosted") { v => plugin_rows(mut v,plugins) } }
+                }
+            }
+        }
+    }
+    fn toolbar(kit:Self,mut v:web.View<peek_core.Msg>,bar:peek_core.Toolbar) {
+        v.div(id:"bar",class:if bar.open { "panel open" } else { "panel" }) { v =>
+            if !bar.failure.is_empty() { v.cls_text("p","panel toolbar-error",bar.failure) }
+            v.div(id:"status",role:"button",label:bar.label) { v =>
+                v.attr("tabindex","0")
+                v.attr("aria-expanded",if bar.open { "true" } else { "false" })
+                v.leaf("span",id:"dot",class:match bar.state { .Connecting => "",.Live => "on",.Paused => "asleep" })
+                v.span(id:"status-text") { v => v.text(bar.label) }
+            }
+            v.div(class:"more") { v =>
+                v.leaf("span",class:"sep")
+                if bar.home is .Some(b) { action(mut v,b,"tb") }
+                if !bar.apps.is_empty() || !bar.pins.is_empty() {
+                    v.div(class:"pages") { v => buttons(mut v,bar.apps,"tb text"); buttons(mut v,bar.pins,"tb") }
+                }
+                for b in bar.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "tb" }) }
+            }
+        }
+    }
+    fn status(kit:Self,mut v:web.View<peek_core.Msg>,c:peek_core.StatusCard) {
+        if c.kind == .Blocked { v.div(id:"note",class:"panel show") { v => icon(mut v,c.icon);v.text(c.message) }; return }
+        v.div(id:match c.kind { .Message => "msg",.Paused => "sleep",.Blocked => "blocked" },class:"show") { v =>
+            v.div(class:"card panel") { v =>
+                icon(mut v,c.icon); if !c.title.is_empty() { v.cls_text("div","t",c.title) }
+                v.cls_text("div","s",c.message)
+                if c.action is .Some(b) { action(mut v,b,if c.kind == .Paused { "btn resume" } else { "btn" }) }
+            }
+        }
+    }
+    fn stats(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.StatsView) {
+        let cls = if p.dragging { "panel show dragging" } else if p.pin.selected { "panel show pinned" } else { "panel show" }
+        v.div(id:"stats",class:cls) { v =>
+            let pos = p.position
+            if pos.height > 0.0 { v.attr("style","left:${pos.x}px;top:${pos.y}px;max-height:${pos.height}px") }
+            v.div(id:"stats-head") { v =>
+                v.span(id:"stats-title") { v => v.text(p.title) }
+                v.span(id:"stats-sum") { v => v.text(p.summary) }
+                action(mut v,p.pin,"tb icon");action(mut v,p.close,"tb icon")
+            }
+            v.div(id:"stats-body") { v =>
+                v.div(class:"tiles") { v =>
+                    for f in p.figures {
+                        v.div(class:"tile") { v =>
+                            v.cls_text("div","k",f.label)
+                            v.div(class:"v") { v =>
+                                if (try f.value.split_once(" ")).ok() is .Some(pair) {
+                                    v.text(pair.before); v.el("small") { v => v.text(pair.after) }
+                                } else { v.text(f.value) }
+                            }
+                        }
+                    }
+                }
+                for a in p.providers {
+                    v.div(class:"section") { v =>
+                        v.div(class:"section-title") { v => v.text(a.title); v.cls_text("span","aside",a.aside) }
+                        provider(mut v,a)
+                    }
+                }
+                let chart = p.chart
+                v.div(class:"section") { v =>
+                    v.div(class:"section-title") { v => v.text("Received per second, ${chart.unit}"); v.cls_text("span","aside","last 60 s") }
+                    v.div(id:"chart-wrap") { v =>
+                        v.el("svg",id:"chart",role:"img",label:"Received per second") { v =>
+                            v.attr("viewBox","0 0 290 90")
+                            for i in 0u64..3u64 {
+                                let y = 89.0-i.to_f64()*41.5
+                                v.el("path") { v => v.attr("d","M34 $y H290");v.attr("stroke","var(--grid)") }
+                                v.el("text") { v =>
+                                    v.attr("x","28");v.attr("y","${std.num.clamp(y,10.0,86.0)}")
+                                    v.attr("style","fill:var(--muted);font-size:11px;text-anchor:end")
+                                    v.text("${chart.max*i.to_f64()/2.0/chart.divisor}")
+                                }
+                            }
+                            for i in 0u64..chart.values.len() {
+                                let h = chart.values[i]*83.0/chart.max
+                                let x = 35.0 + (60-chart.values.len()+i).to_f64()*256.0/60.0
+                                v.el("rect") { v =>
+                                    v.attr("x","$x");v.attr("width","2.3");v.attr("y","${89.0-h}");v.attr("height","$h")
+                                    v.attr("fill",if chart.selected == .Some(i) { "var(--s1-hover)" } else { "var(--s1)" })
+                                }
+                            }
+                        }
+                        if chart.selected is .Some(i) {
+                            let slot = (60-chart.values.len()+i).to_f64()
+                            v.div(id:"tip") { v =>
+                                v.attr("style","display:block;left:${std.num.clamp(12.0+slot*1.45,16.0,84.0)}%;top:52px")
+                                v.el("b") { v => v.text(chart.tip) }; v.span { v => v.text(chart.time) }
+                            }
+                        }
+                    }
+                }
+                v.table(id:"details") { v => v.tbody { v =>
+                    for (k,t) in p.details { v.tr { v => v.th { v => v.text(k) }; v.td { v => v.text(t) } } }
+                } }
+                v.div(class:"stats-foot") { v => action(mut v,p.download,"btn alt small") }
+            }
+        }
+    }
+    fn send_keys(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.SendMenu) {
+        v.div(id:"keys-menu",class:"panel",role:"group",label:p.title) { v =>
+            v.cls_text("p","km-head",p.title)
+            for e in p.entries {
+                v.el("button",class:"km-item",disabled:!e.action.enabled) { v =>
+                    if e.action.enabled { v.on_click(e.action.msg.clone()) }
+                    v.cls_text("span","km-keys",label(e.combo));v.cls_text("span","km-does",e.action.label)
+                }
+                if !e.note.is_empty() { v.cls_text("p","km-note",e.note) }
+            }
+            v.leaf("div",class:"km-sep");action(mut v,p.change,"km-item km-edit")
+        }
+    }
+    fn keyboard(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.KeyboardView) {
+        v.div(id:"kbd",class:if p.draft is .Some(_) { "show" } else { "show keys" },role:"group",label:p.title) { v =>
+            if p.draft is .Some(e) {
+                v.div(class:"kbd-bar") { v =>
+                    action(mut v,peek_core.Button { kind:.Icon,icon:.Keyboard,..p.actions[1].clone() },"kbd-btn")
+                    v.field("draft",e.label,e.value,kind:.Area,placeholder:"Send text",autocomplete:"off",
+                        attrs:[("id","kbd-text"),("rows","1"),("autocapitalize","off"),("enterkeyhint","enter")]) { move raw => peek_core.changed(.Draft,move raw) }
+                    v.el("button",class:"kbd-btn",label:"Backspace") { v => v.attr("data-code","Backspace");icon(mut v,.Backspace) }
+                    action(mut v,peek_core.Button { kind:.Icon,icon:.Enter,..p.actions[0].clone() },"kbd-btn")
+                }
+            } else {
+                v.div(class:"kbd-keys") { v =>
+                    for row in p.rows { v.div(class:"kbd-row") { v =>
+                        for k in row.keys {
+                            let gap = k.kind is .Gap
+                            v.el(if gap { "div" } else { "button" },class:if gap { "key gap" } else { "key" }) { v =>
+                                v.attr("style","flex-grow:${k.width}")
+                                match k.kind {
+                                    .Key(code) => {
+                                        v.attr("data-code",code)
+                                        v.attr("aria-label",peek_stream.key_label(code,.Other))
+                                        if peek_stream.modifier(code) is .Some(m) {
+                                            v.attr("data-mod","1")
+                                            v.text(peek_stream.mod_label(m,.Other))
+                                        } else { v.text(dock_name(code)) }
+                                    },
+                                    .Function => { v.on_click(p.function.clone()); v.text("Fn") },
+                                    .Text => { v.on_click(p.text.clone());v.text("Text") },
+                                    .Gap => {},
+                                }
+                            }
+                        }
+                    } }
+                }
+            }
+        }
+    }
+    fn provider(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.ProviderPage) {
+        v.div(id:"ppage") { v =>
+            v.div(id:"ppage-head") { v =>
+                for b in p.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "tb" }) }
+                v.span(id:"ppage-from") { v => v.text(p.title) }
+            }
+            if !p.status.text.is_empty() { v.div(id:"frame-wait") { v => v.text(p.status.text) } }
+        }
+    }
+    fn picker(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Picker) {
+        v.el("dialog",class:"panel machine-picker",label:p.title) { v =>
+            v.div(class:"op-brand") { v => icon(mut v,p.icon);v.text(p.brand) }
+            v.h2(id:"operation-title") { v => v.text(p.title) }
+            let choosing = p.approve is .None
+            v.p { v =>
+                v.el("strong") { v => v.text(p.operation) }
+                if choosing { v.text(" · "); v.text(p.from) }
+                else { v.text(" "); v.text(p.to) }
+            }
+            if !choosing {
+                v.p { v => v.text(p.from) }
+                v.code { v => v.text(p.contract) }
+                if !p.file.is_empty() { v.p { v => v.text(p.file) } }
+                if !p.arguments.is_empty() { v.el("pre") { v => v.text(p.arguments) } }
+            }
+            v.p { v => v.text(p.help) }
+            if choosing { v.div(class:"op-list") { v =>
+                if !p.empty.is_empty() { v.p { v => v.text(p.empty) } }
+                for c in p.choices {
+                    v.el("button",class:"op-choice",disabled:!c.action.enabled) { v =>
+                        if c.action.enabled { v.on_click(c.action.msg.clone()) }
+                        v.span { v =>
+                            v.el("strong") { v => v.text(c.name) }
+                            v.el("small") { v => v.text(c.host) }
+                            if !c.operation.is_empty() { v.el("small") { v => v.text(c.operation) } }
+                        }
+                        v.span { v => v.text(c.action.label) }
+                    }
+                }
+            } }
+            v.div(class:"op-footer") { v =>
+                if choosing { v.code { v => v.text(p.contract) } }
+                action(mut v,p.cancel,"btn alt operation-cancel")
+                if p.approve is .Some(b) { action(mut v,b,"btn operation-approve") }
+            }
+        }
+    }
+    fn dialog(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Dialog) {
+        v.el("dialog",class:"panel machine-picker",label:p.title) { v =>
+            v.p { v => v.text(p.question) }
+            v.div(class:"op-footer") { v => action(mut v,p.cancel,"btn alt operation-cancel");action(mut v,p.accept,"btn") }
+        }
+    }
+    fn scanner(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Scanner) {
+        v.div(id:"qrscan",role:"dialog",label:p.title) { v =>
+            v.el("video") { v => v.attr("playsinline",""); v.attr("muted","") }
+            v.leaf("div",class:"qrframe");v.cls_text("p","qrnote",p.note.text);action(mut v,p.cancel,"btn alt")
+        }
+    }
+    fn app_updates(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.AppUpdates) { v.text(p.headline);v.text(p.detail);v.text(p.failure);buttons(mut v,p.actions,"btn") }
+}
+
+pub fn combo(c:peek_core.Chord) -> peek_stream.Combo {
+    let result = peek_stream.Combo { key:c.key.clone() }
+    for m in c.mods {
+        let key:peek_stream.Mod = match m { "ctrl" => .Ctrl, "alt" => .Alt, "shift" => .Shift, "meta" => .Meta, _ => continue }
+        result.mods.push(key)
+    }
+    result
+}
+pub fn label(c:peek_core.Chord) -> str {
+    if c.mods.is_empty() && peek_stream.modifier(c.key) is .Some(m) { return peek_stream.mod_label(m,.Other) }
+    peek_stream.combo_label(combo(c),.Other)
+}
+
+priv fn dock_name(code:str) -> str {
+    match code {
+        "Escape" => "Esc", "Backspace" => "⌫", "Enter" | "NumpadEnter" => "↵", "CapsLock" => "Caps",
+        "PageUp" => "PgUp", "PageDown" => "PgDn", "Insert" => "Ins", "Delete" => "Del",
+        "PrintScreen" => "PrtSc", "ScrollLock" => "ScrLk", "NumLock" => "Num", "ContextMenu" => "Menu",
+        "ArrowUp" => "↑", "ArrowDown" => "↓", "ArrowLeft" => "←", "ArrowRight" => "→",
+        _ => peek_stream.key_label(code,.Other),
+    }
+}

@@ -12,6 +12,7 @@ pub struct Request {
     path: str
     query: str
     host: str = ""
+    if_none_match: str = ""
     origin: str = ""
     key: str = ""
     upgrade: bool = false
@@ -58,6 +59,8 @@ pub fn parse(buf: [u8]) -> Parsed {
         let value = p.after.trim()
         if name == "host" {
             r.host = value.clone()
+        } else if name == "if-none-match" {
+            r.if_none_match = value.clone()
         } else if name == "origin" {
             r.origin = value.clone()
         } else if name == "sec-websocket-key" {
@@ -313,4 +316,10 @@ test "only private IPv4/IPv6 addresses, our own origin and the right token" {
     assert host_url(std.sys.IpAddr.parse("::1") ?? .V4(std.sys.Ipv4Addr.LOCALHOST)) == "[::1]"
     assert !origin_ok("a:1", "http://b:1") && !origin_ok("a:1", "") && !origin_ok("", "http://") && !origin_ok("a:1", "null")
     assert token_ok("abc", "abc") && !token_ok("abd", "abc") && !token_ok("", "") && !token_ok("ab", "abc")
+}
+
+
+test "conditional client requests retain a weak entity tag" {
+    let r = parse("GET /app.wasm HTTP/1.1\r\nIf-None-Match: W/\"abc\"\r\n\r\n")
+    assert r is .Request { request,.. } && request.if_none_match == "W/\"abc\""
 }

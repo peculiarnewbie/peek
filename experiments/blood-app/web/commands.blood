@@ -1,0 +1,103 @@
+namespace peek_web
+
+/// The live module uses cursors over trusted commands from the app wasm.
+/// Keep the DOM runtime and core's JSON tree off the initial socket path.
+priv fn stroke_combo(v:std.json.Cursor) -> peek_stream.Combo fails { std.json.Bad } {
+    let result = peek_stream.Combo { key:v.field("key")?.as_str()? }
+    let list = v.field("mods")?
+    while list.next_elem()? is .Some(m) {
+        result.mods.push(match m.as_str()? { "ctrl" => .Ctrl,"alt" => .Alt,"shift" => .Shift,"meta" => .Meta,_ => continue })
+    }
+    result
+}
+
+priv fn apply_config(mut d:Desktop,c:std.json.Cursor) -> peek_stream.Config fails { std.json.Bad } {
+    let cfg = peek_stream.Config {
+        quality: match c.str_or("quality","med")? { "lowest" => .Lowest,"low" => .Low,"high" => .High,_ => .Med },
+        resolution: match c.u64_or("scale",0) ?? 0 { 1 => 1,2 => 2,_ => 0 },
+        mon:c.u64_or("mon",0)?, fps:c.u64_or("fps",60)?,soft:c.bool_or("soft",false)?,
+        lossless:c.bool_or("lossless",true)?, images:d.images && c.bool_or("clipImages",true)?,
+        stats:c.bool_or("stats",false)?,record:c.bool_or("record",true)?,
+    }
+    d.pause = c.bool_or("autoSleep",true)?
+    d.meta = c.str_or("metaKey","fullscreen")?
+    let keys = c.field("keyMap")?
+    let shortcuts = c.field("shortcuts")?
+    d.keys.rules.keys.clear()
+    d.keys.rules.shortcuts.clear()
+    while keys.next_elem()? is .Some(pair) {
+        d.keys.rules.keys.push((pair.field("from")?.as_str()?,pair.field("to")?.as_str()?))
+    }
+    while shortcuts.next_elem()? is .Some(pair) {
+        d.keys.rules.shortcuts.push(peek_stream.Shortcut { source:stroke_combo(pair.field("from")?)?,target:stroke_combo(pair.field("to")?)? })
+    }
+    cfg
+}
+
+priv fn dispatch(mut d:Desktop,raw:str) needs { Browser, Canvas, Input } fails { std.json.Bad } {
+    let m = std.json.Cursor.new(raw)
+    let kind = m.field("t")?.as_str()?
+    match kind {
+        "visible" => {
+            send(mut d,.Visibility { active:m.bool_or("active",false)?,awake:m.bool_or("awake",false)? })
+            status(d)
+        },
+        "release" => { point(mut d,.Reset); send(mut d,.Contact(.Reset)) },
+        "configure" => {
+            let cfg = apply_config(mut d,m.field("cfg")?)?
+            if !cfg.record { d.samples.clear() }
+            if cfg != d.s.config { send(mut d,.Set(cfg)) }
+        },
+        "watch" => {
+            for name in d.watching { Browser.write("{\"t\":\"close\",\"p\":${std.json.encode(name)}}") }
+            d.watching.clear()
+            let names = m.field("names")?
+            while names.next_elem()? is .Some(v) {
+                let name = v.as_str()?
+                let p = std.json.encode(name)
+                Browser.write("{\"t\":\"open\",\"p\":$p}")
+                Browser.write("{\"t\":\"to\",\"p\":$p,\"m\":{\"t\":\"view\",\"place\":\"page\"}}")
+                d.watching.push(move name)
+            }
+        },
+        "paircode" | "to" => send(mut d,.Input(raw.clone())),
+        _ => {
+            if d.s.phase != .Open || !d.s.active || d.s.view_only || d.s.blocked { return }
+            let actions = if kind == "combo" { peek_stream.combo(stroke_combo(m.field("combo")?)?) }
+            else {
+                let dock:peek_stream.Dock = match kind {
+                    "type" => .Draft(m.field("s")?.as_str()?),
+                    "sas" => .Sas,
+                    "key" => {
+                        let code = m.field("code")?.as_str()?
+                        if peek_stream.modifier(code) is .Some(_) {
+                            if !m.bool_or("down",false)? { return }
+                            if m.bool_or("lock",false)? { .Lock(code) } else { .Latch(code) }
+                        } else if m.bool_or("down",false)? { .Down(code) } else { .Up }
+                    },
+                    _ => return,
+                }
+                peek_stream.dock(mut d.keys,dock,d.now)
+            }
+            let _ = act(mut d,move actions)
+            if kind == "key" {
+                Browser.message("modifiers","{\"latched\":${std.json.encode(d.keys.latched)},\"locked\":${std.json.encode(d.keys.locked)}}")
+            }
+        },
+    }
+}
+
+@export("peek_command")
+pub fn command_input(handle:u64,now:f64,raw:[u8]) needs { Browser, Canvas, Input } {
+    let .Some(d) = std.hot.try_box_take<Desktop>(handle) else { return }
+    defer { std.hot.box_put<Desktop>(handle,move d) }
+    d.now = now.to_u64()
+    dispatch(mut d,std.bytes.to_str(raw) ?? return) ?? return
+}
+
+@export("peek_stop")
+pub fn stop(handle:u64) needs { Browser, Canvas } {
+    let .Some(d) = std.hot.try_box_take<Desktop>(handle) else { return }
+    send(mut d,.Stop)
+    status(d)
+}

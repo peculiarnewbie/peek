@@ -1,0 +1,10 @@
+namespace peek_web
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let s = peek_core.State.new(.Hosted,false,"","")
+    let html = web.render_html { v =>
+        v.scope("peek",|move _m:peek_core.Msg| -> () {}) { mut sub => peek_core.draw(s,Adapter {},mut sub) }
+    }
+    let _ = try std.sys.Stdio.write_out(html)
+    0
+}

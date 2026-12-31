@@ -1,0 +1,13 @@
+@media(max-width:600px){.wide-layout{display:none!important}}
+#keys-menu { position:fixed;top:56px;z-index:4 }
+#bar:focus-within .more { display:flex!important }
+#bar:focus-within #status-text { display:inline!important }
+#devices, #s-body, #stats, .card { user-select:text }
+
+#bar a.tb { text-decoration:none }
+#status:focus-visible { outline:2px solid currentColor; border-radius:12px }
+#sleep .resume:not(:focus-visible) { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%) }
+.key[data-mod][aria-pressed="true"] { background:#454541 }
+.key[data-mod].locked { background:var(--s1) }
+.key[data-mod] { font-size:clamp(8px,2vw,14px) }
+.dcard .dfav[aria-pressed="true"]:not(:hover) { background:transparent }

@@ -40,6 +40,7 @@ pub shareable extern service Brotli {
 }
 
 pub struct Asset {
+    etag: str = ""
     path: str
     content_type: str
     body: std.bytes.Bytes
@@ -310,6 +311,13 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     for a in s.config.assets {
         if a.path == r.path {
             let head = "Cache-Control: no-cache\r\nVary: Accept-Encoding\r\n"
+            if a.etag != "" {
+                head.push("ETag: ${a.etag}\r\n")
+                if r.if_none_match == a.etag {
+                    s.clients[i].out.push_str("HTTP/1.1 304 Not Modified\r\n$head\r\n")
+                    return
+                }
+            }
             if r.br && a.br.len() > 0 {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
             } else if r.gzip {

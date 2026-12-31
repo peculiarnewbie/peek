@@ -1,137 +1,126 @@
-# Peek desktop in Blood
+# Peek in a browser
 
-An experimental protocol 4 viewer. The shipping client and both hosts are unchanged.
+Blood 0.0.28, Bun and the pinned blood-web checkout (the build clones it
+under `../.src`, or set `BLOOD_WEB`). From this directory run
 
 ```sh
-# From experiments/blood-app/web with Blood 0.0.28 and Bun on PATH
 export BLOOD_JOBS=1
 nice blood check && nice blood lint && nice blood test
 python3 build.py --compare
-./test.sh                           # or input, pixels, cache, preview, selection
-./test.sh loads                     # 10 alternating cold/return pairs per condition
-./test.sh frames                    # 1080p scroll and video
+./test.sh                  # input pixels cache preview selection flows provider controls
+./test.sh assets shots     # HTTP checks and the independent Solid comparison
+nice bun measure.ts        # direct, ten alternating pairs per condition
+./test.sh hosted frames    # hosted loads and CPU
+./test.sh split            # ten unthrottled visits per build variant
 ```
 
-The build pins blood-web at 6c5bf35a. Set `BLOOD_WEB` to that checkout or let it
-clone into the ignored `.src`. Serve `../.out/site/` with wasm as
-`application/wasm`, forwarding `/ws` and `/api/clip/` to the same machine.
-Omit `--compare` for just the stream-first page. Neither host's built-in
-asset table serves these additional paths yet.
+Without `--compare`, the build omits the inline preview and combined wasm
+comparisons. Serve `../.out/site` with the Blood host's `--client DIR`.
+`../.out/hosted` is a static site with hashed assets, a prerendered welcome
+page and an integrity-checked offline shell. Apply its `_headers` and
+`_redirects`, including the rewrite of `/screen/*` to the root document.
+`../.out/plugin` is for a provider's `/p/<name>/` page with a ticket fragment.
 
-Tests need Chromium, Firefox, bwrap, OpenSSL, Python and built hosts
-`experiments/blood-host/peek-blood` and `target/release/peek`. Set
-`PEEK_BUILD_ROOT` if those are in a different checkout. The rig runs one
-browser at a time, uses ports 19581 and 19582, fresh configs and the fake
-Wayland compositor with /dev/uinput hidden. A loopback relay serves either
-page, checks the browser origin and forwards to that rig alone.
+Each test part runs separately. Tests need built hosts, bwrap, OpenSSL,
+Python, Chromium, Firefox and zbar. The compositor runs in isolation, with
+fresh configs, loopback ports 19581–19587 and no host uinput. The Rust rig
+disables the fake clipboard because it can stall before hello. Set
+`PEEK_BUILD_ROOT` for hosts and client dependencies in another checkout.
+`assets` uses this worktree's Blood binary. `shots` uses ImageMagick and the
+client's Vite dependencies. `hosted` also needs the built shipping site in
+`client/.cloudflare/output/v0/workers/default/assets`.
 
-## Where things go
+## Split and browser bindings
 
-- `desktop.blood` owns Stream, Decoder, pooled Frames and effect order.
-  `paint.blood` lends image and pixel slices to synchronous browser calls.
-  `input.blood` handles focus, layout, gestures and keyboard actions.
-  `toolbar.blood` is the blood-web mount above the canvas. Its button
-  switches between trackpad and direct touch. The stage accepts
-  `peek-monitor` (numeric detail) and `peek-lock` (during a user gesture).
-- By default login uses this origin's fragment or `peek-token`. A hosted
-  Kit can set `data-machine-id` on the stage before startup. Blood looks up
-  both host and token from that one `peek-machines` record. Invalid or missing
-  records stop there. The comparison preview only speculates on local pages.
-- `desktop.js` is the browser adapter for binary WebSocket, Canvas 2D,
-  ImageBitmap, WebCodecs, DOM events, browser storage, clipboard, pointer
-  and wake locks. A WebSocket ArrayBuffer needs one copy into reusable wasm
-  scratch. Commands use borrowed memory until return, then callbacks carry
-  the socket generation. The blood-web runtime mounts separately from paint.
-- `tiles.js` provides the worker-only OPFS sync handles and canvas snapshots.
-  `tiles.blood` uses peek_stream's PC01 validation, padding, CRC and LRU.
-  `early.js` is only in the optional inline comparison. It holds the socket,
-  events and JPEG promise for `early.blood`. Replay requires an exact match
-  with the live request. Other JS assets are the pinned blood-web runtime.
-  TypeScript is test and measurement code only.
+The machine page starts desktop.wasm before it imports the app, even for a
+returning browser. First frame, rejection or a 350 ms fallback releases the
+controls. The hosted list loads the app first, then imports the desktop on
+connect. Both use the same Kit, core and stream. The build uses `--opt z`,
+full LTO and blood-web's DOM kernel without motion, HMR or network packages.
+
+- `desktop.js` lends buffers to wasm, owns the socket, Canvas, WebCodecs,
+  clipboard images, pointer events and wake lock. `early.js` holds a speculative
+  socket and JPEG promise only for the preview comparison.
+- `app.js` bridges DOM events and browser resources including history, fetch,
+  aborts, files, focus, storage, camera, fullscreen, keyboard lock and frames.
+  `bus.js` connects private effects to blood-web's broadcast ABI without
+  putting credentials on the DOM event bus.
+- `tiles.js` owns worker-only OPFS handles and snapshots. `sw.js` is the
+  shipping service worker for each mode, with hosted wasm and shell entries
+  added at build time. The other JS is the pinned blood-web runtime.
+  TypeScript and the Vite fixture are test code.
 
 ## Results
 
-Ryzen 5 5600U, headless Chromium 158, software rendering, Blood host, 1920×1080.
-Each row summarizes ten navigations by median. Cold uses a new browser context.
-Returning navigates away and back with storage and HTTP cache intact. The
-HTML is re-fetched, subresources can be cached. Slow uses CDP's 4× CPU
-slowdown, 1.6 Mbit/s down and 150 ms latency. First picture uses a task after
-the first animation frame following a desktop canvas write, a presentation
-estimate. PSS is the largest renderer after startup.
+Headless Chromium 158, software rendering, Blood host, fake 1920×1080 output.
+Medians of ten alternating visits. Picture approximates presentation with
+a task after the next animation frame following a canvas write. Bytes count
+Brotli response bodies before the first write and through startup, excluding
+WebSocket traffic. PSS is the largest renderer. Slow means 4× CPU throttling,
+1.6 Mbit/s down and 150 ms latency.
 
-| Visit | Picture ms | First write ms | Brotli bytes before / total | PSS MiB |
+| Direct | Shipping ms | Blood ms | Shipping bytes | Blood bytes | PSS MiB, shipping / Blood |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 177 | 121 | 82,342 / 82,342 | 125,773 / 460,993 | 95 / 97 |
+| Return | 164 | 105 | 82,070 / 82,070 | 10,530 / 10,809 | 83 / 85 |
+| Slow cold | 1,280 | 1,374 | 82,342 / 82,342 | 125,773 / 460,714 | 97 / 99 |
+| Slow return | 1,263 | 715 | 82,070 / 82,070 | 10,530 / 10,530 | 83 / 86 |
+
+| Hosted (cold) | List ms | Click to picture ms | Bytes at list / picture | PSS MiB |
 | --- | ---: | ---: | ---: | ---: |
-| Shipping cold | 168.6 | 131.5 | 81,791 / 81,791 | 91.2 |
-| Blood cold | 126.5 | 96.8 | 156,334 / 156,334 | 78.6 |
-| Shipping return | 159.4 | 122.9 | 81,791 / 81,791 | 91.1 |
-| Blood return | 113.4 | 83.3 | 617 / 617 | 69.1 |
-| Shipping slow cold | 1,299.0 | 1,152.0 | 81,791 / 81,791 | 92.7 |
-| Blood slow cold | 1,455.5 | 1,271.6 | 127,837 / 156,334 | 87.6 |
-| Shipping slow return | 1,288.3 | 1,147.4 | 81,791 / 81,791 | 92.6 |
-| Blood slow return | 701.0 | 569.4 | 617 / 617 | 70.8 |
+| Shipping | 50 | 169 | 95,694 / 157,361 | 92 |
+| Blood | 115 | 113 | 346,680 / 461,671 | 112 |
 
-160 alternating loads across four pages, one socket per load. Worst
-unthrottled Blood picture was 140.8 ms. Cold, Blood transfers 74,543 more
-bytes than shipping. The extra bytes before dialing contributed to
-a 156.5 ms deficit on the slow cold path. On return, shipping downloads its inline
-bundle again while the separate wasm and JS stay cached.
+The slowest unthrottled Blood visits in those runs took 132 ms direct
+and 141 ms from the hosted click. Shipping / Blood CPU was 2.7 / 1.5% of one core idle,
+28.2 / 22.2 ms per ACK scrolling, 40.6 / 46.8 ms per ACK with video.
+Renderer PSS while scrolling was 110 / 104 MiB and with video 364 / 465 MiB.
+Shipping's video samples varied from 252 to 475 MiB.
 
-Start the stream wasm first, then load the toolbar island while connecting.
-Combining both saved 10,746 bytes but delayed the socket, giving 131.5 ms
-cold and 1,591.5 ms slow cold. The inline JPEG decoder and socket gave
-133.2 and 1,292.3 ms respectively. It won slow cold, but added 52,018
-bytes on every visit and took 881.8 ms on slow returns. The default split
-won both unthrottled cases and slow returns. OPFS has its own worker wasm.
+After the last small dialog and CSS edits, a separate ten-load comparison
+gave cold / return medians of 124 / 109 ms split, 126 / 116 ms combined,
+141 / 121 ms inline preview and 177 / 169 ms shipping. The split build
+used 125,787 of 461,123 bytes before painting cold, compared with 398,518
+of 411,784 combined and 177,936 of 513,272 preview. The slowest split
+picture was 153 ms. The split saves startup bytes at a cost in total bytes.
 
-Brotli bytes count response bodies, excluding headers. The before column uses
-the first canvas write and includes partial subresource transfers reported by
-CDP. The initial WebSocket exchange added about 4.4 KB. OPFS returns are a
-separate HTTPS test. The first visit with saving enabled and the return used
-329 and 2.6 KB from the Blood host, 335 and 284 KB from Rust. Both returned
-the identical canvas. Rust still sent substantial image data alongside hits.
+The relay bypasses service workers for timing, refetches HTML and caches
+modules for an hour. Shipping embeds its code in HTML. Much of the return
+advantage comes from that cache policy. The actual Blood host revalidates
+assets with weak ETags and can return 304. The hosted test seeds one paired
+machine, measures its link after layout and clicks it. CPU uses the whole
+browser process tree, two alternating runs of 40 updates per scene.
 
-| 1080p, ms/frame | Shipping | Blood |
-| --- | ---: | ---: |
-| Scroll, receipt to ACK | 14.2 | 10.2 |
-| Scroll, browser CPU | 26.7 | 21.2 |
-| Video, receipt to ACK | 23.4 | 21.4 |
-| Video, browser CPU | 47.6 | 44.8 |
-
-Two runs in opposite orders, 40 changes each after six warmups. Mean of
-the two run medians for receipt to ACK, total browser process CPU divided
-by ACKs for CPU cost. 82/81 scroll ACKs including refinements and 80/80
-video decodes. Video renderer PSS reached 469/467 MiB.
-
-Full browser suite in about two minutes. 148 full RGBA comparisons against
-shipping, after each ACK on identical packets from both hosts, in Chromium
-and Firefox 160. Both pages configured H.264 and VP8 on Blood packets.
-Rust sent still-image rectangles for motion. First picture, text, scroll,
-drag, photo, video, refinement, resize, monitor and reconnect matched.
-Input, toolbar focus, pause/resume and 4401/4403/4426 ran on all four pairs.
-Chromium also exercised failed video decode and cache return. The gated
-preview painted with one socket, one decode and one live ACK.
+Chromium 158 and Firefox 160 passed direct and hosted sessions on both hosts.
+The pixel rig compared 148 whole desktop canvases, including H.264 and VP8
+on Blood, and still rectangles on Rust. Chromium checked offline startup,
+OPFS removal across tabs and provider pages. The Rust host completed
+cross-machine echo and file upload. The Blood host omits operation labels,
+so the client rejects that catalog before approval. See [the visual
+comparison](shots/README.md) for the UI differences.
 
 ## CSP
 
-The machine root in `src/server.rs` needs no CSP relaxation. Its
-`frame-ancestors` directive is for provider pages. For the hosted policy in
-`client/vite.config.ts`, add `'wasm-unsafe-eval'` to `script-src` on both page
-and worker responses. Keep self scripts, self workers, inline styles and
-self fetches. The existing HTTPS and WSS allowances for *.ts.net cover
-paired machines there. Other saved domains need explicit connect-src entries
-for their WSS socket and HTTPS clipboard route. Only preview.html uses an
-inline script, already permitted by the hosted policy.
+Serve wasm as `application/wasm`. If applying CSP to the machine page, allow
+self scripts and workers with `'wasm-unsafe-eval'`, inline styles, self
+fetches and frames, the machine's WS or WSS origin, and self, blob and data
+images. The hosted policy also permits HTTPS frames and HTTPS/WSS requests
+to `*.ts.net` on any port. Add explicit origins for other networks. Only the
+comparison preview needs inline script. A provider page needs its parent
+allowed by `frame-ancestors`.
 
 ## What is missing
 
-- Core's Kit, routing, pairing, plugin tickets, settings migration, per-machine
-  overrides, remap and dock UI, stats and provider messages. The stand-in
-  reads common stream fields only. A pairing code never becomes a token.
-- One fake output. Monitor selection uses a synthetic second hello with a real
-  resized frame. No real touch hardware, OS IME, clipboard permissions,
-  pointer lock or wake lock verification. Touch, paste, composition and
-  visibility are synthetic. The Rust rig disables clipboard because it could
-  stall before hello with the fake clipboard enabled.
-- No cross-tab OPFS wipe retries or close watchdog. Full canvas snapshots
-  cost more memory than cropped ones. No GPU, real WAN or real hosted
-  connection measurements. The shipping page includes UI this viewer lacks.
+- Some toolbar, settings, keyboard, dialog and provider layouts differ.
+  No nested settings frame, plugin development shell or separate docs and
+  changelog build. The embedded screen test intercepts the socket constructor.
+- Permission prompts, real cameras, touch hardware, system IMEs, OS key locks,
+  privileged Ctrl+Alt+Del, real multi-display selection, updates and restarts
+  have no end-to-end verification. The scanner requires BarcodeDetector.
+- Frame samples cross wasm heaps once per second, so a download can miss the
+  current partial second. Stretch uses the half-size flag. The event log covers
+  open, close and hello. OPFS still uses full canvas snapshots.
+- Some browser policy remains in JavaScript, including capture gestures,
+  storage invalidation and clear retries. A changed machine identity reloads
+  the document. Tests use loopback and a fake compositor, without WAN or GPU
+  measurements. No assistive technology audit.

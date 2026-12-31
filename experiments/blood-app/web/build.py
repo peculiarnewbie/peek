@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Build a machine page in ../.out/site. --compare adds combined and inline preview variants."""
+"""Build ../.out/site and ../.out/hosted. --compare adds combined and inline preview variants."""
 import base64
 import os
+import json
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,15 +31,17 @@ SITE.mkdir(exist_ok=True, parents=True)
 # test passes common flags to clang, so add it only in the wasm workspace.
 work = OUT / "wasm"
 work.mkdir(exist_ok=True)
-(work / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["stream","web"] }')
+(work / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["core","stream","web"] }')
 shutil.copy2(ROOT / "package.lock", work)
-for name in ["stream", "web"]:
+for name in ["core", "stream", "web"]:
     (work / name).mkdir(exist_ok=True)
-for old in (work / "stream").glob("*.blood"):
-    old.unlink()
-for path in (ROOT / "stream").glob("*.blood"):
-    shutil.copy2(path, work / "stream")
+for part in ["stream","core"]:
+    for old in (work / part).glob("*.blood"):
+        old.unlink()
+    for path in (ROOT / part).glob("*.blood"):
+        shutil.copy2(path, work / part)
 def wasm(name, files):
+    if "--only" in sys.argv and name not in sys.argv: return
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
@@ -48,27 +52,126 @@ def wasm(name, files):
     run(BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
         "--opt", "z", "--lto", "full", "-o", SITE / (name + ".wasm"), cwd=dest)
 
-live = ["desktop", "paint", "profile", "input"]
+live = ["desktop", "paint", "profile", "input", "commands"]
 wasm("desktop", live)
-wasm("toolbar", ["toolbar"])
+ui = ["app","kit","qr"]
+wasm("app", ui)
 if "--compare" in sys.argv:
-    wasm("combined", live + ["toolbar"])
+    wasm("combined", live + ui)
 wasm("tiles", ["tiles"])
-for name in ["core", "host", "motion", "net"]:
-    shutil.copy2(WEB / f"js/blood-{name}.min.js", SITE)
-for name in ["desktop", "tiles"]:
-    run("bun", "build", name + ".js", "--minify", "--target=browser", "--external", "./blood-core.min.js",
-        "--outfile", SITE / (name + ".js"))
-html = (HERE / "index.html").read_text()
-(SITE / "index.html").write_text(html)
+CLIENT = ROOT.parent.parent / "client"
+HOSTED = OUT / "hosted"
+HOSTED.mkdir(exist_ok=True)
+welcome = OUT / "welcome.html"
+if not welcome.exists() or "--only" not in sys.argv or "welcome" in sys.argv:
+    dest = work / "web"
+    for old in dest.glob("*.blood"):
+        old.unlink()
+    package = (HERE / "package.blood").read_text().replace("    caps: []", '    entry: "peek_web.main"\n    caps: [.Stdio]')
+    (dest / "package.blood").write_text(package)
+    shutil.copy2(HERE / "kit.blood",dest)
+    shutil.copy2(HERE / "render.in",dest / "render.blood")
+    html = subprocess.check_output(["nice",BLOOD,"run"],cwd=dest)
+    assert b'Add a machine' in html
+    welcome.write_bytes(html)
+for file in (CLIENT / "public").iterdir():
+    if file.is_file(): shutil.copy2(file,SITE)
+# Compile just the v4 DOM kernel. Peek's only host extension is the binary
+# broadcast channel. No motion, net, HMR or generic device bindings.
+runtime = (WEB / "js/blood-core.js").read_text().replace("const BW_DEV = true","const BW_DEV = false")
+runtime = runtime.replace("./blood-host.js","./bus.js")
+runtime = runtime.replace('import("./blood-motion.js")',"Promise.reject()").replace('import("./blood-net.js")',"Promise.reject()")
+(OUT / "runtime.js").write_text(runtime)
+for name in ["app","bus"]:
+    shutil.copy2(HERE / (name+".js"),OUT)
+for name in ["app","desktop","tiles"]:
+    run("bun", "build", (OUT if name == "app" else HERE) / (name+".js"), "--minify", "--target=browser",
+        "--external", "./app.js", "--external", "./desktop.js",
+        "--external", "./blood-motion.js", "--external", "./blood-net.js", "--outfile", SITE / (name+".js"))
+source = (CLIENT / "src/components/Icons.tsx").read_text()
+sprite = '<svg width="0" height="0" style="position:absolute" aria-hidden="true">'+source[source.index('<symbol'):source.index('</svg>')]+'</svg>'
+css = (CLIENT / "src/styles.css").read_text() + (CLIENT / "src/components/MachinePicker.css").read_text() + (HERE / "extras.css").read_text()
+html = (HERE / "index.html").read_text().replace("<!--sprite-->",sprite).replace("</style>",css+"</style>")
+(SITE/"qr.js").unlink(missing_ok=True)
+for old in SITE.glob("blood-*.min.js"): old.unlink()
+(SITE / "index.html").write_text(html.replace("<!--welcome-->",""))
+(SITE / "plugin.html").write_text(html.replace("<!--welcome-->","").replace('data-mode="direct"','data-mode="plugin"').replace('<link rel="manifest" href="manifest.webmanifest">',''))
 if "--compare" in sys.argv:
-    (SITE / "combined.html").write_text(html.replace("desktop.wasm", "combined.wasm"))
+    (SITE / "combined.html").write_text(html.replace("<!--welcome-->","").replace("desktop.wasm", "combined.wasm"))
     wasm("early", ["profile", "early"])
     js = subprocess.check_output(["nice", "bun", "build", "early.js", "--minify"], cwd=HERE).decode()
     inline = js.replace("BOOT_BYTES", base64.b64encode((SITE / "early.wasm").read_bytes()).decode())
     assert "</script" not in inline and len(inline) > 10000
-    (SITE / "preview.html").write_text(html.replace('<script type="module"', '<script>' + inline + '</script><script type="module"'))
+    (SITE / "preview.html").write_text(html.replace("<!--welcome-->","").replace('<script type="module"' , '<script>' + inline + '</script><script type="module"'))
 else:
     # A normal build after a benchmark must not serve stale variants.
     for file in ["combined.html", "combined.wasm", "preview.html", "early.wasm"]:
         (SITE / file).unlink(missing_ok=True)
+
+# The hosted URL always points at the root, including under /screen/...
+# Resolve leaves first so names cover the full dependency graph.
+for path in (HOSTED / "assets").glob("*"):
+    path.unlink()
+(HOSTED / "assets").mkdir(exist_ok=True)
+for icon in (CLIENT / "public").glob("icon*"):
+    shutil.copy2(icon,HOSTED)
+manifest = json.loads((SITE / "manifest.webmanifest").read_text())
+manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts"][0]["icons"])
+    for name,query in [("Favorite","favorite"),("Shortcut A","shortcut=a"),("Shortcut B","shortcut=b")]]
+(HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
+names = {}
+for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app.js"]:
+    body = (SITE / file).read_bytes()
+    if file.endswith(".js"):
+        for before,after in names.items():
+            body = body.replace(('"'+before+'"').encode(),('"'+after+'"').encode())
+    stem,ext = file.split(".")
+    name = stem+"-"+hashlib.sha256(body).hexdigest()[:8]+"."+ext
+    names[file] = name
+    (HOSTED/"assets"/name).write_bytes(body)
+home = html.replace('data-mode="direct"','data-mode="hosted" class="home"')
+home = home.replace('<link rel="preload" data-desktop href="desktop.wasm"', '<link rel="preload" href="/assets/'+names["app.wasm"]+'"')
+home = home.replace('src="desktop.js"','src="/assets/'+names["app.js"]+'"').replace("<!--welcome-->",welcome.read_text())
+home = home.replace('href="manifest.webmanifest"', 'href="/manifest.webmanifest"').replace('href="icon.svg"','href="/icon.svg"')
+(HOSTED / "index.html").write_text(home)
+for path in ["pair","plugins"]:
+    (HOSTED/path).mkdir(exist_ok=True)
+    (HOSTED/path/"index.html").write_text(home)
+(HOSTED/"_redirects").write_text("/screen/* /index.html 200\n")
+shell = {"/":"sha256-"+base64.b64encode(hashlib.sha256(home.encode()).digest()).decode()}
+# Both assets are already needed on the first visit, before installation
+# controls this tab. Keep the offline list usable after that single visit.
+for part in ["app.js","app.wasm"]:
+    path = "assets/"+names[part]
+    shell["/"+path] = "sha256-"+base64.b64encode(hashlib.sha256((HOSTED/path).read_bytes()).digest()).decode()
+scripts = ["/assets/"+name for name in names.values()]
+worker = (CLIENT / "site/sw.js").read_text().replace("'%SHELL%'",json.dumps(shell)).replace("'%SCRIPTS%'",json.dumps(scripts))
+worker = worker.replace("request.destination === 'style'", "request.destination === 'style' || request.destination === ''")
+worker = worker.replace("(js|css)", "(js|css|wasm)").replace("javascript(?:;", "(?:javascript|wasm)(?:;")
+(HOSTED / "sw.js").write_text(worker)
+
+# The plugin host serves this directory at /p/<name>/. Its resources are
+# relative to that path and it has no service worker or app manifest.
+plugin = OUT / "plugin"
+plugin.mkdir(exist_ok=True)
+shutil.copy2(SITE / "plugin.html", plugin / "index.html")
+for name in ["app.js","app.wasm","desktop.js","desktop.wasm","icon.svg"]:
+    shutil.copy2(SITE / name,plugin)
+# Match the hosted site's Tailscale origins and immutable asset policy.
+# All production scripts are external, including the entry point.
+(HOSTED / "_headers").write_text("""/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.ts.net:* wss://*.ts.net:*; frame-src https://*.ts.net:*; manifest-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/
+  Cache-Control: no-cache
+/index.html
+  Cache-Control: no-cache
+/sw.js
+  Cache-Control: no-cache
+/manifest.webmanifest
+  Cache-Control: no-cache
+""")
