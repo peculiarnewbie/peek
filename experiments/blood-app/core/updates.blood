@@ -45,6 +45,11 @@ priv fn host_action(mut s: State, i: u64, action: HostAction, quiet: bool, mut o
 priv fn auto_check(mut s: State, now: u64, mut out: Vec<Effect>) {
     if s.direct || s.hidden || !s.current.is_empty() { return }
     let kept = object([])
+    for slot in s.slots {
+        if slot is .Unavailable(saved) && has(s.checks,saved.id) {
+            put(mut kept,saved.id,field(s.checks,saved.id))
+        }
+    }
     let asked = false
     for i in 0u64..s.machines.len() {
         let id = s.machines[i].id.clone()

@@ -20,6 +20,9 @@ pub struct State {
     pub label: str = "browser on unknown"
     pub origin: str = "https://peek.peculiarnewbie.com"
     pub machines: Vec<Machine> = []
+    priv slots: Vec<Slot> = []
+    priv dropping: u64 = 0
+    priv extra_cards: std.json.Value = .Null
     pub current: str = ""
     pub path: str = "/"
     pub page: str = ""
@@ -140,6 +143,7 @@ pub enum Msg {
     Tiles(str,bool)
     Shortcut(str, str)
     Forget(str)
+    DropSaved(u64)
     Confirm(u64,bool)
     Settings(str, str)
     Change(str, str, std.json.Value)
@@ -211,7 +215,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
         return
     }
     s.checks = json(text(raw,"peek-update-checks"))
-    s.machines = load_machines(text(raw, "peek-machines"))
+    restore_machines(mut s,text(raw,"peek-machines"))
     restore_cards(mut s, json(text(raw,"peek-cards")))
     let pins = json(text(raw, "peek-toolbar-pins"))
     s.pins = object([])
@@ -288,6 +292,16 @@ priv fn change(mut s: State, scope: str, values: std.json.Value, mut out: Vec<Ef
 priv fn confirm(mut s: State, dialog: u64, ok: bool, mut out: Vec<Effect>) {
     if dialog == 0 || dialog != s.confirm_id { return }
     s.confirm_id = 0
+    if s.dropping != 0 {
+        let slot = s.dropping
+        s.dropping = 0
+        s.confirm = ""
+        if ok {
+            s.slots.retain { v => !(v is .Unavailable(saved) && saved.key == slot) }
+            save_machines(s,mut out)
+        }
+        return
+    }
     let id = s.forgetting.clone()
     s.forgetting = ""
     s.confirm = ""
@@ -406,6 +420,17 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
                 (dest.is_empty() || path_for(s, dest, k == "favorite") != "/") {
                 preference(mut s, k, dest, mut out)
+            }
+        },
+        .DropSaved(key) => {
+            if s.confirm.is_empty() {
+                for slot in s.slots {
+                    if slot is .Unavailable(saved) && saved.key == key {
+                        s.dropping = key
+                        s.confirm_id = s.issue()
+                        s.confirm = "Forget ${saved.name}? Pairing it again needs a new code."
+                    }
+                }
             }
         },
         .Forget(id) => {

@@ -2,6 +2,12 @@ namespace peek_core
 
 priv const SAVED: str = r#"[{"id":"first","name":"Desk","host":"desk.example.test","token":"one","added":1,"extra":{"n":12345678901234567890},"providers":[{"name":"files","frame":true},{"name":"jobs","places":["toolbar","page"]},{"name":"plugins","frame":true},{"name":"../bad","frame":true},{"name":"off","frame":true},{"name":"missing","frame":true}],"plugins":{"at":1,"viewOnly":false,"remoteInstall":false,"items":[{"name":"off","on":false},{"name":"missing","on":true,"missing":["tool"]}]}},{"id":"second","name":"Laptop","host":"book.example.test","token":"two","added":2}]"#
 
+priv fn load_machines(raw: str) -> Vec<Machine> {
+    let s = State {}
+    restore_machines(mut s,raw)
+    s.machines
+}
+
 priv fn loaded(path: str) -> State {
     let s = State {}
     let _ = update(mut s, .Start)

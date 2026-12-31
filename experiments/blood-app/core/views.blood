@@ -98,30 +98,33 @@ priv fn refresh_cards(mut s: State, i: u64, peers: bool, mut out: Vec<Effect>) {
 }
 
 priv fn save_cards(s: State, mut out: Vec<Effect>) {
-    let cards = std.json.object()
+    let cards = if s.extra_cards.is_object() { s.extra_cards.clone() } else { object([]) }
     for m in s.machines {
-        let by_name = std.json.object()
-        let any = false
+        let by_name = field(cards,m.id)
         for panel in m.panels {
             if panel.toolbar { continue }
             let view = clean_view(panel.view, false)
             if field(view,"items").len() == 0 { continue }
-            by_name.push(panel.name, view)
-            any = true
+            put(mut by_name,panel.name,view)
         }
-        if any { cards.push(m.id, by_name.finish()) }
+        if by_name.len() != 0 { put(mut cards,m.id,by_name) }
     }
-    save(mut out, "cards", cards.finish().encode())
+    save(mut out,"cards",cards.encode())
 }
 
 priv fn restore_cards(mut s: State, raw: std.json.Value) {
-    for m in mut s.machines {
-        let cards = field(raw,m.id)
+    s.extra_cards = object([])
+    for id in keys_of(raw) {
+        let cards = field(raw,id)
+        let kept = object([])
         for name in keys_of(cards) {
-            if !is_provider(name) { continue }
-            let view = clean_view(field(cards,name), false)
-            if field(view,"items").len() > 0 { m.panels.push(Panel { name: name.clone(), toolbar: false, view }) }
+            let view = clean_view(field(cards,name),false)
+            if field(view,"items").len() == 0 { continue }
+            if s.index(id) is .Some(i) && is_provider(name) {
+                s.machines[i].panels.push(Panel { name:name.clone(),toolbar:false,view })
+            } else { put(mut kept,name,view) }
         }
+        if kept.len() != 0 { put(mut s.extra_cards,id,kept) }
     }
 }
 

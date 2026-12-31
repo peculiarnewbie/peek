@@ -39,28 +39,63 @@ priv fn machine_from(value: std.json.Value) -> Option<Machine> {
     .Some(Machine { id, host, name: text(value, "name"), data, token: Secret.new(token) })
 }
 
-priv fn load_machines(raw: str) -> Vec<Machine> {
-    let list: Vec<Machine> = []
+/// Invalid authorities and ambiguous records stay outside the routable list.
+priv struct Unavailable {
+    key: u64
+    name: str
+    reason: str
+    id: str
+    record: Secret
+}
+
+priv enum Slot { Active(str), Unavailable(Unavailable) }
+
+priv fn restore_machines(mut s: State, raw: str) {
+    s.slots = []
+    s.machines = []
     for value in elements(json(raw)) {
+        if !value.is_object() || !has(value,"id") || !has(value,"host") || !has(value,"token") { continue }
+        let reason = "This pairing has an invalid address, machine ID or key."
         if machine_from(value) is .Some(m) {
-            if !(list.any { o => o.id == m.id || o.host == m.host }) { list.push(m.clone()) }
+            if !(s.machines.any { o => o.id == m.id || o.host == m.host }) {
+                s.slots.push(.Active(m.id.clone()))
+                s.machines.push(m.clone())
+                continue
+            }
+            reason = "Another saved pairing already uses this machine ID or address."
         }
+        let name = text(value,"name")
+        let key = s.issue()
+        s.slots.push(.Unavailable(Unavailable { key, id:text(value,"id"), record:Secret.new(value.encode()),
+            name:if name.is_empty() { "Saved machine" } else { name.clone() }, reason }))
     }
-    list
+}
+
+priv fn machine_record(m: Machine) -> std.json.Value {
+    let obj = m.data.clone()
+    put(mut obj,"id",string(m.id))
+    put(mut obj,"name",string(m.name))
+    put(mut obj,"host",string(m.host))
+    put(mut obj,"token",string(m.token.raw))
+    obj
 }
 
 priv fn save_machines(s: State, mut out: Vec<Effect>) {
     if s.direct { return }
     let list: Vec<std.json.Value> = []
-    for m in s.machines {
-        let obj = m.data.clone()
-        put(mut obj, "id", string(m.id))
-        put(mut obj, "name", string(m.name))
-        put(mut obj, "host", string(m.host))
-        put(mut obj, "token", string(m.token.raw))
-        list.push(move obj)
+    let saved: Vec<str> = []
+    for slot in s.slots {
+        match slot {
+            .Active(id) => {
+                let i = s.index(id) ?? continue
+                list.push(machine_record(s.machines[i]))
+                saved.push(id.clone())
+            },
+            .Unavailable(record) => list.push(json(record.record.raw)),
+        }
     }
-    save(mut out, "machines", array(list.view_of()).encode())
+    for m in s.machines { if !saved.contains(m.id) { list.push(machine_record(m)) } }
+    save(mut out,"machines",array(list.view_of()).encode())
 }
 
 priv fn learn(mut m: Machine, about: std.json.Value) {
@@ -144,6 +179,8 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
     let i = s.index(id) ?? return
     if s.direct { return }
     let m = s.machines.remove(i) ?? return
+    s.slots.retain { slot => !(slot is .Active(active_id) && active_id == id) }
+    remove_field(mut s.extra_cards,id)
     if !s.op.choices.is_empty() || !s.op.reference.is_empty() { refused(mut s,EXPIRED,mut out) }
     if s.review == id { s.review = ""; s.confirm = ""; s.confirm_id = 0 }
     if s.forgetting == id { s.forgetting = ""; s.confirm = ""; s.confirm_id = 0 }

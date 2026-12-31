@@ -34,6 +34,7 @@ pub fn machine_host(host: str) -> bool {
     if parts.len() > 2 { return false }
     if parts.len() == 2 {
         let port: [u8] = parts[1]
+        if port.len() > 5 { return false }
         for c in port { if !digit(c) { return false } }
         let n = std.num.parse_u64(parts[1]) ?? 0
         if n == 0 || n > 65535 { return false }
