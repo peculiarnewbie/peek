@@ -22,6 +22,7 @@ pub struct State {
     pub section: str = ""
     pub scope: str = ""
     pub pairing: Pairing = Pairing {}
+    pub stats: Stats = Stats {}
     pub frame: Frame = Frame {}
     pub op: Operation = Operation {}
     pub desktop: Desktop = Desktop {}
@@ -64,6 +65,8 @@ pub enum Effect {
     Load(u64)
     Save(str, Secret)
     Remove(str)
+    StatsContext(u64)
+    Download(str,str)
     Http(Request)
     Abort(u64)
     Random(u64,u64)
@@ -107,6 +110,7 @@ pub enum Msg {
     Preset(str, bool)
     Apply(u64)
     Preference(str, str)
+    Stats(u64,StatMsg)
     Desktop(u64, DesktopMsg)
     Control(Control)
     Hidden(bool)
@@ -145,6 +149,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
+    set_recording(mut s.stats,s.pref("stats-record") != "0")
     if s.pref("stats") == "folded" { put(mut s.prefs, "stats", string("open")) }
     if s.direct {
         let token = text(raw, "peek-token")
@@ -315,7 +320,11 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Preference(key, v) => {
             if one_of(key, ["pause","pin","stats","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
+                if key == "stats-record" { set_recording(mut s.stats,v != "0") }
             }
+        },
+        .Stats(session,event) => {
+            if session != 0 && session == s.desktop.session { stats_event(mut s,move event,mut out) }
         },
         .Desktop(session, event) => {
             if session != 0 && session == s.desktop.session { desktop_event(mut s, move event, mut out) }
