@@ -354,6 +354,18 @@ const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html"));
 const INDEX_BR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.br"));
 const INDEX_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 
+/// One entity tag for each representation, from the page's hash
+/// (client/build-boot.mjs). A browser that still has the page is told so in
+/// a few bytes, and a host with another page is noticed on the next visit.
+macro_rules! index_tag {
+    ($coding:literal) => {
+        concat!("\"", include_str!(concat!(env!("OUT_DIR"), "/index.html.hash")), $coding, "\"")
+    };
+}
+const INDEX_TAG: &str = index_tag!("");
+const INDEX_BR_TAG: &str = index_tag!("-br");
+const INDEX_GZ_TAG: &str = index_tag!("-gz");
+
 // Takes the request itself: the HeaderMap extractor would copy every header.
 async fn index(req: Request) -> Response {
     let page = [
@@ -361,12 +373,30 @@ async fn index(req: Request) -> Response {
         (header::CACHE_CONTROL, "no-cache"),
         (header::VARY, "Accept-Encoding"),
     ];
-    match page_encoding(req.headers()) {
-        Encoding::Brotli => (page, [(header::CONTENT_ENCODING, "br")], INDEX_BR).into_response(),
-        Encoding::Gzip => (page, [(header::CONTENT_ENCODING, "gzip")], INDEX_GZ).into_response(),
-        Encoding::Identity => (page, INDEX).into_response(),
-        Encoding::None => (StatusCode::NOT_ACCEPTABLE, page).into_response(),
+    let (tag, coding, body) = match page_encoding(req.headers()) {
+        Encoding::Brotli => (INDEX_BR_TAG, Some("br"), INDEX_BR),
+        Encoding::Gzip => (INDEX_GZ_TAG, Some("gzip"), INDEX_GZ),
+        Encoding::Identity => (INDEX_TAG, None, INDEX),
+        Encoding::None => return (StatusCode::NOT_ACCEPTABLE, page).into_response(),
+    };
+    let tag = [(header::ETAG, tag)];
+    if has_tag(req.headers(), tag[0].1) {
+        return (StatusCode::NOT_MODIFIED, page, tag).into_response();
     }
+    match coding {
+        Some(coding) => (page, tag, [(header::CONTENT_ENCODING, coding)], body).into_response(),
+        None => (page, tag, body).into_response(),
+    }
+}
+
+/// Whether `If-None-Match` names this tag (RFC 9110 13.1.2). A proxy may
+/// have marked it weak, which says the same here. Our tags hold no commas.
+fn has_tag(headers: &HeaderMap, tag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1945,6 +1975,43 @@ mod tests {
             let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
             assert_eq!(&body[..], expected, "{accept:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_has_the_machine_page_is_not_sent_it_again() {
+        let get = async |accept: &str, tags: &[&str]| {
+            let mut req = Request::new(axum::body::Body::empty());
+            *req.headers_mut() = encoding(&[accept]);
+            for tag in tags {
+                req.headers_mut().append(header::IF_NONE_MATCH, HeaderValue::from_str(tag).unwrap());
+            }
+            let res = index(req).await;
+            let (status, headers) = (res.status(), res.headers().clone());
+            (status, headers, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().len())
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (accept, full) in [("br", INDEX_BR.len()), ("gzip", INDEX_GZ.len()), ("identity", INDEX.len())] {
+            let (status, headers, len) = get(accept, &[]).await;
+            assert_eq!((status, len), (StatusCode::OK, full));
+            let tag = headers[header::ETAG].to_str().unwrap();
+            assert!(tag.len() > 32 && tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+            assert!(seen.insert(tag.to_owned()), "each encoding needs its own tag");
+            let (weak, list) = (format!("W/{tag}"), format!("\"old\" , {tag}"));
+            for tags in [&[tag][..], &[&weak], &[&list], &["\"old\"", tag], &["*"]] {
+                let (status, h, len) = get(accept, tags).await;
+                assert_eq!((status, len), (StatusCode::NOT_MODIFIED, 0), "{tags:?}");
+                assert_eq!(h[header::ETAG], tag);
+                assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+                assert_eq!(h[header::VARY], "Accept-Encoding");
+            }
+            for tags in [&["\"old\""][..], &[tag.trim_matches('"')], &[""]] {
+                assert_eq!(get(accept, tags).await.0, StatusCode::OK, "{tags:?}");
+            }
+        }
+        // The page as another encoding is not the page this browser asked for.
+        assert_eq!(get("br", &[INDEX_GZ_TAG]).await.0, StatusCode::OK);
+        // Nothing acceptable stays an error, whatever the browser has.
+        assert_eq!(get("*;q=0", &["*"]).await.0, StatusCode::NOT_ACCEPTABLE);
     }
 
     #[test]

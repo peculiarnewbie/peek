@@ -1,6 +1,7 @@
 // Only the machine host runs this step. Bundle a classic script ahead of
 // Vite's deferred module without booting Solid or writing browser settings.
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -58,4 +59,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   writeFileSync('dist/index.html', page);
   writeFileSync(join(process.env.OUT_DIR, 'index.html'), page);
   writeFileSync(join(process.env.OUT_DIR, 'index.html.br'), br);
+  // Names this exact page, so a browser that has it need not download it again.
+  writeFileSync(join(process.env.OUT_DIR, 'index.html.hash'), createHash('sha256').update(page).digest('hex').slice(0, 32));
 }
