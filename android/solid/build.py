@@ -202,6 +202,34 @@ CORE_REPAIR = {
         14000020  b 0x825764               // the next entry"""),
 }
 
+# A faster start of the same core. It reads all of Android's fonts on a thread of its own, some 100 ms, but only
+# begins when the page is about to be laid out, which then waits for it. With this, the last of the core's own
+# initializers begins it, as the library is loaded. androidFonts() starts it once and waits for what it finds, so
+# it is called on a thread too: here it would wait for one that waits for the library to be loaded. The room is
+# the start of deliverPasskey: Peek asks for no passkeys, and their library is left out.
+CORE_REPAIR |= {
+    0xA9ABCC: ("d65f03c0", "17eca266"),  # ret -> b 0x5c3564
+    0x5C3564: ("""a9bd7bfd a90157f6 a9024ff4 910003fd f9400009 d00088a8 aa0203f6 f9420508 aa0103e2 aa0303f4
+                  f9406129 aa0003f5 aa0803e1 d63f0120 72001c1f 54000300 d00088a8""", """
+        f81e0ffe  str x30, [sp, #-32]!
+        910043e0  add x0, sp, #16
+        aa1f03e1  mov x1, xzr
+        10000102  adr x2, 0x5c3590
+        aa1f03e3  mov x3, xzr
+        944234be  bl pthread_create
+        35000060  cbnz w0, 0x5c3588        // no thread: it begins when it always did
+        f9400be0  ldr x0, [sp, #16]
+        9442381b  bl pthread_detach
+        f84207fe  ldr x30, [sp], #32
+        d65f03c0  ret
+        f81e0ffe  str x30, [sp, #-32]!     // 0x5c3590, the thread
+        910043e8  add x8, sp, #16          // where its share in the result goes, which is never given back
+        9409c197  bl 0x833bf4              // peach_core_impl::androidFonts()
+        aa1f03e0  mov x0, xzr
+        f84207fe  ldr x30, [sp], #32
+        d65f03c0  ret"""),
+}
+
 PROGUARD_RULES = """\
 -ignorewarnings
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions

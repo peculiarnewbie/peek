@@ -14,6 +14,7 @@ Runs Peek's actual SolidJS client ([`client/src/`](../../client/src/)) natively 
 - **App updates**: [`Updates.java`](android/Updates.java) and [`AppUpdates.tsx`](src/AppUpdates.tsx), described under [Updates](#updates).
 - **One's core, repaired**: `CORE_REPAIR` in [`build.py`](build.py) changes a few instructions of `libpeach.so`, which crashed when an accessibility service read the page after a turn of the phone. It stops the build if One's core is a different one; look then whether it still needs this.
 - **Startup font prefetch**: includes `solid-one-startup`'s `Preload` content provider to list Android system fonts on a background thread before `libpeach.so` loads.
+- **Fonts read earlier**: One's core parses all of Android's fonts on a thread, about 100 ms, but only from the first layout, which waits for it. `CORE_REPAIR` also makes it begin as the library loads. On a 2409FPCC4G the machine list came a median 44 ms sooner (in 10 of 10 pairs of cold launches). Loading the core itself earlier, on a thread started by a content provider, made it 15 ms slower, and compiling all the Java (`speed`) did not help.
 
 ## Prerequisites
 
