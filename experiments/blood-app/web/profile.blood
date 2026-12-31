@@ -25,3 +25,17 @@ test "stream settings use machine defaults and validate each saved field" {
     assert c.mon == 1 && c.resolution == 2 && c.quality == .High && c.fps == 30 && !c.images && !c.record
     assert configured(r#"{"all":{"scale":"auto","fps":999}}"#, "-1", false, true) == peek_stream.Config {}
 }
+
+/// util.ts prefixes store keys, while opfs-policy.ts uses localStorage
+/// directly and already includes the prefix.
+priv fn storage_key(key: str) -> str {
+    if key.starts_with("peek-pcache:") { key.clone() } else { "peek-$key" }
+}
+
+test "share storage keys with the shipped page" {
+    assert storage_key("token") == "peek-token"
+    assert storage_key("settings") == "peek-settings"
+    let t = peek_stream.local("https://machine.test", "", "")?
+    assert storage_key(peek_stream.monitor_key(t)) == "peek-mon-size:wss://machine.test/ws"
+    assert storage_key(peek_stream.cache_key(t)) == "peek-pcache:wss://machine.test/ws"
+}

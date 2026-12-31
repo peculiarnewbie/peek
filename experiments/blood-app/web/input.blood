@@ -63,7 +63,7 @@ pub fn input(handle: u64, id: u64, now: f64, kind: u32, flags: u32, code: [u8], 
     if kind == 4 {
         point(mut d, .Reset)
         d.pointer.direct = flags != 0
-        Browser.store("touch", if d.pointer.direct { "direct" } else { "trackpad" })
+        Browser.store(storage_key("touch"), if d.pointer.direct { "direct" } else { "trackpad" })
         status(d)
         return false
     }

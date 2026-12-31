@@ -45,12 +45,13 @@ struct Desktop {
 }
 
 priv fn read(key: str) -> str needs { Browser } {
+    let name = storage_key(key)
     let buf = Vec.filled(256u64, 0u8)
-    let n = Browser.read(key, mut buf).to_u64()
+    let n = Browser.read(name, mut buf).to_u64()
     if n > 1048576 { return "" }
     if n > buf.len() {
         buf.resize_u8(n, 0)
-        if Browser.read(key, mut buf).to_u64() != n { return "" }
+        if Browser.read(name, mut buf).to_u64() != n { return "" }
     }
     std.bytes.to_str(buf.view_of()[0..n]) ?? ""
 }
@@ -112,9 +113,9 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
                 d.decoder = peek_stream.Decoder {}
                 let _ = peek_stream.pointer(mut d.pointer, mut d.view, mut d.keys, .Reset, d.now)
             },
-            .ClearToken => Browser.store("token", ""),
+            .ClearToken => Browser.store(storage_key("token"), ""),
             .ClearTiles(base) => clear(base),
-            .Store { key, value } => Browser.store(key, value),
+            .Store { key, value } => Browser.store(storage_key(key), value),
             .OpenTiles { machine, epoch } => Browser.tiles(d.s.id, machine, epoch),
             .CloseTiles => Browser.stop_tiles(),
             .Snapshot(seq) => Browser.snapshot(seq),
@@ -154,7 +155,7 @@ pub fn start(origin: [u8], hash: [u8], flags: u32, w: f64, h: f64, ratio: f64, n
     let .Connect { target, store_token, clear_tiles, remove_fragment } = login else { Browser.strip(); Browser.status("-Pairing required", false); return 0 }
     if remove_fragment { Browser.strip() }
     if clear_tiles { clear(peek_stream.address(target)) }
-    if store_token is .Some(token) { Browser.store("token", token) }
+    if store_token is .Some(token) { Browser.store(storage_key("token"), token) }
     let c = configured(read("settings"), read("mon"), flags & 4 != 0, read("stats-record") != "0")
     let features = peek_stream.Features {
         atlas: flags & 1 != 0, video: if flags & 2 != 0 { 1 } else { 0 },
@@ -237,7 +238,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
         19 => {
             let c = d.s.config
             c.mon = n.to_u64()
-            Browser.store("mon", "$n")
+            Browser.store(storage_key("mon"), "$n")
             send(mut d, .Set(c))
         },
         _ => return,
