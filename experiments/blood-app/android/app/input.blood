@@ -1,0 +1,140 @@
+namespace peek_phone
+
+priv fn act(mut s: Screen, move actions: peek_stream.Actions) needs { Host, ui.WindowHost } {
+    for msg in actions.messages { send(mut s, .Input(msg.clone())) }
+    if actions.schedule is .Some(at) { command(s, 11, at) }
+    if actions.animate { command(s, 12, 0) }
+    if actions.vibrate { command(s, 13, 0) }
+}
+
+priv fn point(mut s: Screen, event: peek_stream.PointerEvent) needs { Host, ui.WindowHost } {
+    let before = peek_stream.shown(s.view)
+    let cursor = s.pointer.cursor
+    let a = peek_stream.pointer(mut s.pointer, mut s.view, mut s.keys, event, s.now)
+    act(mut s, move a)
+    let b = peek_stream.shown(s.view)
+    if b.left != before.left || b.top != before.top || b.w != before.w {
+        place(mut s)
+        let v = s.view.clone()
+        send(mut s, .Layout(move v))
+    } else if cursor.x != s.pointer.cursor.x || cursor.y != s.pointer.cursor.y { place(mut s) }
+}
+
+priv fn dock(mut s: Screen, move event: peek_stream.Dock) needs { Host, ui.WindowHost } {
+    let a = peek_stream.dock(mut s.keys, event, s.now)
+    act(mut s, move a)
+}
+
+priv fn reset(mut s: Screen) needs { Host, ui.WindowHost } {
+    point(mut s, .Reset)
+    send(mut s, .Contact(.Reset))
+}
+
+priv fn request(mut s: Screen) needs { Host, ui.WindowHost } {
+    let m = s.panel.ask
+    s.panel.ask = .None
+    if m == .Open && !s.panel.open && s.panel.test_host {
+        s.panel.open = true
+        s.marked = false
+        s.view = peek_stream.View {}
+        let size = s.view.canvas
+        layout(mut s, size)
+        send(mut s, .Start)
+    } else if m == .Back && s.panel.open {
+        reset(mut s)
+        send(mut s, .Stop)
+        if !s.panel.image.is_none() {
+            let _ = ui.WindowHost.release_image(s.handle, s.panel.image.raw.to_u64())
+            s.panel.image = ui.ImageId.none()
+        }
+        command(s, 14, 0)
+        s.panel.open = false
+        s.panel.draft.set("", 0, 0)
+    } else if m == .Mode {
+        reset(mut s)
+        s.panel.direct = !s.panel.direct
+        s.pointer.direct = s.panel.direct
+    } else if s.stream.active && s.stream.phase == .Open && !s.stream.view_only && !s.stream.blocked {
+        if m == .Send {
+            let text = s.panel.draft.value.clone()
+            dock(mut s, .Draft(move text))
+            s.panel.draft.set("", 0, 0)
+        } else if m == .Ctrl { dock(mut s, .Latch("ControlLeft")) }
+        else if m == .Tab || m == .Escape || m == .Erase {
+            let key = if m == .Tab { "Tab" } else if m == .Escape { "Escape" } else { "Backspace" }
+            dock(mut s, .Down(move key))
+            dock(mut s, .Up)
+        }
+    }
+    s.surface.inner.window.invalidate()
+}
+
+priv fn touch(mut s: Screen, data: [u8]) needs { Host, ui.WindowHost } {
+    if data.len() != 16 { return }
+    let kind = std.bytes.load_u32_le(data, 0)
+    let id = std.bytes.load_u32_le(data, 4).to_u64()
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data, 8)).to_f64()
+    let y = std.f32.from_bits(std.bytes.load_u32_le(data, 12)).to_f64()
+    let at = peek_stream.Point { x, y }
+    if kind == 0 {
+        if !active(s).is_none() { s.surface.inner.window.input(mut s.panel, ui.Input.Focus { id: ui.Id.none() }) }
+        point(mut s, .Down { id, at })
+    }
+    else if kind == 1 { point(mut s, .Move { id, at }) }
+    else if kind == 2 { point(mut s, .Lift { id, cancel: false }) }
+    else if kind == 3 { reset(mut s) }
+    else if kind == 4 { point(mut s, .Wheel { delta: at, mode: 0 }) }
+    else if kind == 5 { point(mut s, .Mouse { at, buttons: (id & 31).to_u8(), up: id == 0 }) }
+}
+
+priv fn external(mut s: Screen, kind: i32, bytes: [u8]) needs { Host, ui.WindowHost } {
+    if kind == 20 || kind == 21 {
+        let on = kind == 20
+        if !on { reset(mut s) }
+        send(mut s, .Visibility { active: on, awake: on })
+        return
+    }
+    if kind == 22 { reset(mut s); return }
+    if !s.panel.open || bytes.len() < 8 { return }
+    let id = std.bytes.load_u64_le(bytes, 0)
+    if id != s.stream.id { return }
+    let b = bytes[8..]
+    if kind == 1 { send(mut s, .Opened) }
+    else if kind == 2 { send(mut s, .Text(std.bytes.to_str(b) ?? return)) }
+    else if kind == 3 && b.len() == 4 { send(mut s, .Closed(std.bytes.load_u32_le(b, 0))) }
+    else if kind == 4 {
+        let effects = peek_stream.receive(mut s.stream, id, s.now, mut s.decoder, b, mut s.frame)
+        run(mut s, move effects, b)
+    } else if kind == 5 { send(mut s, .Tick) }
+    else if kind == 6 { send(mut s, .Animate) }
+    else if kind == 10 { send(mut s, .Copied(b.to_vec())) }
+    else if s.stream.active && s.stream.phase == .Open {
+        if kind == 11 {
+            let a = peek_stream.key_tick(mut s.keys, s.now)
+            act(mut s, move a)
+            point(mut s, .Tick)
+        } else if kind == 12 { point(mut s, .Animate) }
+        else if kind == 15 { touch(mut s, b) }
+        else if kind == 16 || kind == 17 {
+            if b.len() != 12 { return }
+            let code = peek_android.code(std.bytes.load_u32_le(b, 0))
+            if code == "" { return }
+            let mods = std.bytes.load_u32_le(b, 4)
+            let held: Vec<peek_stream.Mod> = []
+            if mods & 4096 != 0 { held.push(.Ctrl) }
+            if mods & 2 != 0 { held.push(.Alt) }
+            if mods & 1 != 0 { held.push(.Shift) }
+            if mods & 65536 != 0 { held.push(.Meta) }
+            let key = peek_stream.Key { code: move code, down: kind == 16, clipboard: s.stream.clipboard,
+                held: .Some(move held), repeat: std.bytes.load_u32_le(b, 8) != 0 }
+            let a = peek_stream.key(mut s.keys, key, s.now)
+            if key.code == "KeyV" && a.browser && a.schedule is .Some(_) { command(s, 18, 0) }
+            act(mut s, move a)
+        } else if kind == 18 || kind == 19 {
+            if kind == 19 { send(mut s, .PasteImage(b.to_vec())) }
+            let text = if kind == 18 { std.bytes.to_str(b) ?? "" } else { "" }
+            let a = peek_stream.paste(mut s.keys, text)
+            act(mut s, move a)
+        }
+    }
+}

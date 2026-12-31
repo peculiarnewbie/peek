@@ -1,0 +1,85 @@
+/// Stand-in until core supplies the list and toolbar. No connection state lives here.
+namespace peek_phone
+
+@derive(Copy, Eq)
+enum Msg { None, Open, Back, Mode, Send, Erase, Escape, Tab, Ctrl }
+
+struct Panel {
+    ask: Msg = .None
+    open: bool = false
+    test_host: bool = false
+    status: str = ""
+    direct: bool = false
+    ctrl: bool = false
+    edge: ui.android.Insets = ui.android.Insets.zero()
+    draft: ui.android.Editor = ui.android.Editor {
+        placeholder: "Send text", hint_rgb: 0x999999, keyboard: .Text, action: .Send, size: 14.0, height: 38.0, line_height: 20.0,
+    }
+    image: ui.ImageId = ui.ImageId.none()
+    box: peek_stream.Box = peek_stream.Box { left: 0.0, top: 0.0, w: 1.0, h: 1.0 }
+}
+
+const BAR: f32 = 48.0
+const DOCK: f32 = 52.0
+
+priv fn draft_id() -> ui.Id { ui.key("screen").child("dock").child("text") }
+priv fn color(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn label(size: f32, c: u32) -> ui.Style {
+    ui.Style { color: .Some(color(c)), font: ui.Font { size_pt: size, line_height: size + 6.0 } }
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, title: str, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(color(0x282827)), pressed_bg: .Some(color(0x40403e)), radius: 9.0,
+        pad: ui.Insets.xy(9.0, 8.0), ..label(13.0, 0xf0efec)
+    })
+    v.button_box(key, title, .Hug, .Fixed { pt: 36.0 }, style, msg)
+}
+
+impl ui.App<Msg> for Panel {
+    fn on(mut s: Panel, m: Msg, mut _cmds: ui.Cmds<Msg>) { s.ask = m }
+    fn draw(s: Panel, mut v: ui.View<Msg>) {
+        let edge = s.edge
+        let pad = ui.Insets { left: edge.left + 8.0, top: edge.top, right: edge.right + 8.0, bottom: edge.bottom }
+        if !s.open {
+            let page = v.style(ui.Style { bg: .Some(color(0x0d0d0d)) })
+            v.col("list", ui.Box { h: .Fill, style: page, pad, gap: 14.0 }) { mut v =>
+                v.spacer("top", .Fill, .Fixed { pt: 38.0 })
+                v.text("peek", "peek", v.style(label(25.0, 0xf0efec)))
+                v.text("title", "Machines", v.style(label(16.0, 0xc3c2b7)))
+                if s.test_host {
+                    let tile = v.style(ui.Style { bg: .Some(color(0x191918)), pressed_bg: .Some(color(0x282827)), radius: 14.0, ..label(16.0, 0xf0efec) })
+                    v.button_box("test", "Input recorder    ·    peek.test:19321", .Fill, .Fixed { pt: 118.0 }, tile, .Open)
+                } else { v.text("empty", "No paired machines", v.style(label(14.0, 0x898781))) }
+            }
+            return
+        }
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.col("screen", ui.Box { h: .Fill, pad }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0 }) { mut v =>
+                button(mut v, "back", "Back", .Back)
+                v.text("status", s.status, v.style(label(13.0, 0xc3c2b7)))
+                v.space()
+                button(mut v, "mode", if s.direct { "Direct" } else { "Trackpad" }, .Mode)
+            }
+            if s.image.is_none() { v.space() }
+            else {
+                let b = s.box
+                v.col("stage", ui.Box { h: .Fill, pad: ui.Insets { left: b.left.to_f32() - 8.0, top: b.top.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.image("desktop", ui.Size { w: b.w.to_f32(), h: b.h.to_f32() }, s.image)
+                }
+            }
+            v.row("dock", ui.Box { h: .Fixed { pt: DOCK }, align: .Center, gap: 4.0 }) { mut v =>
+                button(mut v, "esc", "Esc", .Escape)
+                button(mut v, "tab", "Tab", .Tab)
+                button(mut v, "ctrl", if s.ctrl { "Ctrl •" } else { "Ctrl" }, .Ctrl)
+                s.draft.declare(mut v, "text", "Send text", ui.Style {
+                    border_w: 1.0, border: .Some(color(0x383837)), radius: 8.0, pad: ui.Insets.xy(8.0, 8.0), ..label(14.0, 0xf0efec)
+                })
+                button(mut v, "delete", "⌫", .Erase)
+                button(mut v, "send", "Send", .Send)
+            }
+        }
+    }
+}

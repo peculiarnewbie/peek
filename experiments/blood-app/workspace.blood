@@ -1,5 +1,5 @@
 /// Peek's clients in Blood: see PLAN.md.
 Workspace {
     toolchain: "0.0.28"
-    members: ["core", "stream", "web"]
+    members: ["core", "stream", "web", "android"]
 }

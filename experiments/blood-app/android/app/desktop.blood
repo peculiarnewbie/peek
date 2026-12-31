@@ -1,0 +1,160 @@
+namespace peek_phone
+
+extern service Host {
+    fn load(vm: u64) -> i32 = "peek_load"
+    fn attach() -> u64 = "peek_attach"
+    fn release(owner: u64) = "peek_release"
+    fn read(owner: u64, key: [u8], mut out: [u8]) -> u64 = "peek_read"
+    fn options(owner: u64) -> u32 = "peek_options"
+    fn command(owner: u64, kind: i32, id: u64, at: u64, data: [u8], extra: [u8]) = "peek_command"
+    fn place(owner: u64, left: f32, top: f32, width: f32, height: f32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32) = "peek_place"
+    fn present(owner: u64, rgba: [u8], w: u64, h: u64) -> bool = "peek_present"
+    fn still(data: [u8], mut rgba: [u8], w: u64, h: u64) -> bool = "peek_still"
+    fn video(data: [u8], mut rgba: [u8], w: u64, h: u64, reset: bool, avc: bool, cw: u64, ch: u64, key: bool, micros: u32) -> bool = "peek_video"
+    fn forget() = "peek_forget"
+    fn now() -> u64 = "peek_now"
+}
+
+struct Screen {
+    owner: u64
+    handle: u64 = 0
+    surface: ui.android.Surface<Msg>
+    panel: Panel
+    stream: peek_stream.Stream
+    decoder: peek_stream.Decoder = peek_stream.Decoder { wait_for_key: true }
+    frame: peek_stream.Frame = peek_stream.Frame {}
+    pic: peek_android.Picture = peek_android.Picture {}
+    keys: peek_stream.Keyboard = peek_stream.Keyboard {}
+    pointer: peek_stream.Pointer = peek_stream.Pointer {}
+    view: peek_stream.View = peek_stream.View {}
+    width: f32 = 0.0
+    height: f32 = 0.0
+    density: f64 = 1.0
+    now: u64 = 0
+    vulkan: bool = false
+    marked: bool = false
+    origin: str = ""
+}
+
+priv fn status(s: peek_stream.Stream) -> str {
+    match s.phase {
+        .Idle => "Disconnected", .Connecting => "Connecting", .Waiting => "Reconnecting",
+        .Auth => "Token rejected", .Origin => "Origin rejected", .Outdated => "Update required",
+        .Open => if !s.active { "Paused" } else if s.blocked { "Blocked" } else if s.view_only { "View only" } else { "Connected" },
+    }
+}
+
+priv fn jobs(mut p: peek_android.Picture, f: peek_stream.Frame, b: [u8]) -> Option<peek_stream.Failure> needs { Host } {
+    if !peek_android.prepare(mut p, f) { return .Some(.Frame) }
+    for op in f.ops {
+        if op is .Draw { dst: r, image } {
+            let i = f.images[image]
+            let a = peek_android.offset(p, image)
+            let end = a + r.w * r.h * 4
+            let stop = i.start + i.len
+            match i.source {
+                .Video { codec, reset, key, micros } => {
+                    if !Host.video(b[i.start..stop], mut p.decoded[a..end], r.w, r.h, reset, codec.h264, codec.w, codec.h, key, micros) {
+                        return .Some(.Video)
+                    }
+                },
+                .Spliced => {
+                    if !Host.still(f.jpeg.view_of()[i.start..stop], mut p.decoded[a..end], r.w, r.h) { return .Some(.Frame) }
+                },
+                .Jpeg | .Webp => {
+                    if !Host.still(b[i.start..stop], mut p.decoded[a..end], r.w, r.h) { return .Some(.Frame) }
+                },
+            }
+        }
+    }
+    .None
+}
+
+priv fn place(mut s: Screen) needs { Host } {
+    let e = s.panel.edge
+    let b = peek_stream.shown(s.view)
+    s.panel.box = b
+    let c = s.pointer.cursor
+    Host.place(s.owner, e.left, e.top + BAR, s.view.width.to_f32(), s.view.height.to_f32(),
+        b.left.to_f32(), b.top.to_f32(), b.w.to_f32(), b.h.to_f32(), c.x.to_f32(), c.y.to_f32())
+    if s.vulkan { s.surface.inner.window.invalidate() }
+}
+
+priv fn layout(mut s: Screen, size: peek_stream.Size) needs { Host, ui.WindowHost } {
+    let e = s.panel.edge
+    peek_stream.layout(mut s.view, size, (s.width - e.left - e.right).to_f64(), (s.height - e.top - e.bottom - BAR - DOCK).to_f64(), s.density)
+    place(mut s)
+    let v = s.view.clone()
+    send(mut s, .Layout(move v))
+}
+
+priv fn present(mut s: Screen) -> bool needs { Host, ui.WindowHost } {
+    let w = s.pic.width
+    let h = s.pic.height
+    if s.vulkan {
+        let id = ui.WindowHost.image(s.handle, s.panel.image.raw.to_u64(), s.pic.rgba, w, h)
+        if id == 0 { return false }
+        s.panel.image = ui.ImageId { raw: id.to_u32() }
+        s.surface.inner.window.invalidate()
+        return true
+    }
+    Host.present(s.owner, s.pic.rgba, w, h)
+}
+
+priv fn command(s: Screen, kind: i32, at: u64) needs { Host } {
+    Host.command(s.owner, kind, s.stream.id, at, [], [])
+}
+
+/// All decoding and paint are synchronous on BloodView's worker. The packet
+/// stays borrowed and there is exactly one reusable in-flight Frame.
+priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) needs { Host, ui.WindowHost } {
+    for effect in effects {
+        match effect {
+            .Open { id, request } => {
+                s.origin = request.origin.clone()
+                Host.command(s.owner, 1, id, 0, peek_stream.socket_url(request), s.origin)
+            },
+            .Close(id) => Host.command(s.owner, 2, id, 0, [], []),
+            .Write(data) => Host.command(s.owner, 3, s.stream.id, 0, data, []),
+            .Binary(data) => Host.command(s.owner, 4, s.stream.id, 0, data, []),
+            .Schedule(at) => command(s, 5, at),
+            .Animate => command(s, 6, 0),
+            .Decode(seq) => {
+                let failure = jobs(mut s.pic, s.frame, packet)
+                s.now = Host.now()
+                if failure is .Some(reason) { send(mut s, .Fail(reason)) }
+                else { send(mut s, .Ready(seq)) }
+            },
+            .Paint(seq) => {
+                if !peek_android.paint(mut s.pic, s.frame) { send(mut s, .Fail(.Atlas)); continue }
+                let size = peek_stream.Size { w: s.pic.width, h: s.pic.height }
+                if size != s.view.canvas { layout(mut s, size) }
+                if !present(mut s) { send(mut s, .Fail(.Frame)); continue }
+                s.now = Host.now()
+                send(mut s, .Drawn(seq))
+            },
+            .Forget => {
+                Host.forget()
+                s.pic = peek_android.Picture {}
+                s.frame = peek_stream.Frame {}
+                s.decoder = peek_stream.Decoder { wait_for_key: true }
+                s.keys = peek_stream.Keyboard {}
+                s.pointer = peek_stream.Pointer { direct: s.panel.direct }
+            },
+            .Store { key, value } => Host.command(s.owner, 7, s.stream.id, 0, key, value),
+            .Clipboard(text) => { if s.stream.active { Host.command(s.owner, 8, s.stream.id, 0, text, []) } },
+            .Image(png) => { if s.stream.active { Host.command(s.owner, 9, s.stream.id, 0, png, []) } },
+            .Fetch(url) => Host.command(s.owner, 10, s.stream.id, 0, url, s.origin),
+            // No speculation, plugins, persistent cache, reload or level-2 viewport.
+            .First { .. } | .Host(_) | .Sample(_) | .HidePreview | .Watch(_) | .ProbeH264 | .Reload |
+            .RenewTicket | .ClearToken | .ClearTiles(_) | .OpenTiles { .. } | .CloseTiles | .Snapshot(_) |
+            .Save(_) | .Replay => {},
+        }
+    }
+}
+
+priv fn send(mut s: Screen, move event: peek_stream.Event) needs { Host, ui.WindowHost } {
+    let msg = peek_stream.Msg { id: s.stream.id, now: s.now, event: move event }
+    let effects = peek_stream.update(mut s.stream, move msg)
+    run(mut s, move effects, [])
+}

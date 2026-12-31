@@ -1,0 +1,88 @@
+/// Retained, tightly packed RGBA for either presenter. Only peek_stream's
+/// checked rectangles enter here. No platform objects in the session atlas.
+namespace peek_android
+
+pub struct Picture {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub rgba: Vec<u8> = []
+    atlas: Vec<u8> = []
+    pub decoded: Vec<u8> = []
+    offsets: Vec<u64> = []
+}
+
+/// Reserve one slab for the frame. Platform decoders scale to the target
+/// rectangle, in image order, and never borrow this memory across callbacks.
+pub fn prepare(mut pic: Picture, frame: peek_stream.Frame) -> bool {
+    pic.offsets.clear()
+    let n: u64 = 0
+    for op in frame.ops {
+        if op is .Draw { dst, image } {
+            if image != pic.offsets.len() { return false }
+            pic.offsets.push(n)
+            n += dst.w * dst.h * 4
+        }
+    }
+    if pic.offsets.len() != frame.images.len() || n > 200_000_000 { return false }
+    pic.offsets.push(n)
+    if pic.decoded.len() < n { pic.decoded.resize_u8(n, 0) }
+    true
+}
+
+pub fn offset(pic: Picture, image: u64) -> u64 { pic.offsets[image] }
+
+priv fn blit(mut dst: Vec<u8>, start: u64, stride: u64, src: [u8], at: u64, pitch: u64, w: u64, h: u64) {
+    for y in 0..h { dst.copy_from_slice((start + y * stride) * 4, src, (at + y * pitch) * 4, w * 4) }
+}
+
+priv fn tile(mut pic: Picture, t: peek_stream.Tile, put: bool) -> bool {
+    if t.file { return false }
+    if pic.atlas.len() == 0 {
+        if !put { return false }
+        pic.atlas.resize_u8(2048 * 2048 * 4, 0)
+    }
+    let r = t.dst
+    let slot = t.slot / 32 * 64 * 2048 + t.slot % 32 * 64
+    let screen = r.y * pic.width + r.x
+    if put { blit(mut pic.atlas, slot, 2048, pic.rgba, screen, pic.width, r.w, r.h) }
+    else { blit(mut pic.rgba, screen, pic.width, pic.atlas, slot, 2048, r.w, r.h) }
+    true
+}
+
+pub fn paint(mut pic: Picture, f: peek_stream.Frame) -> bool {
+    let w = f.head.width
+    if pic.width != w || pic.height != f.head.height {
+        pic.width = w
+        pic.height = f.head.height
+        pic.rgba = Vec.filled(w * pic.height * 4, 0u8)
+    }
+    for op in f.ops {
+        match op {
+            .Reset => { pic.atlas = [] },
+            .Put(t) => { if !tile(mut pic, t, true) { return false } },
+            .Get(t) => { if !tile(mut pic, t, false) { return false } },
+            .Copy { dst: r, sx, sy } => {
+                // memmove within each scanline and visit bottom first for a downward move.
+                for i in 0..r.h {
+                    let y = if sy < r.y { r.h - 1 - i } else { i }
+                    pic.rgba.copy_within(((r.y + y) * w + r.x) * 4, ((sy + y) * w + sx) * 4, r.w * 4)
+                }
+            },
+            .Draw { dst: r, image } => {
+                blit(mut pic.rgba, r.y * w + r.x, w, pic.decoded, pic.offsets[image] / 4, r.w, r.w, r.h)
+            },
+            .Fill { dst: r, color } => {
+                let at = (r.y * w + r.x) * 4
+                for x in 0..r.w { pic.rgba.put_u32_le(at + x * 4, color) }
+                for y in 1..r.h { pic.rgba.copy_within(at + y * w * 4, at, r.w * 4) }
+            },
+            .Pixels { dst: r, start } => {
+                for y in 0..r.h {
+                    let at = ((r.y + y) * w + r.x) * 4
+                    for x in 0..r.w { pic.rgba.put_u32_le(at + x * 4, f.pixels[start + y * r.w + x]) }
+                }
+            },
+        }
+    }
+    true
+}

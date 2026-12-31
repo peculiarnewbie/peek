@@ -1,0 +1,44 @@
+namespace oracle
+
+struct Session {
+    decoder: peek_stream.Decoder = peek_stream.Decoder {}
+    frame: peek_stream.Frame = peek_stream.Frame {}
+    pic: peek_android.Picture = peek_android.Picture {}
+}
+
+@export("begin")
+pub fn begin() -> u64 { std.hot.box_new<Session>(Session {}) }
+
+@export("finish")
+pub fn finish(h: u64) -> bool { std.hot.try_box_drop<Session>(h) }
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@export("compare")
+pub fn compare(h: u64, packet: [u8], oracle: [u8], digest: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return false }
+    defer { std.hot.box_put<Session>(h, move s) }
+    peek_stream.decode(mut s.decoder, packet, mut s.frame) ?? return false
+    if !peek_android.prepare(mut s.pic, s.frame) { return false }
+    let pos: u64 = 0
+    for i in 0..s.frame.images.len() {
+        let img = s.frame.images[i]
+        let end = img.start + img.len
+        if pos + img.len > oracle.len() { return false }
+        let want = oracle[pos..pos+img.len]
+        if img.source is .Spliced {
+            if !same(s.frame.jpeg.view_of()[img.start..end], want) { return false }
+        } else if !same(packet[img.start..end], want) { return false }
+        pos += img.len
+        let start = peek_android.offset(s.pic, i)
+        let n = peek_android.offset(s.pic, i+1) - start
+        if pos + n > oracle.len() { return false }
+        s.pic.decoded.copy_from_slice(start, oracle, pos, n)
+        pos += n
+    }
+    pos == oracle.len() && peek_android.paint(mut s.pic, s.frame) && same(std.crypto.sha256(s.pic.rgba), digest)
+}
