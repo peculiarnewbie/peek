@@ -106,6 +106,25 @@ pub fn columns(s: State) -> Vec<Column> {
     list
 }
 
+/// Keep the stored preference if an inventory has not arrived yet. Until a
+/// machine actually lists this plugin, the Machines page shows all cards.
+priv fn selected_plugin(s: State) -> str {
+    let name = s.pref("plugins-picked")
+    if !is_provider(name) { return "" }
+    for m in s.machines {
+        if (plugin_items(m).any { item => text(item,"name") == name }) { return name }
+    }
+    ""
+}
+
+pub fn plugin_availability(m: Machine) -> str {
+    if m.reach != .Up { return reach_label(m.reach) }
+    if m.inventory.status == "denied" { return "Pair again" }
+    if m.inventory.status == "failed" { return "Plugin list unavailable" }
+    if !has(m.data,"plugins") { return "Checking…" }
+    ""
+}
+
 pub fn health(m: Machine, item: std.json.Value) -> str {
     if !yes(item,"on") { return "Off" }
     if field(item,"missing").len() > 0 { return "Missing dependencies" }
@@ -153,7 +172,7 @@ priv fn inventory(mut s: State, i: u64, force: bool, now: u64, mut out: Vec<Effe
     if s.machines[i].reach == .Changed { return }
     let at = field(field(s.machines[i].data,"plugins"),"at").as_u64() ?? 0
     if !force && (s.machines[i].inventory.read != 0 || (!s.machines[i].inventory.runtime.is_null() &&
-        now >= at && now - at < 60000 && s.path == "/" && s.pref("plugins-picked").is_empty())) { return }
+        now >= at && now - at < 60000 && s.path == "/" && selected_plugin(s).is_empty())) { return }
     let id = s.issue()
     s.machines[i].inventory.read = id
     if !one_of(s.machines[i].inventory.status,["denied","failed"]) { s.machines[i].inventory.status = "loading" }

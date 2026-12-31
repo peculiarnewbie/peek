@@ -115,7 +115,7 @@ priv fn draw_panel<V,K: Kit<V>>( from: Machine, p: Panel, about_id: str, kit: K,
 
 priv fn draw_cards<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
     let names: Vec<str> = []
-    let filter = s.pref("plugins-picked")
+    let filter = selected_plugin(s)
     for from in s.machines {
         for p in from.panels {
             if !p.toolbar && (filter.is_empty() || filter == p.name) && !names.contains(p.name) { names.push(p.name.clone()) }
@@ -140,11 +140,26 @@ priv fn draw_cards<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
 priv fn draw_plugin<V,K: Kit<V>>(s: State, m: Machine, c: Column, kit: K, mut v: V) {
     kit.part(mut v,.Plugin,"${m.id}/${c.name}",m.name) { mut v =>
         let item = plugin_items(m).find { x => text(x,"name") == c.name } ?? std.json.Value.Null
-        if item.is_null() { kit.note(mut v,"health","Not installed") }
+        let blocked = plugin_availability(m)
+        if !blocked.is_empty() {
+            kit.note(mut v,"health",blocked)
+            if has(m.data,"plugins") {
+                let last = if item.is_null() { "Not installed" } else if yes(item,"on") { "On" } else { "Off" }
+                kit.note(mut v,"last","Last seen · $last")
+            }
+        } else if item.is_null() { kit.note(mut v,"health","Not installed") }
         else {
             kit.note(mut v,"health","${health(m,item)} ${text(item,"version")}")
+            if yes(item,"linked") { kit.note(mut v,"linked","Linked") }
+            for dep in elements(field(item,"missing")) {
+                if dep.as_str() is .Some(name) { kit.note(mut v,"need-$name","Needs $name") }
+            }
             if can_open(m,item) { kit.action(mut v,destination("/screen/${slug(s.machines.view_of(),m)}/${c.name}","Open",false)) }
             if can_restart(m,item) { kit.action(mut v,button("restart","Restart",.Plugin(.Restart(m.id.clone(),c.name.clone())))) }
+        }
+        if blocked.is_empty() {
+            if yes(field(m.data,"plugins"),"viewOnly") { kit.note(mut v,"access","View-only") }
+            else if item.is_null() && !yes(field(m.data,"plugins"),"remoteInstall") { kit.note(mut v,"access","Install locally") }
         }
         for offer in offers(m,c) {
             let label = match offer {
@@ -201,13 +216,38 @@ pub fn draw_machines<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
             let listed = s.pref("machines-view") == "list"
             kit.action(mut v,button("layout",if listed { "Grid" } else { "List" },.Preference("machines-view",if listed { "grid" } else { "list" })))
             kit.action(mut v,button("every","All plugins",.Provider(.Filter(""))))
+            let filter = selected_plugin(s)
+            let known = 0u64
+            for m in s.machines { if has(m.data,"plugins") { known += 1 } }
             for c in cols {
-                kit.action(mut v,Button { selected:s.pref("plugins-picked") == c.name,..button("filter-${c.name}",c.name,.Provider(.Filter(c.name.clone()))) })
+                let count = 0u64
+                for m in s.machines {
+                    if (plugin_items(m).any { item => yes(item,"on") && text(item,"name") == c.name }) { count += 1 }
+                }
+                let selected = filter == c.name
+                let next = if selected { "" } else { c.name.clone() }
+                kit.action(mut v,Button { selected,..button("filter-${c.name}","${c.name} $count/$known",.Provider(.Filter(next))) })
             }
             for m in s.machines {
                 kit.part(mut v,.Card,m.id,m.name) { mut v =>
                     draw_launchers(s,m,kit,mut v)
                     draw_host_update(m,kit,mut v)
+                    if filter.is_empty() {
+                        for item in plugin_items(m) {
+                            let name = text(item,"name")
+                            if is_provider(name) && !shortcut_apps(m).contains(name) {
+                                kit.action(mut v,button("compare-$name","Compare $name",.Provider(.Filter(name))))
+                            }
+                        }
+                    } else {
+                        for c in cols { if c.name == filter { draw_plugin(s,m,c,kit,mut v) } }
+                    }
+                    for provider in providers(m) {
+                        if text(provider,"name") == "plugins" && yes(provider,"frame") {
+                            kit.action(mut v,destination("/screen/${slug(s.machines.view_of(),m)}/plugins","Manage plugins",false))
+                            break
+                        }
+                    }
                     draw_cards(s,m,kit,mut v)
                 }
             }

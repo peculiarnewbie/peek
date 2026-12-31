@@ -389,3 +389,17 @@ test "only a matching public identity can clear a mismatch found by an update ch
     let _ = answer(mut s,s.machines[0].probe,JOBS)
     assert s.machines[0].reach == .Up
 }
+
+test "a plugin no machine lists cannot hide unrelated cards" {
+    let s = loaded("/")
+    let _ = update(mut s,.Provider(.Filter("gone")))
+    assert selected_plugin(s).is_empty() && s.pref("plugins-picked") == "gone"
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert !s.machines[0].panels.is_empty() && s.machines[0].panels[0].read != 0
+    let _ = update(mut s,.Provider(.Filter("off")))
+    assert selected_plugin(s) == "off"
+    s.machines[0].inventory.status = "denied"
+    assert plugin_availability(s.machines[0]) == "Pair again"
+    s.machines[0].reach = .Down
+    assert plugin_availability(s.machines[0]) == "Offline"
+}

@@ -62,7 +62,7 @@ priv fn with_peers(s: State, i: u64, name: str, body: std.json.Value) -> std.jso
 priv fn read_panel(mut s: State, i: u64, name: str, bar: bool, invalidated: bool, mut out: Vec<Effect>) {
     let place = if bar { "toolbar" } else { "card" }
     if s.machines[i].reach == .Changed || !advertised(s.machines[i], name, place) { return }
-    let filter = s.pref("plugins-picked")
+    let filter = selected_plugin(s)
     if !bar && (s.hidden || s.path != "/" || s.machines[i].reach != .Up || (!filter.is_empty() && filter != name)) { return }
     let j = s.machines[i].panels.len()
     for k in 0u64..j {
