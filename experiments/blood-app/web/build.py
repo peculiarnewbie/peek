@@ -68,3 +68,7 @@ if "--compare" in sys.argv:
     inline = js.replace("BOOT_BYTES", base64.b64encode((SITE / "early.wasm").read_bytes()).decode())
     assert "</script" not in inline and len(inline) > 10000
     (SITE / "preview.html").write_text(html.replace('<script type="module"', '<script>' + inline + '</script><script type="module"'))
+else:
+    # A normal build after a benchmark must not serve stale variants.
+    for file in ["combined.html", "combined.wasm", "preview.html", "early.wasm"]:
+        (SITE / file).unlink(missing_ok=True)

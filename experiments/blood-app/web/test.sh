@@ -2,7 +2,7 @@
 # Run serially, including across browsers. Each part owns its rig and profile.
 set -eu
 cd "$(dirname "$0")"
-if [ "$#" = 0 ]; then set -- input pixels cache preview; fi
+if [ "$#" = 0 ]; then set -- input pixels cache preview selection; fi
 for part in "$@"; do
   case "$part" in
     input|pixels)
@@ -17,6 +17,7 @@ for part in "$@"; do
       if [ "$part" = pixels ]; then nice bun pixels.ts vp8; fi ;;
     cache) nice bun cache.ts; nice bun cache.ts rust ;;
     preview) nice bun preview.ts ;;
+    selection) nice bun selection.ts ;;
     loads) nice bun measure.ts compare ;;
     frames) nice bun measure.ts frames ;;
     *) echo "Unknown part $part" >&2; exit 1 ;;
