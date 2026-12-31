@@ -5,12 +5,26 @@ pub fn sample(page:str) -> peek_core.State {
     if page == "welcome" { return s }
     let start = peek_core.update(mut s,.Start)
     let .Load(id) = start[0] else { return s }
-    let path = if page == "plugins" { "/plugins" } else if page == "desktop" { "/screen/desk" } else { "/" }
+    let desk = ["desktop","live","sleep","blocked","dock","keys","stats"].any { name => name == page }
+    let path = if page == "plugins" { "/plugins" } else if desk { "/screen/desk" } else { "/" }
     let _ = peek_core.update(mut s,.Loaded { id,path,search:"",hash:"",
         values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
     s.machines[0].reach = .Up
     s.machines[1].reach = .Down
-    if page == "stream" || page == "keyboard" { let _ = peek_core.update(mut s,.Settings(page.clone(),"")) }
+    if desk && page != "desktop" {
+        let id = s.desktop.session
+        let _ = peek_core.update(mut s,.Desktop(id,.Live))
+        let _ = peek_core.update(mut s,.Desktop(id,.FirstFrame))
+        s.desktop.sleeping = page == "sleep"
+        s.desktop.blocked = page == "blocked"
+        s.desktop.keys = page == "keys"
+        s.desktop.keyboard = page == "dock"
+        if page == "stats" { let _ = peek_core.update(mut s,.Preference("stats","open")) }
+    }
+    if (["stream","keyboard","general","toolbar","machines-settings","plugins-settings"].any { name => name == page }) {
+        let key = page.strip_suffix("-settings") ?? page.clone()
+        let _ = peek_core.update(mut s,.Settings(key,""))
+    }
     return s
 }
 
