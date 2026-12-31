@@ -1,0 +1,137 @@
+namespace peek_web
+
+extern service Input {
+    fn timer(id: u64, at: u64) = "peek_timer"
+    fn animate(id: u64) = "peek_motion"
+    fn lock() = "peek_lock"
+    fn paste(id: u64) = "peek_paste"
+}
+
+priv fn held(flags: u32) -> Vec<peek_stream.Mod> {
+    let mods: Vec<peek_stream.Mod> = []
+    if flags & 1 != 0 { mods.push(.Ctrl) }
+    if flags & 2 != 0 { mods.push(.Alt) }
+    if flags & 4 != 0 { mods.push(.Shift) }
+    if flags & 8 != 0 { mods.push(.Meta) }
+    move mods
+}
+
+priv fn act(mut d: Desktop, move a: peek_stream.Actions) -> bool needs { Browser, Canvas, Input } {
+    for msg in a.messages { send(mut d, .Input(msg.clone())) }
+    if a.schedule is .Some(at) { Input.timer(d.s.id, at) }
+    if a.animate { Input.animate(d.s.id) }
+    if a.vibrate { Browser.vibrate() }
+    !a.browser
+}
+
+priv fn point(mut d: Desktop, e: peek_stream.PointerEvent) needs { Browser, Canvas, Input } {
+    if e is .Reset { d.paste_until = 0 }
+    let before = peek_stream.shown(d.view)
+    let a = peek_stream.pointer(mut d.pointer, mut d.view, mut d.keys, e, d.now)
+    let _ = act(mut d, move a)
+    let b = peek_stream.shown(d.view)
+    if b.w != before.w || b.left != before.left || b.top != before.top { place(mut d) }
+    Browser.point(b.left + d.pointer.cursor.x * b.w, b.top + d.pointer.cursor.y * b.h, d.touch)
+}
+
+/// Input is attached to the stage/canvas. Browser defaults on toolbar
+/// controls, including keyboard activation, never enter this dispatch.
+@export("peek_input")
+pub fn input(handle: u64, id: u64, now: f64, kind: u32, flags: u32, code: [u8], pid: u32,
+    x: f64, y: f64, buttons: u32, ratio: f64) -> bool needs { Browser, Canvas, Input } {
+    let .Some(d) = std.hot.try_box_take<Desktop>(handle) else { return false }
+    defer { std.hot.box_put<Desktop>(handle, move d) }
+    if id != d.s.id { return false }
+    d.now = now.to_u64()
+    if kind == 1 {
+        let size = d.view.canvas
+        geometry(mut d, size, x, y, ratio)
+        return false
+    }
+    if kind == 2 || kind == 3 {
+        if kind == 3 || flags & 3 != 3 {
+            point(mut d, .Reset)
+            send(mut d, .Contact(.Reset))
+        }
+        if kind == 2 {
+            let active = flags & 1 != 0 && (!d.pause || flags & 2 != 0)
+            send(mut d, .Visibility { active, awake: active })
+            status(d)
+        }
+        return false
+    }
+    if kind == 4 {
+        point(mut d, .Reset)
+        d.pointer.direct = flags != 0
+        Browser.store("touch", if d.pointer.direct { "direct" } else { "trackpad" })
+        status(d)
+        return false
+    }
+    if d.s.phase != .Open || !d.s.active { return false }
+    if kind == 5 {
+        let a = peek_stream.key_tick(mut d.keys, d.now)
+        let _ = act(mut d, move a)
+        point(mut d, .Tick)
+    } else if kind == 6 { point(mut d, .Animate) }
+    else if kind == 7 || kind == 8 {
+        if d.s.view_only || d.s.blocked || flags & 64 != 0 { return false }
+        d.keys.rules.local_codes = if flags & 128 != 0 { [] } else { ["MetaLeft", "MetaRight"] }
+        let k = peek_stream.Key {
+            code: std.bytes.to_str(code) ?? return false, down: kind == 7,
+            held: .Some(held(flags)), repeat: flags & 16 != 0, graph: flags & 32 != 0, clipboard: d.s.clipboard,
+        }
+        let a = peek_stream.key(mut d.keys, k, d.now)
+        if k.code == "KeyV" && a.browser && a.schedule is .Some(at) { d.paste_until = at }
+        return act(mut d, move a)
+    } else if kind == 9 {
+        let text = std.bytes.to_str(code) ?? return false
+        if text != "" {
+            let a = peek_stream.dock(mut d.keys, .Draft(move text), d.now)
+            return act(mut d, move a)
+        }
+    } else if kind == 10 || kind == 11 {
+        if d.paste_until == 0 || d.now > d.paste_until { return false }
+        if kind == 10 && code.len() == 0 && flags != 0 && d.s.config.images {
+            Input.paste(id)
+            return true
+        }
+        d.paste_until = 0
+        if kind == 11 { send(mut d, .PasteImage(owned(code))) }
+        let text = if kind == 10 { std.bytes.to_str(code) ?? "" } else { "" }
+        let a = peek_stream.paste(mut d.keys, text)
+        return act(mut d, move a)
+    } else if kind == 12 { Input.lock() }
+    else if kind >= 20 && kind <= 24 {
+        let touch = flags & 256 != 0
+        let locked = flags & 512 != 0
+        let finger = pid.to_u64()
+        let at = peek_stream.Point { x, y }
+        let bits = (buttons & 31).to_u8()
+        if d.watch && kind != 24 {
+            let contact: peek_stream.Contact = if kind == 20 { .Down { id: finger, touch, primary: flags & 1024 != 0 } }
+                else if kind == 21 && bits != 0 { .Move(finger) } else { .Up(finger) }
+            send(mut d, .Contact(contact))
+        }
+        if !touch {
+            let a = peek_stream.Actions {}
+            peek_stream.sync_keys(mut d.keys, held(flags), "", flags & 32 != 0, mut a)
+            let _ = act(mut d, move a)
+        }
+        d.touch = touch || locked
+        let e: peek_stream.PointerEvent = if kind == 24 { .Wheel { delta: at, mode: bits } }
+            else if touch {
+                if kind == 20 { .Down { id: finger, at } }
+                else if kind == 21 && bits != 0 { .Move { id: finger, at } }
+                else { .Lift { id: finger, cancel: kind != 22 } }
+            } else if kind == 23 { .Reset }
+            else if locked { .Locked { delta: at, buttons: bits } }
+            else { .Mouse { at, buttons: bits, up: kind == 22 } }
+        point(mut d, e)
+    }
+    true
+}
+
+test "DOM modifier flags preserve physical key roles" {
+    assert held(15) == [peek_stream.Mod.Ctrl, .Alt, .Shift, .Meta]
+    assert held(256).len() == 0
+}

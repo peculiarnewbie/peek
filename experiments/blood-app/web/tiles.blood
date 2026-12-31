@@ -1,0 +1,54 @@
+namespace peek_web
+
+/// One worker, two synchronous handles. A short read/write or invalid
+/// checksum aborts the batch before the browser can publish any recalls.
+extern service Files {
+    fn inventory(data: [u8]) = "peek_inventory"
+    fn write(slot: u32, data: [u8]) -> bool = "peek_write_tile"
+    fn read(slot: u32, mut data: [u8]) -> bool = "peek_read_tile"
+    fn pixels(data: [u8]) = "peek_tile_pixels"
+    fn commit(data: [u8]) -> bool = "peek_commit"
+}
+
+struct Cache {
+    index: peek_stream.Index
+    block: Vec<u8> = []
+}
+
+@export("peek_restore")
+pub fn restore(data: [u8], available: u64, pixels: u64) -> u64 needs { Files } {
+    let index = peek_stream.restore(data, pixels) ?? return 0
+    if !peek_stream.enough_space(available, pixels) { return 1 }
+    Files.inventory(peek_stream.inventory(index))
+    std.hot.box_new<Cache>(Cache { index: move index })
+}
+
+@export("peek_recall_tile")
+pub fn recall_tile(h: u64, slot: u32) -> bool needs { Files } {
+    let .Some(c) = std.hot.try_box_take<Cache>(h) else { return false }
+    defer { std.hot.box_put<Cache>(h, move c) }
+    c.block.resize_u8(peek_stream.TILE_BYTES, 0)
+    if !Files.read(slot, mut c.block) { return false }
+    peek_stream.recalled(mut c.index, slot.to_u64(), c.block) ?? return false
+    Files.pixels(c.block)
+    true
+}
+
+@export("peek_save_tile")
+pub fn save_tile(h: u64, slot: u32, hash: u64, w: u32, height: u32, data: [u8], now: f64) -> f64 needs { Files } {
+    let .Some(c) = std.hot.try_box_take<Cache>(h) else { return 0.0 }
+    defer { std.hot.box_put<Cache>(h, move c) }
+    let dst = peek_stream.Rect { x: 0, y: 0, w: w.to_u64(), h: height.to_u64() }
+    peek_stream.block(dst, data, mut c.block) ?? return 0.0
+    if !Files.write(slot, c.block) { return 0.0 }
+    peek_stream.saved(mut c.index, slot.to_u64(), hash, c.block, now.to_u64()) ?? return 0.0
+    (c.index.due ?? 0).to_f64()
+}
+
+@export("peek_commit_tiles")
+pub fn commit_tiles(h: u64) -> bool needs { Files } {
+    let .Some(c) = std.hot.try_box_take<Cache>(h) else { return false }
+    defer { std.hot.box_put<Cache>(h, move c) }
+    if c.index.due is .None { return true }
+    Files.commit(peek_stream.commit(mut c.index))
+}
