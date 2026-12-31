@@ -44,3 +44,38 @@ test "typed settings, rule editors and dock geometry can be consumed without key
         assert keyboard_view(s).rows.len() == 5
     }
 }
+
+test "machine settings expose fleet status, scope changes and automatic half resolution" {
+    let s = loaded("/screen/desk")
+    let session = s.desktop.session
+    let _ = update(mut s,.Desktop(session,.Welcome { monitor:0,monitors:[(1921,1081)],view_only:false,clipboard:true }))
+    let _ = update(mut s,.Desktop(session,.Scale(2)))
+    let _ = update(mut s,.Settings("stream","first"))
+    assert settings_view(s).groups[0].rows[3].value == "961 × 541 (half)"
+    let _ = update(mut s,.Settings("stream",""))
+    assert settings_view(s).groups[0].rows[3].value.is_empty()
+    s.machines[0].reach = .Up
+    put(mut s.machines[0].data,"update",string("2"))
+    s.fleet.message = "All up to date"
+    let _ = update(mut s,.Settings("machines",""))
+    let page = settings_view(s)
+    assert page.fleet is .Some(f) && f.progress.text.is_empty() && f.upgrade is .Some(_)
+    assert page.groups[0].reach == .Some(.Up) && page.groups[0].status == "Online"
+    assert page.groups[0].rows[0].control is .Actions(buttons) && buttons.len() == 4
+    assert page.groups[1].rows[0].control is .Actions(buttons) && buttons.len() == 2
+}
+
+test "direct view-only controls do not issue host changes and successful upgrades reload" {
+    let s = State.new(.Direct,false,"https://desk.home.ts.net","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,path:"/",values:[],search:"",hash:"" })
+    assert s.machines[0].name == "desk.home.ts.net"
+    s.desktop.view_only = true
+    assert update(mut s,.Host("own",.Restart)).is_empty()
+    s.desktop.view_only = false
+    let _ = update(mut s,.Host("own",.Upgrade))
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"t":"updated","to":"2","instance":"old"}"#)
+    let _ = update(mut s,.Timer(s.machines[0].updating.timer,12347678))
+    let back = answer(mut s,s.machines[0].updating.request,r#"{"protocol":4,"id":"desk","instance":"new","version":"2"}"#)
+    assert back[0] is .Reload
+}

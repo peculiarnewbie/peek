@@ -8,6 +8,7 @@ pub enum HostStep { Idle, Capability, Check, Upgrade, Restart, Waiting, Returnin
 pub struct HostUpdate {
     pub step: HostStep = .Idle
     pub message: str = ""
+    pub current: bool = false
     pub error: str = ""
     priv quiet: bool = false
     priv request: u64 = 0
@@ -18,7 +19,7 @@ pub struct HostUpdate {
 }
 
 priv fn host_action(mut s: State, i: u64, action: HostAction, quiet: bool, mut out: Vec<Effect>) {
-    if s.machines[i].updating.step != .Idle { return }
+    if s.machines[i].updating.step != .Idle || (s.direct && s.desktop.view_only) { return }
     if !s.direct && (s.machines[i].reach != .Up || s.machines[i].probe != 0) { return }
     let request = s.issue()
     let state = HostUpdate { request,quiet }
@@ -97,6 +98,7 @@ priv fn host_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
             post(mut out,request,s.machines[i],"/api/update",json(r#"{"check":true}"#),130000)
         },
         .Check if ok && tag == "checked" && field(data,"version").is_str() => {
+            s.machines[i].updating.current = text(data,"update").is_empty()
             put(mut s.machines[i].data,"version",field(data,"version"))
             put(mut s.machines[i].data,"update",field(data,"update"))
             save_machines(s,mut out)
@@ -114,6 +116,7 @@ priv fn host_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         .Returning => {
             if ok && own && (state.instance.is_empty() || text(data,"instance") != state.instance) &&
                 (state.version.is_empty() || text(data,"version") == state.version) {
+                if s.direct && !state.version.is_empty() { out.push(.Reload) }
                 learn(mut s.machines[i],data)
                 save_machines(s,mut out)
             } else if r.now >= state.deadline {

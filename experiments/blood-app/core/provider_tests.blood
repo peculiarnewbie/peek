@@ -102,3 +102,19 @@ test "view-only and replacement pairings invalidate a toolbar action without unp
     replace_pairing(mut s,"first","desk.example.test")
     assert pinned(s,"first","jobs") && update(mut s,.Provider(.Press(read,0))).is_empty()
 }
+
+test "live card media disappears on disconnect and is never saved to cards or records" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let bytes:Vec<u8> = [255,216,255,192,0,17,8,0,200,1,64,3,1,17,0,2,17,0,3,17,0,255,217]
+    let jpeg = std.enc.base64_str(bytes.view_of(),.Standard)
+    let item = object([("kind",string("thumbnail")),("alt",string("Desk")),("jpeg",string(jpeg))])
+    let data = object([("t",string("view")),("view",object([("items",array([item.clone()]))])),
+        ("record",object([("preview",item),("state",string("ready"))]))])
+    let saved = answer(mut s,s.machines[0].panels[0].read,data.encode())
+    for effect in saved { if effect is .Save(_,body) { assert !body.expose().contains(jpeg) } }
+    assert machines_view(s).cards[0].providers[0].items[0] is .Thumbnail { .. }
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,"{}")
+    assert machines_view(s).cards[0].providers.is_empty()
+}

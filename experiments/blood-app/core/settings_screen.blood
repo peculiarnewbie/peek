@@ -35,6 +35,9 @@ pub struct Group {
     pub note:str = ""
     pub help:str = ""
     pub rows:Vec<SettingsRow> = []
+    pub reach:Option<Reach> = .None
+    pub status:str = ""
+    pub tone:Tone = .Normal
 }
 
 pub struct SettingsPage {
@@ -46,6 +49,7 @@ pub struct SettingsPage {
     pub scopes:Vec<Button> = []
     pub groups:Vec<Group> = []
     pub plugins:Option<Plugins> = .None
+    pub fleet:Option<FleetView> = .None
 }
 
 priv fn row(s:State, key:str, title:str, desc:str, move control:RowControl) -> SettingsRow {
@@ -118,8 +122,10 @@ priv fn stream_group(s:State, device:str) -> Group {
     let current = (s.direct || s.scope == s.current) && mon < s.desktop.monitors.len()
     if current {
         let size = s.desktop.monitors[mon]
-        let factor = if field(cfg,"scale").as_u64() == .Some(2) { 2u64 } else { 1u64 }
+        let auto = text(cfg,"scale") == "auto"
+        let factor = if auto { s.desktop.sent_scale } else { field(cfg,"scale").as_u64() ?? 1 }
         scale.value = "${(size.0+factor-1)/factor} × ${(size.1+factor-1)/factor}"
+        if auto && factor == 2 { scale.value.push(" (half)") }
     }
     group.rows.push(move scale)
     group.rows.push(choice(s,"soft","Motion","Soft: changing parts at half resolution.",[("Sharp",boolean(false)),("Soft",boolean(true))]))
@@ -228,18 +234,38 @@ priv fn shortcut_groups(s:State, device:str) -> Vec<Group> {
 
 priv fn machine_groups(s:State) -> Vec<Group> {
     let groups:Vec<Group> = []
+    if s.machines.is_empty() { groups.push(Group { help:"No machines paired." }) }
     for m in s.machines {
         let g = Group { title:m.name.clone(),note:m.host.clone() }
-        let actions:Vec<Button> = [button("check","Check for updates",.Host(m.id.clone(),.Check)),button("restart","Restart peek",.Host(m.id.clone(),.Restart))]
-        if !s.direct {
-            actions.push(destination("/screen/${slug(s.machines.view_of(),m)}",m.name,false))
-            actions.push(icon_button("forget","Forget ${m.name}",.X,.Forget(m.id.clone())))
+        let version = text(m.data,"version")
+        let available = text(m.data,"update")
+        let actions:Vec<Button> = []
+        let idle = m.updating.step == .Idle
+        if s.direct {
+            if !s.desktop.view_only && !version.is_empty() {
+                let label = if !idle { m.updating.message.clone() } else if available.is_empty() { "Check for updates" } else { "Update to $available" }
+                let verb:HostAction = if available.is_empty() { .Check } else { .Upgrade }
+                actions.push(Button { enabled:idle,..button("update",label,.Host(m.id.clone(),verb)) })
+                actions.push(Button { enabled:idle,..button("restart","Restart peek",.Host(m.id.clone(),.Restart)) })
+                if m.updating.current { g.help = "Up to date"; g.tone = .Good }
+            }
+        } else {
+            g.reach = .Some(m.reach)
+            g.status = reach_label(m.reach)
+            if !available.is_empty() {
+                if !version.is_empty() { version.push(" · ") }
+                version.push("$available available")
+                if m.reach == .Up { actions.push(Button { enabled:idle,kind:.Primary,..button("update","Update",.Host(m.id.clone(),.Upgrade)) }) }
+            }
+            if m.reach == .Up { actions.push(Button { enabled:idle,..button("restart","Restart",.Host(m.id.clone(),.Restart)) }) }
+            actions.push(destination("/screen/${slug(s.machines.view_of(),m)}","Open",false))
+            actions.push(destination(app_path(s,m,"plugins"),"Plugins",false))
+            if !m.updating.message.is_empty() { g.help = m.updating.message.clone(); g.tone = .Busy }
         }
-        if update_row(m) is .Some(u) {
-            g.help = u.message.text.clone()
-            if u.upgrade is .Some(b) { actions.push(b.clone()) }
+        if !m.updating.error.is_empty() { g.help = m.updating.error.clone(); g.tone = .Error }
+        if !s.direct || !version.is_empty() {
+            g.rows.push(SettingsRow { key:m.id.clone(),title:"peek",value:version,control:.Actions(actions) })
         }
-        g.rows.push(SettingsRow { key:m.id.clone(),title:"peek",value:text(m.data,"version"),control:.Actions(actions) })
         if has(s.tile_settings,m.id) {
             let on = yes(s.tile_settings,m.id)
             g.rows.push(SettingsRow { key:"tiles",title:"Remember screen tiles",
@@ -283,10 +309,17 @@ pub fn settings_view(s:State) -> SettingsPage {
         "keyboard" => page.groups.push(keyboard_group(s)),
         "general" => page.groups = general(s,device),
         "toolbar" => page.groups = shortcut_groups(s,device),
-        "machines" => page.groups = machine_groups(s),
+        "machines" => {
+            page.groups = machine_groups(s)
+            if !s.direct && !s.machines.is_empty() { page.fleet = .Some(fleet_view(s)) }
+        },
         "plugins" if !s.direct => page.plugins = .Some(plugins_view(s)),
-        "plugins" => page.groups.push(Group { rows:[SettingsRow { key:"plugins",title:"Plugins",
-            control:.Actions([button("manage","Manage plugins",.Frame(.Open("plugins","")))]) }] }),
+        "plugins" => {
+            if !s.machines.is_empty() && (providers(s.machines[0]).any { p => text(p,"name") == "plugins" && yes(p,"frame") }) {
+                page.groups.push(Group { rows:[SettingsRow { key:"plugins",title:"Plugins",
+                    control:.Actions([button("manage","Manage plugins",.Frame(.Open("plugins","")))]) }] })
+            } else { page.groups.push(Group { help:"This machine has no plugins page (an older peek)." }) }
+        },
         _ => {},
     }
     page

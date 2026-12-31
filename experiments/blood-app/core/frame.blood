@@ -83,6 +83,7 @@ priv fn open_page(mut s: State, name: str, route: str, replace: bool, mut out: V
     if (!name.is_empty() && !is_provider(name)) || (!route.is_empty() && !is_route(route)) { return }
     let i = s.index(s.current) ?? return
     if s.direct {
+        s.section = ""
         if name != s.page {
             close_frame(mut s,mut out)
             s.page = name.clone()

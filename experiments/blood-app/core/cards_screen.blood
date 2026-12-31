@@ -27,10 +27,8 @@ pub struct MachineList {
     pub cards:Vec<MachineCard> = []
     pub unavailable:Vec<UnavailableCard> = []
     pub listed:bool
-    pub check:Button
-    pub upgrade:Option<Button> = .None
-    pub progress:Note
-    pub errors:Vec<str>
+    pub fleet:FleetView
+    pub errors:Vec<str> = []
     pub filters_title:str = "Plugins"
     pub filters:Vec<PluginFilter> = []
     pub form:Option<PairForm> = .None
@@ -241,10 +239,11 @@ pub fn plugins_view(s:State) -> Plugins {
 priv fn update_row(m:Machine) -> Option<UpdateRow> {
     let available = text(m.data,"update")
     if !m.updating.message.is_empty() { return .Some(UpdateRow { message:Note { text:m.updating.message.clone(),tone:.Busy } }) }
-    if !m.updating.error.is_empty() { return .Some(UpdateRow { message:Note { text:m.updating.error.clone(),tone:.Error } }) }
-    if available.is_empty() { return .None }
-    let row = UpdateRow { message:Note { text:"peek $available is available",tone:.Quiet } }
-    if m.reach == .Up { row.upgrade = .Some(Button { kind:.Primary,..button("upgrade","Update",.Host(m.id.clone(),.Upgrade)) }) }
+    let can_update = !available.is_empty() && m.reach == .Up
+    if !can_update && m.updating.error.is_empty() { return .None }
+    let row = UpdateRow { message:if m.updating.error.is_empty() { Note { text:"peek $available is available",tone:.Quiet } }
+        else { Note { text:m.updating.error.clone(),tone:.Error } } }
+    if can_update { row.upgrade = .Some(Button { kind:.Primary,..button("upgrade","Update",.Host(m.id.clone(),.Upgrade)) }) }
     .Some(row)
 }
 
@@ -274,27 +273,39 @@ priv fn machine_card(s:State, m:Machine, filter:str, cols:[Column]) -> MachineCa
     card
 }
 
-pub fn machines_view(s:State) -> MachineList {
-    let cols = columns(s)
-    let filter = selected_plugin(s)
+pub struct FleetView {
+    pub check:Button
+    pub upgrade:Option<Button> = .None
+    pub progress:Note
+    pub errors:Vec<str>
+}
+
+pub fn fleet_view(s:State) -> FleetView {
     let busy = fleet_busy(s)
     let online = 0u64
     let available = 0u64
-    let known = 0u64
     for m in s.machines {
-        if has(m.data,"plugins") { known += 1 }
         if m.reach != .Up { continue }
         online += 1
         if !text(m.data,"update").is_empty() { available += 1 }
     }
     let checking = s.fleet.busy && s.fleet.action == .Check
-    let page = MachineList { header:header(s,false),listed:s.pref("machines-view") == "list",
+    let page = FleetView {
         check:Button { enabled:online > 0 && !busy,..button("check",if checking { "Checking…" } else { "Check for updates" },.Host("",.Check)) },
-        progress:Note { text:s.fleet.message.clone(),tone:if busy { .Busy } else { .Good } },errors:s.fleet.errors.clone() }
+        progress:Note { text:if available > 0 { "" } else { s.fleet.message.clone() },tone:if busy { .Busy } else { .Good } },errors:s.fleet.errors.clone() }
     if available > 0 {
         page.upgrade = .Some(Button { enabled:!busy,kind:.Primary,..button("all",if s.fleet.busy && !checking { "Updating…" }
             else { "Update all ($available)" },.Host("",.Upgrade)) })
     }
+    page
+}
+
+pub fn machines_view(s:State) -> MachineList {
+    let cols = columns(s)
+    let filter = selected_plugin(s)
+    let page = MachineList { header:header(s,false),listed:s.pref("machines-view") == "list",fleet:fleet_view(s) }
+    let known = 0u64
+    for m in s.machines { if has(m.data,"plugins") { known += 1 } }
     if s.pairing.open { page.form = .Some(pair_form(s)) }
     if !cols.is_empty() { page.filters.push(PluginFilter { action:Button { selected:filter.is_empty(),kind:.Tag,..button("all-plugins","All",.Provider(.Filter(""))) } }) }
     for c in cols {

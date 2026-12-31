@@ -184,6 +184,7 @@ pub fn built_ins(windows: bool) -> Vec<std.json.Value> {
 }
 
 test "saved Send keys retain the first 32, or drop a broken menu in full" {
+    assert MAX_SEND_KEYS == 32
     let list: Vec<std.json.Value> = []
     for i in 1u64..=40u64 {
         list.push(object([("mods", json(r#"["ctrl"]"#)), ("key", string("F$i"))]))

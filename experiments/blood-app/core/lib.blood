@@ -461,6 +461,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             s.recording = 0
             s.section = section.clone()
             s.scope = scope.clone()
+            if section == "machines" || section == "plugins" { probe_all(mut s,mut out) }
             if section == "toolbar" {
                 for i in 0u64..s.machines.len() {
                     if s.machines[i].id == scope || scope.is_empty() { refresh_toolbar(mut s,i,true,mut out) }

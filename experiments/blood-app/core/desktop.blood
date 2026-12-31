@@ -6,6 +6,7 @@ pub struct Desktop {
     pub fn_keys: bool = false
     pub watching: Vec<str> = []
     pub pages: std.json.Value = .Null
+    pub sent_scale:u64 = 1
     pub offer_help: str = ""
     pub offer_expired: bool = false
     pub offer_code: str = ""
@@ -43,6 +44,7 @@ pub enum DesktopMsg {
     BadOrigin
     Outdated
     Welcome { monitor: u64, monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool }
+    Scale(u8)
     Blocked(bool)
     Fullscreen(bool)
     Sas(bool)
@@ -138,7 +140,7 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
         s.current = id.clone()
     }
     if s.path == "/" && dest != "/" { stop_cards(mut s) }
-    if dest != s.path { s.section = ""; s.recording = 0 }
+    if navigate || dest != s.path { s.section = ""; s.recording = 0 }
     s.path = dest.clone()
     s.page = next_page
     s.route = if !id.is_empty() && parts.len() == 3 { parts[2].clone() } else { "" }
@@ -215,6 +217,7 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
             }
         },
         .Blocked(v) => s.desktop.blocked = v,
+        .Scale(n) => s.desktop.sent_scale = if n == 2 { 2 } else { 1 },
         .Fullscreen(v) => s.desktop.fullscreen = v,
         .Sas(ok) => s.desktop.sas = if ok { "Sent." } else { "Not sent." },
     }

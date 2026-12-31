@@ -208,9 +208,11 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
 }
 
 priv fn probe_all(mut s: State, mut out: Vec<Effect>) {
-    if s.direct || !s.current.is_empty() || s.hidden { return }
-    s.poll = s.issue()
-    out.push(.After(s.poll, 10000))
+    if s.direct || s.hidden { return }
+    if s.current.is_empty() {
+        s.poll = s.issue()
+        out.push(.After(s.poll, 10000))
+    } else if s.section != "machines" && s.section != "plugins" { return }
     for i in 0u64..s.machines.len() {
         let request = s.issue()
         s.machines[i].probe = request
