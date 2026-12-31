@@ -293,7 +293,7 @@ fn load_asset(dir: str, from_disk: bool, name: str) -> Option<std.bytes.Bytes> n
 }
 
 fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C, peek.server.Brotli } fails { Error } {
-    let files: [(str, str, str); 6] = [
+    let files: Vec<(str,str,str)> = [
         ("/", "index.html", "text/html; charset=utf-8"),
         ("/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "sw.js", "text/javascript"),
@@ -301,12 +301,24 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
         ("/icon-192.png", "icon-192.png", "image/png"),
         ("/icon-512.png", "icon-512.png", "image/png"),
     ]
+    // A development build may split the viewer across ES modules and
+    // WebAssembly. Only serve these known assets from --client DIR.
+    if from_disk {
+        for name in ["desktop.js","app.js","tiles.js","qr.js","desktop.wasm","app.wasm","tiles.wasm"] {
+            let mime = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript" }
+            files.push(("/$name",name.clone(),mime))
+        }
+    }
     let found: Vec<peek.server.Asset> = []
     for f in files {
-        let body = load_asset(dir, from_disk, f.1) ?? return wrong("$dir/${f.1} is missing: build the client, or omit --client to use the embedded bundle")?
+        let .Some(body) = load_asset(dir, from_disk, f.1) else {
+            if f.1.ends_with(".wasm") || (f.1.ends_with(".js") && f.1 != "sw.js") { continue }
+            return wrong("$dir/${f.1} is missing: build the client, or omit --client to use the embedded bundle")?
+        }
+        let etag = if from_disk { "W/\"${std.enc.hex_str(std.crypto.sha256(body))}\"" } else { "" }
         let gzip = peek.server.gzip(body)
         let br = peek.server.brotli(body)
-        found.push(peek.server.Asset { path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
+        found.push(peek.server.Asset { etag, path: f.0.clone(), content_type: f.2.clone(), body: move body, gzip: move gzip, br: move br })
     }
     let sdk: Option<std.bytes.Bytes> = .None
     if from_disk {
