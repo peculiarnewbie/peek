@@ -294,3 +294,18 @@ test "cache corruption covers interrupted overwrite, short read, and missing slo
     assert (try recalled(mut restored, 0, rgba)) is .Err(_)
     assert inventory(restore([], TILE_BYTES)?).len() == 0
 }
+
+test "randomized fields of every control type leave the socket usable" {
+    let s = session(0)?
+    let seed = 13u32
+    for pair in [("hello","mon"),("clip","s"),("clipimg","id"),("cur","c"),("stat","fps"),("blocked","v"),
+        ("sas","why"),("pong","n"),("paircode","code"),("from","m")] {
+        for i in 0..48u64 {
+            let data = "{\"t\":\"${pair.0}\",\"${pair.1}\":"
+            for _ in 0..i { data.push_byte(random(mut seed) & 127) }
+            data.push("}")
+            let _ = step(mut s, 3, .Text(move data))
+            assert s.phase == .Open && s.pending.len() == 0
+        }
+    }
+}

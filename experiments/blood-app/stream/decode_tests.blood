@@ -226,3 +226,26 @@ test "warm video decoders wait for a key after a stream switch" {
     decode(mut d, b, mut f)?
     assert f.ops.len() == 0
 }
+
+test "every image format rejects prefixes including the untagged baseline" {
+    let full = Vec.filled(625, 0u8)
+    full.put_u16_le(0, 0xd8ff)
+    full.put_u16_le(20, 0xc0ff)
+    full.put_u16_le(39, 0xdbff)
+    full.put_u16_le(609, 0xdaff)
+    full.put_u16_le(611, 0x0c00)
+    full.put_u16_le(623, 0xd9ff)
+    let prime = single(0, full)
+    prefixes(prime)
+    prefixes(single(1, [1,2,3]))
+    let d = Decoder {}
+    let f = Frame {}
+    decode(mut d, prime, mut f)?
+    let b = single(2, [0,64,0,128,1,2,3])
+    for i in 0..b.len() { assert (try decode(mut d, b.view_of()[0..i], mut f)) is .Err(_) }
+    decode(mut d, b, mut f)?
+    assert f.jpeg[623] == 1
+    let baseline = packet(4, 1, [0,0,0,0,192,3,28,2,4,0,0,0,255,216,255,217])
+    prefixes(baseline)
+    assert valid(baseline)
+}
