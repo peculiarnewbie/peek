@@ -167,16 +167,16 @@ const service={
     if (id===session) d.stream(id,cmd);
   },
   stop(id){ if (id===session) { desktop?.stop(id); session=undefined; } },
-  frame(id,origin,path,ticket,sandbox,allow) {
+  frame(id,origin,path,ticket,sandbox,allow,title,embedded) {
     const el=document.createElement('iframe');
     frame={id,origin,el};
-    el.title=$('#ppage-from').textContent;
+    el.title=title;
     el.setAttribute('sandbox',sandbox);
     el.allow=allow;
     el.referrerPolicy='no-referrer';
     el.onload=()=>{ if (frame?.el===el) { uploads.clear(); dispatch('frame',{id}); } };
-    el.src=origin+path+'#ticket='+encodeURIComponent(ticket);
-    $('#ppage').append(el);
+    el.src=origin+path+'#ticket='+encodeURIComponent(ticket)+(embedded?'&embed=1':'');
+    $(embedded?'.sp-frame':'#ppage,#frame').append(el);
   },
   closeFrame(id){ if (frame?.id===id) { frame.el.remove(); frame=null; uploads.clear(); } },
   theme(id) {
@@ -236,7 +236,7 @@ function reconcile() {
   document.body.classList.toggle('home',home);
   document.body.classList.toggle('sleeping',!!$('#sleep'));
   document.body.classList.toggle('stale',!!$('#bar') && !$('#dot.on'));
-  $('#stage').inert=!!(home || $('#ppage,#settings,#sleep,#pairhere'));
+  $('#stage').inert=!!(home || $('#ppage,#frame,#settings,#sleep,#pairhere'));
   const kbd=$('#kbd'), stats=$('#stats'), modal=$('dialog');
   if (kbd!==dock || stats!==panel) {
     observer.disconnect();
@@ -286,7 +286,7 @@ function events() {
       e.preventDefault(); e.stopImmediatePropagation();
       const {id,key}=capture;
       dispatch('capture',{id,key,code:e.code,ctrl:e.ctrlKey,alt:e.altKey,shift:e.shiftKey,meta:e.metaKey,cancel:e.key==='Escape'});
-    } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#qrscan,#ppage')) {
+    } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#qrscan,#ppage,#frame')) {
       e.preventDefault(); e.stopImmediatePropagation(); dispatch('escape');
     } else if (e.code==='Space' && $('#sleep')) { e.preventDefault(); dispatch('resume'); }
     else if (e.target.id==='kbd-text' && e.key==='Enter' && !e.shiftKey && !e.isComposing) {

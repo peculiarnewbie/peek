@@ -40,6 +40,16 @@ try {
         await page.go(r.base+'/#'+r.token);
         await page.until('!!document.querySelector("#dot.on") && document.querySelector("#screen").width>16 && !location.hash',8000);
         console.log('first frame and controls');
+        if (!dir) {
+          await page.evaluate('document.querySelector("#bar [data-action=settings]").click()');
+          await page.until('!!document.querySelector("#s-nav")');
+          await page.evaluate('[...document.querySelectorAll("#s-nav button")].find(b=>b.textContent==="Plugins").click()');
+          await page.until(`(()=>{const f=document.querySelector(".sp-frame iframe");return f?.contentDocument?.body?.textContent?.length>20 &&
+            f.getAttribute("src").endsWith("&embed=1") && !!document.querySelector("#dot.on")})()`,6500);
+          await page.evaluate('document.querySelector("#s-head button").click()');
+          await page.until('!document.querySelector("iframe,#settings") && !!document.querySelector("#dot.on")');
+          console.log('plugins opened inside Settings and closed without leaving the desktop');
+        }
       } finally { await page.close(); }
     } finally { await r.stop(); }
   }

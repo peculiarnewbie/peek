@@ -61,8 +61,6 @@ Locale-format provider timestamps in the UI. Resources stay with the adapter.
   Failures use local wording to avoid displaying private response data.
   Version mismatch offers retry. QR links stay private to the renderer.
   Plugin writes serialize per machine to keep the reviewed stage unambiguous.
-- The direct Plugins section opens the machine’s page separately. Embedding
-  a second frame inside Settings still needs an independent document lifetime.
 
 ## Tests and limits
 

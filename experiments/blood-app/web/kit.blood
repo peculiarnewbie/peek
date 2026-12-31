@@ -425,6 +425,16 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                 v.div(id:"s-body") { v =>
                     if !p.scopes.is_empty() { v.div(class:"scope") { v => v.span { v => v.text(p.scope_label) }; choose(mut v,p.scopes) } }
                     if p.fleet is .Some(f) { fleet(mut v,f) }
+                    if (p.sections.any { b => b.selected && b.key == "plugins" }) && p.plugins is .None && !p.groups.is_empty() {
+                        let g = p.groups[0]
+                        if !g.help.is_empty() { v.cls_text("p","hint small sp-none",g.help) }
+                        else {
+                            v.div(class:"sp-frame") { v =>
+                                if !g.status.is_empty() { v.cls_text("div","sp-wait",g.status) }
+                            }
+                        }
+                        return
+                    }
                     let shortcuts = p.sections.any { b => b.selected && b.key == "toolbar" }
                     for i in 0u64..p.groups.len() {
                         let g = p.groups[i]
@@ -598,12 +608,34 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
         }
     }
     fn provider(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.ProviderPage) {
+        if !p.actions.is_empty() && p.actions[0].key == "close" {
+            let close = p.actions[0]
+            v.div(id:"frame",class:"panel",role:"dialog",label:close.title) { v =>
+                v.div(id:"frame-head") { v =>
+                    v.span(id:"frame-title") { v => v.text(close.title) }
+                    v.span(id:"frame-from") { v => v.text(p.title) }
+                    v.el("button",class:"tb icon",title:close.label) { v => icon(mut v,.X);v.on_click(close.msg.clone()) }
+                }
+                frame_status(mut v,p)
+            }
+            return
+        }
         v.div(id:"ppage") { v =>
             v.div(id:"ppage-head") { v =>
-                for b in p.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "tb" }) }
+                for b in p.actions { if b.icon == .Back { action(mut v,b,"tb") } }
+                v.div(id:"ppage-tabs",role:"tablist") { v =>
+                    for b in p.actions {
+                        if b.key != "screen" && !b.key.starts_with("tab-") { continue }
+                        v.el("button",class:"ptab",role:"tab",key:b.key) { v =>
+                            v.attr("aria-selected",if b.selected { "true" } else { "false" })
+                            v.on_click(b.msg.clone());icon(mut v,b.icon);v.text(b.label)
+                        }
+                    }
+                }
+                for b in p.actions { if b.key == "star" { action(mut v,b,if b.selected { "tb icon dfav on" } else { "tb icon dfav" }) } }
                 v.span(id:"ppage-from") { v => v.text(p.title) }
             }
-            if !p.status.text.is_empty() { v.div(id:"frame-wait") { v => v.text(p.status.text) } }
+            frame_status(mut v,p)
         }
     }
     fn picker(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Picker) {
@@ -679,5 +711,22 @@ priv fn dock_name(code:str) -> str {
         "PrintScreen" => "PrtSc", "ScrollLock" => "ScrLk", "NumLock" => "Num", "ContextMenu" => "Menu",
         "ArrowUp" => "↑", "ArrowDown" => "↓", "ArrowLeft" => "←", "ArrowRight" => "→",
         _ => peek_stream.key_label(code,.Other),
+    }
+}
+
+priv fn frame_status(mut v:web.View<peek_core.Msg>, p:peek_core.ProviderPage) {
+    if p.status.text.is_empty() { return }
+    v.div(id:"frame-wait") { v =>
+        v.div { v =>
+            v.text(p.status.text)
+            if p.status.tone == .Error {
+                v.el("p") { v =>
+                    for b in p.actions {
+                        if b.key == "retry" { action(mut v,b,"btn small") }
+                        if b.key == "manage" { action(mut v,b,"btn small alt") }
+                    }
+                }
+            }
+        }
     }
 }

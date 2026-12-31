@@ -76,7 +76,13 @@ priv fn effect(page:Page, mut c:web.Cmds<Ui>, e:peek_core.Effect) {
         .Http(r) => { if !page.plugin { request(mut c,r) } },
         .Abort(id) => emit(mut c,"abort","$id"),
         .Random(id,n) => emit(mut c,"random","$id,$n"),
-        .Frame { id,origin,path,ticket } => emit(mut c,"frame","$id,${q(origin)},${q(path)},${q(ticket.expose())},${q(peek_core.SANDBOX)},${q(peek_core.ALLOW)}"),
+        .Frame { id,origin,path,ticket } => {
+            let embedded = s.direct && s.section == "plugins" && s.page.is_empty()
+            let name = if embedded { "plugins" } else { s.page.clone() }
+            let machine = if s.index(s.current) is .Some(i) { s.machines[i].name.clone() } else { "" }
+            let title = "$name from $machine"
+            emit(mut c,"frame","$id,${q(origin)},${q(path)},${q(ticket.expose())},${q(peek_core.SANDBOX)},${q(peek_core.ALLOW)},${q(title)},$embedded")
+        },
         .CloseFrame(id) => emit(mut c,"closeFrame","$id"),
         .Post(id,data) => emit(mut c,"post","$id,${data.encode()}"),
         .Theme(id) => emit(mut c,"theme","$id"),

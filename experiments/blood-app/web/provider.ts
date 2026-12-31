@@ -36,6 +36,8 @@ try {
       onmessage=e=>{
         if (e.source!==parent || e.origin!==${JSON.stringify(t.base)}) return;
         const m=e.data;
+        if(m.t==='test-route') post({t:'peek-navigate',to:'route',route:'job-a',replace:false});
+        if(m.t==='peek-context' && m.route==='job-a') post({t:'test-route'});
         if(m.t==='peek-capabilities' && m.features.includes('machine-operations')) post({t:'test-ready'});
         if(m.t!=='peek-machine-result')return;
         if(m.error) {post({t:'test-error'}); return}
@@ -64,7 +66,7 @@ try {
       await p.go(t.base+'/screen/desk/optest');
       await p.until("window.events?.includes('test-ready')",7500);
       assert(await p.evaluate(`document.querySelector('iframe').sandbox.value==='allow-scripts allow-same-origin allow-forms allow-downloads'`));
-      await p.evaluate(`window.postMessage({t:'peek-navigate',to:'route',route:'forged'},location.origin)`);
+      await p.evaluate(`window.postMessage({t:'peek-navigate',to:'route',route:'forged',replace:false},location.origin)`);
       for (const expected of ['echoed','uploaded']) {
         const [x,y]=await p.evaluate(`(()=>{const r=document.querySelector('iframe').getBoundingClientRect(); return [r.x+r.width/2,r.y+r.height/2]})()`);
         await p.click(x,y);
@@ -77,7 +79,15 @@ try {
         assert(await p.evaluate("location.pathname==='/screen/desk/optest'"));
       }
       assert(await p.evaluate("location.pathname==='/screen/desk/optest'"));
-      console.log('sandboxed page, identity checks, picker, echo and file operation passed');
+      await p.evaluate(`document.querySelector("iframe").contentWindow.postMessage({t:"test-route"},new URL(document.querySelector("iframe").src).origin)`);
+      await p.until("location.pathname==='/screen/desk/optest/job-a' && events.includes('test-route')",4500);
+      await p.evaluate('document.querySelector("#ppage .dfav").click()');
+      await p.until("localStorage.getItem('peek-favorite')?.endsWith('/optest/job-a')");
+      await p.evaluate('document.querySelector("#ppage-tabs .ptab").click()');
+      await p.until("location.pathname==='/screen/desk' && !!document.querySelector('#dot.on') && !document.querySelector('iframe')",6000);
+      await p.evaluate('history.back()');
+      await p.until("location.pathname==='/screen/desk/optest/job-a' && !!document.querySelector('#ppage iframe')",6000);
+      console.log('sandbox, identity checks, picker, echo, upload, route, favorite, Screen and Back passed');
     } catch(e) {
       console.log(await p.evaluate(`[location.pathname,window.events,!!document.querySelector("iframe"),!!document.querySelector("dialog"),document.querySelectorAll(".op-choice").length]`));
       throw e;
