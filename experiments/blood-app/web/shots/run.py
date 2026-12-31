@@ -18,7 +18,7 @@ shutil.copy2(root/"package.lock",work)
 package = (here.parent/"package.blood").read_text().replace("    caps: []",'    entry: "peek_web.main"\n    caps: [.Stdio]')
 (web/"package.blood").write_text(package)
 shutil.copy2(here.parent/"kit.blood",web)
-pages = "welcome machines plugins stream keyboard general toolbar machines-settings plugins-settings desktop live sleep blocked dock keys stats".split()
+pages = "welcome machines plugins stream keyboard general toolbar machines-settings plugins-settings desktop live sleep blocked dock keys stats pair scanner provider picker approve".split()
 fixture = (here.parent/"fixtures_tests.blood").read_text()
 fixture = fixture[:fixture.index("priv fn configuration")] + fixture[fixture.index("pub fn html"):fixture.index('test "hosted screens')]
 fixture += '''

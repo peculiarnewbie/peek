@@ -13,7 +13,10 @@ try {
       await p.go('about:blank');
       await p.until('location.href==="about:blank"');
       await p.go(url+'#'+name);
-      await p.until('document.readyState==="complete" && !!document.querySelector("#root :is(#bar,#devices)")',3000);
+      await p.until('document.readyState==="complete" && !!document.querySelector("#root :is(#bar,#devices,#pairhere,#ppage)")',3000);
+      if (site==='blood' && ['picker','approve'].includes(name)) {
+        await p.evaluate('document.querySelector("dialog").showModal();document.querySelector(".operation-cancel").focus()');
+      }
       if (name==='keys' && site==='blood') await p.evaluate(`(()=>{const $=s=>document.querySelector(s);${placement};placeKeys()})()`);
       await Bun.sleep(350);
       if (p.log.some(v=>v.startsWith('exception:'))) throw Error(name+' failed to render');

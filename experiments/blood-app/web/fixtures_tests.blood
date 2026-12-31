@@ -11,6 +11,19 @@ pub fn sample(page:str) -> peek_core.State {
         values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
     s.machines[0].reach = .Up
     s.machines[1].reach = .Down
+    if page == "pair" {
+        s.direct = true
+        s.current = "desk"
+        s.pairing.open = true
+    }
+    if page == "scanner" {
+        s.pairing.scan = 1
+        s.pairing.scan_note = "Point the camera at the QR code that peek pair shows."
+    }
+    if page == "provider" || page == "picker" || page == "approve" {
+        let _ = peek_core.update(mut s,.Go("/screen/desk/files"))
+        if page != "provider" { fixture_picker(mut s,page == "approve") }
+    }
     if page == "machines-settings" {
         for id in ["desk","laptop"] { let _ = peek_core.update(mut s,.TileStatus(id.clone(),false)) }
     }
@@ -29,6 +42,27 @@ pub fn sample(page:str) -> peek_core.State {
         let _ = peek_core.update(mut s,.Settings(key,""))
     }
     return s
+}
+
+priv fn fixture_picker(mut s:peek_core.State,approve:bool) {
+    s.frame.id = 42
+    s.frame.ready = true
+    s.frame.remote = true
+    let pick = peek_core.json(r#"{"t":"peek-pick-machine","ref":"remote:1","operation":"echo"}"#)
+    let start = peek_core.update(mut s,.Frame(.Message { id:42,origin:"https://desk.home.ts.net",data:pick,activated:true,now:1,file:.None }))
+    for effect in start {
+        if effect is .Http(r) {
+            let desc = r#"{"t":"operations","machine":"desk","installation":"fixture","contract":"peek.test.v1","viewOnly":false,"operations":{"echo":{"effect":"read","label":"Echo"}}}"#
+            let checks = peek_core.update(mut s,.Reply(peek_core.Reply { id:r.id,status:200,body:desc,now:2 }))
+            for check in checks {
+                if check is .Http(target) {
+                    let dest = r#"{"t":"operations","machine":"laptop","installation":"fixture","contract":"peek.test.v1","viewOnly":false,"operations":{"echo":{"effect":"read","label":"Echo"}}}"#
+                    let _ = peek_core.update(mut s,.Reply(peek_core.Reply { id:target.id,status:200,body:dest,now:3 }))
+                }
+            }
+        }
+    }
+    if approve { s.op.step = .Approve; s.op.target = "laptop"; s.op.args = peek_core.string("echoed") }
 }
 
 priv fn configuration(cfg:std.json.Value) -> peek_stream.Config {
@@ -98,6 +132,14 @@ pub fn html(page:str) -> str {
 }
 test "hosted screens via blood-web" {
     for (page,word) in [("welcome","Add a machine"),("machines","Desk"),("plugins","vitals"),("stream","Frame rate"),("keyboard","Key remaps"),("desktop","Connecting to Desk")] {
+        let rendered = html(page)
+        assert rendered.contains(word) && !rendered.contains("0000000000000000")
+    }
+}
+
+test "render the direct prompt, scanner and provider consent states without credentials" {
+    for (page,word) in [("pair","Pair this browser"),("scanner","Point the camera"),("provider","Opening…"),
+        ("picker","Choose a machine"),("approve","Allow once")] {
         let rendered = html(page)
         assert rendered.contains(word) && !rendered.contains("0000000000000000")
     }
