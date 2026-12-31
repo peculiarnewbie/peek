@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     final Requests requests = new Requests(this);
     final Pages pages = new Pages(this);
     final Feed feed = new Feed(this);
+    final TileStore tiles = new TileStore(this);
     private QrOverlay scan;
     private long scanId;
     private boolean aside;
@@ -290,6 +291,9 @@ public final class MainActivity extends Activity {
             case 45 -> ui.post(() -> pages.open(id,text(data)));
             case 46 -> ui.post(() -> pages.post(id,text(data)));
             case 47 -> ui.post(() -> pages.close(id));
+            case 60,61,62,63,64 -> tiles.io(kind,id,data,extra);
+            case 67 -> tiles.stop();
+            case 68 -> ui.postAtTime(() -> event(id,68,null),at);
             case 48 -> ui.post(() -> { aside = at != 0; pages.resize(aside); });
         }
     }

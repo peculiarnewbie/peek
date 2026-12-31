@@ -27,6 +27,7 @@ pub fn open(_snapshot: [u8]) -> u64 needs { Host } {
 @export("blood_android_close")
 pub fn close(handle: u64) -> bool needs { Host } {
     let .Some(s) = std.hot.try_box_take<Screen>(handle) else { return false }
+    close_tiles(mut s)
     Host.cancel(s.worker)
     Host.release(s.owner)
     true

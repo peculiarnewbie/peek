@@ -31,6 +31,7 @@ struct Screen {
     started: bool = false
     handle: u64 = 0
     worker: u64 = 0
+    tiles:Tiles = Tiles {}
     busy: bool = false
     queued: Vec<Vec<u8>> = []
     waiting: u64 = 0
@@ -105,6 +106,10 @@ priv fn complete(mut s: Screen, error: u8) needs { Host, ui.WindowHost } {
     s.now = Host.now()
     let seq = s.frame.head.seq
     send(mut s, .Ready(seq))
+    drain(mut s)
+}
+
+priv fn drain(mut s:Screen) needs { Host,ui.WindowHost } {
     while !s.busy && !s.queued.is_empty() {
         let packet = pop_packet(mut s)
         s.waiting -= packet.len()
@@ -143,6 +148,16 @@ priv fn present(mut s: Screen) -> bool needs { Host, ui.WindowHost } {
     Host.present(s.owner, s.pic.rgba, w, h)
 }
 
+priv fn publish(mut s:Screen,seq:u32) needs { Host,ui.WindowHost } {
+    let size = peek_stream.Size { w:s.pic.width,h:s.pic.height }
+    if size != s.view.canvas { layout(mut s,size) }
+    if !present(mut s) { send(mut s,.Fail(.Frame)); return }
+    let done = Host.now()
+    record(mut s,done)
+    s.now = done
+    send(mut s,.Drawn(seq))
+}
+
 priv fn command(s: Screen, kind: i32, at: u64) needs { Host } {
     Host.command(s.owner, kind, s.stream.id, at, [], [])
 }
@@ -167,14 +182,11 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
                 else { send(mut s, .Fail(.Frame)) }
             },
             .Paint(seq) => {
-                if !peek_android.paint(mut s.pic, s.frame) { send(mut s, .Fail(.Atlas)); continue }
-                let size = peek_stream.Size { w: s.pic.width, h: s.pic.height }
-                if size != s.view.canvas { layout(mut s, size) }
-                if !present(mut s) { send(mut s, .Fail(.Frame)); continue }
-                let done = Host.now()
-                record(mut s, done)
-                s.now = done
-                send(mut s, .Drawn(seq))
+                if s.frame.file_hits { read_tiles(mut s); continue }
+                let ok = if s.frame.file_puts { peek_android.recall(mut s.pic,s.frame,mut s.tiles.index,[]) }
+                    else { peek_android.paint(mut s.pic,s.frame) }
+                if !ok { send(mut s,.Fail(.Atlas)); continue }
+                publish(mut s,seq)
             },
             .Forget => {
                 Host.cancel(s.worker)
@@ -188,11 +200,23 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
                 s.keys = peek_stream.Keyboard { rules:s.keys.rules.clone() }
                 s.pointer = peek_stream.Pointer { direct: s.panel.shared.pref("touch") == "direct" }
             },
-            .Store { key, value } => Host.command(s.owner, 7, s.stream.id, 0, "peek-$key", value),
+            .Store { key,value } => {
+                if key.starts_with("peek-pcache:") {
+                    if s.tiles.enabled { Host.command(s.owner,7,0,0,key,value) }
+                } else { Host.command(s.owner,7,0,0,"peek-$key",value) }
+            },
+            .OpenTiles { machine,epoch } => {
+                s.tiles.open = true
+                s.tiles.generation = s.stream.id
+                Host.command(s.owner,60,s.stream.id,0,machine,epoch)
+            },
+            .CloseTiles => close_tiles(mut s),
+            .ClearTiles(url) => clear_tiles(mut s,url),
+            .Snapshot(seq) => send(mut s,.SnapshotReady(seq)),
+            .Save(_) => save_tiles(mut s),
             .Clipboard(text) => { if s.stream.active { Host.command(s.owner, 8, s.stream.id, 0, text, []) } },
             .Image(png) => { if s.stream.active { Host.command(s.owner, 9, s.stream.id, 0, png, []) } },
             .Fetch(url) => Host.command(s.owner, 10, s.stream.id, 0, url, s.origin),
-            // No speculation, plugins, persistent cache, reload or level-2 viewport.
             .First { elapsed,live } => {
                 post(mut s,.Desktop(s.session,.FirstFrame))
                 post(mut s,.Stats(s.session,.First { started:live.to_f64()-elapsed.to_f64(),live:live.to_f64(),boot:.None }))
@@ -200,8 +224,7 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
             .Host(body) => host_message(mut s,body),
             .Sample(t) => report(mut s,t),
             .HidePreview | .Watch(_) | .ProbeH264 | .Reload |
-            .RenewTicket | .ClearToken | .ClearTiles(_) | .OpenTiles { .. } | .CloseTiles | .Snapshot(_) |
-            .Save(_) | .Replay => {},
+            .RenewTicket | .ClearToken | .Replay => {},
         }
     }
 }

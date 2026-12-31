@@ -41,7 +41,10 @@ priv fn connect(mut s: Screen, session: u64, host: str, token: peek_core.Secret,
     let target = peek_stream.remote(host,token.expose(),"",true) ?? { post(mut s,.Desktop(session,.BadToken)); return }
     let previous = s.stream.id
     let mon = s.panel.shared.pref(peek_stream.monitor_key(target))
-    s.stream = peek_stream.stream(move target,configuration(cfg),peek_stream.Features { video:2, viewport:1, reload:false })
+    let mode = hint(s.owner,peek_stream.cache_key(target))
+    s.tiles = Tiles { url:peek_stream.address(target),enabled:mode!=0 }
+    s.stream = peek_stream.stream(move target,configuration(cfg),peek_stream.Features {
+        video:2, viewport:1, reload:false,storage:true,hint:mode })
     s.stream.id = previous
     s.stream.monitor = peek_stream.remembered(mon)
     s.stream.active = on

@@ -1,0 +1,94 @@
+namespace peek_phone
+
+struct Tiles {
+    index:peek_stream.Index = peek_stream.Index {}
+    blocks:Vec<u8> = []
+    url:str = ""
+    enabled:bool = false
+    open:bool = false
+    generation:u64 = 0
+}
+
+priv fn hint(owner:u64,key:str) -> u8 needs { Host } {
+    let buf = Vec.filled(8,0u8)
+    let n = Host.read(owner,key,mut buf)
+    if n > buf.len() { return 0 }
+    match std.bytes.to_str(buf.view_of()[0..n]) ?? "" { "on" => 1, "warm" => 2, _ => 0 }
+}
+
+priv fn clear_tiles(mut s:Screen,url:str) needs { Host } {
+    if url.is_empty() { return }
+    if url == s.tiles.url { s.tiles.enabled = false }
+    let folder = "peek-tiles-${std.enc.hex_str(std.crypto.sha256(url))}"
+    Host.command(s.owner,31,0,0,"peek-pcache:$url",[])
+    Host.command(s.owner,64,0,0,folder,[])
+}
+
+priv fn preferences(mut s:Screen) needs { Host } {
+    for m in s.panel.shared.machines {
+        let key = "peek-pcache:wss://${m.host}/ws"
+        post(mut s,.TileStatus(m.id.clone(),hint(s.owner,key)!=0))
+    }
+}
+
+priv fn flush(mut s:Screen) needs { Host } {
+    if s.tiles.index.due is .None { return }
+    let data = peek_stream.commit(mut s.tiles.index)
+    if !data.is_empty() { Host.command(s.owner,63,s.tiles.generation,0,data,[]) }
+}
+
+priv fn close_tiles(mut s:Screen) needs { Host } {
+    if s.tiles.open { flush(mut s); command(s,67,0) }
+    s.tiles.index = peek_stream.Index {}
+    s.tiles.blocks = []
+    s.tiles.open = false
+}
+
+priv fn lost(mut s:Screen,corrupt:bool) needs { Host,ui.WindowHost } {
+    send(mut s,.StorageLost { corrupt })
+}
+
+priv fn save_tiles(mut s:Screen) needs { Host,ui.WindowHost } {
+    let slots = peek_android.slots(s.frame,true)
+    // Bound the outstanding snapshot to 64 MiB. Larger batches fall back to
+    // the ordinary stream, without making a partial inventory visible.
+    if slots.len() > 4096 || !peek_android.snapshot(s.pic,s.frame,mut s.tiles.blocks) {
+        lost(mut s,false)
+        return
+    }
+    s.busy = true
+    Host.command(s.owner,61,s.stream.id,0,slots,s.tiles.blocks)
+}
+
+priv fn read_tiles(mut s:Screen) needs { Host,ui.WindowHost } {
+    let slots = peek_android.slots(s.frame,false)
+    if slots.len() > 4096 { lost(mut s,false); return }
+    s.busy = true
+    Host.command(s.owner,62,s.stream.id,0,slots,[])
+}
+
+priv fn tile_reply(mut s:Screen,id:u64,kind:i32,b:[u8]) needs { Host,ui.WindowHost } {
+    if id != s.stream.id || !s.tiles.open { return }
+    if kind == 60 && b.len() >= 16 {
+        let space = std.bytes.load_u64_le(b,0)
+        let len = std.bytes.load_u64_le(b,8)
+        if !peek_stream.enough_space(space,len) { lost(mut s,false); return }
+        s.tiles.index = peek_stream.restore(b[16..],len) ?? { lost(mut s,true); return }
+        let inventory = peek_stream.inventory(s.tiles.index)
+        send(mut s,.Tiles(move inventory))
+    } else if kind == 61 && s.busy {
+        s.busy = false
+        if !peek_android.saved(mut s.tiles.index,s.frame,s.tiles.blocks,s.now) { lost(mut s,true); return }
+        send(mut s,.Saved)
+        if s.tiles.index.due is .Some(at) { command(s,68,at) }
+        drain(mut s)
+    } else if kind == 62 && s.busy {
+        s.busy = false
+        if !peek_android.recall(mut s.pic,s.frame,mut s.tiles.index,b) { lost(mut s,true); return }
+        let seq = s.frame.head.seq
+        publish(mut s,seq)
+        drain(mut s)
+    } else if kind == 63 { send(mut s,.Committed) }
+    else if kind == 65 || kind == 66 { lost(mut s,kind==66) }
+    else if kind == 68 && s.tiles.index.due is .Some(at) && s.now >= at { flush(mut s) }
+}

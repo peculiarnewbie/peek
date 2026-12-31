@@ -71,7 +71,17 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
         .Disconnect(id) => { if s.session == id { disconnect(mut s) } },
         .Stream(id,c) => { if s.session == id { control(mut s,c) } },
         .Focus => blur(mut s),
-        .LockKeys(_) | .Reload | .ClearTiles(_) | .RememberTiles(_,_) => {},
+        .ClearTiles(url) => clear_tiles(mut s,url),
+        .RememberTiles(host,on) => {
+            let url = "wss://$host/ws"
+            if on { Host.command(owner,7,0,0,"peek-pcache:$url","on") }
+            else {
+                if s.tiles.url == url && s.tiles.open { lost(mut s,false) }
+                clear_tiles(mut s,url)
+            }
+            preferences(mut s)
+        },
+        .LockKeys(_) | .Reload => {},
     }
 }
 
@@ -84,7 +94,10 @@ priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
         for msg in batch {
             let before = s.panel.shared.section.clone()
             let effects = peek_core.update(mut s.panel.shared,msg.clone())
-            if before != s.panel.shared.section { blur(mut s) }
+            if before != s.panel.shared.section {
+                blur(mut s)
+                if s.panel.shared.section == "machines" { preferences(mut s) }
+            }
             for item in effects { effect(mut s,item) }
         }
     }
@@ -113,6 +126,7 @@ priv fn callback(mut s: Screen, kind:i32, bytes:[u8]) needs { Host, ui.WindowHos
     if bytes.len() < 8 { return }
     let id = std.bytes.load_u64_le(bytes,0)
     let b = bytes[8..]
+    if kind >= 60 { tile_reply(mut s,id,kind,b); return }
     let now = Host.wall()
     if kind == 30 && b.len() >= 4 {
         let code = std.bytes.load_u32_le(b,0)
