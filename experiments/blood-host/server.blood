@@ -40,6 +40,7 @@ pub shareable extern service Brotli {
 }
 
 pub struct Asset {
+    immutable: bool = false
     etag: str = ""
     path: str
     content_type: str
@@ -310,7 +311,8 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     }
     for a in s.config.assets {
         if a.path == r.path {
-            let head = "Cache-Control: no-cache\r\nVary: Accept-Encoding\r\n"
+            let cache = if a.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+            let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
             if a.etag != "" {
                 head.push("ETag: ${a.etag}\r\n")
                 if r.if_none_match == a.etag {
@@ -320,8 +322,15 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
             }
             if r.br && a.br.len() > 0 {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
-            } else if r.gzip {
+            } else if r.gzip && a.gzip.len() > 0 {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
+            } else if a.body.len() == 0 && a.gzip.len() > 18 {
+                // scripts/embed.ts emits gzip with no optional header fields.
+                if (try std.compress.deflate.inflate_raw(a.gzip.view_of()[10..a.gzip.len()-8], 8388608)) is .Ok(raw) {
+                    peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, raw)
+                } else {
+                    s.answer(i, r, "500 Internal Server Error", "text/plain", "Bad embedded asset")
+                }
             } else {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, a.body)
             }
