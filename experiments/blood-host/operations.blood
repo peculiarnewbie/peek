@@ -36,6 +36,7 @@ pub fn Effect.parse(s: str) -> Option<Effect> {
 @derive(Eq, Show)
 pub struct Operation {
     name: str
+    label: str
     effect: Effect
     file: bool
 }
@@ -89,11 +90,18 @@ pub fn RemoteSpec.parse(installation: str, value: std.json.Cursor) -> Option<Rem
         while ops_cur.next_field()? is .Some(f) {
             let name = f.key_str()?
             if !op_name_ok(name) || ops.len() >= MAX_OPERATIONS { return .None }
+            let label = f.value.str_or("label","")?
+            if label.trim().is_empty() { return .None }
+            let count = 0u64
+            for c:u32 in label.chars() {
+                count += 1
+                if count > 80 || c < 32 || (c >= 127 && c <= 159) { return .None }
+            }
             let eff_s = f.value.str_or("effect", "")?
             let effect = Effect.parse(eff_s) ?? return .None
             let file = f.value.bool_or("file", false)?
             if file && effect == .Read { return .None }
-            ops.push(Operation { name, effect, file })
+            ops.push(Operation { name, label, effect, file })
         }
         if ops.len() == 0 { return .None }
         RemoteSpec { installation: installation.clone(), contract, operations: move ops }
@@ -118,6 +126,7 @@ pub fn RemoteSpec.operations_json(s: RemoteSpec) -> str {
     for op in s.operations {
         w.key(op.name)
         w.begin_object()
+        w.field_str("label", op.label)
         w.field_str("effect", op.effect.as_str())
         w.field_bool("file", op.file)
         w.end_object()
@@ -192,19 +201,19 @@ pub fn Grants.take(mut g: Grants, token: str, client: str, source: str, spec: Re
 }
 
 test "RemoteSpec parses valid declarations and rejects invalid ones" {
-    let ok = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files/v1\",\"operations\":{\"put\":{\"effect\":\"write\",\"file\":true},\"stat\":{\"effect\":\"read\"}}}"))
+    let ok = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files/v1\",\"operations\":{\"put\":{\"label\":\"Put\",\"effect\":\"write\",\"file\":true},\"stat\":{\"label\":\"Stat\",\"effect\":\"read\"}}}"))
     assert ok is .Some(_)
     let spec = ok ?? { assert false; return }
     assert spec.contract == "peek.files/v1" && spec.operations.len() == 2
-    assert spec.find("put") == .Some(Operation { name: "put", effect: .Write, file: true })
-    assert spec.find("stat") == .Some(Operation { name: "stat", effect: .Read, file: false })
+    assert spec.find("put") == .Some(Operation { name: "put", label: "Put", effect: .Write, file: true })
+    assert spec.find("stat") == .Some(Operation { name: "stat", label: "Stat", effect: .Read, file: false })
     assert spec.operations_json().contains("\"effect\":\"write\"")
     // Read operation cannot accept a file.
-    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files/v1\",\"operations\":{\"get\":{\"effect\":\"read\",\"file\":true}}}")) is .None
+    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files/v1\",\"operations\":{\"get\":{\"label\":\"Get\",\"effect\":\"read\",\"file\":true}}}")) is .None
     // Empty operations rejected.
     assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files/v1\",\"operations\":{}}")) is .None
     // Bad contract chars rejected.
-    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"bad space\",\"operations\":{\"a\":{\"effect\":\"read\"}}}")) is .None
+    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"bad space\",\"operations\":{\"a\":{\"label\":\"A\",\"effect\":\"read\"}}}")) is .None
 }
 
 test "FileMeta rejects traversal and control chars" {
@@ -218,7 +227,7 @@ test "FileMeta rejects traversal and control chars" {
 
 test "Grants are one-use, client/source/spec bound, and expire" {
     provide { std.sys.Random.Live } {
-        let spec = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"c/1\",\"operations\":{\"put\":{\"effect\":\"write\",\"file\":true},\"ping\":{\"effect\":\"read\"}}}")) ?? { assert false; return }
+        let spec = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"c/1\",\"operations\":{\"put\":{\"label\":\"Put\",\"effect\":\"write\",\"file\":true},\"ping\":{\"label\":\"Ping\",\"effect\":\"read\"}}}")) ?? { assert false; return }
         let grants = Grants.new()
         let tok = grants.issue(move Grant {
             spec: spec.clone(), client: "br1", source: "host-a", operation: "ping", args_json: "{}", file: .None,
@@ -235,5 +244,15 @@ test "Grants are one-use, client/source/spec bound, and expire" {
             spec: spec.clone(), client: "br1", source: "host-a", operation: "ping", args_json: "{}", file: .None,
         }, 1000) ?? { assert false; return }
         assert grants.take(tok2, "br1", "host-a", spec, false, 1000 + GRANT_LIFETIME_NS + 1) is .None
+    }
+}
+
+test "operation labels survive discovery and must be safe to display" {
+    let raw = r#"{"contract":"jobs.v1","operations":{"next":{"label":"Run next","effect":"write"}}}"#
+    let spec = RemoteSpec.parse("test",std.json.Cursor.new(raw)) ?? { assert false; return }
+    assert spec.operations_json().contains(r#""label":"Run next""#)
+    for label in ["", "  ", "line\nbreak"] {
+        let bad = "{\"contract\":\"jobs.v1\",\"operations\":{\"next\":{\"label\":${std.json.encode(label)},\"effect\":\"write\"}}}"
+        assert RemoteSpec.parse("test",std.json.Cursor.new(bad)) is .None
     }
 }

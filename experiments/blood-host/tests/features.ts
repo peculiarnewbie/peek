@@ -39,8 +39,8 @@ send(7, 0, json.dumps({
     "remote": {
         "contract": "peek.test/v1",
         "operations": {
-            "echo": {"effect": "read"},
-            "upload": {"effect": "write", "file": True}
+            "echo": {"label":"Echo", "effect": "read"},
+            "upload": {"label":"Upload", "effect": "write", "file": True}
         }
     }
 }))
@@ -155,7 +155,7 @@ console.log('2) Cross-machine operations (/api/operations/{name} and /file)');
       headers: { Authorization: `Bearer ${pairedToken}`, Origin: WEB, 'Content-Type': 'application/json' },
       body: JSON.stringify({ t: 'describe', ticket: frameRes.ticket }),
     })).json();
-    check('describe returns contract and operations', desc.t === 'operations' && desc.contract === 'peek.test/v1' && desc.operations?.upload?.file === true, desc);
+    check('describe returns contract and operations', desc.t === 'operations' && desc.contract === 'peek.test/v1' && desc.operations?.upload?.file === true && desc.operations?.echo?.label === 'Echo', desc);
 
     // Grant + Invoke read operation.
     const g1: any = await (await fetch(`${r.base}/api/operations/optest`, {
