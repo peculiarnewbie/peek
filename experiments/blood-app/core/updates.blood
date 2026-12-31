@@ -78,6 +78,11 @@ priv fn host_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
     let tag = text(data,"t")
     let ok = r.ok() && tag != "error"
     let own = valid_about(data) && (s.direct || text(data,"id") == s.machines[i].id)
+    if !s.direct && r.ok() && valid_about(data) && !own && (state.step == .Capability || state.step == .Returning) {
+        changed_identity(mut s,i,mut out)
+        reconcile_panels(mut s,i,mut out)
+        return
+    }
     s.machines[i].updating = HostUpdate {}
     match state.step {
         .Capability if ok && own && yes(data,"update_check") => {

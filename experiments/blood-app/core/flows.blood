@@ -374,3 +374,18 @@ test "a host changed since pairing cannot receive an authenticated toolbar, app 
         assert s.current.is_empty() && s.pairing.open
     }
 }
+
+test "only a matching public identity can clear a mismatch found by an update check" {
+    let s = loaded("/")
+    s.machines[0].reach = .Up
+    s.machines[0].probe = 0
+    let _ = update(mut s,.Host("first",.Check))
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"id":"other","protocol":4,"update_check":true}"#)
+    assert s.machines[0].reach == .Changed
+    let _ = update(mut s,.Probe)
+    let _ = update(mut s,.Reply(Reply { id:s.machines[0].probe,timeout:true }))
+    assert s.machines[0].reach == .Changed
+    let _ = update(mut s,.Probe)
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    assert s.machines[0].reach == .Up
+}

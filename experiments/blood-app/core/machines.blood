@@ -187,6 +187,8 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
     let reach: Reach = if stopped(r.status) { .Stopped }
         else if !r.ok() || !valid_about(info) { .Down }
         else if text(info, "id") != s.machines[i].id { .Changed } else { .Up }
+    // A timeout tells us nothing about whether the previous identity is back.
+    if s.machines[i].reach == .Changed && reach != .Up { reach = .Changed }
     s.machines[i].reach = reach
     if reach == .Changed { changed_identity(mut s,i,mut out) }
     if reach == .Up {
