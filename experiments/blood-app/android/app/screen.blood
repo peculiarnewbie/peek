@@ -7,6 +7,7 @@ enum Msg {
     Back
     Stroke(str)
     Link(str)
+    Menu(str)
 }
 
 struct Thumb { key:str, id:ui.ImageId, w:f32, h:f32 }
@@ -29,6 +30,7 @@ struct Panel {
     icons:Vec<ui.ImageId> = []
     qr:ui.ImageId = ui.ImageId.none()
     qr_id:u64 = 0
+    menu:str = ""
     link:str = ""
     previous: str = ""
 }
@@ -65,8 +67,9 @@ priv fn back(s:Panel) -> peek_core.Msg {
 impl ui.App<Msg> for Panel {
     fn on(mut s: Panel, m: Msg, mut _cmds: ui.Cmds<Msg>) {
         match m {
-            .Core(msg) => s.mail.push(msg.clone()),
-            .Back => s.mail.push(back(s)),
+            .Menu(key) => s.menu = key.clone(),
+            .Core(msg) => { s.menu = "";s.mail.push(msg.clone()) },
+            .Back => { if !s.menu.is_empty() { s.menu = "" } else { s.mail.push(back(s)) } },
             .Link(href) => s.link = href.clone(),
             .Focus(id,target,editor) => { s.field = id; s.target = target.clone(); s.editor = editor.clone() },
             .Stroke(code) => {
@@ -83,7 +86,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x1a1a19)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }

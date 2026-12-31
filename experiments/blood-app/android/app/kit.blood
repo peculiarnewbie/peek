@@ -1,6 +1,7 @@
 namespace peek_phone
 
 struct Adapter {
+    menu:str
     images:Vec<Thumb>
     stamps:Vec<(u64,str)>
     width:f32
@@ -190,36 +191,47 @@ priv fn rule_row(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.RuleEditor) {
     tap(mut v,r.remove)
 }
 priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
-    v.col(r.key,ui.Box { gap:5.0 }) { mut v =>
-        line(mut v,"title",r.title,.Normal);line(mut v,"desc",r.description,.Quiet);line(mut v,"origin",r.origin,.Good)
-        line(mut v,"value",r.value,.Normal)
-        if r.reset is .Some(b) { tap(mut v,b) }
+    v.col(r.key,ui.Box { gap:8.0,pad:ui.Insets.xy(0.0,10.0) }) { mut v =>
+        if r.title != "peek" || !r.value.is_empty() {
+            v.col("heading",ui.Box { gap:2.0 }) { mut v =>
+                v.row("title",ui.Box { gap:8.0,align:.Center }) { mut v =>
+                    v.text("name",r.title,v.style(label_style(14.0,22.0,INK,true)))
+                    if !r.value.is_empty() { line(mut v,"value",r.value,.Quiet) }
+                    if !r.origin.is_empty() { copy(mut v,"origin",r.origin,11.0,18.0,MUTED,false) }
+                    if r.reset is .Some(b) { icon(kit,mut v,b,b.icon) }
+                }
+                copy(mut v,"desc",r.description,12.0,17.4,MUTED,false)
+            }
+        }
         if r.overrides is .Some(b) { tap(mut v,b) }
         match r.control {
             .Value => {},
-            .Choice(options) | .Actions(options) => actions(mut v,options),
-            .Segmented(options) => v.row("options",ui.Box { gap:4.0 }) { mut v => actions(mut v,options) },
-            .Switch(b) => tap(mut v,b),
+            .Choice(options) => select(kit,mut v,r.key,options,0.0),
+            .Actions(options) => chips(mut v,options,kit.width-32.0,false),
+            .Segmented(options) => segmented(mut v,options),
+            .Switch(b) => segmented(mut v,[peek_core.Button { key:"off",label:"Off",selected:!b.selected,enabled:b.enabled && b.selected,..b.clone() },
+                peek_core.Button { key:"on",label:"On",enabled:b.enabled && !b.selected,..b.clone() }]),
             .PairCode { id,code,duration,.. } => {
                 line(mut v,"code","$code · $duration",.Good)
                 if kit.qr_id == id && !kit.qr.is_none() { v.image("qr",ui.Size { w:200.0,h:200.0 },kit.qr) }
             },
             .Presets(p) => {
                 if p.name is .Some(e) { edit(kit,mut v,e) }
-                else if p.choices.len() <= 4 { v.row("presets",ui.Box { gap:3.0 }) { mut v => actions(mut v,p.choices) } }
-                else { actions(mut v,p.choices) }
+                else { select(kit,mut v,"presets",p.choices,150.0) }
                 actions(mut v,p.actions)
             },
             .Rules(rules) => {
                 for i in 0u64..rules.rows.len() {
                     v.col_ix(i,ui.Box { gap:5.0 }) { mut v => rule_row(kit,mut v,rules.rows[i]) }
                 }
-                actions(mut v,rules.additions)
+                chips(mut v,rules.additions,kit.width-32.0,false)
+                let choices:Vec<peek_core.Button> = []
                 for entry in rules.built_in {
                     let text = label(entry.combo)
                     if entry.windows { text.push(" · Windows") }
-                    tap(mut v,peek_core.Button { label:text,..entry.action.clone() })
+                    choices.push(peek_core.Button { label:text,..entry.action.clone() })
                 }
+                chips(mut v,choices,kit.width-32.0,true)
             },
         }
     }
@@ -325,40 +337,7 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn settings(kit:Self,mut v:ui.View<Msg>,p:peek_core.SettingsPage) {
         if kit.dialog { return }
-        v.row("top",ui.Box { pad:ui.Insets.xy(16.0,8.0),align:.Center }) { mut v =>
-            v.text("title","${p.title} / ${p.crumb}",v.style(font(15.0,0xf0efec)))
-            v.space()
-            icon(kit,mut v,p.close,.X)
-        }
-        v.scroll(p.crumb,ui.Box { h:.Fill }) { mut v =>
-            v.col("items",ui.Box { pad:ui.Insets.all(16.0),gap:14.0 }) { mut v =>
-        if !p.scopes.is_empty() {
-            line(mut v,"scope",p.scope_label,.Quiet)
-            if p.scopes.len() <= 3 { v.row("scopes",ui.Box { gap:4.0 }) { mut v => actions(mut v,p.scopes) } }
-            else { v.col("scopes",ui.Box { gap:4.0 }) { mut v => actions(mut v,p.scopes) } }
-        }
-        if p.fleet is .Some(f) { fleet(mut v,f) }
-        for i in 0u64..p.groups.len() {
-            let g = p.groups[i]
-            v.col_ix(i,ui.Box { gap:8.0 }) { mut v =>
-                heading(mut v,"group",g.title);line(mut v,"note",g.note,.Quiet);line(mut v,"help",g.help,g.tone)
-                line(mut v,"status",g.status,.Normal)
-                for r in g.rows { setting(kit,mut v,r) }
-            }
-        }
-        if p.plugins is .Some(info) { plugins(kit,mut v,info) }
-            }
-        }
-        v.row("sections",ui.Box { gap:2.0,pad:ui.Insets.xy(5.0,8.0) }) { mut v =>
-            for b in p.sections {
-                let style = v.style(ui.Style { radius:8.0,bg:.Some(color(if b.selected { 0x30302e } else { 0x191918 })) })
-                v.col(b.key,ui.Box { w:.Fill,align:.Center,gap:2.0,style,pad:ui.Insets.xy(0.0,5.0) }) { mut v =>
-                    symbol(kit,mut v,b.icon,16.0)
-                    v.text("label",b.label,v.style(font(10.5,0xf0efec)))
-                }
-                v.on_click(.Core(b.msg.clone()));v.describe_label(b.label)
-            }
-        }
+        settings(kit,mut v,p)
     }
     fn toolbar(kit:Self,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
         if kit.dialog || kit.overlay { return }
