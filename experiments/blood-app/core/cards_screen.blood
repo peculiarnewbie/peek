@@ -21,6 +21,7 @@ pub struct MachineCard {
 }
 
 pub struct UnavailableCard { pub name:str, pub reason:str, pub forget:Button }
+pub struct PluginFilter { pub action:Button, pub tally:str = "" }
 pub struct MachineList {
     pub header:Header
     pub cards:Vec<MachineCard> = []
@@ -31,7 +32,7 @@ pub struct MachineList {
     pub progress:Note
     pub errors:Vec<str>
     pub filters_title:str = "Plugins"
-    pub filters:Vec<Button> = []
+    pub filters:Vec<PluginFilter> = []
     pub form:Option<PairForm> = .None
 }
 
@@ -190,7 +191,7 @@ priv fn plugin_cell(s:State, m:Machine, c:Column) -> PluginCell {
     else if yes(list,"viewOnly") { cell.detail = "View-only" }
     else if item.is_null() && !yes(list,"remoteInstall") { cell.detail = "Install locally" }
     let enabled = m.inventory.write == 0 && m.inventory.stage.is_empty()
-    if can_open(m,item) { cell.actions.push(Button { icon:.Out,..destination(app_path(s,m,c.name),"Open",false) }) }
+    if can_open(m,item) { cell.actions.push(destination(app_path(s,m,c.name),"Open",false)) }
     if can_restart(m,item) { cell.actions.push(Button { enabled,..button("restart","Restart",.Plugin(.Restart(m.id.clone(),c.name.clone()))) }) }
     for offer in offers(m,c) {
         let label = match offer {
@@ -295,7 +296,7 @@ pub fn machines_view(s:State) -> MachineList {
             else { "Update all ($available)" },.Host("",.Upgrade)) })
     }
     if s.pairing.open { page.form = .Some(pair_form(s)) }
-    if !cols.is_empty() { page.filters.push(Button { selected:filter.is_empty(),kind:.Tag,..button("all-plugins","All",.Provider(.Filter(""))) }) }
+    if !cols.is_empty() { page.filters.push(PluginFilter { action:Button { selected:filter.is_empty(),kind:.Tag,..button("all-plugins","All",.Provider(.Filter(""))) } }) }
     for c in cols {
         let count = 0u64
         for m in s.machines {
@@ -303,7 +304,7 @@ pub fn machines_view(s:State) -> MachineList {
         }
         let selected = filter == c.name
         let next = if selected { "" } else { c.name.clone() }
-        page.filters.push(Button { selected,kind:.Tag,..button(c.name,"${c.name} $count/$known",.Provider(.Filter(next))) })
+        page.filters.push(PluginFilter { tally:"$count/$known",action:Button { selected,kind:.Tag,..button(c.name,c.name,.Provider(.Filter(next))) } })
     }
     for m in s.machines {
         page.cards.push(machine_card(s,m,filter,cols.view_of()))

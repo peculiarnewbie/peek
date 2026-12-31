@@ -144,3 +144,25 @@ test "file metadata is approved before a single upload to the chosen host" {
     let _ = from_page(mut read,invocation(.Null),false,.Some(file.clone()))
     assert read.op.step == .Idle
 }
+
+test "file operations require matching file declarations and a valid resource" {
+    let s = opened()
+    let _ = from_page(mut s,pick_request("upload"),true,.None)
+    let _ = answer(mut s,s.op.request,CATALOG)
+    let _ = answer(mut s,s.op.choices[0].request,r#"{"t":"operations","machine":"second","installation":"original","contract":"peek.jobs.v1","viewOnly":false,"operations":{"upload":{"effect":"write","label":"Save a file"}}}"#)
+    assert !s.op.choices[0].reason.is_empty() && update(mut s,.Operation(.Choose(s.op.id,"second"))).is_empty()
+    let invalid:Vec<Option<Upload>> = [.None,.Some(Upload { resource:0,name:"a",size:8 }),.Some(Upload { resource:1,name:"b",size:67108865 })]
+    for file in invalid {
+        let op = picked("upload")
+        let replies = from_page(mut op,invocation(.Null),false,file)
+        assert op.op.step == .Idle && replies.len() == 2 && replies[1] is .Post(_,v) && has(v,"error")
+    }
+}
+
+test "re-pairing the chosen destination while approving a write prevents a grant" {
+    let s = picked("run")
+    let _ = from_page(mut s,invocation(.Null),false,.None)
+    let id = s.op.id
+    replace_pairing(mut s,"second","book.example.test")
+    assert s.op.step == .Idle && update(mut s,.Operation(.Approve(id,true,12345678))).is_empty()
+}

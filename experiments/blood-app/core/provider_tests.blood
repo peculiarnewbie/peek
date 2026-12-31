@@ -1,0 +1,104 @@
+namespace peek_core
+
+test "bad saved launcher destinations fall back to Machines" {
+    let s = State {}
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,path:"/",search:"",hash:"",values:[
+        ("peek-machines",SAVED.clone()),("peek-shortcut-a","first/files/route"),
+        ("peek-shortcut-b","unknown"),("peek-favorite","first/../bad")] })
+    for q in ["?favorite","?shortcut=a","?shortcut=b"] { assert launcher_path(s,q) == "/" }
+}
+
+test "forget invalidates both a forced inventory and a pending card action" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let old = s.machines[0].inventory.read
+    let _ = update(mut s,.Plugin(.Refresh("first")))
+    let pending = s.machines[0].inventory.read
+    assert pending != old && answer(mut s,old,INVENTORY).is_empty()
+    let read = s.machines[0].panels[0].read
+    let _ = answer(mut s,read,CARD)
+    let _ = update(mut s,.Provider(.Press(read,0)))
+    let write = s.machines[0].panels[0].write
+    assert write != 0
+    let _ = update(mut s,.Forget("first"))
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert answer(mut s,write,CARD).is_empty() && answer(mut s,pending,INVENTORY).is_empty()
+    assert s.machines.len() == 1 && s.machines[0].panels.is_empty()
+}
+
+test "a superseded comparison cannot replace a newer view or report a late failure" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let old = s.machines[0].panels[0].read
+    let _ = update(mut s,.Provider(.Filter("off")))
+    let _ = update(mut s,.Provider(.Filter("")))
+    let read = s.machines[0].panels[0].read
+    assert read != 0 && read != old
+    let _ = answer(mut s,read,CARD)
+    assert answer(mut s,old,"{}").is_empty()
+    assert s.machines[0].panels[0].version == read && !s.machines[0].panels[0].failed
+    let timer = s.machines[0].panels[0].timer
+    let _ = update(mut s,.Provider(.Filter("off")))
+    assert update(mut s,.Timer(timer,123456789)).is_empty()
+}
+
+test "record changes schedule only the same provider on peer consumers" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[1].probe,r#"{"id":"second","protocol":4,"providers":[{"name":"jobs","places":["card"],"peers":true},{"name":"stats","places":["card"],"peers":true}]}"#)
+    for j in 0u64..2u64 { let _ = answer(mut s,s.machines[1].panels[j].read,r#"{"t":"view","view":{"items":[]}}"#) }
+    let _ = answer(mut s,s.machines[0].panels[0].read,r#"{"t":"view","view":{"items":[]},"record":{"tasks":2}}"#)
+    let timer = s.machines[1].panels[0].timer
+    assert timer != 0 && s.machines[1].panels[1].timer == 0
+    let refresh = update(mut s,.Timer(timer,12346678))
+    assert refresh.len() == 1 && refresh[0] is .Http(r) && r.path == "/api/provider/jobs" &&
+        r.post is .Some(body) && body.expose().contains("tasks")
+}
+
+test "inspection of a different version refreshes the list without approving a stage" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    let _ = update(mut s,.Plugin(.Inspect { machine:"first",source:"jobs",expected:"jobs",version:"2.0.0" }))
+    let list = answer(mut s,s.machines[0].inventory.write,r#"{"t":"inspected","id":"stage","name":"jobs","version":"1.0.0"}"#)
+    assert list.len() == 1 && list[0] is .Http(r) && r.post is .Some(body) && text(json(body.expose()),"t") == "list"
+    let _ = answer(mut s,s.machines[0].inventory.read,INVENTORY)
+    assert s.machines[0].inventory.error.contains("expected jobs 2.0.0") && s.confirm.is_empty()
+    assert s.machines[0].inventory.stage.is_empty()
+}
+
+test "open is local navigation for a declared app and cannot post an action" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,r#"{"id":"first","protocol":4,"providers":[{"name":"jobs","places":["card"],"frame":true}]}"#)
+    let read = s.machines[0].panels[0].read
+    let _ = answer(mut s,read,r#"{"t":"view","view":{"items":[{"kind":"open","label":"Inspect job","route":"job-42"},{"kind":"open","label":"Run","do":{}},{"kind":"open","label":"Bad","route":"../bad"},{"kind":"open","label":"Other","about":"second"}]}}"#)
+    let items = machines_view(s).cards[0].providers[0].items
+    assert items.len() == 1 && items[0] is .Open(b) && b.href == "/screen/desk/jobs/job-42"
+    let effects = update(mut s,.Provider(.Press(read,0)))
+    assert s.path == "/screen/desk/jobs/job-42"
+    for effect in effects { if effect is .Http(r) { assert r.path != "/api/provider/jobs" } }
+}
+
+priv fn replace_pairing(mut s:State, id:str, host:str) {
+    let _ = update(mut s,.Pair(.Host(host.clone())))
+    let _ = update(mut s,.Pair(.Code("1234-ABCD-5678")))
+    let _ = update(mut s,.Pair(.Submit))
+    let _ = answer(mut s,s.pairing.request,object([("id",string(id)),("protocol",number(4))]).encode())
+    let _ = answer(mut s,s.pairing.request,object([("id",string(id)),("token",string("replacement"))]).encode())
+    let i = s.index(id) ?? return
+    assert s.machines[i].token.expose() == "replacement"
+}
+
+test "view-only and replacement pairings invalidate a toolbar action without unpinning it" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Provider(.Pin("first","jobs",true)))
+    let _ = update(mut s,.Provider(.Toolbar("first",false)))
+    let read = s.machines[0].panels[0].read
+    let _ = answer(mut s,read,TOOL)
+    s.desktop.view_only = true
+    assert update(mut s,.Provider(.Press(read,0))).is_empty()
+    s.desktop.view_only = false
+    replace_pairing(mut s,"first","desk.example.test")
+    assert pinned(s,"first","jobs") && update(mut s,.Provider(.Press(read,0))).is_empty()
+}

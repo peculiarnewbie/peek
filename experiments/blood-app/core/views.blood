@@ -249,10 +249,11 @@ priv fn press(mut s: State, version: u64, index: u64, approved: bool, mut out: V
             let id = s.machines[i].id.clone()
             if p.write != 0 || !advertised(s.machines[i],p.name,if p.toolbar { "toolbar" } else { "card" }) { return }
             if p.toolbar {
-                if s.current != id || !pinned(s,id,p.name) { return }
+                if s.desktop.view_only || s.current != id || !pinned(s,id,p.name) { return }
             } else if s.path != "/" || s.machines[i].reach != .Up { return }
             let item = if p.toolbar { p.view.clone() } else { field(p.view,"items").at(index) ?? return }
             if text(item,"kind") == "open" {
+                if !shortcut_apps(s.machines[i]).contains(p.name) { return }
                 let path = "/screen/${slug(s.machines.view_of(),s.machines[i])}/${p.name}"
                 if has(item,"route") { path.push("/${text(item,"route")}") }
                 visit(mut s,path,true,false,mut out)
@@ -294,7 +295,16 @@ priv fn provider(mut s: State, move msg: ProviderMsg, mut out: Vec<Effect>) {
             if !name.is_empty() && !is_provider(name) { return }
             stop_cards(mut s)
             preference(mut s,"plugins-picked",name,mut out)
-            probe_all(mut s,mut out)
+            if s.hidden || s.path != "/" { return }
+            for i in 0u64..s.machines.len() {
+                if s.machines[i].reach != .Up { continue }
+                let at = field(field(s.machines[i].data,"plugins"),"at").as_u64() ?? 0
+                if !selected_plugin(s).is_empty() && s.now >= at && s.now - at >= 10000 {
+                    inventory(mut s,i,false,s.now,mut out)
+                }
+                refresh_cards(mut s,i,false,mut out)
+                if !(s.machines.any { m => m.probe != 0 }) { refresh_cards(mut s,i,true,mut out) }
+            }
         },
         .Pin(id,name,on) => {
             if !is_provider(name) || s.index(id) is .None { return }

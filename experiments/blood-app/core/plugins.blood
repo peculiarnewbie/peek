@@ -275,7 +275,10 @@ priv fn plugin_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
             (!p.changing.is_empty() && (p.changing != name || source != p.source)) ||
             !portable(source) || (p.version.is_empty() && yes(data,"taken")) ||
             (!p.version.is_empty() && version != p.version) || field(data,"missing").len() > 0 || !s.confirm.is_empty() {
-            s.machines[i].inventory.error = "Cannot install this plugin. Check its source, version and dependencies."
+            s.machines[i].inventory.error = if !p.version.is_empty() && version != p.version && dotted(p.version) && is_provider(p.changing) {
+                "Cannot update this plugin: expected ${p.changing} ${p.version}."
+            } else { "Cannot install this plugin. Check its source, version and dependencies." }
+            inventory(mut s,i,true,0,mut out)
             return
         }
         let verb = if p.version.is_empty() { "Install" } else { "Update" }
