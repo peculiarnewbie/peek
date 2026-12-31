@@ -29,6 +29,7 @@ pub enum Effect {
     OpenTiles { machine: str, epoch: str }
     CloseTiles
     Snapshot(u32)
+    Save(u32)
     Host(str)
     Clipboard(str)
     Image(Vec<u8>)
@@ -59,6 +60,7 @@ pub enum Event {
     PasteImage(Vec<u8>)
     Copied(Vec<u8>)
     Tiles(Vec<u8>)
+    SnapshotReady(u32)
     Saved
     Committed
     StorageLost { corrupt: bool }
@@ -113,6 +115,7 @@ struct Files {
     active: bool = false
     offer: Option<Vec<u8>> = .None
     outstanding: u64 = 0
+    snapshots: Vec<(u32, bool)> = []
     timeout: u64 = 0
     recall: Option<u64> = .None
 }

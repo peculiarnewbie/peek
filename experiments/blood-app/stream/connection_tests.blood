@@ -206,3 +206,33 @@ test "binary dispatch isolates clipboard, random control and file inputs" {
     let _ = receive(mut s, id, 6, mut d, [], mut f)
     assert s.phase == .Waiting
 }
+
+test "a recall waits for snapshots to reach the worker in ACK order" {
+    let s = session(2)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, .Tiles([]))
+    for seq in [1u32,2,3] {
+        let e = Event.Arrived { head: Header { seq }, bytes: 20, file_hits: seq == 3, file_puts: seq != 3 }
+        let _ = step(mut s, 3, move e)
+        let r = step(mut s, 4, .Ready(seq))
+        if seq == 3 { assert r.len() == 1 && r[0] is .Schedule(_) }
+        else { let _ = step(mut s, 5, .Drawn(seq)) }
+    }
+    assert step(mut s, 6, .SnapshotReady(2)).len() == 0
+    let list = step(mut s, 7, .SnapshotReady(1))
+    assert list.len() == 3 && list[0] is .Save(1) && list[1] is .Save(2) && list[2] is .Paint(3)
+}
+
+test "the socket rejects atlas references before a store or after reset" {
+    let s = session(0)?
+    let d = Decoder {}
+    let f = Frame {}
+    let id = s.id
+    let put = packet(32, 0, [0,0,0,1,0,0,0,255,3])
+    let hit = packet(32, 0, [0,1,0,0,0,255,3,0,0])
+    assert receive(mut s, id, 1, mut d, put, mut f)[0] is .Decode(_)
+    assert receive(mut s, id, 2, mut d, hit, mut f)[0] is .Decode(_)
+    hit[17] = 1
+    let _ = receive(mut s, id, 3, mut d, hit, mut f)
+    assert s.phase == .Waiting && s.pending.len() == 0
+}

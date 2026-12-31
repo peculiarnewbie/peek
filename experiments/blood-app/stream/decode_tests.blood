@@ -63,7 +63,7 @@ test "session reset, half tiles and persistent 64-bit hashes" {
     let file = packet(32, 0, [4,0,0,1,0,134,0,255,31,1,2,3,4,5,6,7,255])
     prefixes(file)
     decode(mut d, file, mut f)?
-    assert f.ops[0] == .Put(Tile { dst: Rect { x: 896, y: 512, w: 64, h: 28 }, slot: 8191, file: true, hash: 0xff07060504030201 })
+    assert f.ops[0] == .Reset && f.ops[1] == .Put(Tile { dst: Rect { x: 896, y: 512, w: 64, h: 28 }, slot: 8191, file: true, hash: 0xff07060504030201 })
     file[17] = 5
     assert !valid(file)
 }

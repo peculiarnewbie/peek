@@ -61,9 +61,12 @@ fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Bad } {
 fn paint(mut s: Stream, mut out: Vec<Effect>) {
     if s.pending.len() == 0 || !s.pending[0].ready { return }
     if s.pending[0].hits {
-        let at = later(s.now, 3000)
-        s.files.recall = .Some(at)
-        out.push(.Schedule(at))
+        if s.files.recall is .None {
+            let at = later(s.now, 3000)
+            s.files.recall = .Some(at)
+            out.push(.Schedule(at))
+        }
+        if s.files.snapshots.len() != 0 { return }
     }
     out.push(.Paint(s.pending[0].head.seq))
 }
@@ -111,6 +114,7 @@ fn drawn(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
             return
         }
         s.files.outstanding += 1
+        s.files.snapshots.push((seq, false))
         out.push(.Snapshot(seq))
     }
     paint(mut s, mut out)
@@ -127,7 +131,11 @@ pub fn receive(mut s: Stream, id: u64, now: u64, mut d: Decoder, b: [u8], mut f:
         bytes.push_bytes(b[1..b.len()])
         return [.Image(move bytes)]
     }
+    d.tracking = true
     decode(mut d, b, mut f) ?? return update(mut s, Msg { id, now, event: .Fail(if f.video { Failure.Video } else { Failure.Frame }) })
+    if f.video && (!s.extras || s.features.video == 0) {
+        return update(mut s, Msg { id, now, event: .Fail(.Video) })
+    }
     update(mut s, Msg { id, now, event: .Arrived { head: f.head, bytes: b.len(), file_hits: f.file_hits, file_puts: f.file_puts } })
 }
 
@@ -247,6 +255,19 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
             if s.files.opening && !s.files.active && s.files.offer is .None && b.len() <= 81920 && b.len() % 10 == 0 {
                 s.files.offer = .Some(b.clone())
                 negotiate(mut s, mut out)
+            }
+        },
+        .SnapshotReady(seq) => {
+            // Canvas snapshots can finish in reverse order. Post writes
+            // in ACK order, then permit the next disk read on the same FIFO.
+            let waiting = s.files.snapshots.len() > 0
+            for q in mut s.files.snapshots { if q.0 == seq { q.1 = true } }
+            while s.files.snapshots.len() > 0 && s.files.snapshots[0].1 {
+                out.push(.Save(s.files.snapshots[0].0))
+                s.files.snapshots.drop_front(1)
+            }
+            if waiting && s.files.snapshots.len() == 0 && s.files.recall is .Some(_) {
+                paint(mut s, mut out)
             }
         },
         .Saved => { if s.files.outstanding > 0 { s.files.outstanding -= 1 } },

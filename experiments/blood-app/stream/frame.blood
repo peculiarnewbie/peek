@@ -65,6 +65,10 @@ pub struct Frame {
 
 pub struct Decoder {
     pub argb: bool = false
+    // receive() tracks socket references. decode() alone also accepts
+    // standalone deltas for inspection, without needing earlier packets.
+    tracking: bool = false
+    slots: [u64; 16] = [0u64; 16]
     templates: Vec<Vec<u8>> = []
     video: Option<Codec> = .None
     raw: Vec<u8> = []
@@ -92,7 +96,7 @@ pub fn header(b: [u8]) -> Header fails { std.Malformed } {
     h
 }
 
-fn cache_ops(b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std.Malformed } {
+fn cache_ops(mut d: Decoder, b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std.Malformed } {
     let file = mode == 4
     let step: u64 = if file && put { 12 } else { 4 }
     let size: u64 = if mode & 2 != 0 { 32 } else { 64 }
@@ -108,6 +112,11 @@ fn cache_ops(b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std
         let x = t % cols * size
         let y = t / cols * size
         if y >= f.head.height || slot >= 8192 || (!file && slot >= 1024) { fail std.Malformed { at: p } }
+        if !file && d.tracking {
+            let mask = 1u64 << (slot % 64).to_u32()
+            if put { d.slots[slot / 64] |= mask }
+            else if d.slots[slot / 64] & mask == 0 { fail std.Malformed { at: p } }
+        }
         let dst = Rect { x, y, w: std.num.min(size, f.head.width - x), h: std.num.min(size, f.head.height - y) }
         let hash = if step == 12 { std.bytes.load_u64_le(b, p + 4) } else { 0 }
         let tile = Tile { dst, slot, file, hash }
@@ -177,6 +186,8 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
     f.copies = 0
     f.file_hits = false
     f.file_puts = false
+    // Bound the extra storage for a hostile run of stripped images.
+    if b.len() > 134217728 { fail std.Malformed { at: 0 } }
     let h = header(b)?
     f.head = h
     let p: u64 = 17
@@ -201,9 +212,12 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
         if p >= b.len() { fail std.Malformed { at: p } }
         mode = b[p]
         if mode > 4 { fail std.Malformed { at: p } }
-        if mode & 1 != 0 { f.ops.push(.Reset) }
+        if mode & 1 != 0 || mode == 4 {
+            d.slots = [0u64; 16]
+            f.ops.push(.Reset)
+        }
         p += 1
-        cache_ops(b, mut p, mode, false, mut f)?
+        cache_ops(mut d, b, mut p, mode, false, mut f)?
         puts = p
         if p + 2 > b.len() { fail std.Malformed { at: p } }
         let stride: u64 = if mode == 4 { 12 } else { 4 }
@@ -239,5 +253,5 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
         p += len
     }
     if p != b.len() { fail std.Malformed { at: p } }
-    if puts != 0 { cache_ops(b, mut puts, mode, true, mut f)? }
+    if puts != 0 { cache_ops(mut d, b, mut puts, mode, true, mut f)? }
 }
