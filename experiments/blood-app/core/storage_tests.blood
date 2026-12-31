@@ -84,3 +84,20 @@ test "raw preferences keep the exact key, casing and unrelated values" {
         assert saved_value(effects,k) == "New" && s.pref("shortcut-a") == "b1"
     }
 }
+test "Stats clips only for display, ignores foreign drags and selects a right-aligned rate" {
+    let s = restored([("peek-stats-pos",r#"{"x":510,"y":600}"#)])
+    let _ = update(mut s,.Chart(.Resize { width:360.0,height:480.0,panel:280.0 }))
+    assert s.chart.position.x == 80.0 && s.chart.position.y == 446.0
+    let _ = update(mut s,.Chart(.Resize { width:1440.0,height:900.0,panel:320.0 }))
+    assert s.chart.position.x == 510.0 && s.chart.position.y == 600.0
+    let _ = update(mut s,.Chart(.Start(4,520.0,610.0)))
+    let _ = update(mut s,.Chart(.Move(4,32.0,45.0)))
+    assert update(mut s,.Chart(.End(3))).is_empty()
+    let out = update(mut s,.Chart(.End(4)))
+    assert field(json(saved_value(out,"stats-pos")),"x").as_f64() == .Some(22.0)
+    s.stats.rate = [2.0,1300.0]
+    let _ = update(mut s,.Chart(.Hover(333.0,334.0)))
+    assert rate_chart(s).selected == .Some(1) && rate_chart(s).max == 1536.0
+    let _ = update(mut s,.Chart(.Hover(100.0,334.0)))
+    assert rate_chart(s).selected is .None
+}

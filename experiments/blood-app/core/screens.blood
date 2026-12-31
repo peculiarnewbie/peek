@@ -71,9 +71,12 @@ pub struct Header {
     pub footer: str
 }
 
+pub enum Inline { Text(str), Code(str), Link(Button), Strong(str) }
+pub struct Paragraph { pub parts:Vec<Inline> }
+
 pub struct PairForm {
     pub title: str
-    pub help: str
+    pub help: Paragraph
     pub machine: Option<Editor> = .None
     pub code: Editor
     pub submit: Button
@@ -84,8 +87,7 @@ pub struct PairForm {
 
 pub struct Welcome {
     pub header: Header
-    pub intro: Vec<str>
-    pub links: Vec<Button>
+    pub intro: Vec<Paragraph>
     pub command: str
     pub copy: Button
     pub figures: Vec<Figure>
@@ -158,7 +160,8 @@ priv fn header(s:State, empty:bool) -> Header {
     if !s.pairing.open { h.actions.push(Button { kind:.Quiet,icon:.Plus,..button("add","Add a machine",.Pair(.Add)) }) }
     h.actions.push(Button { kind:.Quiet,icon:.Sliders,..button("settings","Settings",.Settings("stream","")) })
     let plugins = s.path.starts_with("/plugins")
-    h.tabs = [destination("/","Machines",!plugins),destination("/plugins","Plugins",plugins)]
+    h.tabs = [Button { kind:.Quiet,selected:!plugins,..button("machines","Machines",.Go("/")) },
+        Button { kind:.Quiet,selected:plugins,..button("plugins","Plugins",.Go("/plugins")) }]
     if !plugins {
         let list = s.pref("machines-view") == "list"
         h.layout = [Button { selected:!list,..icon_button("grid","Grid",.Grid,.Preference("machines-view","grid")) },
@@ -172,14 +175,16 @@ pub fn pair_form(s:State) -> PairForm {
     let busy = s.pairing.request != 0
     let ready = !busy && !s.pairing.code.trim().is_empty() && (s.direct || !clean_host(s.pairing.host).is_empty())
     let form = PairForm { title:"Add a machine",
-        help:"On the machine, run peek pair (or, without installing peek, npx @peculiarnewbie/peek pair). Open the link it shows on this device (or scan its QR code), or enter its name and code here.",
+        help:Paragraph { parts:[.Text("On the machine, run "),.Code("peek pair"),.Text(" (or, without installing peek, "),
+            .Code(COMMAND.clone()),.Text("). Open the link it shows on this device (or scan its QR code), or enter its name and code here.")] },
         code:Editor { input:.Code,label:"Code",value:s.pairing.code.clone(),enabled:!busy },
         submit:Button { kind:.Primary,enabled:ready,..button("submit",if busy { "Pairing…" } else { "Pair" },.Pair(.Submit)) },
         error:s.pairing.error.clone() }
     if s.direct {
         let name = if s.machines.is_empty() { "this machine" } else { s.machines[0].name.clone() }
         form.title = "Pair this browser"
-        form.help = "Run peek pair on $name, the machine this page comes from, and enter the code it shows. A browser already paired with it can show one too, under Settings."
+        form.help = Paragraph { parts:[.Text("Run "),.Code("peek pair"),.Text(" on "),.Strong(name),
+            .Text(", the machine this page comes from, and enter the code it shows. A browser already paired with it can show one too, under Settings.")] }
     } else {
         form.machine = .Some(Editor { input:.Host,label:"my-pc.tail1234.ts.net or pairing link",value:s.pairing.host.clone(),enabled:!busy })
         if s.can_scan { form.scan = .Some(Button { icon:.Qr,..button("scan","Scan QR code",.Pair(.Scan)) }) }
@@ -190,11 +195,13 @@ pub fn pair_form(s:State) -> PairForm {
 
 pub fn welcome_view(s:State) -> Welcome {
     Welcome { header:header(s,true),form:pair_form(s),command:COMMAND.clone(),
-        intro:["peek is a small, fast remote desktop, tailored for short sessions.",
-            "It also lets a machine show its vitals, sleep and wake, share folders, and run plugins: programs on the machine that show up in your browser through peek.",
-            "Run it on a computer (Windows, or Linux on Wayland) on your Tailscale network and pair this browser with it once. Its screen is then a click away, with mouse, keyboard and clipboard.",
-            "This site only serves the page: your browser connects straight to each machine over Tailscale."],
-        links:[link("/docs/#apps","plugins"),link("https://tailscale.com","Tailscale")],
+        intro:[
+            Paragraph { parts:[.Text("peek is a small, fast remote desktop, tailored for short sessions.")] },
+            Paragraph { parts:[.Text("It also lets a machine show its vitals, sleep and wake, share folders, and run "),
+                .Link(link("/docs/#apps","plugins")),.Text(": programs on the machine that show up in your browser through peek.")] },
+            Paragraph { parts:[.Text("Run it on a computer (Windows, or Linux on Wayland) on your "),.Link(link("https://tailscale.com","Tailscale")),
+                .Text(" network and pair this browser with it once. Its screen is then a click away, with mouse, keyboard and clipboard.")] },
+            Paragraph { parts:[.Text("This site only serves the page: your browser connects straight to each machine over Tailscale.")] }],
         copy:icon_button("copy","Copy commands",if s.copied { .Check } else { .Copy },.Copy),
         figures:[Figure { value:"140 ms",label:"to a whole full-screen frame over Tailscale, from idle" },
             Figure { value:"22 ms",label:"the same on the machine itself" },

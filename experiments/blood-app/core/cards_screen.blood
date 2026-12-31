@@ -14,6 +14,7 @@ pub struct MachineCard {
     pub favorite:Button
     pub forget:Button
     pub tags:Vec<Button> = []
+    pub last_seen:str = ""
     pub providers:Vec<ProviderView> = []
     pub update:Option<UpdateRow> = .None
     pub comparison:Option<PluginCell> = .None
@@ -258,6 +259,9 @@ priv fn machine_card(s:State, m:Machine, filter:str, cols:[Column]) -> MachineCa
     if !filter.is_empty() {
         for c in cols { if c.name == filter { card.comparison = .Some(plugin_cell(s,m,c)) } }
     } else {
+        if m.reach != .Up && field(field(m.data,"plugins"),"at").as_u64() is .Some(at) {
+            card.last_seen = "as of ${ago(s.now,at)}"
+        }
         for item in plugin_items(m) {
             let name = text(item,"name")
             if !is_provider(name) { continue }
