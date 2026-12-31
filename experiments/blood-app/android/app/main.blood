@@ -19,7 +19,7 @@ pub fn open(_snapshot: [u8]) -> u64 needs { Host } {
     let shared = peek_core.State.new(.Android,true,site,"Android")
     let s = Screen {
         owner, stream:move stream, surface:ui.android.Surface.new<Msg>(2048,.Dark),
-        panel:Panel { shared:move shared }, vulkan:options & 2 != 0,
+        panel:Panel { shared:move shared }, vulkan:options & 2 != 0,measure:options & 4 != 0,
     }
     match std.hot.try_box_new<Screen>(move s) { .Ok(raw) => raw, .Err(_) => { Host.release(owner); 0u64 } }
 }
@@ -61,9 +61,12 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
     needs { ui.WindowHost, ui.AndroidViewHost, Host } {
     s.handle = handle
     s.now = Host.now()
-    if !s.started { s.started = true; post(mut s,.Start); dispatch(mut s) }
+    if !s.started { s.started = true; s.panel.opened = s.now; post(mut s,.Start); dispatch(mut s) }
     s.surface.inner.window.prefer(if reduce_motion { .Instant } else { .Full })
-    if ev.kind == ui.android.EV_EDGES {
+    if ev.kind == ui.android.EV_TEXT_SCALE {
+        s.panel.scale = std.num.max(1.0f32,ev.a.to_f32()/1000.0)
+        s.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_EDGES {
         if ui.android.Edges.decode(data) is .Some(edges) {
             s.panel.edge = edges.combined()
             s.surface.inner.window.invalidate()
@@ -90,6 +93,7 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
         if ev.kind == ui.engine.EV_RESIZE {
             s.width = ev.a.to_f32() / 16.0
             s.height = ev.b.to_f32() / 16.0
+            if s.panel.open { s.panel.dock = dock_height(s.panel.shared,s.height) }
             let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(handle, mut slot) == 1 { s.density = slot[0].scale.to_f64() }
             if s.panel.open { let size = s.view.canvas; layout(mut s, size) }
@@ -110,7 +114,8 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
         s.surface.show(handle)
     }
     let editing: u32 = if active(s).is_none() { 0 } else { 1 }
-    s.surface.view_requests(handle, editing, false) | (if peek_core.can_go_back(s.panel.shared) || s.panel.shared.pairing.open { ui.android.REQ_BACK } else { 0u32 })
+    let capture = if s.panel.dragging || !s.panel.held.is_empty() { ui.android.REQ_CAPTURE } else { 0u32 }
+    s.surface.view_requests(handle, editing, false) | capture | (if peek_core.can_go_back(s.panel.shared) || s.panel.shared.pairing.open { ui.android.REQ_BACK } else { 0u32 })
 }
 
 @export("blood_android_event")

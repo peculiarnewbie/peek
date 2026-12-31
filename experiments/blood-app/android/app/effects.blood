@@ -89,7 +89,8 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
 priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
     if !s.panel.link.is_empty() {
         let path = std.mem.take(mut s.panel.link)
-        if path.starts_with("/docs/") { Host.command(s.owner,58,0,0,"${s.panel.shared.origin}$path",[]) }
+        if path == "https://github.com/peculiarnewbie/peek" { Host.command(s.owner,58,0,0,path,[]) }
+        else if path == "/changelog/" || path.starts_with("/docs/") { Host.command(s.owner,58,0,0,"${s.panel.shared.origin}$path",[]) }
     }
     if s.panel.mail.is_empty() { return }
     let refresh = s.panel.open
@@ -118,7 +119,8 @@ priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
     if s.panel.open {
         let direct = s.panel.shared.pref("touch") == "direct"
         if direct != s.pointer.direct { reset(mut s); s.pointer.direct = direct }
-        let dock_h = dock_height(s.panel.shared)
+        s.panel.latched = s.keys.latched.clone()
+        let dock_h = dock_height(s.panel.shared,s.height)
         let overlay = covered(s.panel.shared)
         if overlay != s.panel.cover || s.panel.dock != dock_h {
             s.panel.dock = dock_h

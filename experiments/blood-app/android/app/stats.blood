@@ -1,0 +1,125 @@
+namespace peek_phone
+
+// Stream samples contain averages. Core's Tick expects sums over the interval.
+priv fn totals(t:peek_stream.Sample,client_us:u64,now:u64) -> peek_core.Tick {
+    peek_core.Tick { at:now,bytes_in:t.received,bytes_out:t.sent,frames:t.frames,rects:t.rects,
+        host:t.host_ms*t.frames.to_f64(),client:client_us.to_f64()/1000.0,
+        rtt:t.rtt_ms*t.pongs.to_f64(),pongs:t.pongs }
+}
+
+
+priv fn figures(mut v:ui.View<Msg>,list:Vec<peek_core.Figure>,stats:bool) {
+    let style = v.style(ui.Style { bg:.Some(ui.Color.from_rgb(0xffffffu32,0.04)),radius:8.0 })
+    let start = 0u64
+    while start < list.len() {
+        v.row("tiles-$start",ui.Box { gap:6.0 }) { mut v =>
+            for i in start..std.num.min(start+3,list.len()) {
+                let f = list[i]
+                v.col_ix(i,ui.Box { w:.Fill,style,pad:ui.Insets.xy(8.0,6.0) }) { mut v =>
+                    copy(mut v,"k",if stats && i == 0 { "Frame rate" } else { f.label },12.0,17.0,MUTED,false)
+                    let parts = f.value.split(" ")
+                    if parts.len()==2 || f.value=="–" {
+                        v.row("figure",ui.Box { gap:2.0,align:.End }) { mut v =>
+                            v.text("amount",parts[0],v.style(label_style(16.0,20.0,INK,true)))
+                            v.text("unit",if parts.len()==2 { parts[1] } else { "ms" },v.style(label_style(12.0,17.0,INK_2,false)))
+                        }
+                    } else { copy(mut v,"v",f.value,16.0,20.0,INK,true) }
+                }
+            }
+        }
+        start += 3
+    }
+}
+
+priv fn section(mut v:ui.View<Msg>,key:str,title:str,aside:str) {
+    v.row(key,ui.Box { gap:4.0,align:.Center }) { mut v =>
+        v.text("title",title,v.style(label_style(13.0,18.0,INK_2,false)))
+        v.space()
+        v.text("aside",aside,v.style(label_style(12.0,17.0,MUTED,false)))
+    }
+}
+
+priv fn chart(mut v:ui.View<Msg>,c:peek_core.Chart) {
+    v.row("chart",ui.Box { gap:4.0,align:.Center }) { mut v =>
+        v.col("axis",ui.Box { w:.Fixed {pt:30.0},align:.End,gap:6.0 }) { mut v =>
+            for n in [2u64,1,0] {
+                let t = std.text.fmt_f64_fixed(c.max*n.to_f64()/2.0/c.divisor,0)
+                v.text("tick-$n",t,v.style(label_style(11.0,14.0,MUTED,false)))
+            }
+        }
+        v.canvas("rate",ui.Size { w:224.0,h:48.0 }) { mut pen,_time =>
+            for y in [2.0f32,24.0,46.0] { pen.line(at(0.0,y),at(224.0,y),stroke(if y==46.0 { 0x383835 } else { RAISED },1.0)) }
+            for i in 0u64..c.values.len() {
+                if c.values[i]<=0.0 || c.max<=0.0 { continue }
+                let x = (60-c.values.len()+i).to_f32()*224.0/60.0+1.8
+                let height = (44.0*c.values[i]/c.max).to_f32()
+                pen.line(at(x,46.0-height),at(x,46.0),stroke(if c.selected==.Some(i) { 0x5598e7 } else { BLUE },2.4))
+            }
+        }
+        v.on_drag { e =>
+            if e.kind is .Cancel | .End { .Some(.Core(.Chart(.Leave))) }
+            else { .Some(.Core(.Chart(.Hover((e.x-e.rect.x+34.0).to_f64(),(e.rect.w+34.0).to_f64())))) }
+        }
+    }
+    if !c.tip.is_empty() { line(mut v,"tip","${c.time} · ${c.tip}",.Quiet) }
+}
+
+priv fn detail(p:peek_core.StatsView,key:str) -> str {
+    for (k,t) in p.details { if k == key { return t.clone() } }
+    "–"
+}
+priv fn metric(mut v:ui.View<Msg>,title:str,value:str) {
+    v.row(title,ui.Box { w:.Hug,gap:4.0 }) { mut v =>
+        v.text("k",title,v.style(label_style(12.0,17.0,INK_2,false)))
+        v.text("v",value,v.style(label_style(12.0,17.0,INK,true)))
+    }
+}
+priv fn legend(mut v:ui.View<Msg>,shade:u32,title:str,ms:Option<f64>) {
+    v.row(title,ui.Box { w:.Hug,gap:6.0,align:.Center }) { mut v =>
+        block(mut v,"swatch",.Fixed {pt:8.0},.Fixed {pt:8.0},v.style(ui.Style { bg:.Some(color(shade)),radius:2.0 }))
+        metric(mut v,title,if ms is .Some(t) { "${std.text.fmt_f64_fixed(t,if t<10.0 { 1 } else { 0 })} ms" } else { "–" })
+    }
+}
+priv fn stats(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
+    figures(mut v,p.figures,true)
+    for item in p.providers { provider(kit,mut v,item) }
+    v.col("rates",ui.Box {gap:4.0}) { mut v =>
+        section(mut v,"rate","Received per second, ${p.chart.unit}","last 60 s")
+        chart(mut v,p.chart)
+        v.row("foot",ui.Box {gap:14.0}) { mut v =>
+            metric(mut v,"Average",detail(p,"Average"));metric(mut v,"Peak",detail(p,"Peak"))
+        }
+    }
+    let (host,rtt,client) = kit.latency
+    let network:Option<f64> = if rtt is .Some(t) { .Some(t/2.0) } else { .None }
+    v.col("delay",ui.Box {gap:6.0}) { mut v =>
+        section(mut v,"latency","Latency","screen change → drawn here")
+        let sum = (host ?? 0.0)+(network ?? 0.0)+(client ?? 0.0)
+        v.row("bar",ui.Box { gap:2.0,h:.Fixed {pt:8.0},style:v.style(ui.Style { bg:.Some(color(RAISED)),radius:4.0 }) }) { mut v =>
+            for (ms,shade,key) in [(host,BLUE,"h"),(network,0xd95926u32,"n"),(client,0x199e70u32,"c")] {
+                if ms is .Some(t) && sum>0.0 && t>0.0 {
+                    block(mut v,key,.Fixed { pt:(254.0*t/sum).to_f32() },.Fill,v.style(ui.Style { bg:.Some(color(shade)) }))
+                }
+            }
+        }
+        v.row("top",ui.Box {gap:14.0}) { mut v =>
+            legend(mut v,BLUE,"Host",host);legend(mut v,0xd95926,"Network",network)
+        }
+        legend(mut v,0x199e70,"Browser",client)
+    }
+    section(mut v,"session","This session","resets when Peek is closed")
+    v.row("totals",ui.Box {gap:6.0}) { mut v =>
+        for key in ["Received","Sent","Open for","First frame"] {
+            v.col(key,ui.Box {w:.Fill}) { mut v =>
+                line(mut v,"title",key,.Quiet)
+                copy(mut v,"value",if key=="Open for" { peek_core.duration(kit.age) } else { detail(p,key) },13.0,18.0,INK,true)
+            }
+        }
+    }
+    v.button_box("details",if kit.menu == "details" { "⌄ Details" } else { "› Details" },.Hug,.Hug,
+        v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.all(0.0),..label_style(13.0,18.0,INK_2,false) }),.Menu(if kit.menu=="details" { "" } else { "details" }))
+    if kit.menu == "details" {
+        for (k,t) in p.details { line(mut v,k,"$k · $t",.Quiet) }
+    }
+    tap(mut v,p.download)
+}

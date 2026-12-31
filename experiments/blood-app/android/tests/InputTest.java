@@ -18,9 +18,11 @@ import android.widget.EditText;
 public final class InputTest extends Instrumentation {
     private MainActivity app;
     private long down;
+    private String probe = "";
 
     private int scanY, cardY = 700;
     @Override public void onCreate(Bundle args) {
+        if (args != null) probe = args.getString("probe","");
         if (args != null) scanY = Integer.parseInt(args.getString("scanY","0"));
         if (args != null) cardY = Integer.parseInt(args.getString("cardY","700"));
         start();
@@ -121,12 +123,142 @@ public final class InputTest extends Instrumentation {
         } finally { path.delete(); }
     }
 
+    private android.view.accessibility.AccessibilityNodeInfo search(
+            android.view.accessibility.AccessibilityNodeInfo node, String title, boolean clickable) {
+        if (node == null || !"dev.peek.blood".equals(String.valueOf(node.getPackageName()))) return null;
+        if ((title.equals(String.valueOf(node.getText())) || title.equals(String.valueOf(node.getContentDescription())))
+                && (!clickable || node.isClickable()) && node.isVisibleToUser()) return node;
+        for (int i=0; i<node.getChildCount(); i++) {
+            var result = search(node.getChild(i),title,clickable);
+            if (result!=null) return result;
+        }
+        return null;
+    }
+
+    private android.view.accessibility.AccessibilityNodeInfo find(String title, boolean clickable) {
+        var ui = getUiAutomation(android.app.UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+        for (int i = 0; i < 25; i++) {
+            var root = ui.getRootInActiveWindow();
+            var node = search(root,title,clickable);
+            if (node != null) return node;
+            SystemClock.sleep(100);
+        }
+        throw new IllegalStateException("missing " + title);
+    }
+
+    private void click(String title) {
+        var node = find(title, true);
+        if (!node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            throw new IllegalStateException("action " + title);
+        SystemClock.sleep(400);
+    }
+
+    private void reader(Bundle out) {
+        click("Settings");
+        click("Keyboard");
+        if (!find("Keyboard",true).isChecked()) throw new IllegalStateException("unchecked");
+        find("The Super key",false);
+        click("General");
+        find("Clipboard images",false);
+        click("Stream");
+        find("Frame rate",false);
+        click("Close settings");
+        click("Plugins");
+        click("Machines");
+        find("Settings",true);
+        out.putString("actions","settings keyboard general stream close plugins machines");
+    }
+
+    private void download(Bundle out) throws Exception {
+        String name = "peek-test-" + java.util.UUID.randomUUID() + ".txt";
+        byte[] payload = "Peek Blood local download".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var base = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        var resolver = app.getContentResolver();
+        app.command(36,0,0,name.getBytes(java.nio.charset.StandardCharsets.UTF_8),payload);
+        for (int i=0; i<40; i++) {
+            SystemClock.sleep(100);
+            try (var rows = resolver.query(base,new String[]{"_id"},
+                    "_display_name=? AND owner_package_name=? AND is_pending=0",
+                    new String[]{name,app.getPackageName()},null)) {
+                if (rows==null || !rows.moveToFirst()) continue;
+                var uri = android.content.ContentUris.withAppendedId(base,rows.getLong(0));
+                try (var in = resolver.openInputStream(uri)) {
+                    if (!Arrays.equals(in.readAllBytes(),payload)) throw new IllegalStateException("contents");
+                } finally {
+                    if (resolver.delete(uri,null,null)!=1) throw new IllegalStateException("cleanup");
+                }
+                out.putString("download","verified and deleted");
+                return;
+            }
+        }
+        throw new IllegalStateException("download");
+    }
+
+    private static void fixture(String command) throws java.io.IOException {
+        var conn = (java.net.HttpURLConnection)new java.net.URL("http://127.0.0.1:19321/"+command).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(2000);
+        conn.setReadTimeout(2000);
+        try {
+            if (conn.getResponseCode()!=200) throw new IllegalStateException("fixture");
+        } finally { conn.disconnect(); }
+    }
+
+    private void clipboard(Bundle result) throws Exception {
+        var cb = app.getSystemService(android.content.ClipboardManager.class);
+        if (!app.hasWindowFocus() || cb.hasPrimaryClip()) {
+            result.putString("clipboard","skipped, occupied or unfocused");
+            return;
+        }
+        fixture("exercise");
+        tap(500,cardY);
+        SystemClock.sleep(1100);
+        try {
+            for (String kind : new String[]{"clip","image"}) {
+                if (!app.hasWindowFocus() || cb.hasPrimaryClip()) throw new IllegalStateException("occupied");
+                fixture(kind);
+                SystemClock.sleep(500);
+                if (!app.hasWindowFocus() || !cb.hasPrimaryClip()) throw new IllegalStateException("not received");
+                var clip = cb.getPrimaryClip();
+                if (!"Peek".equals(clip.getDescription().getLabel().toString())) throw new IllegalStateException("ownership");
+                var item = clip.getItemAt(0);
+                if (kind.equals("clip") ? !"peek synthetic clipboard".equals(item.getText().toString())
+                        : !"dev.peek.blood.clipboard".equals(item.getUri().getAuthority()))
+                    throw new IllegalStateException("contents");
+                try {
+                    runOnMainSync(() -> {
+                        long t = SystemClock.uptimeMillis();
+                        for (int a : new int[]{KeyEvent.ACTION_DOWN,KeyEvent.ACTION_UP}) {
+                            app.dispatchKeyEvent(new KeyEvent(t,t,a,KeyEvent.KEYCODE_V,0,KeyEvent.META_CTRL_ON));
+                        }
+                    });
+                    SystemClock.sleep(600);
+                } finally {
+                    if (app.hasWindowFocus() && cb.hasPrimaryClip()
+                            && cb.getPrimaryClipDescription().getTimestamp() == clip.getDescription().getTimestamp())
+                        cb.clearPrimaryClip();
+                }
+            }
+            result.putString("clipboard","received, pasted and removed");
+        } finally { fixture("plain"); }
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
             app = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             SystemClock.sleep(1300);
+            if (!probe.isEmpty()) {
+                switch (probe) {
+                    case "reader" -> reader(result);
+                    case "download" -> download(result);
+                    case "clipboard" -> clipboard(result);
+                    default -> throw new IllegalArgumentException();
+                }
+                finish(-1,result);
+                return;
+            }
             if (scanY != 0) {
                 String url = qr(result);
                 byte[] fixture = new org.json.JSONObject().put("kind","code").put("url",url)
@@ -179,6 +311,7 @@ public final class InputTest extends Instrumentation {
             result.putString("status", "delivered");
             finish(-1, result);
         } catch (Exception error) {
+            if (error instanceof IllegalStateException) result.putString("where",error.getMessage());
             result.putString("status", error.getClass().getSimpleName());
             finish(0, result);
         }

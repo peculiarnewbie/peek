@@ -14,7 +14,13 @@ function read(name:string) {
 }
 const groups = {still:read('still'),scroll:read('scroll'),video:read('video'),vp8:read('vp8')};
 let tiles=false,pcache='';
-let uploaded=false;
+let uploaded=false, exercise=false, inspected=0, installed=0;
+const clip = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+const monitors=[{w:1920,h:1080},{w:1280,h:720}];
+function hello(mon=0) {
+  return JSON.stringify({t:'hello',...(pcache?{pcache:1}:{}),monitors:exercise?monitors:[monitors[0]],mon,
+    viewOnly:false,clipboard:exercise,viewport:2});
+}
 let rich=false, bad=false, pageReply=false, reject=false;
 let mode:keyof typeof groups='still', client:Bun.ServerWebSocket<unknown>|undefined;
 let frames=groups.still, index=0, opens=0, sent=0, start=0, end=0, playing=false, times:number[]=[];
@@ -61,6 +67,20 @@ const server=Bun.serve({
   hostname:'127.0.0.1',port:19321,
   async fetch(req,server) {
     const url=new URL(req.url);
+    if(exercise && url.pathname==='/api/plugins' && req.method==='POST'){
+      const m=await req.json();
+      if(m.token!==token) return new Response('denied',{status:403});
+      if(m.t==='list')return Response.json({t:'list',remote_install:true,view_only:false,items:installed?
+        [{name:'sample',version:'1.0.0',kind:'a plugin',from:'sample',on:true,missing:[]}]:[]});
+      if(m.t==='inspect' && m.source==='sample'){
+        inspected++;
+        return Response.json({t:'inspected',name:'sample',from:'sample',version:'1.0.0',id:'fixture',missing:[],runs:'fixture'});
+      }
+      if(m.t==='install' && m.id==='fixture' && inspected>installed){
+        installed++;return Response.json({t:'installed'});
+      }
+      return Response.json({t:'error'});
+    }
     if(url.pathname==='/api/provider/sample' && picture && req.method==='POST' && (await req.json()).token===token)
       return Response.json({t:'view',view:{title:'Test image',items:[{kind:'thumbnail',jpeg:picture,alt:'Test gradient'}]}});
     if(url.pathname==='/.well-known/peek')return Response.json(picture && rich ?
@@ -104,12 +124,17 @@ const server=Bun.serve({
       pcache=tiles ? url.searchParams.get('pcache')||'' : '';
       video=url.searchParams.get('vid')||'';scale=url.searchParams.get('scale')||'';return;
     }
-    if(url.pathname==='/state')return Response.json({mode,opens,video,scale,pageReply,pcache,uploaded,connected:!!client,index,total:frames.length,events,times,elapsed:end-start});
+    if(url.pathname==='/state')return Response.json({mode,opens,inspected,installed,video,scale,pageReply,pcache,uploaded,connected:!!client,index,total:frames.length,events,times,elapsed:end-start});
     if(req.method==='POST'){
       const op=url.pathname.slice(1);
       if(op==='tiles')tiles=true;
       else if(op==='rich'){rich=true;pageReply=false;}
-      else if(op==='plain'){tiles=rich=bad=reject=false;}
+      else if(op==='plain'){tiles=rich=bad=reject=exercise=false;}
+      else if(op==='exercise'){exercise=true;inspected=installed=0;}
+      else if(op==='block'||op==='allow')client?.send(JSON.stringify({t:'blocked',v:op==='block'}));
+      else if(exercise && op==='clip')client?.send(JSON.stringify({t:'clip',s:'peek synthetic clipboard'}));
+      else if(exercise && op==='image')client?.sendBinary(Buffer.concat([Buffer.from([2]),clip]));
+      else if(op==='beam'||op==='arrow')client?.send(JSON.stringify({t:'cur',c:op==='beam'?'text':'default'}));
       else if(op==='bad')bad=true;
       else if(op==='reject')reject=true;
       else if(op==='ready')pageReply=true;
@@ -127,7 +152,7 @@ const server=Bun.serve({
       pcache=String(ws.data);
       if(reject){ws.close(4403);return}
       client=ws;opens++;events={};frames=groups[mode];index=0;times=[];playing=false;start=end=0;
-      ws.send(JSON.stringify({t:'hello',...(pcache?{pcache:1}:{}),monitors:[{w:1920,h:1080}],mon:0,viewOnly:false,clipboard:false,viewport:2}));
+      ws.send(hello());
       if(pcache==='2')return;
       if(pcache){frames=read('cold');playing=true;}
       next();
@@ -135,6 +160,7 @@ const server=Bun.serve({
     message(ws,data){
       if(ws!==client)return;
       if(typeof data!=='string'){
+        if(exercise && data[0]===1 && Buffer.from(data.subarray(1)).equals(clip))events.image=1;
         if(pcache && data[0]===3){
           events.inventory=data.byteLength;
           if(index===0){frames=read(data.length===3701?'warm':'cold');playing=true;next();}
@@ -142,6 +168,10 @@ const server=Bun.serve({
         return;
       }
       const m=JSON.parse(data);
+      if(exercise && m.t==='clip' && m.s==='peek synthetic clipboard')events.clip=1;
+      if(exercise && m.t==='cfg' && Number.isInteger(m.mon) && monitors[m.mon]){
+        events.monitor=m.mon;ws.send(hello(m.mon));
+      }
       if(!['ack','vis','rel','m','b','k','type','w','cfg','ping','vp','clipimg'].includes(m.t))return;
       events[m.t]=(events[m.t]||0)+1;
       if(m.t==='vis')events.visible=Number(m.v);

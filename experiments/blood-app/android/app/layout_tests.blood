@@ -54,3 +54,10 @@ test "phone and tablet headless layout" {
     }
 }
 
+test "latency includes exactly one half round trip and one frame of decoding" {
+    let s = sample("desktop-stats")
+    let t = totals(peek_stream.Sample { frames:3,pongs:2,host_ms:1.5,rtt_ms:5.0 },18300,1000)
+    let _ = peek_core.update(mut s,.Stats(s.desktop.session,.Tick(move t)))
+    let delay = peek_core.latency(s.stats) ?? 0.0
+    assert delay > 10.09 && delay < 10.11
+}

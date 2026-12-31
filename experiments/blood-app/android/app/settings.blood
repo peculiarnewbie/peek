@@ -1,0 +1,121 @@
+namespace peek_phone
+
+priv fn segmented(mut v:ui.View<Msg>,list:Vec<peek_core.Button>) {
+    let style = v.style(ui.Style { radius:8.0,bg:.Some(color(0x262625)) })
+    v.row("options",ui.Box { gap:2.0,pad:ui.Insets.all(2.0),style }) { mut v =>
+        for b in list {
+            let item = v.style(ui.Style { text_align:.Some(.Center),radius:6.0,pad:ui.Insets.xy(1.0,5.0),
+                bg:if b.selected { .Some(color(RAISED)) } else { .Some(clear()) },
+                ..label_style(13.0,18.0,if b.selected { INK } else { INK_2 },b.selected) })
+            v.button_box(b.key,b.label,.Fill,.Hug,item,action(b))
+            v.describe_radio(b.selected)
+        }
+    }
+}
+
+priv fn select(kit:Adapter,mut v:ui.View<Msg>,key:str,list:Vec<peek_core.Button>,width:f32) {
+    let style = v.style(ui.Style { radius:8.0,bg:.Some(color(RAISED)),border:.Some(line_ink()),border_w:1.0,
+        pad:ui.Insets.xy(7.0,6.0),..label_style(13.0,18.0,INK,false) })
+    let w:ui.Sizing = if width == 0.0 { .Fill } else { .Fixed {pt:width} }
+    let current = for b in list { if b.selected { break b.label.clone() } } else { "Choose…" }
+    v.col(key,ui.Box { w,gap:2.0 }) { mut v =>
+        v.button_box("value",current,.Fill,.Hug,style,.Menu(if kit.menu == key { "" } else { key.clone() }))
+        if kit.menu == key {
+            for b in list {
+                v.button_box(b.key,b.label,.Fill,.Hug,style,action(b))
+                v.describe_radio(b.selected)
+            }
+        }
+    }
+}
+
+// Measure with the actual Android typeface, so each chip wraps as a unit.
+priv fn chips(mut v:ui.View<Msg>,list:Vec<peek_core.Button>,limit:f32,built_in:bool) {
+    let i = 0u64
+    while i < list.len() {
+        let start = i
+        let used = 0.0f32
+        while i < list.len() {
+            let b = list[i]
+            let width = v.measure_text(b.label,typeface(if b.kind == .Tag { 12.0 } else { 13.0 },
+                if b.kind == .Tag && !built_in { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD },18.0))
+                + if built_in { 16.0 } else if b.kind == .Tag { 32.0 } else { 24.0 }
+            if i > start && used+width > limit { break }
+            used += width+6.0
+            i += 1
+        }
+        v.row("chips-$start",ui.Box { gap:6.0,align:.Center }) { mut v =>
+            for j in start..i {
+                let b = list[j]
+                if built_in {
+                    let item = v.style(ui.Style { radius:6.0,pad:ui.Insets.xy(8.0,4.0),
+                        bg:if b.selected { .Some(color(RAISED)) } else { .Some(clear()) },
+                        ..label_style(12.0,18.0,if b.selected { INK } else { MUTED },b.selected) })
+                    v.button_box(b.key,b.label,.Hug,.Hug,item,action(b))
+                    v.describe_switch(b.selected)
+                } else if b.icon == .Plus { tap(mut v,peek_core.Button { label:"+  ${b.label}",..b.clone() }) }
+                else { tap(mut v,peek_core.Button { kind:.Secondary,..b.clone() }) }
+            }
+        }
+    }
+}
+
+priv fn group(kit:Adapter,mut v:ui.View<Msg>,g:peek_core.Group) {
+    if !g.title.is_empty() {
+        gap(mut v,"before",18.0)
+        v.row("title",ui.Box { gap:8.0,align:.Center }) { mut v =>
+            if g.reach is .Some(reach) { dot(mut v,if reach == .Up { GOOD } else { 0x4a4a47 }) }
+            let device = g.reach is .Some(_) || !g.rows.is_empty() && g.rows[0].key.starts_with("pin-")
+            v.text("group",if device { g.title } else { std.text.ascii_upper_str(g.title) },
+                v.style(label_style(if device { 13.0 } else { 11.0 },18.0,if device { INK } else { MUTED },true)))
+            v.describe_heading()
+            copy(mut v,"note",g.note,11.0,16.0,MUTED,false)
+            if !g.status.is_empty() { v.text("status",g.status,v.style(label_style(12.0,17.0,INK_2,false))) }
+        }
+    }
+    if !g.help.is_empty() { line(mut v,"help",g.help,if g.tone == .Normal { .Quiet } else { g.tone }) }
+    for r in g.rows { setting(kit,mut v,r) }
+}
+
+priv fn settings(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.SettingsPage) {
+    v.row("top",ui.Box { pad:ui.Insets.xy(16.0,8.0),align:.Center }) { mut v =>
+        v.text("title",p.title,v.style(label_style(14.0,20.0,INK,true)))
+        v.describe_heading()
+        v.text("crumb"," / ${p.crumb}",v.style(label_style(14.0,20.0,MUTED,false)))
+        v.space()
+        icon(kit,mut v,p.close,.X)
+    }
+    rule(mut v,"header-line")
+    v.scroll(p.crumb,ui.Box { h:.Fill }) { mut v =>
+        v.col("items",ui.Box { pad:ui.Insets {left:16.0,top:7.8,right:16.0,bottom:20.0} }) { mut v =>
+            if !p.scopes.is_empty() {
+                v.row("scope",ui.Box { gap:8.0,align:.Center }) { mut v =>
+                    v.text("label",p.scope_label,v.style(label_style(13.0,18.0,INK_2,false)))
+                    select(kit,mut v,"scopes",p.scopes,120.0)
+                }
+                gap(mut v,"under",12.0)
+                rule(mut v,"line")
+                gap(mut v,"after",4.0)
+            }
+            if p.fleet is .Some(f) { fleet(mut v,f);gap(mut v,"under-fleet",10.0) }
+            for i in 0u64..p.groups.len() {
+                v.col_ix(i,ui.Box {}) { mut v => group(kit,mut v,p.groups[i]) }
+            }
+            if p.plugins is .Some(info) {
+                v.col("plugins",ui.Box { gap:14.0 }) { mut v => plugins(kit,mut v,info) }
+            }
+        }
+    }
+    rule(mut v,"nav-line")
+    v.row("sections",ui.Box { gap:2.0,pad:ui.Insets.xy(8.0,6.0) }) { mut v =>
+        for b in p.sections {
+            let style = v.style(ui.Style { radius:8.0,bg:if b.selected { .Some(color(RAISED)) } else { .Some(clear()) } })
+            v.col(b.key,ui.Box { w:.Fill,align:.Center,gap:2.0,style,pad:ui.Insets.xy(0.0,6.0) }) { mut v =>
+                symbol(kit,mut v,b.icon,16.0)
+                let size = if kit.width < 365.0 { 9.0f32 } else { 11.0f32 }
+                v.text("label",b.label,v.style(label_style(size,16.0,if b.selected { INK } else { INK_2 },b.selected)))
+            }
+            v.on_click(action(b));v.describe_label(b.label);v.describe_radio(b.selected)
+        }
+    }
+}

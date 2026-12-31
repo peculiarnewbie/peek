@@ -32,15 +32,15 @@ The table counts source lines before R8.
 
 | File | Lines | Platform service |
 |---|---:|---|
-| [MainActivity](app/java/MainActivity.java) | 453 | Activity, BloodView, insets, input dispatch, Canvas, frame commits, OkHttp socket, private preferences, clipboard, haptics, system intents |
+| [MainActivity](app/java/MainActivity.java) | 490 | Activity, BloodView, insets, input dispatch, Canvas, frame commits, OkHttp socket, private preferences, clipboard, haptics, system intents |
 | [Requests](app/java/Requests.java) | 62 | Bounded cancellable OkHttp requests and file bodies, redirects disabled |
 | [Pages](app/java/Pages.java) | 116 | WebView positioning, message callbacks, opaque handles for complete files |
 | [QrImage](app/java/QrImage.java) | 22 | ZXing QR encoder |
 | [Feed](app/java/Feed.java) | 34 | Package verifier and installer callbacks |
 | [TileStore](app/java/TileStore.java) | 87 | Serialized random access, sync, free space and erasure under noBackupFilesDir |
-| [bridge.c](app/bridge.c) | 106 | JNI handles, direct buffers and clocks |
+| [bridge.c](app/bridge.c) | 107 | JNI handles, direct buffers and clocks |
 | [codec.c](app/codec.c) | 143 | AImageDecoder, AMediaCodec, AImageReader and YUV planes |
-| [jobs.c](app/jobs.c) | 145 | Worker lifetime, copied compressed bytes and reusable output slab |
+| [jobs.c](app/jobs.c) | 149 | Worker lifetime, copied compressed bytes and reusable output slab |
 
 [build.py](build.py) stages [shipping Java](../../../android/solid/android/) under
 the Blood package. ClipImages (121) supplies a content provider. Downloads (61)
@@ -51,7 +51,7 @@ also guards outgoing origin, document lifetime, 64 KiB messages and one file
 up to 64 MiB. Updates (429), Release (87), Delta (89) and UpdateReceiver (86)
 retain the shipping signature, scope, certificate, version, size, digest and
 installer checks with the local test identity. Generated Build and BuildConfig
-hold flags and test materials. Test-only InputTest (186), codec_jni.c (13)
+hold flags and test materials. Test-only InputTest (319), codec_jni.c (13)
 and Reference (112) drive Android instrumentation, the decoder comparison and
 the shipping JVM decoder respectively.
 
@@ -63,10 +63,13 @@ nice bun tests/cache.ts ../../blood-host/peek-blood
 nice python3 -B tests/pixels.py
 nice bun tests/replay.ts                  # loopback, port 19321
 # With adb reverse tcp:19321 tcp:19321 and both test APKs paired
-nice python3 -B tests/measure_phone.py 10 still
+nice python3 -B tests/measure_phone.py 11 still
 CADENCE=1 nice python3 -B tests/measure_phone.py 3 scroll video
 nice python3 -B tests/lifecycle.py
 nice python3 -B tests/phone_flows.py
+# With --test-host --instrument and just the local recorder paired
+nice python3 -B tests/phone_controls.py reader timing controls shortcuts
+nice python3 -B tests/phone_controls.py clipboard download
 ```
 
 Pair to peek.test:19321 with ABCD-EFGH-2345. Use the spike's install.py
@@ -85,31 +88,72 @@ For updates, save the test APK as .out/one.apk, build --test-host --reuse
 `nice python3 -B tests/feed.py .out/one.apk .out/two.apk` and open App updates
 in version one. POST /bad corrupts the signature. POST /plain resets replay.
 
+## Screen comparisons
+
+Use the portrait POCO and the still replay above. For each build, start on
+Welcome and run both commands below. Use `shipping` for Peek Test, `before`
+for e421ee4 and `after` for d096d66. Omit --fresh if already paired.
+Check that each capture shows the expected state before scoring.
+
+```sh
+nice python3 -B tests/look.py shipping --fresh
+nice python3 -B tests/look.py shipping --extra
+# Also exercise the current Blood build at two font scales
+nice python3 -B tests/look.py after --font
+MAGICK_THREAD_LIMIT=1 nice python3 -B tests/look.py --compare
+```
+
+[22 states](tests/look-scores.json), same recorder and packet. Open
+`.out/look/index.html` beside the local captures to compare either version
+with Peek Test and its red/cyan overlay. Scores exclude system bars, with
+no alignment or masking. The median share of differing pixels fell from
+63.02% to 23.32%. Counting only changes above 12/255 in any RGB channel,
+the median fell from 28.24% to 3.21%. All 22 improved by both measures.
+Small differences include resampling of the desktop, shadows and font
+rasterization. Live stats, update versions and test feeds differ.
+
+Latency now uses frame and pong totals instead of averaging averages.
+The client clock ends when decoding finishes. Publication is a separate
+timestamp in the log. Wait for a pong and the next one-second tick.
+The still capture shows 36 ms including 33 ms client, versus 8.2 and
+5.3 in Peek Test. [Five cold opens](tests/look-decode.jsonl), microseconds,
+gave medians of 7 parsing, 4,085 preparing, 29,517 dispatching and decoding,
+and 10,569 returning, painting and publishing. Median time through decode
+was 33.2 ms. The packet contains one 960×540 JPEG. AImageDecoder expands it
+to 1920×1080 for the full-resolution painter. Peek Test decodes at native
+size and scales during drawing, outside its client clock.
+
 ## POCO 2409FPCC4G, Android 16, 1 January 2027
 
-| Median | Peek Test 0.4.3 | Peek Blood |
-|---|---:|---:|
-| Cold start to list, ms | 548.0 | 378.6 |
-| First tap to desktop, ms | 172.8 | 100.1 |
-| Second tap, ms | 123.8 | 93.2 |
-| Worst of 20 taps, ms | 194.3 | 116.8 |
-| Scroll ACK / latch / CPU, ms | 40.16 / 40.49 / 36.95 | 10.90 / 20.00 / 12.57 |
-| H.264 ACK / latch / CPU, ms | 72.37 / 59.33 / 67.60 | 42.24 / 41.80 / 34.62 |
-| PSS after scroll / video, MiB | 259.3 / 247.0 | 269.9 / 227.5 |
-| Test APK, decimal MB | 49.12 | 2.93 |
+| Median | Peek Test 0.4.3 | Blood before | Blood now |
+|---|---:|---:|---:|
+| Cold start to list, ms | 588.4 | 378.6 | 412.5 |
+| First tap to desktop, ms | 172.1 | 100.1 | 109.6 |
+| Second tap, ms | 131.8 | 93.2 | 105.8 |
+| Worst tap, ms | 191.5 | 116.8 | 133.4 |
+| Scroll ACK / latch / CPU, ms | 41.89 / 42.09 / 39.71 | 10.90 / 20.00 / 12.57 | 10.80 / 20.05 / 13.43 |
+| H.264 ACK / latch / CPU, ms | 68.75 / 57.73 / 63.94 | 42.24 / 41.80 / 34.62 | 44.23 / 43.74 / 39.13 |
+| PSS after scroll / video, MiB | 257.1 / 245.8 | 269.9 / 227.5 | 251.1 / 231.0 |
+| Latched buffers, scroll / video | 106 / 128 | 55 / 104 | 52 / 104 |
+| Test APK, decimal MB | 49.12 | 2.93 | 3.01 |
 
-[Ten cold starts each](tests/app-launches.jsonl), alternating order, warm
-pipeline cache, round zero excluded. Timed at 0249c83, before the final
-Tab and mouse dispatch fix. Perfetto correlates Dequeue and Latch
-on the desktop layer after the drawing marker, as in measure_open.py.
-Both replay the same 99,339-byte first packet. [Three motion runs each](tests/app-motion.jsonl)
+[Eleven cold starts each](tests/look-launches.jsonl) at d096d66, alternating
+order, warm pipeline cache, round zero excluded. A separate interrupted
+series is excluded. Perfetto correlates Dequeue and Latch on the desktop
+layer after the drawing marker, as in measure_open.py. Both clients replay
+the same 99,339-byte first packet. [Three motion runs each](tests/look-motion.jsonl)
 send 105 scroll or 104 video updates at ACK pace including USB round trips.
 CPU is process user + system milliseconds per acknowledged update. PSS is
-sampled 250 ms after the final ACK. Latches include UI changes. The View
-coalesces rapid scrolling, with 55 buffers versus 106 for Peek Test. The ACK
-interval alone overstates visible speed. The extra graphics buffers cost
-memory. Blood PSS varied between 248 and 288 MiB after scrolling. The
-earlier layer trial attributed most of this variation to Android graphics.
+sampled 250 ms after the final ACK. The View coalesces scroll updates.
+Latches also include UI changes, so neither count alone measures visible speed.
+
+The [earlier starts](tests/app-launches.jsonl) and [motion runs](tests/app-motion.jsonl)
+were separate trials at 0249c83. Blood took 33.9 ms longer to reach the list
+and 9.5 / 12.6 ms longer to show the first / second picture. Peek Test also
+took 40.4 ms longer to reach the list and 8.0 ms longer on the second tap.
+Blood CPU rose by 0.86 ms per scroll update and 4.51 ms per video update.
+The runs do not isolate the cost of the UI changes. Blood used less memory
+than Peek Test at the median, but video PSS ranged from 230.7 to 289.5 MiB.
 
 The earlier [presentation trial](tests/motion.jsonl) favored a View under
 translucent Blood. A [single Vulkan layer](tests/launches.jsonl) opened in 90
@@ -129,8 +173,8 @@ The cache is off by default. Turning it off or forgetting the machine clears it.
 
 ## Evidence and limits
 
-- Headless, the workspace and staged checks and lint pass. The staged tests
-  cover 140 workspace and 137 staged cases, including 25 screen states at
+- Headless, the workspace and staged checks and lint pass. Tests passed
+  in 145 workspace and 138 staged cases, including 25 screen states at
   384×853 and 853×384. JVM comparison matched
   125 complete surfaces over three fixtures and 122 recorded frames, including
   107 copies, 34 session hits and 33 spliced JPEGs. Both sides use the same
@@ -141,29 +185,39 @@ The cache is off by default. Turning it off or forgetting the machine clears it.
   reconnect and 4401 / 4403 / 4426. The live isolated host received two clicks,
   11 axis events and one composed Unicode string. The replay exercised H.264,
   the earlier desktop trial also decoded 29 VP8 packets.
-- Phone, the final key fix passed eight recorder assertions covering pairing
-  from shared text, synthetic hardware Tab and mouse, pause, tap-to-resume,
-  fullscreen Back, Plugins and the provider handshake. The favorite shortcut
-  intent opened a desktop. Stats moved on a diagonal title drag. Predominantly
-  vertical swipes were unreliable.
-- Phone, plugin list, WebView handshake, approved two-chunk upload with byte
-  comparison, thumbnail, update offered, download verified and bad signature
-  refused. No installer or production feed. Sixteen paired screen captures
-  and additional Blood states were kept locally outside git.
+- Phone, eight recorder checks covered shared pairing, Tab, mouse,
+  pause/resume, fullscreen Back, Plugins and a provider handshake. The new
+  checks passed both shortcut intents, 14 key events on a 920 ms hold with
+  no further repeat on release, two monitor switches, blocked and restored
+  clicks, stream sleep and tap to resume. A vertical title drag moved Stats
+  by 487 physical pixels. Both arrow and text cursors were visible.
+- Phone, inspected the list with uiautomator and drove seven accessibility
+  actions through UiAutomation. Checked the selected Keyboard tab and
+  section names. At font scales 1.3 and 2.0 checked the list, Stream and
+  Keyboard. Reflow applies to body text. Compact controls retain at least
+  320 dp of layout width.
+- Phone, round-tripped synthetic text and PNG through an initially empty
+  clipboard and cleared them. Wrote a unique app-owned MediaStore download,
+  compared its bytes and removed it. The synthetic plugin service received
+  one inspect, then one install after approval. It runs no plugin code.
+  Earlier checks covered a two-chunk upload, thumbnail, update offer, signed
+  download and bad signature rejection.
 
 ## What is missing
 
-Exact visual parity remains open. The compact settings choices, typography,
-headers, menus, dialogs and chart differ from One. Intro links are flattened
-and the Android core omits the site's header links. The text editor and font
-scale need more devices, larger scales and TalkBack testing. Android keeps
-system key combinations. The full keyboard sends taps and latched modifiers.
-It lacks physical-key-style repeat while held. Thumbnail rendering is capped
-at twelve live list items. Stored tiles are private but unencrypted.
+The largest visible differences are Welcome, General, Shortcuts and Keyboard.
+Line breaks shift following controls. Some inline links and code styling are
+flattened, icons, key labels and chips differ, and the Blood confirmation has
+an opaque backdrop. Machines has an extra private tile-cache preference.
+The stats panel scrolls to show its session details. Only the list was paired
+in landscape. Scanner, picker, expanded provider cards, all dialog and update
+variants and larger fonts lack full paired coverage. TalkBack stayed off.
+The tree repeats some card text and full navigation order, speech and
+unclipped large text across every screen are unverified.
 
-Physical peripherals, camera permissions and a live scan, clipboard
-round trips, downloads to shared storage, the A/B shortcuts,
-monitor changes, blocked input, host sleep, plugin installation, malicious
-provider cases, release deltas and installation were not exercised on this
-phone. Several of these decisions have headless core or stream coverage.
-No production update path, store deployment or migration between app sandboxes.
+Android reserves system key combinations. Thumbnails are capped at twelve
+live list items. Stored tiles are private but unencrypted. Physical peripherals,
+a live camera scan, host power changes, hostile providers, real plugin
+installation, update deltas and the package installer were not exercised.
+There is no production update path, store deployment or migration between
+app sandboxes.

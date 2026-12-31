@@ -26,6 +26,8 @@ priv fn dock(mut s: Screen, move event: peek_stream.Dock) needs { Host, ui.Windo
 }
 
 priv fn reset(mut s: Screen) needs { Host, ui.WindowHost } {
+    s.panel.held = ""
+    s.panel.dragging = false
     act(mut s,peek_stream.reset_keys(mut s.keys))
     point(mut s, .Reset)
     send(mut s, .Contact(.Reset))

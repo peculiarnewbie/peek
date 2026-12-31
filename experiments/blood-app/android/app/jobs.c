@@ -12,6 +12,7 @@ extern bool peek_video(const uint8_t*, size_t, uint8_t*, size_t, uint64_t, uint6
                        bool, bool, uint64_t, uint64_t, bool, uint32_t);
 extern void peek_forget(void);
 extern JavaVM *peek_vm(void);
+extern uint64_t peek_micros(void);
 
 typedef struct {
     size_t start, size, offset, w, h, cw, ch;
@@ -26,7 +27,7 @@ typedef struct {
     JavaVM *vm;
     jobject activity;
     jmethodID done;
-    uint64_t generation;
+    uint64_t generation, finished;
     Job *jobs;
     uint8_t *input, *pixels;
     size_t count, bytes, capacity, allocated, area;
@@ -55,6 +56,7 @@ static void *worker(void *arg) {
         // Publish the writes before the event. The next batch starts only
         // when Blood has consumed this one, or on a new connection.
         pthread_mutex_lock(&b->lock);
+        b->finished = peek_micros();
         b->bytes = b->count = 0;
         if (!b->stop) (*env)->CallVoidMethod(env,b->activity,b->done,(jlong)b->generation,error);
     }
@@ -128,11 +130,13 @@ bool peek_dispatch(uint64_t handle) {
     return true;
 }
 
-void peek_result(uint64_t handle, uint8_t *pixels, size_t cap) {
+uint64_t peek_result(uint64_t handle, uint8_t *pixels, size_t cap) {
     Batch *b = (Batch*)handle;
     pthread_mutex_lock(&b->lock);
     if (b->area <= cap) memcpy(pixels,b->pixels,b->area);
+    uint64_t finished = b->finished;
     pthread_mutex_unlock(&b->lock);
+    return finished;
 }
 
 void peek_cancel(uint64_t handle) {
