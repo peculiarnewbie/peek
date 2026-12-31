@@ -46,6 +46,15 @@ try {
       await p.key('a','KeyA',65);
       await until('remapped key',()=>t.inputs.filter(m=>m.t==='k' && m.c==='KeyB').length>=2);
       console.log('capture, edit and apply a remap');
+      await js(`(()=>{
+        const other=window.open('about:blank','settings');
+        const settings=JSON.parse(other.localStorage.getItem('peek-settings'));
+        settings.all.fps=30;
+        other.localStorage.setItem('peek-settings',JSON.stringify(settings));
+        other.close();
+      })()`);
+      await until('live settings across tabs',()=>t.inputs.some(m=>m.t==='cfg' && m.fps===30));
+      console.log('settings from another tab reached the live socket');
     } finally { await p.close(); }
     const plugin=await browser.page();
     try {

@@ -1,6 +1,7 @@
 // Check the Blood host's actual --client asset table, without the relay.
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
+import {chromium} from '../../blood-web/browser';
 import {rig,here} from '../../blood-host/tests/rig';
 const r=await rig(19587,[join(here,'../peek-blood'),'--client',join(import.meta.dir,'../.out/site'),'--bind','127.0.0.1','--view-only']);
 try {
@@ -16,4 +17,13 @@ try {
   }
   assert.equal((await fetch(r.base+'/combined.wasm')).status,404);
   console.log('asset bodies, wasm MIME, conditional requests and allowlist passed');
+  const browser=await chromium(['--disable-gpu']);
+  try {
+    const page=await browser.page();
+    try {
+      await page.go(r.base+'/#'+r.token);
+      await page.until('!!document.querySelector("#dot.on") && document.querySelector("#screen").width>16 && !location.hash',8000);
+      console.log('direct --client first frame and controls without the relay');
+    } finally { await page.close(); }
+  } finally { await browser.stop(); }
 } finally {await r.stop();}

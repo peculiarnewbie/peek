@@ -38,9 +38,24 @@ try {
     };
     try {
       if (hosted) {
+        const scan=!ff && !Bun.argv.includes('rust');
+        if (scan) await p.call('Page.addScriptToEvaluateOnNewDocument',{source:`(()=>{
+          if (location.origin!==${JSON.stringify(t.base)})return;
+          const stream=new MediaStream();
+          stream.getTracks=()=>[{stop(){window.stopped=true}}];
+          Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>stream}});
+          HTMLMediaElement.prototype.play=async()=>{};
+          window.BarcodeDetector=class {
+            async detect(){return [{rawValue:location.origin+'/pair?host=desk.localhost:'+location.port+'#code='+${JSON.stringify(code)}}]}
+          }
+        })()`});
         await p.go(t.base+'/');
         await wait('!!document.querySelector("#devices form") && !!document.querySelector("[data-bw-hydrated]")');
-        await fill(['desk.localhost:'+new URL(t.base).port,code]);
+        if (scan) {
+          await click('.scan');
+          await wait('window.stopped');
+          console.log('simulated scan released the camera');
+        } else await fill(['desk.localhost:'+new URL(t.base).port,code]);
       } else {
         await p.go(t.base+'/#wrong');
         await wait('!!document.querySelector("#pairhere input") && !location.hash');
