@@ -96,13 +96,18 @@ try {
       await wait('!!document.querySelector("#chart rect")');
       await js(`(()=>{const a=URL.createObjectURL; URL.createObjectURL=blob=>{blob.text().then(v=>{const d=JSON.parse(v);
         window.logged=d.events.map(r=>r.e);
+        window.lastFrame=d.frames.at(-1)?.seq;
         window.downloaded=d.peek==='stats' && d.canvas.w>0 && d.seconds.length>0 && d.frames.length>0 && d.events.length>0 && !v.includes('Bearer ');});return a(blob)};
         const click=HTMLAnchorElement.prototype.click; HTMLAnchorElement.prototype.click=function(){if (this.download) window.filename=this.download;else click.call(this)};})()`);
       const ack=t.counts.acks;
       t.r.tell('rect 90 90 310 210 887744');
       await until('new frame for the partial second',()=>t.counts.acks>ack);
+      const latest=t.counts.lastAck;
       await click('#stats [data-action="download"]');
       await wait('window.downloaded && window.filename.startsWith("peek-stats-")');
+      // Earlier sessions can reuse sequence numbers. Check the tail,
+      // rather than accepting a match anywhere in the recording.
+      assert(latest>=0 && await js('window.lastFrame')>=latest,'download omitted the last acknowledged frame');
       const logged=await js('window.logged');
       for (const event of ['connect','open','hello','cfg','inactive','active','close','recover']) assert(logged.includes(event),event+' missing in '+logged.join(','));
       console.log('type, configure, pause, reconnect, send keys, dock, stats and download');

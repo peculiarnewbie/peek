@@ -80,7 +80,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
         pos += 13+b.readUInt32LE(pos+9);
       }
     }
-    let opens = 0, frames = 0, acks = 0, total = 0;
+    let opens = 0, frames = 0, acks = 0, lastAck = -1, total = 0;
     const inputs:any[] = [], sockets = new Set<any>();
     const server = Bun.serve<any>({
       hostname:'127.0.0.1',port:hosted?Number(new URL(web).port):0,tls,
@@ -131,7 +131,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
           if (typeof m !== 'string' && m[0]===3) offers.push(m.length);
           if (typeof m === 'string') {
             const ev = JSON.parse(m);
-            if (ev.t === 'ack') acks++; else inputs.push(ev);
+            if (ev.t === 'ack') { acks++; lastAck = ev.s; } else inputs.push(ev);
           }
           if (!ws.data.peer) return;
           if (ws.data.peer.readyState === 1) ws.data.peer.send(m); else ws.data.queue.push(m);
@@ -141,7 +141,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
     });
     return {r,host,inputs,offers,videos,images,base:scheme+'://127.0.0.1:'+server.port,
       url:(path:string) => scheme+'://127.0.0.1:'+server.port+'/'+path+'.html#'+r.token,
-      get counts(){return {opens,frames,acks,total,hits,video};},
+      get counts(){return {opens,frames,acks,lastAck,total,hits,video};},
       peer(other:Awaited<ReturnType<typeof rig>>) { alternate=other; },
       shipping(value:boolean) { shipping=value; },
       replay() { replay=true; },
