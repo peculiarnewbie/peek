@@ -37,10 +37,26 @@ function timer(id,at,run) {
   };
   setTimeout(fire,Math.max(0,Math.ceil(Number(at)-performance.now())));
 }
-let label = '', wake, wanted = false, pendingWake = false;
-function display() {
-  const field = document.querySelector('#toolbar .bridge');
-  if (field) { field.value = label; field.dispatchEvent(new Event('input',{bubbles:true})); }
+let wake, wanted = false, pendingWake = false;
+const direct = document.body.dataset.mode !== 'hosted';
+const plugin = document.body.dataset.mode === 'plugin';
+const originalHash = location.hash;
+let session, deliver, pending = [];
+function notify(t, fields) {
+  const event = {t,at:performance.now(),now:Date.now(),...fields};
+  if (deliver && session) deliver({...event,id:session});
+  else if (pending.length < 256) pending.push(event);
+}
+export async function wipe(key, dir) {
+  try { localStorage.removeItem(key); } catch {}
+  for (const delay of [0,100,300,1000,2500]) {
+    if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
+    try {
+      if (localStorage.getItem(key)) return;
+      await (await navigator.storage.getDirectory()).removeEntry(dir,{recursive:true});
+      return;
+    } catch(e) { if (e.name === 'NotFoundError') return; }
+  }
 }
 async function wakeLock() {
   if (!wanted) { await wake?.release(); wake = null; return; }
@@ -109,8 +125,14 @@ const browser = {
       reply(id,4,+(await VideoDecoder.isConfigSupported(cfg)).supported);
     } catch { later(id,4,0); }
   },
-  peek_first() { performance.mark('peek-first'); },
-  peek_status(p,n,on) { label = text(p,n); queueMicrotask(display); wanted = !!on; void wakeLock(); },
+  peek_first(elapsed) { performance.mark('peek-first'); notify('first',{x:Number(elapsed)}); },
+  peek_message(p,n,q,m) {
+    const t=text(p,n), data=text(q,m);
+    if (t==='renew') { if (plugin && parent!==window) parent.postMessage({t:'renew-ticket'},'*'); return; }
+    const value=JSON.parse(data);
+    notify(t,t==='phase'?value:t==='scale'?{x:value}:{data:value});
+  },
+  peek_status(p,n,on) { stage.dataset.status = text(p,n).slice(1); wanted = !!on; void wakeLock(); },
   peek_strip() { history.replaceState(null,'',location.pathname+location.search); },
   peek_read(p,n,q,cap) {
     try {
@@ -154,7 +176,7 @@ const browser = {
   },
   async peek_fetch(id,p,n) {
     try {
-      const r = await fetch(text(p,n),{cache:'no-store',redirect:'error'});
+      const r = await fetch(text(p,n),{credentials:'omit',cache:'no-store',redirect:'error'});
       if (r.ok) reply(id,16,0,new Uint8Array(await r.arrayBuffer()));
     } catch {}
   },
@@ -280,13 +302,11 @@ const paint = {
 const snapshots = new Map();
 const files = {
   async peek_clear(p,n,q,m) {
-    const key = text(p,n), dir = text(q,m);
-    try { localStorage.removeItem(key); } catch {}
-    try { await (await navigator.storage.getDirectory()).removeEntry(dir,{recursive:true}); } catch {}
+    await wipe(text(p,n),text(q,m));
   },
   peek_tiles(id,p,n,q,m) {
     try {
-      const w = worker = new Worker('tiles.js');
+      const w = worker = new Worker(new URL('tiles.js',import.meta.url));
       w.onerror = () => { if (worker === w) reply(id,14); };
       w.onmessage = ({data:{kind,n,data,bitmap}}) => {
         if (worker !== w) { bitmap?.close(); return; }
@@ -297,7 +317,12 @@ const files = {
     } catch { later(id,14); }
   },
   peek_stop_tiles() {
-    worker?.postMessage({op:'close'}); worker = null;
+    const closing = worker;
+    if (closing) {
+      closing.postMessage({op:'close'});
+      setTimeout(()=>closing.terminate(),3000);
+      worker = null;
+    }
     for (const s of snapshots.values()) s.bitmap.close();
     snapshots.clear();
   },
@@ -328,10 +353,10 @@ function listen() {
   const layout = () => input(1,0,null,0,stage.clientWidth,stage.clientHeight);
   new ResizeObserver(layout).observe(stage);
   addEventListener('resize',layout);
-  const visibility = () => input(2,+!document.hidden | document.hasFocus()<<1);
+  const visibility = () => { if (!session) input(2,+!document.hidden | document.hasFocus()<<1); };
   for (const name of ['focus','blur']) addEventListener(name,visibility);
   document.addEventListener('visibilitychange',visibility);
-  addEventListener('hashchange',() => location.reload());
+
   addEventListener('pagehide',() => reply(generation,17));
   addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
   canvas.addEventListener('contextlost',() => reply(generation,7));
@@ -366,18 +391,8 @@ function listen() {
     if (input(24,mods(e),null,0,e.deltaX,e.deltaY,e.deltaMode)) e.preventDefault();
   },{passive:false});
   document.addEventListener('pointerlockchange',() => input(3));
-  new MutationObserver(() => input(4,+(document.documentElement.dataset.direct === 'true')))
-    .observe(document.documentElement,{attributes:true,attributeFilter:['data-direct']});
-  // Commands for the future Kit. Neither accepts a socket URL or token.
   stage.addEventListener('peek-lock',() => input(12));
   stage.addEventListener('peek-monitor',e => reply(generation,19,e.detail));
-}
-async function toolbar() {
-  const [web,ex] = await Promise.all([import('./blood-core.min.js'),
-    wasm.bw_call ? wasm : WebAssembly.instantiateStreaming(fetch('toolbar.wasm')).then(r=>r.instance.exports)]);
-  if (ex !== wasm) ex.__wasm_call_ctors?.();
-  web.mountIsland(document.querySelector('#toolbar'),web.createRuntime(ex),1,'toolbar');
-  display();
 }
 async function start() {
   const env = {...browser,...paint,...files};
@@ -387,23 +402,59 @@ async function start() {
       catch { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0); }
     };
   }
-  const src = document.querySelector('link[as=fetch]').href;
+  const src = document.querySelector('link[data-desktop]')?.href ?? new URL('desktop.wasm',import.meta.url);
   wasm = (await WebAssembly.instantiateStreaming(fetch(src),{env})).instance.exports;
   wasm.__wasm_call_ctors?.();
-  const origin = enc.encode(location.origin), fragment = enc.encode(location.hash);
+  listen();
+}
+const loaded = start();
+function open(selection,hash,active) {
+  const origin = enc.encode(location.origin), fragment = enc.encode(hash), spec = enc.encode(selection?JSON.stringify(selection):'');
   const candidate = enc.encode(window.peekEarly?.wire ?? "");
-  const data = new Uint8Array(origin.length+fragment.length+candidate.length);
-  data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); load(data);
+  const data = new Uint8Array(origin.length+fragment.length+candidate.length+spec.length);
+  data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); data.set(spec,origin.length+fragment.length+candidate.length); load(data);
   const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
     !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
-    !!(navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
-    !document.hidden<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
+    !!(!plugin && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
+    !!(active && !document.hidden)<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
     /Win/.test(navigator.platform)<<7;
   handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,
-    scratch+origin.length+fragment.length,candidate.length,window.peekEarly?.start ?? 0,flags,
+    scratch+origin.length+fragment.length,candidate.length,scratch+data.length-spec.length,spec.length,generation,window.peekEarly?.start ?? 0,flags,
     stage.clientWidth,stage.clientHeight,devicePixelRatio,performance.now());
   window.peekEarly?.cancel();
-  if (handle) { listen(); canvas.focus({preventScroll:true}); }
-  await toolbar();
+  if (handle) canvas.focus({preventScroll:true});
 }
-void start();
+export function stop(id) {
+  if (id !== session) return;
+  session = undefined;
+  if (handle) wasm.peek_stop(handle);
+  handle = 0n;
+  generation++;
+  canvas.width=16; canvas.height=9;
+  pointer.style.visibility='hidden';
+  pending=[];
+}
+export function stream(id,cmd) {
+  if (session !== id || !handle) return;
+  const n = load(JSON.stringify(cmd));
+  wasm.peek_command(handle,performance.now(),scratch,n);
+}
+export function touch(direct) { input(4,+direct); }
+export function connect(send,id,host,token,cfg,active) {
+  deliver=send;
+  session=id;
+  if (!handle) open(plugin?pluginLogin():{host,token,cfg},'',active);
+  stream(id,{t:'configure',cfg});
+  for (const event of pending) deliver({...event,id});
+  pending=[];
+}
+function pluginLogin() {
+  return {plugin:location.pathname.split('/')[2],token:new URLSearchParams(originalHash.slice(1)).get('ticket')||''};
+}
+export const ready = loaded.then(() => {
+  if (!direct) return;
+  if (plugin) open(pluginLogin(),'',true);
+  else if (!originalHash.startsWith('#code=')) open(null,originalHash,true);
+  if (stage.hasAttribute('data-machine-id')) return;
+  import(new URL('app.js',import.meta.url)).then(m=>m.mount({connect,stop,stream,touch,wipe},plugin?'':originalHash,wasm.bw_call?wasm:null));
+});

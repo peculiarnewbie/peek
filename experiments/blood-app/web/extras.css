@@ -1,0 +1,5 @@
+@media(max-width:600px){.wide-layout{display:none!important}}
+#keys-menu { position:fixed;top:56px;z-index:4 }
+#bar:focus-within .more { display:flex!important }
+#bar:focus-within #status-text { display:inline!important }
+#devices, #s-body, #stats, .card { user-select:text }

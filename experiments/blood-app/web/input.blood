@@ -75,7 +75,7 @@ pub fn input(handle: u64, id: u64, now: f64, kind: u32, flags: u32, code: [u8], 
     } else if kind == 6 { point(mut d, .Animate) }
     else if kind == 7 || kind == 8 {
         if d.s.view_only || d.s.blocked || flags & 64 != 0 { return false }
-        d.keys.rules.local_codes = if flags & 128 != 0 { [] } else { ["MetaLeft", "MetaRight"] }
+        d.keys.rules.local_codes = if d.meta == "always" || (d.meta == "fullscreen" && flags & 128 != 0) { [] } else { ["MetaLeft", "MetaRight"] }
         let k = peek_stream.Key {
             code: std.bytes.to_str(code) ?? return false, down: kind == 7,
             held: .Some(held(flags)), repeat: flags & 16 != 0, graph: flags & 32 != 0, clipboard: d.s.clipboard,

@@ -12,7 +12,8 @@ extern service Browser {
     fn animate(id: u64) = "peek_animate"
     fn probe(id: u64) = "peek_probe"
     fn forget() = "peek_forget"
-    fn first() = "peek_first"
+    fn message(kind:[u8], data:[u8]) = "peek_message"
+    fn first(elapsed:u64) = "peek_first"
     fn since_reload() -> f64 = "peek_since_reload"
     fn reload() = "peek_reload"
     fn status(text: [u8], wake: bool) = "peek_status"
@@ -41,6 +42,9 @@ struct Desktop {
     keys: peek_stream.Keyboard = peek_stream.Keyboard {}
     pointer: peek_stream.Pointer = peek_stream.Pointer {}
     view: peek_stream.View = peek_stream.View {}
+    images: bool = false
+    meta: str = "fullscreen"
+    watching: Vec<str> = []
     watch: bool = false
     touch: bool = false
     paste_until: u64 = 0
@@ -76,7 +80,7 @@ priv fn status(d: Desktop) needs { Browser } {
 
 priv fn cursor(data: str) needs { Browser } {
     let m = std.json.Cursor.new(data)
-    if (m.str_or("t", "") ?? "") != "cur" { return }
+    if (m.str_or("t", "") ?? "") != "cur" { Browser.message("host",data); return }
     let css = m.str_or("c", "") ?? ""
     // A cursor from a remote machine may never initiate a URL load.
     for i in 0..css.len() {
@@ -108,9 +112,10 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
                     }
                 }
             },
-            .First { .. } => Browser.first(),
+            .First { elapsed,.. } => Browser.first(elapsed),
             .Forget => {
                 Browser.forget()
+                d.watching.clear()
                 d.pending.clear()
                 d.free.clear()
                 d.paste_until = 0
@@ -129,8 +134,8 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .Fetch(url) => Browser.fetch(d.s.id, url),
             .Host(data) => cursor(data),
             .Reload => Browser.reload(),
-            // Only live, non-plugin sessions here. Stats stay in Stream.
-            .RenewTicket | .Sample(_) => {},
+            .RenewTicket => Browser.message("renew",""),
+            .Sample(t) => Browser.message("sample","{\"received\":${t.received},\"sent\":${t.sent},\"frames\":${t.frames},\"rects\":${t.rects},\"host_ms\":${t.host_ms},\"draw_ms\":${t.draw_ms},\"rtt_ms\":${t.rtt_ms},\"pongs\":${t.pongs}}"),
             .HidePreview => Browser.hide(),
             .Replay => Browser.replay(d.s.id),
         }
@@ -139,8 +144,19 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
 
 priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Canvas } {
     let id = d.s.id
+    let scale = d.s.subscribed
+    let phase = d.s.phase
     let effects = peek_stream.update(mut d.s, peek_stream.Msg { id, now: d.now, event: move event })
     run(mut d, move effects, [])
+    if scale != d.s.subscribed { Browser.message("scale","${d.s.subscribed}") }
+    if phase != d.s.phase { report_phase(d) }
+}
+
+priv fn report_phase(d:Desktop) needs { Browser } {
+    let value = match d.s.phase {
+        .Open => "live", .Waiting => "lost", .Origin => "origin", .Auth => "token", .Outdated => "outdated", _ => return,
+    }
+    Browser.message("phase","{\"value\":\"$value\",\"attempts\":${d.s.attempts}}")
 }
 
 priv fn place(mut d: Desktop) needs { Browser, Canvas } {
@@ -155,7 +171,16 @@ priv fn geometry(mut d: Desktop, size: peek_stream.Size, w: f64, h: f64, ratio: 
     place(mut d)
 }
 
-priv fn login(origin: str, fragment: str) -> Option<peek_stream.Login> needs { Browser } {
+priv fn login(origin: str, fragment: str, selection:str) -> Option<peek_stream.Login> needs { Browser } {
+    if selection != "" {
+        let v = std.json.Cursor.new(selection)
+        let host = v.str_or("host","") ?? return .None
+        let token = v.str_or("token","") ?? return .None
+        let plugin = v.str_or("plugin","") ?? return .None
+        let target = if host != "" { peek_stream.remote(host,token,origin,false) ?? return .None }
+            else { peek_stream.local(origin,token,plugin) ?? return .None }
+        return .Some(.Connect { target:move target,store_token:.None,clear_tiles:false,remove_fragment:false })
+    }
     let id = Vec.filled(256u64, 0u8)
     let n = Browser.selection(mut id).to_u64()
     if n == 0 { return .Some(peek_stream.page_login(origin, fragment, read("token")) ?? return .None) }
@@ -166,8 +191,9 @@ priv fn login(origin: str, fragment: str) -> Option<peek_stream.Login> needs { B
 }
 
 @export("peek_start")
-pub fn start(origin: [u8], hash: [u8], candidate: [u8], started: f64, flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
-    let .Some(login) = login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "") else {
+pub fn start(origin: [u8], hash: [u8], candidate: [u8], selection:[u8], generation:u64, started: f64, flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
+    let spec = std.bytes.to_str(selection) ?? return 0
+    let .Some(login) = login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "",spec) else {
         Browser.strip()
         Browser.status("-Invalid connection", false)
         return 0
@@ -183,6 +209,11 @@ pub fn start(origin: [u8], hash: [u8], candidate: [u8], started: f64, flags: u32
     }
     let monitor = peek_stream.remembered(read(peek_stream.monitor_key(target)))
     let d = Desktop { s: peek_stream.stream(move target, c, features), pause: read("pause") != "0", now: now.to_u64() }
+    d.images = flags & 4 != 0
+    d.s.id = generation
+    if spec != "" && (try std.json.Cursor.new(spec).field("cfg")) is .Ok(cfg) {
+        d.s.config = apply_config(mut d,cfg) ?? return 0
+    }
     d.s.monitor = monitor
     d.s.awake = flags & 16 != 0 && (!d.pause || flags & 32 != 0)
     d.s.active = d.s.awake
@@ -217,7 +248,7 @@ pub fn packet(handle: u64, id: u64, now: f64, b: [u8]) needs { Browser, Canvas }
     if effects.len() > 0 && effects[0] is .Decode(_) { d.pending.push(move f) }
     else { d.free.push(move f) }
     run(mut d, move effects, b)
-    if d.s.phase != .Open { status(d) }
+    if d.s.phase != .Open { status(d); report_phase(d) }
 }
 
 priv fn owned(b: [u8]) -> Vec<u8> {
