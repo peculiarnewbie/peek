@@ -62,6 +62,7 @@ try {
   const b = ff?await firefox():await chromium(['--disable-gpu']);
   try {
     const hashes:string[] = [];
+    let expected:string[] = [];
     for (const site of ['ship','index']) {
       const page = await b.page({width:1920,height:1080});
       let i=0;
@@ -70,6 +71,15 @@ try {
         await page.go(t.url(site));
         await until('socket',()=>t.counts.opens>start);
         await page.until('!!document.querySelector("#screen")');
+        // Moving stills can match exactly while never exercising WebCodecs.
+        await page.evaluate(`(() => {
+          const configure = VideoDecoder.prototype.configure;
+          window.configuredCodecs = [];
+          VideoDecoder.prototype.configure = function(config) {
+            window.configuredCodecs.push(config.codec);
+            return configure.call(this,config);
+          };
+        })()`);
         for (const [name,packets] of [...scenes,['reconnect',scenes.get('first')!] as const]) {
           if (name==='reconnect') {
             const n=t.counts.opens; t.close(4100); await until('reconnect',()=>t.counts.opens>n);
@@ -87,6 +97,12 @@ try {
           if (site==='index') console.log(name,i,'frames matched so far');
         }
         assert.equal(i,hashes.length);
+        const codecs = await page.evaluate("window.configuredCodecs");
+        console.log(site,'configured',codecs);
+        if (site==='ship') expected=codecs;
+        else assert.deepEqual(codecs,expected);
+        // The Rust host sends image rectangles even for sustained motion.
+        if (!Bun.argv.includes('rust')) assert(codecs.includes(vp8?'vp8':'avc1.42E01F'));
       } finally { await page.close(); }
     }
   } finally { await b.stop(); }
