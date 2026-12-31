@@ -22,6 +22,8 @@ pub struct State {
     pub section: str = ""
     pub scope: str = ""
     pub pairing: Pairing = Pairing {}
+    pub frame: Frame = Frame {}
+    pub op: Operation = Operation {}
     pub desktop: Desktop = Desktop {}
     pub confirm: str = ""
     priv review: str = ""
@@ -42,6 +44,8 @@ pub struct Request {
     pub host: str
     pub path: str
     pub timeout_ms: u64
+    pub bearer: Option<Secret> = .None
+    pub upload: Option<(u64,str,Secret)> = .None
     pub post: Option<Secret> = .None
 }
 
@@ -61,6 +65,12 @@ pub enum Effect {
     Save(str, Secret)
     Remove(str)
     Http(Request)
+    Abort(u64)
+    Random(u64,u64)
+    Frame { id:u64, origin:str, path:str, ticket:Secret }
+    CloseFrame(u64)
+    Post(u64,std.json.Value)
+    Theme(u64)
     After(u64, u64)
     Navigate(str, bool)
     ClearTiles(str)
@@ -83,6 +93,8 @@ pub enum Msg {
     Pair(PairMsg)
     Probe
     Provider(ProviderMsg)
+    Frame(FrameMsg)
+    Operation(OperationMsg)
     Plugin(PluginMsg)
     Go(str)
     History(str)
@@ -175,6 +187,8 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
 
 priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     if r.id == 0 { return }
+    if r.id == s.frame.request { frame_reply(mut s,r,mut out); return }
+    if operation_reply(mut s,r,mut out) { return }
     if r.id == s.pairing.request { paired(mut s, r, mut out); return }
     if r.id == s.desktop.discover {
         s.desktop.discover = 0
@@ -228,6 +242,9 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Reply(r) => reply(mut s, r, mut out),
         .Timer(id, _) => {
             if id != 0 {
+                if id == s.frame.timer { ticket(mut s,mut out) }
+                if id == s.frame.changed { s.frame.changed = 0; discover(mut s,mut out) }
+                if id == s.op.id && !s.op.reference.is_empty() { refused(mut s,"Request cancelled.",mut out) }
                 panel_timer(mut s,id,mut out)
                 for i in 0u64..s.machines.len() {
                     if s.machines[i].inventory.retry != id { continue }
@@ -242,6 +259,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
         },
         .Pair(p) => pair(mut s, move p, mut out),
+        .Frame(f) => frame(mut s,move f,mut out),
+        .Operation(o) => operation(mut s,move o,mut out),
         .Plugin(p) => plugin(mut s,move p,mut out),
         .Provider(p) => provider(mut s,move p,mut out),
         .Probe => probe_all(mut s, mut out),
@@ -304,6 +323,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Control(action) => control(mut s, move action, mut out),
         .Hidden(v) => {
             s.hidden = v
+            if v { refused(mut s,"Request cancelled.",mut out) }
+            context(mut out,s)
             if v { s.poll = 0 } else { probe_all(mut s, mut out) }
             visibility(s, mut out)
         },

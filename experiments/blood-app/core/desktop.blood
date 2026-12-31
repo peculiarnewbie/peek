@@ -101,6 +101,9 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
     let id = if parts.is_empty() { "" } else { machine_at(s, std.text.ascii_lower_str(parts[0])) }
     let invalid = id.is_empty() && path != "/" && path != "/plugins" && path != "/plugins/"
     let dest = if invalid { "/" } else { path.clone() }
+    let next_page = if !id.is_empty() && parts.len() >= 2 { parts[1].clone() } else { "" }
+    let changed = id != s.current || next_page != s.page
+    if changed { close_frame(mut s,mut out) }
     if id != s.current {
         disconnect(mut s, mut out)
         s.section = ""
@@ -108,11 +111,14 @@ priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: V
     }
     if s.path == "/" && dest != "/" { stop_cards(mut s) }
     s.path = dest.clone()
-    s.page = if !id.is_empty() && parts.len() >= 2 { parts[1].clone() } else { "" }
+    s.page = next_page
     s.route = if !id.is_empty() && parts.len() == 3 { parts[2].clone() } else { "" }
     if navigate || invalid { out.push(.Navigate(dest, replace || invalid)) }
     s.poll = 0
     if id.is_empty() { probe_all(mut s, mut out); return }
+    if !s.page.is_empty() {
+        if changed { ticket(mut s,mut out) } else { context(mut out,s) }
+    }
     if s.desktop.session != 0 { visibility(s, mut out) }
     else if s.page.is_empty() { connect(mut s, mut out) }
     else { discover(mut s, mut out) }
