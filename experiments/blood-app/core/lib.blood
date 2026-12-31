@@ -1,4 +1,279 @@
-/// Peek without a platform: see ../PLAN.md.
+/// A platform delivers one message at a time and executes returned effects in order.
 namespace peek_core
 
 pub const APP: str = "peek"
+pub const BLOCKED_HELP: str = "This browser is blocking the site from reaching devices on your network. Click the icon left of the address, allow \"Local network access\", and reload."
+
+pub struct State {
+    pub direct: bool = false
+    pub android: bool = false
+    pub label: str = "browser on unknown"
+    pub origin: str = "https://peek.peculiarnewbie.com"
+    pub machines: Vec<Machine> = []
+    pub current: str = ""
+    pub path: str = "/"
+    pub page: str = ""
+    pub route: str = ""
+    pub hidden: bool = false
+    pub denied: bool = false
+    pub prefs: std.json.Value = .Null
+    pub pins: std.json.Value = .Null
+    pub settings: Settings = Settings {}
+    pub section: str = ""
+    pub scope: str = ""
+    pub pairing: Pairing = Pairing {}
+    pub desktop: Desktop = Desktop {}
+    pub confirm: str = ""
+    priv forgetting: str = ""
+    priv serial: u64 = 0
+    priv loading: u64 = 0
+    priv poll: u64 = 0
+}
+
+pub fn State.issue(mut s: State) -> u64 { s.serial += 1; s.serial }
+pub fn State.pref(s: State, key: str) -> str { text(s.prefs, key) }
+
+/// An empty host means the page's own origin, exclusively in direct mode.
+/// POST JSON goes in the body. Reject redirects and omit cookies.
+pub struct Request {
+    pub id: u64
+    pub host: str
+    pub path: str
+    pub timeout_ms: u64
+    pub post: Option<Secret> = .None
+}
+
+pub struct Reply {
+    pub id: u64
+    pub status: u64 = 0
+    pub timeout: bool = false
+    pub body: str = ""
+    pub now: u64 = 0
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+priv fn value(r: Reply) -> std.json.Value { json(r.body) }
+
+pub enum Effect {
+    Load(u64)
+    Save(str, Secret)
+    Remove(str)
+    Http(Request)
+    After(u64, u64)
+    Navigate(str, bool)
+    ClearTiles(str)
+    Scan(u64)
+    StopScan
+    Connect { session: u64, host: str, token: Secret, cfg: std.json.Value, active: bool }
+    Disconnect(u64)
+    Stream(u64, StreamCommand)
+    Focus
+    Reload
+    Fullscreen(bool)
+    LockKeys(bool)
+}
+
+pub enum Msg {
+    Start
+    Loaded { id: u64, values: Vec<(str, str)>, path: str, search: str, hash: str }
+    Reply(Reply)
+    Timer(u64, u64)
+    Pair(PairMsg)
+    Probe
+    Go(str)
+    History(str)
+    Launch(str)
+    Shortcut(str, str)
+    Forget(str)
+    Confirm(bool)
+    Settings(str, str)
+    Change(str, str, std.json.Value)
+    Preset(str, bool)
+    Apply(u64)
+    Preference(str, str)
+    Desktop(u64, DesktopMsg)
+    Control(Control)
+    Hidden(bool)
+    AccessDenied(bool)
+    Nothing
+}
+
+priv fn save(mut out: Vec<Effect>, key: str, value: str) {
+    out.push(.Save("peek-$key", Secret.new(value)))
+}
+
+priv fn about(mut out: Vec<Effect>, id: u64, host: str, ms: u64) {
+    out.push(.Http(Request { id, host: host.clone(), path: "/.well-known/peek", timeout_ms: ms }))
+}
+
+priv fn stopped(status: u64) -> bool { status >= 502 && status <= 504 }
+priv fn valid_about(v: std.json.Value) -> bool { field(v, "id").is_str() && field(v, "protocol").is_number() }
+
+priv fn preference(mut s: State, key: str, value: str, mut out: Vec<Effect>) {
+    if value.is_empty() {
+        remove_field(mut s.prefs, key)
+        out.push(.Remove("peek-$key"))
+    } else {
+        put(mut s.prefs, key, string(value))
+        save(mut out, key, value)
+    }
+}
+
+priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash: str, mut out: Vec<Effect>) {
+    let storage = std.json.object()
+    for (k, v) in values { storage.push(k, string(v)) }
+    let raw = storage.finish()
+    s.settings = settings_from(raw)
+    s.prefs = object([])
+    for k in ["pause","pin","stats","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
+              "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
+        if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
+    }
+    if s.pref("stats") == "folded" { put(mut s.prefs, "stats", string("open")) }
+    if s.direct {
+        let token = text(raw, "peek-token")
+        if !hash.is_empty() {
+            out.push(.Navigate("/", true))
+            if hash.starts_with("#code=") {
+                s.pairing.code = std.url.query_param(hash.strip_prefix("#") ?? "", "code") ?? ""
+            } else {
+                token = hash.strip_prefix("#") ?? ""
+                if !token.is_empty() { save(mut out, "token", token) }
+            }
+        }
+        s.machines = [Machine { id: "own", name: "this machine", host: "", data: object([]), token: Secret.new(token) }]
+        s.current = "own"
+        if !s.pairing.code.is_empty() { pair(mut s, .Submit, mut out) }
+        else { connect(mut s, mut out) }
+        return
+    }
+    s.machines = load_machines(text(raw, "peek-machines"))
+    let pins = json(text(raw, "peek-toolbar-pins"))
+    s.pins = object([])
+    for id in keys_of(pins) {
+        let names = elements(field(pins, id))
+        names.retain { v => is_provider(v.as_str() ?? "") }
+        if field(pins, id).is_array() { put(mut s.pins, id, array(names.view_of())) }
+    }
+    if path == "/pair" || path == "/pair/" {
+        out.push(.Navigate("/", true))
+        if parse_link("${s.origin}/pair$search$hash") is .Some(link) {
+            s.pairing.host = link.host.clone()
+            s.pairing.code = link.code.clone()
+            pair(mut s, .Submit, mut out)
+            return
+        }
+    }
+    if path == "/" && !search.is_empty() { visit(mut s, launcher_path(s, search), true, true, mut out) }
+    else { visit(mut s, path, false, false, mut out) }
+}
+
+priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
+    if r.id == 0 { return }
+    if r.id == s.pairing.request { paired(mut s, r, mut out); return }
+    if r.id == s.desktop.discover {
+        s.desktop.discover = 0
+        let i = s.index(s.current) ?? return
+        let info = value(r)
+        if r.ok() && valid_about(info) && (s.direct || text(info, "id") == s.current) {
+            learn(mut s.machines[i], info)
+            if s.direct { s.machines[i].name = text(info, "name") }
+            else { save_machines(s, mut out) }
+        }
+        return
+    }
+    for i in 0u64..s.machines.len() {
+        if s.machines[i].probe == r.id { probed(mut s, i, r, mut out); return }
+    }
+}
+
+priv fn change(mut s: State, scope: str, values: std.json.Value, mut out: Vec<Effect>) {
+    if !scope.is_empty() && (s.direct || s.index(scope) is .None) { return }
+    let before = config(s)
+    for k in keys_of(values) { s.settings.change(scope, k, field(values, k)) }
+    save(mut out, "settings", s.settings.saved())
+    let after = config(s)
+    if before != after && s.desktop.session != 0 {
+        if yes(before, "lockKeys") != yes(after, "lockKeys") { out.push(.LockKeys(yes(after, "lockKeys"))) }
+        out.push(.Stream(s.desktop.session, .Configure(move after)))
+    }
+}
+
+pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    match m {
+        .Start => { s.loading = s.issue(); out.push(.Load(s.loading)) },
+        .Loaded { id, values, path, search, hash } => {
+            if id != 0 && id == s.loading {
+                s.loading = 0
+                restore(mut s, values.view_of(), path, search, hash, mut out)
+            }
+        },
+        .Reply(r) => reply(mut s, r, mut out),
+        .Timer(id, _) => {
+            if id != 0 && id == s.poll { probe_all(mut s, mut out) }
+            if id != 0 && id == s.desktop.delay { discover(mut s, mut out) }
+        },
+        .Pair(p) => pair(mut s, move p, mut out),
+        .Probe => probe_all(mut s, mut out),
+        .Go(path) => visit(mut s, path, true, false, mut out),
+        .History(path) => visit(mut s, path, false, false, mut out),
+        .Launch(query) => visit(mut s, launcher_path(s, query), true, true, mut out),
+        .Shortcut(k, dest) => {
+            if one_of(k, ["favorite","shortcut-a","shortcut-b"]) &&
+                (dest.is_empty() || path_for(s, dest, k == "favorite") != "/") {
+                preference(mut s, k, dest, mut out)
+            }
+        },
+        .Forget(id) => {
+            if !s.direct && s.index(id) is .Some(i) {
+                s.confirm = "Forget ${s.machines[i].name}? Pairing it again needs a new code."
+                s.forgetting = id.clone()
+            }
+        },
+        .Confirm(ok) => {
+            let id = s.forgetting.clone()
+            s.forgetting = ""
+            s.confirm = ""
+            if ok && s.index(id) is .Some(_) {
+                forget(mut s, id, false, mut out)
+                save_machines(s, mut out)
+            }
+        },
+        .Settings(section, scope) => {
+            s.section = section.clone()
+            s.scope = scope.clone()
+            s.desktop.keys = false
+            if s.desktop.session != 0 {
+                if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }
+                out.push(.Focus)
+            }
+        },
+        .Change(scope, key, v) => change(mut s, scope, object([(key.clone(), v.clone())]), mut out),
+        .Preset(name, delete) => {
+            s.settings.preset(s.scope, name, delete)
+            save(mut out, "presets", array(s.settings.own.view_of()).encode())
+        },
+        .Apply(index) => {
+            let presets = s.settings.presets()
+            if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
+        },
+        .Preference(key, v) => {
+            if one_of(key, ["pause","pin","stats","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
+                preference(mut s, key, v, mut out)
+            }
+        },
+        .Desktop(session, event) => {
+            if session != 0 && session == s.desktop.session { desktop_event(mut s, move event, mut out) }
+        },
+        .Control(action) => control(mut s, move action, mut out),
+        .Hidden(v) => {
+            s.hidden = v
+            if v { s.poll = 0 } else { probe_all(mut s, mut out) }
+            visibility(s, mut out)
+        },
+        .AccessDenied(v) => s.denied = v,
+        .Nothing => {},
+    }
+    out
+}

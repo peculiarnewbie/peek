@@ -1,0 +1,148 @@
+namespace peek_core
+
+priv const SAVED: str = r#"[{"id":"first","name":"Desk","host":"desk.example.test","token":"one","added":1,"extra":{"n":12345678901234567890},"providers":[{"name":"files","frame":true},{"name":"jobs","places":["toolbar","page"]},{"name":"plugins","frame":true},{"name":"../bad","frame":true},{"name":"off","frame":true},{"name":"missing","frame":true}],"plugins":{"at":1,"viewOnly":false,"remoteInstall":false,"items":[{"name":"off","on":false},{"name":"missing","on":true,"missing":["tool"]}]}},{"id":"second","name":"Laptop","host":"book.example.test","token":"two","added":2}]"#
+
+priv fn loaded(path: str) -> State {
+    let s = State {}
+    let _ = update(mut s, .Start)
+    let _ = update(mut s, .Loaded { id: 1, path: path.clone(), values: [("peek-machines", SAVED.clone())], search: "", hash: "" })
+    s
+}
+
+priv fn answer(mut s: State, id: u64, body: str) -> Vec<Effect> {
+    update(mut s, .Reply(Reply { id, status: 200, body: body.clone(), now: 12345678 }))
+}
+
+test "only exact launcher queries select saved destinations" {
+    let s = loaded("/")
+    let _ = update(mut s, .Shortcut("favorite", "first/files/Path_42-x"))
+    let _ = update(mut s, .Shortcut("shortcut-a", "second"))
+    let _ = update(mut s, .Shortcut("shortcut-b", "first/files"))
+    assert launcher_path(s, "?favorite") == "/screen/desk/files/Path_42-x"
+    assert launcher_path(s, "?shortcut=a") == "/screen/book"
+    assert launcher_path(s, "?shortcut=b") == "/screen/desk/files"
+    for q in ["", "?favorite=", "?shortcut=A", "?shortcut=first", "?shortcut=a&shortcut=b", "?shortcut=%61",
+              "?favorite&shortcut=a", "?shortcut=b&host=desk"] { assert launcher_path(s, q) == "/" }
+    let clear = update(mut s, .Shortcut("shortcut-b", ""))
+    assert clear[0] is .Remove("peek-shortcut-b")
+    assert launcher_path(s, "?shortcut=b") == "/" && launcher_path(s, "?shortcut=a") == "/screen/book"
+}
+
+test "only cached app pages can be assigned to slots" {
+    let s = loaded("/")
+    assert shortcut_apps(s.machines[0]) == ["files"] && shortcut_apps(s.machines[1]).is_empty()
+    let _ = update(mut s, .Shortcut("shortcut-a", "first"))
+    for k in ["unknown","first/jobs","first/plugins","first/../bad","first/off","first/missing","first/files/route",
+              "first/files/","second/files","first/","https://example.test"] {
+        assert update(mut s, .Shortcut("shortcut-a", k.clone())).is_empty()
+        assert s.pref("shortcut-a") == "first"
+    }
+    assert path_for(s, "second/files/route", true) == "/screen/book/files/route"
+    put(mut s.machines[0].data, "providers", array([]))
+    assert path_for(s, "first/files", false) == "/"
+}
+
+test "slug collisions, renamed host and forgetting only its own launchers" {
+    let s = loaded("/")
+    s.machines[1].host = "first.example.test"
+    assert path_for(s, "second", false) == "/"
+    s.machines[1].host = "desk.other.test"
+    let _ = update(mut s, .Shortcut("favorite", "first"))
+    let _ = update(mut s, .Shortcut("shortcut-a", "first/files"))
+    let _ = update(mut s, .Shortcut("shortcut-b", "second"))
+    assert launcher_path(s, "?shortcut=a") == "/screen/first/files"
+    assert launcher_path(s, "?shortcut=b") == "/screen/second"
+    let _ = update(mut s, .Forget("first"))
+    let _ = update(mut s, .Confirm(true))
+    assert s.pref("favorite").is_empty() && s.pref("shortcut-a").is_empty()
+    assert launcher_path(s, "?shortcut=b") == "/screen/desk"
+}
+
+test "pair, list, open, lose the connection, change a setting and forget" {
+    let s = State { android: true }
+    let _ = update(mut s, .Pair(.Host("https://peek.peculiarnewbie.com/pair?host=desk.ts.net#code=1234-ABCD-5678")))
+    let effects = update(mut s, .Pair(.Submit))
+    assert effects[0] is .Http(req) && req.host == "desk.ts.net" && req.post is .None && req.timeout_ms == 20000
+    let exchange = answer(mut s, s.pairing.request, r#"{"id":"m","name":"Desk","protocol":4}"#)
+    assert exchange[0] is .Http(req) && req.path == "/api/pair" && req.post is .Some(body) &&
+        text(json(body.expose()), "label") == "Peek app on Android"
+    let open = answer(mut s, s.pairing.request, r#"{"id":"m","token":"private"}"#)
+    assert s.path == "/screen/desk" && s.machines[0].name == "Desk"
+    assert open[0] is .Save("peek-machines", _) && open[2] is .Connect { .. }
+    let old = s.desktop.session
+    let _ = update(mut s, .Go("/"))
+    assert s.current.is_empty() && s.desktop.session == 0
+    let _ = update(mut s, .Go("/screen/desk"))
+    let session = s.desktop.session
+    assert update(mut s, .Desktop(old, .Live)).is_empty() && !s.desktop.live
+    let _ = update(mut s, .Desktop(session, .Live))
+    let fallback = s.desktop.delay
+    assert update(mut s, .Desktop(session, .FirstFrame))[0] is .Http(_)
+    assert update(mut s, .Timer(fallback, 400)).is_empty()
+    let _ = update(mut s, .Desktop(session, .Lost(1)))
+    assert !s.desktop.live && s.desktop.message == "Reconnecting…"
+    let effects2 = update(mut s, .Change("m", "fps", number(15)))
+    assert effects2[0] is .Save("peek-settings", v) && field(field(field(json(v.expose()), "machines"), "m"), "fps") == number(15)
+    assert effects2[1] is .Stream(_, .Configure(_))
+    let _ = update(mut s, .Forget("m"))
+    let _ = update(mut s, .Confirm(true))
+    assert s.machines.is_empty() && s.settings.machines.len() == 0 && s.path == "/"
+}
+
+test "out of order probes and late pairing replies cannot revive forgotten credentials" {
+    let s = loaded("/")
+    let old = s.machines[0].probe
+    let _ = update(mut s, .Probe)
+    let fresh = s.machines[0].probe
+    let saved = answer(mut s, fresh, r#"{"id":"first","protocol":4,"version":"1"}"#)
+    assert saved[0] is .Save("peek-machines", body) && body.expose().contains("12345678901234567890")
+    assert update(mut s, .Reply(Reply { id: old, status: 503 })).is_empty()
+    assert s.machines[0].reach == .Up
+    let _ = update(mut s, .Probe)
+    let pending = s.machines[0].probe
+    let _ = update(mut s, .Pair(.Host("desk.example.test")))
+    let _ = update(mut s, .Pair(.Code("code")))
+    let _ = update(mut s, .Pair(.Submit))
+    let _ = answer(mut s, s.pairing.request, r#"{"id":"new","protocol":4}"#)
+    let done = s.pairing.request
+    let _ = answer(mut s, done, r#"{"id":"new","name":"New","token":"new key"}"#)
+    assert s.index("first") is .None && s.current == "new"
+    assert answer(mut s, pending, r#"{"id":"first","protocol":4}"#).is_empty()
+    let _ = update(mut s, .Forget("new"))
+    let _ = update(mut s, .Confirm(true))
+    assert answer(mut s, done, r#"{"id":"new","token":"late"}"#).is_empty()
+    assert s.index("new") is .None
+}
+
+test "direct token and pair code are stripped before connecting only to this origin" {
+    let s = State { direct: true }
+    let _ = update(mut s, .Start)
+    let effects = update(mut s, .Loaded { id: 1, values: [], path: "/", search: "", hash: "#code=abcd" })
+    assert effects[0] is .Navigate("/", true)
+    assert effects[1] is .Http(r) && r.host == "" && r.path == "/api/pair"
+    let connected = answer(mut s, s.pairing.request, r#"{"token":"local"}"#)
+    assert connected[0] is .Save("peek-token", _)
+    assert connected[1] is .Connect { host: "", .. }
+    let session = s.desktop.session
+    let _ = update(mut s, .Desktop(session, .BadToken))
+    assert s.pairing.open && !s.pairing.error.is_empty()
+}
+
+test "only automatic sleep resumes on focus and apps keep a desktop paused" {
+    let s = loaded("/screen/desk")
+    let id = s.desktop.session
+    let _ = update(mut s, .Control(.Focused(false)))
+    assert s.desktop.auto_slept && !active(s)
+    let _ = update(mut s, .Control(.Focused(true)))
+    assert active(s)
+    let _ = update(mut s, .Control(.Sleep(true)))
+    let _ = update(mut s, .Control(.Focused(true)))
+    assert !active(s)
+    let _ = update(mut s, .Go("/screen/desk/files"))
+    let _ = update(mut s, .Control(.Sleep(false)))
+    assert !active(s) && s.desktop.session == id
+    let _ = update(mut s, .Go("/screen/desk"))
+    assert active(s) && s.desktop.session == id
+    let page = loaded("/screen/desk/files")
+    assert page.desktop.session == 0
+}
