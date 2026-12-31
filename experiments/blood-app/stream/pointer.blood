@@ -1,0 +1,276 @@
+namespace peek_stream
+
+@derive(Copy, Eq)
+pub enum Gesture { Ignore, Pending, Multi, Move, Drag, Scroll, Pinch }
+
+@derive(Copy)
+struct Finger { id: u64, start: Point, at: Point, time: u64 }
+
+pub struct Pointer {
+    pub direct: bool = false
+    pub cursor: Point = Point { x: 0.5, y: 0.5 }
+    pub gesture: Gesture = .Ignore
+    held: u8 = 0
+    queued: bool = false
+    pending: bool = false
+    wheel: Point = Point {}
+    wheel_queued: bool = false
+    fingers: Vec<Finger> = []
+    most: u64 = 0
+    began: u64 = 0
+    tap: Option<u64> = .None
+    after_tap: bool = false
+    anchor: Point = Point {}
+    initial: Point = Point {}
+    last: Point = Point {}
+    distance: f64 = 1.0
+    zoom: f64 = 1.0
+    scroll: Point = Point {}
+    strip: Option<u64> = .None
+    strip_y: f64 = 0.0
+    strip_wheel: Point = Point {}
+}
+
+@derive(Copy)
+pub enum PointerEvent {
+    Mouse { at: Point, buttons: u8, up: bool }
+    Locked { delta: Point, buttons: u8 }
+    Wheel { delta: Point, mode: u8 }
+    Down { id: u64, at: Point }
+    Move { id: u64, at: Point }
+    Lift { id: u64, cancel: bool }
+    StripDown { id: u64, y: f64 }
+    StripMove { id: u64, y: f64 }
+    StripUp(u64)
+    Tick
+    Animate
+    Reset
+}
+
+fn unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+fn distance(a: Point, b: Point) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    (x * x + y * y).sqrt()
+}
+
+fn location(v: View, at: Point) -> Point {
+    let r = shown(v)
+    Point { x: unit((at.x - r.left) / r.w), y: unit((at.y - r.top) / r.h) }
+}
+
+fn move_to(mut p: Pointer, at: Point, mut a: Actions) {
+    p.cursor = at
+    if p.queued { p.pending = true; return }
+    a.messages.push("{\"t\":\"m\",\"x\":${at.x},\"y\":${at.y}}")
+    a.animate = true
+    p.queued = true
+}
+
+fn button(mut p: Pointer, b: u8, down: bool, mut a: Actions) {
+    p.pending = false
+    a.messages.push("{\"t\":\"b\",\"b\":$b,\"d\":${flag(down)},\"x\":${p.cursor.x},\"y\":${p.cursor.y}}")
+}
+
+fn click(mut p: Pointer, b: u8, mut k: Keyboard, mut a: Actions) {
+    flush_keys(mut k, mut a)
+    button(mut p, b, true, mut a)
+    button(mut p, b, false, mut a)
+}
+
+fn mouse(mut p: Pointer, at: Point, buttons: u8, mut k: Keyboard, mut a: Actions) {
+    if buttons == p.held { move_to(mut p, at, mut a); return }
+    if buttons & ~p.held != 0 { flush_keys(mut k, mut a) }
+    p.cursor = at
+    for pair in [(1u8,0u8),(2,2),(4,1),(8,3),(16,4)] {
+        if (buttons ^ p.held) & pair.0 != 0 { button(mut p, pair.1, buttons & pair.0 != 0, mut a) }
+    }
+    p.held = buttons
+}
+
+fn wheel(mut w: Point, mut k: Keyboard, mut a: Actions) -> bool {
+    if !w.x.is_finite() || !w.y.is_finite() { w = Point {}; return false }
+    let dx = std.num.clamp(w.x, -12000.0, 12000.0).to_i64()
+    let dy = std.num.clamp(w.y, -12000.0, 12000.0).to_i64()
+    if dx == 0 && dy == 0 { return false }
+    w.x -= dx.to_f64()
+    w.y -= dy.to_f64()
+    flush_keys(mut k, mut a)
+    a.messages.push("{\"t\":\"w\",\"dx\":$dx,\"dy\":$dy}")
+    true
+}
+
+fn center(mut v: View, cursor: Point, z: f64) {
+    let b = shown(v)
+    let anchor = Point { x: cursor.x * b.w / v.z, y: cursor.y * b.h / v.z }
+    let mid = Point { x: v.width / 2.0, y: v.height / 2.0 }
+    zoom(mut v, z, anchor, mid)
+}
+
+fn relative(p: Pointer, v: View, dx: f64, dy: f64) -> Point {
+    let r = shown(v)
+    Point { x: unit(p.cursor.x + dx / r.w), y: unit(p.cursor.y + dy / r.h) }
+}
+
+fn middle(p: Pointer) -> Point {
+    let x = p.fingers[0].at
+    let y = p.fingers[1].at
+    Point { x: (x.x + y.x) / 2.0, y: (x.y + y.y) / 2.0 }
+}
+
+fn finger(p: Pointer, id: u64) -> Option<u64> {
+    for i in 0..p.fingers.len() { if p.fingers[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn start_touch(mut p: Pointer, v: View, f: Finger, mut a: Actions) {
+    if finger(p, f.id) is .Some(_) { return }
+    p.fingers.push(f)
+    if p.fingers.len() == 1 {
+        p.gesture = .Pending
+        p.most = 1
+        p.began = f.time
+        p.after_tap = !p.direct && p.tap is .Some(t) && elapsed(f.time, t) < 300
+        a.schedule = .Some(later(f.time, 450))
+        if p.direct { move_to(mut p, location(v, f.at), mut a) }
+        return
+    }
+    p.most = std.num.max(p.most, p.fingers.len())
+    if p.fingers.len() == 2 && (p.gesture == .Pending || p.gesture == .Move) {
+        p.gesture = .Multi
+        p.initial = middle(p)
+        p.last = p.initial
+        p.anchor = canvas_point(v, p.initial)
+        p.distance = std.num.max(1.0, distance(p.fingers[0].at, p.fingers[1].at))
+        p.zoom = v.z
+    }
+}
+
+fn two(mut p: Pointer, mut v: View, mut k: Keyboard, mut a: Actions) {
+    let mid = middle(p)
+    let spread = distance(p.fingers[0].at, p.fingers[1].at)
+    if p.gesture == .Multi {
+        let moved = distance(mid, p.initial)
+        let pinched = (spread - p.distance).abs()
+        if std.num.max(moved, pinched) > 8.0 { p.gesture = if pinched > moved { Gesture.Pinch } else { Gesture.Scroll } }
+    }
+    if p.gesture == .Pinch {
+        let z = p.zoom * spread / p.distance
+        if p.direct { zoom(mut v, z, p.anchor, mid) } else { center(mut v, p.cursor, z) }
+    } else if p.gesture == .Scroll {
+        p.scroll.x -= (mid.x - p.last.x) * 3.0
+        p.scroll.y += (mid.y - p.last.y) * 3.0
+        p.last = mid
+        let _ = wheel(mut p.scroll, mut k, mut a)
+    }
+}
+
+fn touch_move(mut p: Pointer, mut v: View, f: Finger, mut k: Keyboard, mut a: Actions) {
+    let .Some(i) = finger(p, f.id) else { return }
+    let old = p.fingers[i]
+    p.fingers[i].at = f.at
+    p.fingers[i].time = f.time
+    if p.fingers.len() >= 2 && p.gesture != .Drag { two(mut p, mut v, mut k, mut a); return }
+    let from = old.at
+    let gain = 1.0
+    if p.gesture == .Pending {
+        if distance(f.at, old.start) <= 8.0 { return }
+        from = old.start
+        if p.after_tap || p.direct {
+            p.gesture = .Drag
+            if p.direct { p.cursor = location(v, from) }
+            flush_keys(mut k, mut a)
+            button(mut p, 0, true, mut a)
+        } else { p.gesture = .Move }
+    } else if p.gesture == .Move || p.gesture == .Drag {
+        let speed = distance(f.at, old.at) / std.num.max(1.0, elapsed(f.time, old.time).to_f64())
+        gain += std.num.min(speed, 2.0) * 0.75
+    } else { return }
+    let pos = if p.direct { location(v, f.at) } else { relative(p, v, (f.at.x - from.x) * gain, (f.at.y - from.y) * gain) }
+    move_to(mut p, pos, mut a)
+    if !p.direct && v.z > 1.0 { center(mut v, p.cursor, v.z) }
+}
+
+priv fn lift(mut p: Pointer, v: View, id: u64, cancel: bool, now: u64, mut k: Keyboard, mut a: Actions) {
+    let .Some(i) = finger(p, id) else { return }
+    let f = p.fingers.remove(i) ?? return
+    if p.gesture == .Drag { button(mut p, 0, false, mut a); p.gesture = .Ignore }
+    if cancel { p.gesture = .Ignore }
+    if p.fingers.len() != 0 {
+        if p.gesture != .Multi { p.gesture = .Ignore }
+        return
+    }
+    if p.gesture == .Pending {
+        if p.direct { p.cursor = location(v, f.start) } else { p.tap = .Some(now) }
+        click(mut p, 0, mut k, mut a)
+    } else if p.gesture == .Multi && elapsed(now, p.began) < 350 {
+        click(mut p, if p.most >= 3 { 1 } else { 2 }, mut k, mut a)
+    }
+    p.gesture = .Ignore
+    p.scroll = Point {}
+}
+
+pub fn pointer(mut p: Pointer, mut v: View, mut k: Keyboard, e: PointerEvent, now: u64) -> Actions {
+    let a = Actions {}
+    match e {
+        .Mouse { at, buttons, up } => {
+            let held = if up { buttons & p.held } else { buttons }
+            mouse(mut p, location(v, at), held, mut k, mut a)
+        },
+        .Locked { delta, buttons } => {
+            let at = relative(p, v, delta.x, delta.y)
+            mouse(mut p, at, buttons, mut k, mut a)
+        },
+        .Wheel { delta, mode } => {
+            let factor = if mode == 1 { 40.0 } else if mode == 2 { 480.0 } else { 1.2 }
+            p.wheel.x += delta.x * factor
+            p.wheel.y -= delta.y * factor
+            if !p.wheel_queued && wheel(mut p.wheel, mut k, mut a) { p.wheel_queued = true; a.animate = true }
+        },
+        .Animate => {
+            p.queued = false
+            if p.pending {
+                p.pending = false
+                let at = p.cursor
+                move_to(mut p, at, mut a)
+            }
+            if p.wheel_queued {
+                p.wheel_queued = wheel(mut p.wheel, mut k, mut a)
+                a.animate = a.animate || p.wheel_queued
+            }
+        },
+        .Down { id, at } => { start_touch(mut p, v, Finger { id, start: at, at, time: now }, mut a) },
+        .Move { id, at } => { touch_move(mut p, mut v, Finger { id, start: at, at, time: now }, mut k, mut a) },
+        .Lift { id, cancel } => { lift(mut p, v, id, cancel, now, mut k, mut a) },
+        .Tick => {
+            if p.gesture == .Pending && p.fingers.len() == 1 && elapsed(now, p.began) >= 450 {
+                a.vibrate = true
+                if p.direct {
+                    p.cursor = location(v, p.fingers[0].start)
+                    click(mut p, 2, mut k, mut a)
+                    p.gesture = .Ignore
+                } else {
+                    p.gesture = .Drag
+                    flush_keys(mut k, mut a)
+                    button(mut p, 0, true, mut a)
+                }
+            }
+        },
+        .StripDown { id, y } => {
+            if p.strip is .None { p.strip = .Some(id); p.strip_y = y; p.strip_wheel = Point {} }
+        },
+        .StripMove { id, y } => {
+            if p.strip == .Some(id) {
+                p.strip_wheel.y += (y - p.strip_y) * 3.0
+                p.strip_y = y
+                let _ = wheel(mut p.strip_wheel, mut k, mut a)
+            }
+        },
+        .StripUp(id) => { if p.strip == .Some(id) { p.strip = .None } },
+        .Reset => {
+            p = Pointer { direct: p.direct, cursor: p.cursor }
+            return reset_keys(mut k)
+        },
+    }
+    move a
+}

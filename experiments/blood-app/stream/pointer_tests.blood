@@ -1,0 +1,87 @@
+namespace peek_stream
+
+priv fn stage() -> View {
+    let v = View {}
+    layout(mut v, Size { w: 1920, h: 1080 }, 960.0, 540.0, 1.0)
+    move v
+}
+
+test "trackpad double tap drags, cancel and long press release the button" {
+    let v = stage()
+    let p = Pointer {}
+    let k = Keyboard {}
+    let start = PointerEvent.Down { id: 9, at: Point { x: 20.0, y: 20.0 } }
+    let up = PointerEvent.Lift { id: 9, cancel: false }
+    assert pointer(mut p, mut v, mut k, start, 1).schedule == .Some(451)
+    assert pointer(mut p, mut v, mut k, up, 10).messages.len() == 2
+    let _ = pointer(mut p, mut v, mut k, start, 20)
+    let a = pointer(mut p, mut v, mut k, .Move { id: 9, at: Point { x: 116.0, y: 20.0 } }, 25)
+    assert a.messages[0].contains("\"d\":1") && p.gesture == .Drag && p.cursor.x == 0.6
+    let cancel = PointerEvent.Lift { id: 9, cancel: true }
+    assert pointer(mut p, mut v, mut k, cancel, 40).messages[0].contains("\"d\":0")
+    let _ = pointer(mut p, mut v, mut k, start, 2000)
+    assert pointer(mut p, mut v, mut k, .Tick, 2449).messages.len() == 0
+    assert pointer(mut p, mut v, mut k, .Tick, 2450).vibrate && p.gesture == .Drag
+    assert pointer(mut p, mut v, mut k, up, 2500).messages.len() == 1
+}
+
+test "direct long press is a right click, pinch changes zoom and never clicks" {
+    let v = stage()
+    let p = Pointer { direct: true }
+    let k = Keyboard {}
+    let start = PointerEvent.Down { id: 1, at: Point { x: 480.0, y: 270.0 } }
+    let _ = pointer(mut p, mut v, mut k, start, 0)
+    let held = pointer(mut p, mut v, mut k, .Tick, 450)
+    assert held.messages.len() == 2 && held.messages[0].contains("\"b\":2")
+    let end = PointerEvent.Lift { id: 1, cancel: false }
+    assert pointer(mut p, mut v, mut k, end, 470).messages.len() == 0
+    let _ = pointer(mut p, mut v, mut k, start, 500)
+    let _ = pointer(mut p, mut v, mut k, .Down { id: 2, at: Point { x: 580.0, y: 270.0 } }, 502)
+    let _ = pointer(mut p, mut v, mut k, .Move { id: 2, at: Point { x: 680.0, y: 270.0 } }, 503)
+    assert v.z == 2.0 && p.gesture == .Pinch
+    let _ = pointer(mut p, mut v, mut k, end, 510)
+    assert pointer(mut p, mut v, mut k, .Lift { id: 2, cancel: false }, 520).messages.len() == 0
+}
+
+test "two and three finger taps, scroll and strip use wheel units" {
+    let v = stage()
+    let k = Keyboard {}
+    for n in [2u64,3] {
+        let p = Pointer {}
+        for id in 0..n { let _ = pointer(mut p, mut v, mut k, .Down { id, at: Point {} }, 0) }
+        for id in 0..n {
+            let a = pointer(mut p, mut v, mut k, .Lift { id, cancel: false }, 10)
+            if id + 1 == n {
+                let b = if n == 2 { "2" } else { "1" }
+                assert a.messages[0].contains("\"b\":$b")
+            } else { assert a.messages.len() == 0 }
+        }
+    }
+    let p = Pointer {}
+    let _ = pointer(mut p, mut v, mut k, .Down { id: 1, at: Point {} }, 0)
+    let _ = pointer(mut p, mut v, mut k, .Down { id: 2, at: Point { x: 100.0 } }, 0)
+    let a = pointer(mut p, mut v, mut k, .Move { id: 2, at: Point { x: 100.0, y: 20.0 } }, 1)
+    assert a.messages == [r#"{"t":"w","dx":0,"dy":30}"#]
+    let _ = pointer(mut p, mut v, mut k, .StripDown { id: 3, y: 10.0 }, 2)
+    assert pointer(mut p, mut v, mut k, .StripMove { id: 4, y: 7.0 }, 3).messages.len() == 0
+    let b = pointer(mut p, mut v, mut k, .StripMove { id: 3, y: 7.0 }, 4)
+    assert b.messages == [r#"{"t":"w","dx":0,"dy":-9}"#]
+}
+
+test "mouse chords, locked deltas, trailing moves and wheel coalescing" {
+    let v = stage()
+    let p = Pointer {}
+    let k = Keyboard {}
+    let locked = PointerEvent.Locked { delta: Point { x: 96.0 }, buttons: 0 }
+    assert pointer(mut p, mut v, mut k, locked, 0).animate && p.cursor.x == 0.6
+    assert pointer(mut p, mut v, mut k, locked, 1).messages.len() == 0
+    let chord = PointerEvent.Mouse { at: Point {}, buttons: 3, up: false }
+    assert pointer(mut p, mut v, mut k, chord, 2).messages.len() == 2
+    assert pointer(mut p, mut v, mut k, .Animate, 3).messages.len() == 0
+    let w = PointerEvent.Wheel { delta: Point { y: 3.0 }, mode: 1 }
+    assert pointer(mut p, mut v, mut k, w, 4).messages[0].contains("-120")
+    let _ = pointer(mut p, mut v, mut k, w, 5)
+    let _ = pointer(mut p, mut v, mut k, w, 6)
+    assert pointer(mut p, mut v, mut k, .Animate, 7).messages[0].contains("-240")
+    assert pointer(mut p, mut v, mut k, .Reset, 8).messages == [r#"{"t":"rel"}"#]
+}
