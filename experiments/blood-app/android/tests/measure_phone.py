@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "blood-android"))
 from measure_open import APPS, CARD, CONFIG, adb, query
 
 REMOTE = f"/data/misc/perfetto-traces/peek-blood-{os.getpid()}.pftrace"
-NAMES = ["peek", "blood", "vulkan"]
+NAMES = ["peek", "blood"] + (["vulkan"] if os.getenv("VULKAN") else [])
 
 
 def host(path="state"):
@@ -139,7 +139,7 @@ if __name__ == "__main__":
             adb("shell", "settings put system accelerometer_rotation 0; settings put system user_rotation 0")
             for mode in sys.argv[2:]:
                 for i in range(int(sys.argv[1]) + int(mode == "still")):
-                    for name in NAMES[i%3:]+NAMES[:i%3]:
+                    for name in NAMES[i%len(NAMES):]+NAMES[:i%len(NAMES)]:
                         result = launch(name, mode, Path(tmp))
                         print(json.dumps(dict(mode=mode, run=i, name=name, **result)), flush=True)
         finally:
