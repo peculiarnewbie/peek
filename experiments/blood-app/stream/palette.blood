@@ -1,0 +1,47 @@
+namespace peek_stream
+
+/// Decode into a packed, reusable pixel arena. An edge tile has no trailing pad.
+pub fn palette(raw: [u8], argb: bool, mut f: Frame, mut area: u64) fails { std.Malformed } {
+    let colors = [0u32; 128]
+    let p: u64 = 0
+    if raw.len() == 0 { fail std.Malformed { at: p } }
+    while p < raw.len() {
+        if p + 7 > raw.len() || f.ops.len() >= 131072 { fail std.Malformed { at: p } }
+        let dst = Rect { x: word(raw, p), y: word(raw, p + 2), w: raw[p + 4].to_u64(), h: raw[p + 5].to_u64() }
+        let n = raw[p + 6].to_u64()
+        p += 7
+        let count = dst.w * dst.h
+        if n == 0 || n > 128 || dst.w > 64 || dst.h > 64 || !inside(dst, f.head) ||
+            p + n * 3 > raw.len() || area > 50_000_000 - count { fail std.Malformed { at: p } }
+        area += count
+        for i in 0..n {
+            let r = raw[p].to_u32()
+            let g = raw[p + 1].to_u32()
+            let b = raw[p + 2].to_u32()
+            colors[i] = 0xff000000u32 | (g << 8) | (if argb { (r << 16) | b } else { (b << 16) | r })
+            p += 3
+        }
+        if n == 1 {
+            f.ops.push(.Fill { dst, color: colors[0] })
+            continue
+        }
+        let bits: u32 = if n <= 2 { 1 } else if n <= 4 { 2 } else if n <= 16 { 4 } else { 8 }
+        let mask = (1u32 << bits) - 1
+        if p + (count * bits.to_u64() + 7) / 8 > raw.len() { fail std.Malformed { at: p } }
+        f.ops.push(.Pixels { dst, start: f.pixels.len() })
+        f.pixels.reserve(count)
+        let left = count
+        while left > 0 {
+            let byte = raw[p].to_u32()
+            p += 1
+            let chunk = std.num.min(left, 8 / bits.to_u64())
+            for _ in 0..chunk {
+                let i = (byte & mask).to_u64()
+                if i >= n { fail std.Malformed { at: p - 1 } }
+                f.pixels.push(colors[i])
+                byte >>= bits
+            }
+            left -= chunk
+        }
+    }
+}
