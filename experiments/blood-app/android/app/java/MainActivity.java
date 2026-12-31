@@ -194,23 +194,44 @@ public final class MainActivity extends Activity {
         final Paint pointer = new Paint(Paint.ANTI_ALIAS_FLAG);
         final RectF dest = new RectF();
         float px, py;
-        private Bitmap pixels;
+        // Only pending and spare are writable. A recorded draw can outlive
+        // onDraw, so retire its bitmap after the replacement frame commits.
+        private Bitmap front, pending, spare;
+        private long epoch;
         private boolean first;
         Display() { super(MainActivity.this); }
         synchronized boolean publish(ByteBuffer bytes, int w, int h) {
             try {
-                if (pixels == null || pixels.getWidth() != w || pixels.getHeight() != h)
-                    pixels = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                pixels.copyPixelsFromBuffer(bytes);
+                Bitmap writable = pending;
+                if (writable == null) { writable = spare; spare = null; }
+                pending = null;
+                if (writable == null || writable.getWidth() != w || writable.getHeight() != h)
+                    writable = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                writable.copyPixelsFromBuffer(bytes);
+                pending = writable;
                 postInvalidate();
                 return true;
             } catch (RuntimeException | OutOfMemoryError e) { return false; }
         }
-        synchronized void clear() { pixels = null; first = false; invalidate(); }
+        synchronized void clear() { epoch++; front = pending = spare = null; first = false; invalidate(); }
         @Override protected synchronized void onDraw(Canvas canvas) {
-            if (pixels == null || dest.isEmpty()) return;
+            if (dest.isEmpty()) return;
+            if (pending != null) {
+                Bitmap retired = front;
+                front = pending;
+                pending = null;
+                long stamp = epoch;
+                if (retired != null && canvas.isHardwareAccelerated()) {
+                    getViewTreeObserver().registerFrameCommitCallback(() -> {
+                        synchronized (Display.this) {
+                            if (stamp == epoch && spare == null) spare = retired;
+                        }
+                    });
+                }
+            }
+            if (front == null) return;
             canvas.clipRect(stage);
-            canvas.drawBitmap(pixels, null, dest, filter);
+            canvas.drawBitmap(front, null, dest, filter);
             pointer.setColor(Color.BLACK);
             canvas.drawCircle(px, py, 5*density, pointer);
             pointer.setColor(Color.WHITE);
