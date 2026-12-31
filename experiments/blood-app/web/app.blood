@@ -131,7 +131,10 @@ priv fn host_event(mut page:Page, mut c:web.Cmds<Ui>, session:u64, v:std.json.Va
         "hello" => {
             let monitors:Vec<(u64,u64)> = []
             for m in peek_core.elements(peek_core.field(data,"monitors")) { monitors.push((num(m,"w"),num(m,"h"))) }
-            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",data.clone())),mut c)
+            let info = data.clone()
+            let list = peek_core.field(data,"monitors")
+            peek_core.put(mut info,"monitor",list.at(num(data,"mon")) ?? .Null)
+            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",move info)),mut c)
             update_page(mut page,.Stats(session,.Info(data.clone())),mut c)
             .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard") }
         },
@@ -246,11 +249,20 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
         },
         "scale" => .Desktop(id,.Scale(if x == 2.0 { 2 } else { 1 })),
         "phase" => {
-            let name = if value == "live" { "open" } else { "close" }
-            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,.Null)),mut c)
+            if value == "live" { update_page(mut page,.Stats(id,.Event(real(v,"at"),"open",.Null)),mut c) }
             .Desktop(id,match value {
             "live" => .Live, "token" => .BadToken, "origin" => .BadOrigin, "outdated" => .Outdated, _ => .Lost(num(v,"attempts")),
             })
+        },
+        "connect" | "cfg" | "recover" | "closed" | "active" | "inactive" => {
+            let name = txt(v,"t")
+            if name == "connect" && page.state.index(page.state.current) is .Some(i) {
+                peek_core.put(mut data,"to",peek_core.string(page.state.machines[i].name))
+            }
+            if name == "closed" { name = "close" }
+            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,data)),mut c)
+            c.skip_draw()
+            return
         },
         "frames" => {
             if id == session {

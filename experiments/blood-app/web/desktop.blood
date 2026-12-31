@@ -92,10 +92,34 @@ priv fn cursor(data: str) needs { Browser } {
     Browser.cursor(css)
 }
 
+priv fn flush_frames(mut d:Desktop) needs { Browser } {
+    if d.samples.is_empty() { return }
+    Browser.message("frames",std.json.encode(d.samples))
+    d.samples.clear()
+}
+
+// Only non-secret stream fields cross heaps. In particular, never pass
+// the request URL, handshake, arbitrary provider text or keyboard data.
+priv fn connection_fields(c:peek_stream.Config,scale:u8) -> str {
+    let quality = match c.quality { .Lowest => "lowest",.Low => "low",.Med => "med",.High => "high" }
+    "{\"q\":\"$quality\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
+}
+
+priv fn recovery(d:Desktop, effects:Vec<peek_stream.Effect>, reason:str) needs { Browser } {
+    let delay = 0u64
+    for e in effects {
+        if e is .Schedule(at) && at >= d.now { delay = at-d.now }
+    }
+    Browser.message("recover","{\"why\":\"$reason\",\"delay\":$delay}")
+}
+
 priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8]) needs { Browser, Canvas } {
     for e in effects {
         match e {
-            .Open { id, request } => Browser.open(id, peek_stream.socket_url(request)),
+            .Open { id, request } => {
+                Browser.open(id, peek_stream.socket_url(request))
+                if d.s.config.record { Browser.message("connect",connection_fields(d.s.config,d.s.subscribed)) }
+            },
             .Close(id) => Browser.close(id),
             .Write(data) => Browser.write(data),
             .Binary(bytes) => Browser.binary(bytes),
@@ -140,10 +164,7 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .RenewTicket => Browser.message("renew",""),
             .Sample(t) => {
                 // One transfer per second to the separate UI heap.
-                if !d.samples.is_empty() {
-                    Browser.message("frames",std.json.encode(d.samples))
-                    d.samples.clear()
-                }
+                flush_frames(mut d)
                 Browser.message("sample","{\"received\":${t.received},\"sent\":${t.sent},\"frames\":${t.frames},\"rects\":${t.rects},\"host_ms\":${t.host_ms},\"draw_ms\":${t.draw_ms},\"rtt_ms\":${t.rtt_ms},\"pongs\":${t.pongs}}")
             },
             .HidePreview => Browser.hide(),
@@ -156,7 +177,21 @@ priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Can
     let id = d.s.id
     let scale = d.s.subscribed
     let phase = d.s.phase
+    let settings = event is .Set(_) | .H264(_) | .Tick | .Layout(_) | .Opened | .Text(_) | .Visibility { .. }
+    let reason = match event {
+        .Fail(.Video) => "video", .Fail(.Atlas) => "atlas", .Fail(.File) | .StorageLost { .. } => "file",
+        .Closed(_) => "", _ => "frame",
+    }
     let effects = peek_stream.update(mut d.s, peek_stream.Msg { id, now: d.now, event: move event })
+    if d.s.config.record && settings {
+        for e in effects {
+            if e is .Write(data) {
+                if data.starts_with(r#"{"t":"cfg","#) && !data.contains(r#""stat":"#) { Browser.message("cfg",data) }
+                if data.starts_with(r#"{"t":"vis","#) { Browser.message(if d.s.active { "active" } else { "inactive" },"{}") }
+            }
+        }
+    }
+    if d.s.config.record && phase != d.s.phase && d.s.phase == .Waiting && !reason.is_empty() { recovery(d,effects,reason) }
     run(mut d, move effects, [])
     if scale != d.s.subscribed { Browser.message("scale","${d.s.subscribed}") }
     if phase != d.s.phase { report_phase(d) }
@@ -260,6 +295,7 @@ pub fn packet(handle: u64, id: u64, now: f64, b: [u8]) needs { Browser, Canvas }
         d.pending.push(move f)
     }
     else { d.free.push(move f) }
+    if d.s.phase == .Waiting && d.s.config.record { recovery(d,effects,"frame") }
     run(mut d, move effects, b)
     if d.s.phase != .Open { status(d); report_phase(d) }
 }
@@ -284,6 +320,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
         2 => send(mut d, .Text(std.bytes.to_str(data) ?? return)),
         3 => {
             if n == 4426 { d.s.features.reload = Browser.since_reload() > 10000.0 }
+            if d.s.config.record { Browser.message("closed","{\"code\":$n}") }
             send(mut d, .Closed(n))
         },
         4 => send(mut d, .H264(n != 0)),
@@ -306,7 +343,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
             let copies = f.copies
             d.free.push(move f)
             send(mut d, .Drawn(n))
-            if d.samples.len() < 240 {
+            if (d.s.config.record || d.s.config.stats) && d.samples.len() < 240 {
                 d.samples.push(peek_core.FrameSample { at,seq:n.to_u64(),bytes:len,w:h.width,h:h.height,rects:h.count,
                     q:h.quality.to_u64(),flags:h.flags.to_u64(),copies,stretch:if h.flags & 4 == 0 { 1 } else { 2 },
                     host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at })
@@ -346,4 +383,11 @@ pub fn clear_delay(attempt:u32, enabled:bool) -> i32 {
 test "tile deletion yields to an enabled cache and stops retrying" {
     assert clear_delay(0,false) == 0 && clear_delay(3,false) == 1000
     assert clear_delay(2,true) == -1 && clear_delay(5,false) == -1
+}
+
+test "connect record only contains stream settings and selected scale" {
+    let record = peek_core.json(connection_fields(peek_stream.Config { fps:30 },2))
+    assert peek_core.field(record,"fps").as_u64() == .Some(30)
+    assert peek_core.field(record,"scale").as_u64() == .Some(2)
+    assert record.len() == 6
 }

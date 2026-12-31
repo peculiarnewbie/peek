@@ -79,6 +79,10 @@ try {
       t.close(4100);
       await until('reconnected',()=>t.counts.opens>sockets);
       await connected();
+      const beforeRecovery=t.counts.opens;
+      t.send(new Uint8Array([1]));
+      await until('recovered from a truncated display packet',()=>t.counts.opens>beforeRecovery);
+      await connected();
       await bar('keys');
       await click('.km-item:not(:disabled)');
       await until('send keys',()=>t.inputs.some(m=>m.t==='k' && m.c!=='KeyA'));
@@ -91,10 +95,16 @@ try {
       await click('#stats-head button');
       await wait('!!document.querySelector("#chart rect")');
       await js(`(()=>{const a=URL.createObjectURL; URL.createObjectURL=blob=>{blob.text().then(v=>{const d=JSON.parse(v);
+        window.logged=d.events.map(r=>r.e);
         window.downloaded=d.peek==='stats' && d.canvas.w>0 && d.seconds.length>0 && d.frames.length>0 && d.events.length>0 && !v.includes('Bearer ');});return a(blob)};
         const click=HTMLAnchorElement.prototype.click; HTMLAnchorElement.prototype.click=function(){if (this.download) window.filename=this.download;else click.call(this)};})()`);
+      const ack=t.counts.acks;
+      t.r.tell('rect 90 90 310 210 887744');
+      await until('new frame for the partial second',()=>t.counts.acks>ack);
       await click('#stats [data-action="download"]');
       await wait('window.downloaded && window.filename.startsWith("peek-stats-")');
+      const logged=await js('window.logged');
+      for (const event of ['connect','open','hello','cfg','inactive','active','close','recover']) assert(logged.includes(event),event+' missing in '+logged.join(','));
       console.log('type, configure, pause, reconnect, send keys, dock, stats and download');
       if (!hosted) {
         await p.go('about:blank'); await sleep(110);

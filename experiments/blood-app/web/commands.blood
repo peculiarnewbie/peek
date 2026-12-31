@@ -42,6 +42,7 @@ priv fn dispatch(mut d:Desktop,raw:str) needs { Browser, Canvas, Input } fails {
             send(mut d,.Visibility { active:m.bool_or("active",false)?,awake:m.bool_or("awake",false)? })
             status(d)
         },
+        "flush" => flush_frames(mut d),
         "release" => { point(mut d,.Reset); send(mut d,.Contact(.Reset)) },
         "configure" => {
             let cfg = apply_config(mut d,m.field("cfg")?)?

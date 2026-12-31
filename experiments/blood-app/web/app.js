@@ -200,6 +200,7 @@ const service={
     el.replaceChildren(svg);
   },
   context(id,session) {
+    desktop?.stream(session,{t:"flush"});
     const d=new Date(), pad=n=>String(n).padStart(2,'0'), canvas=$('#screen');
     const stamp=d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'-'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds());
     dispatch('context',{id,session,value:d.toISOString(),stamp,w:canvas.width,h:canvas.height,
