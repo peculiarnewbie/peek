@@ -315,7 +315,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
             let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
             if a.etag != "" {
                 head.push("ETag: ${a.etag}\r\n")
-                if r.if_none_match == a.etag {
+                if peek.http.unchanged(r.if_none_match,a.etag) {
                     s.clients[i].out.push_str("HTTP/1.1 304 Not Modified\r\n$head\r\n")
                     return
                 }

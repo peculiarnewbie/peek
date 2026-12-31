@@ -283,13 +283,10 @@ fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
     "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
 }
 
-fn load_asset(dir: str, from_disk: bool, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, peek.sys.C } {
-    if from_disk {
-        let body = std.bytes.Bytes.new()
-        if (try std.sys.Fs.read_into("$dir/$name", mut body)) is .Ok(_) { return .Some(move body) }
-        return .None
-    }
-    peek.sys.embedded_asset(name)
+fn disk_asset(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("$dir/$name", mut body)) is .Ok(_) { return .Some(move body) }
+    .None
 }
 
 fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C, peek.server.Brotli } fails { Error } {
@@ -311,9 +308,9 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
     let found: Vec<peek.server.Asset> = []
     for f in files {
         let sdk = f.1 == "page_sdk.js"
-        let module_file = f.0.starts_with(prefix) && (f.1.ends_with(".wasm") || (f.1.ends_with(".js") && !sdk && f.1 != "sw.js"))
+        let module_file = f.1.ends_with(".wasm") || (f.1.ends_with(".js") && !sdk && f.1 != "sw.js")
         let disk = if sdk { "../../src/page_sdk.js" } else { f.1.clone() }
-        if from_disk && load_asset(dir,true,disk) is .Some(body) {
+        if from_disk && disk_asset(dir,disk) is .Some(body) {
             let etag = "W/\"${std.enc.hex_str(std.crypto.sha256(body))}\""
             let gzip = peek.server.gzip(body)
             let br = peek.server.brotli(body)
