@@ -215,8 +215,8 @@ function placeKeys() {
   const menu=$('#keys-menu'), key=$('#bar [data-action=keys]');
   if (!menu || !key) return;
   const r=key.getBoundingClientRect(), margin=8+menu.offsetWidth/2;
-  menu.style.left=Math.min(innerWidth-margin,Math.max(margin,r.left+r.width/2))+'px';
-  menu.style.top=($('#bar').getBoundingClientRect().bottom+8)+'px';
+  menu.style.left=1+Math.min(innerWidth-margin,Math.max(margin,r.left+r.width/2))+'px';
+  menu.style.top=($('#bar').getBoundingClientRect().bottom+7)+'px';
 }
 function resize() {
   placeKeys();

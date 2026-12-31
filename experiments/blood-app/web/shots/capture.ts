@@ -2,6 +2,7 @@ import {chromium} from '../../../blood-web/browser';
 import {pathToFileURL} from 'node:url';
 // The static Kit has no event loop. Run the live adapter's viewport
 // placement for the open menu after layout.
+const icon='data:image/svg+xml;base64,'+Buffer.from(await Bun.file(new URL('../../../../client/public/icon.svg',import.meta.url)).arrayBuffer()).toString('base64');
 const app=await Bun.file(new URL('../app.js',import.meta.url)).text();
 const placement=app.slice(app.indexOf('function placeKeys()'),app.indexOf('function resize()'));
 const b=await chromium(['--disable-gpu','--hide-scrollbars','--host-resolver-rules=MAP * ~NOTFOUND']);
@@ -14,6 +15,7 @@ try {
       await p.until('location.href==="about:blank"');
       await p.go(url+'#'+name);
       await p.until('document.readyState==="complete" && !!document.querySelector("#root :is(#bar,#devices,#pairhere,#ppage)")',3000);
+      await p.evaluate(`for (const img of document.querySelectorAll('img[src="/icon.svg"]')) img.src=${JSON.stringify(icon)};void 0`);
       if (site==='blood' && ['picker','approve'].includes(name)) {
         await p.evaluate('document.querySelector("dialog").showModal();document.querySelector(".operation-cancel").focus()');
       }

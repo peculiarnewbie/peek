@@ -10,3 +10,4 @@
 .key[data-mod][aria-pressed="true"] { background:#454541 }
 .key[data-mod].locked { background:var(--s1) }
 .key[data-mod] { font-size:clamp(8px,2vw,14px) }
+.dcard .dfav[aria-pressed="true"]:not(:hover) { background:transparent }

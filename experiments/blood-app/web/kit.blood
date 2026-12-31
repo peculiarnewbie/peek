@@ -610,11 +610,21 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
         v.el("dialog",class:"panel machine-picker",label:p.title) { v =>
             v.div(class:"op-brand") { v => icon(mut v,p.icon);v.text(p.brand) }
             v.h2(id:"operation-title") { v => v.text(p.title) }
-            for line in [p.operation.clone(),p.to.clone(),p.from.clone(),p.help.clone(),p.file.clone(),p.empty.clone()] {
-                if !line.is_empty() { v.p { v => v.text(line) } }
+            let choosing = p.approve is .None
+            v.p { v =>
+                v.el("strong") { v => v.text(p.operation) }
+                if choosing { v.text(" · "); v.text(p.from) }
+                else { v.text(" "); v.text(p.to) }
             }
-            if !p.arguments.is_empty() { v.el("pre") { v => v.text(p.arguments) } }
-            v.div(class:"op-list") { v =>
+            if !choosing {
+                v.p { v => v.text(p.from) }
+                v.code { v => v.text(p.contract) }
+                if !p.file.is_empty() { v.p { v => v.text(p.file) } }
+                if !p.arguments.is_empty() { v.el("pre") { v => v.text(p.arguments) } }
+            }
+            v.p { v => v.text(p.help) }
+            if choosing { v.div(class:"op-list") { v =>
+                if !p.empty.is_empty() { v.p { v => v.text(p.empty) } }
                 for c in p.choices {
                     v.el("button",class:"op-choice",disabled:!c.action.enabled) { v =>
                         if c.action.enabled { v.on_click(c.action.msg.clone()) }
@@ -626,9 +636,9 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                         v.span { v => v.text(c.action.label) }
                     }
                 }
-            }
+            } }
             v.div(class:"op-footer") { v =>
-                v.code { v => v.text(p.contract) }
+                if choosing { v.code { v => v.text(p.contract) } }
                 action(mut v,p.cancel,"btn alt operation-cancel")
                 if p.approve is .Some(b) { action(mut v,b,"btn operation-approve") }
             }
@@ -643,7 +653,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
     fn scanner(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.Scanner) {
         v.div(id:"qrscan",role:"dialog",label:p.title) { v =>
             v.el("video") { v => v.attr("playsinline",""); v.attr("muted","") }
-            v.leaf("div",class:"qrframe");v.cls_text("p","qrnote",p.note.text);action(mut v,p.cancel,"btn")
+            v.leaf("div",class:"qrframe");v.cls_text("p","qrnote",p.note.text);action(mut v,p.cancel,"btn alt")
         }
     }
     fn app_updates(kit:Self,mut v:web.View<peek_core.Msg>,p:peek_core.AppUpdates) { v.text(p.headline);v.text(p.detail);v.text(p.failure);buttons(mut v,p.actions,"btn") }
