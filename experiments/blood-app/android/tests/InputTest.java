@@ -1,6 +1,11 @@
 package dev.peek.blood;
 
 import android.app.Instrumentation;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -42,6 +47,41 @@ public final class InputTest extends Instrumentation {
 
     private void tap(int x, int y) { touch(0,x,y); touch(1,x,y); }
 
+    private static native boolean still(ByteBuffer data, ByteBuffer rgba, int w, int h);
+
+    private static void codecs(Bundle result) {
+        System.loadLibrary("trial");
+        int w=960, h=540;
+        int[] rgb=new int[w*h];
+        for (int i=0; i<rgb.length; ++i)
+            rgb[i]=0xff000000 | ((i%w*19 & 255)<<16) | ((i/w*9 & 255)<<8) | (i%31*7);
+        Bitmap source=Bitmap.createBitmap(rgb,w,h,Bitmap.Config.ARGB_8888);
+        for (var format : new Bitmap.CompressFormat[]{Bitmap.CompressFormat.JPEG, Bitmap.CompressFormat.WEBP_LOSSY}) {
+            var stream=new ByteArrayOutputStream();
+            source.compress(format, 80, stream);
+            byte[] data=stream.toByteArray();
+            ByteBuffer bytes=ByteBuffer.allocateDirect(data.length).put(data).rewind();
+            ByteBuffer output=ByteBuffer.allocateDirect(w*h*4);
+            var opt=new BitmapFactory.Options();
+            opt.inBitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
+            opt.inMutable=true;
+            long[][] samples=new long[2][24];
+            for (int i=-4; i<24; ++i) for (int pass=0; pass<2; ++pass) {
+                int method=(pass+i)&1;
+                output.rewind();
+                long start=System.nanoTime();
+                if (method==0) {
+                    if (!still(bytes,output,w,h)) throw new IllegalStateException("NDK decode");
+                } else BitmapFactory.decodeByteArray(data,0,data.length,opt).copyPixelsToBuffer(output);
+                if (i>=0) samples[method][i]=System.nanoTime()-start;
+            }
+            for (int m=0; m<2; ++m) {
+                Arrays.sort(samples[m]);
+                result.putLong(format+(m==0?"_ndk_us":"_bitmap_us"),(samples[m][11]+samples[m][12])/2000);
+            }
+        }
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
@@ -79,6 +119,7 @@ public final class InputTest extends Instrumentation {
             SystemClock.sleep(600);
             runOnMainSync(() -> ((EditText)app.getCurrentFocus()).onEditorAction(EditorInfo.IME_ACTION_SEND));
             SystemClock.sleep(500);
+            codecs(result);
             result.putString("status", "delivered");
             finish(-1, result);
         } catch (Exception error) {

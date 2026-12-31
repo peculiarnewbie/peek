@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build "Peek Blood" (dev.peek.blood), a locally signed APK, in .out/. Installs nothing.
 
-    build.py [--test-host] [--check | --reuse]    # --reuse: only Java, manifest and resources changed
+    build.py [--test-host [--instrument]] [--check | --reuse]    # --reuse: only Java, manifest and resources changed
 
-BLOOD_SRC: a checkout of anomalyco/blood at the version in package.blood, for its Android host
+BLOOD_SRC: a checkout of anomalyco/blood at the version in workspace.blood, for its Android host
 (C and Java), which packages can't reach. Cloned into .out/ and given
 pipeline-cache.patch when not set.
 """
@@ -107,6 +107,9 @@ res = shutil.copytree(APP / "app/res", made / "res")
 if test:
     if "--instrument" in sys.argv:
         shutil.copy2(APP / "tests/InputTest.java", made)
+        run(NDK / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang",
+            "-std=c17", "-D_DEFAULT_SOURCE", "-shared", "-fPIC", "-O2", "-Wl,-z,max-page-size=16384",
+            APP / "tests/codec_jni.c", APP / "app/codec.c", "-lmediandk", "-ldl", "-o", made / "libtrial.so")
         manifest = manifest.replace("</manifest>", '<instrumentation android:name=".InputTest" android:targetPackage="dev.peek.blood" /></manifest>')
     (res / "xml").mkdir()
     (res / "xml/network.xml").write_text("""<network-security-config>
@@ -138,6 +141,8 @@ with ZipFile(raw, "a") as out:
     out.write(java / "classes.dex", "classes.dex", ZIP_DEFLATED)
     # Stored, so that Android maps it straight from the APK.
     out.write(library, "lib/arm64-v8a/libpeek.so", ZIP_STORED)
+    if (made / "libtrial.so").exists():
+        out.write(made / "libtrial.so", "lib/arm64-v8a/libtrial.so", ZIP_STORED)
 key = Path(os.getenv("PEEK_BLOOD_KEY", OUT / "local.jks"))
 if not key.exists():
     run("keytool", "-genkeypair", "-keystore", key, "-storepass", "android", "-alias", "local",
