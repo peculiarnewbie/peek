@@ -72,6 +72,14 @@ function attach(ws,id) {
   ws.onclose = e => reply(id,3,e.code);
 }
 const browser = {
+  peek_selection(p,cap) {
+    const name = stage.dataset.machineId;
+    if (name === undefined) return 0;
+    const data = enc.encode(name);
+    if (!data.length || data.length > cap) return cap+1;
+    bytes(p,data.length).set(data);
+    return data.length;
+  },
   peek_open(id,p,n) {
     window.peekEarly?.cancel();
     generation = id;

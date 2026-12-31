@@ -1,6 +1,7 @@
 namespace peek_web
 
 extern service Browser {
+    fn selection(mut value: [u8]) -> u32 = "peek_selection"
     fn replay(id: u64) = "peek_replay"
     fn hide() = "peek_hide"
     fn open(id: u64, url: [u8]) = "peek_open"
@@ -154,9 +155,23 @@ priv fn geometry(mut d: Desktop, size: peek_stream.Size, w: f64, h: f64, ratio: 
     place(mut d)
 }
 
+priv fn login(origin: str, fragment: str) -> Option<peek_stream.Login> needs { Browser } {
+    let id = Vec.filled(256u64, 0u8)
+    let n = Browser.selection(mut id).to_u64()
+    if n == 0 { return .Some(peek_stream.page_login(origin, fragment, read("token")) ?? return .None) }
+    if n > id.len() { return .None }
+    let name = std.bytes.to_str(id.view_of()[0..n]) ?? return .None
+    let .Some(target) = paired(origin, name, read("machines")) else { return .None }
+    .Some(.Connect { target: move target, store_token: .None, clear_tiles: false, remove_fragment: fragment != "" })
+}
+
 @export("peek_start")
 pub fn start(origin: [u8], hash: [u8], candidate: [u8], started: f64, flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
-    let login = peek_stream.page_login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "", read("token")) ?? return 0
+    let .Some(login) = login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "") else {
+        Browser.strip()
+        Browser.status("-Invalid connection", false)
+        return 0
+    }
     let .Connect { target, store_token, clear_tiles, remove_fragment } = login else { Browser.strip(); Browser.status("-Pairing required", false); return 0 }
     if remove_fragment { Browser.strip() }
     if clear_tiles { clear(peek_stream.address(target)) }

@@ -39,3 +39,33 @@ test "share storage keys with the shipped page" {
     assert storage_key(peek_stream.monitor_key(t)) == "peek-mon-size:wss://machine.test/ws"
     assert storage_key(peek_stream.cache_key(t)) == "peek-pcache:wss://machine.test/ws"
 }
+
+/// The future Kit supplies only an id. Read both authority and credential
+/// from one saved record, never from a URL, two lookups or the local token.
+priv fn paired(origin: str, id: str, saved: str) -> Option<peek_stream.Target> {
+    if id == "" || !origin.starts_with("https://") { return .None }
+    let check = std.json.Cursor.new(saved)
+    check.skip_value() ?? return .None
+    if !check.at_end() { return .None }
+    let list = std.json.Cursor.new(saved)
+    while (list.next_elem() ?? return .None) is .Some(row) {
+        if (row.str_or("id", "") ?? "") != id { continue }
+        let host = row.str_or("host", "") ?? return .None
+        let token = row.str_or("token", "") ?? return .None
+        if token == "" { return .None }
+        return .Some(peek_stream.remote(host, token, origin, false) ?? return .None)
+    }
+    .None
+}
+
+test "hosted selection is by stored id and cannot redirect a machine token" {
+    let list = r#"[{"id":"one","host":"a.test","token":"one"},{"id":"two","host":"b.test","token":"two"}]"#
+    let .Some(t) = paired("https://site.test", "two", list) else { fail std.Malformed { at: 0 } }
+    assert peek_stream.address(t) == "wss://b.test/ws"
+    let s = peek_stream.stream(move t, peek_stream.Config {}, peek_stream.Features {})
+    let effects = peek_stream.update(mut s, peek_stream.Msg { id: 0, now: 0, event: .Start })
+    assert effects[0] is .Open { request, .. } && peek_stream.socket_url(request).contains("&token=two&")
+    assert paired("https://site.test", "a.test", list) is .None
+    assert paired("http://site.test", "one", list) is .None
+    assert paired("https://site.test", "one", r#"[{"id":"one","host":"a.test@b.test","token":"one"}]"#) is .None
+}
