@@ -2,6 +2,7 @@
 """Build ../.out/site and ../.out/hosted. --compare adds combined and inline preview variants."""
 import base64
 import os
+import re
 import json
 import hashlib
 from pathlib import Path
@@ -40,8 +41,20 @@ for part in ["stream","core"]:
         old.unlink()
     for path in (ROOT / part).glob("*.blood"):
         shutil.copy2(path, work / part)
+# Each copy of the UI has exactly one mode for its lifetime. Fold just
+# the two State flag reads in the temporary workspace so LTO can remove
+# unreachable screens, reducers and their tables. The shared source and
+# native tests continue to handle all three modes.
+def specialize(direct):
+    for src in (ROOT / "core").glob("*.blood"):
+        if "test" in src.name or src.name == "package.blood": continue
+        text = re.sub(r"\bs\.android\b", "false", src.read_text())
+        text = re.sub(r"\bs\.direct\b", "true" if direct else "false", text)
+        (work / "core" / src.name).write_text(text)
+
 def wasm(name, files):
-    if "--only" in sys.argv and name not in sys.argv: return
+    if "--only" in sys.argv and name not in sys.argv and not (name == "hosted" and "app" in sys.argv): return
+    if "app" in files: specialize(name != "hosted")
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
@@ -49,13 +62,20 @@ def wasm(name, files):
     (dest / "package.blood").write_text(package)
     for file in files:
         shutil.copy2(HERE / (file + ".blood"), dest)
-    run(BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
-        "--opt", "z", "--lto", "full", "-o", SITE / (name + ".wasm"), cwd=dest)
+    cmd = [BLOOD, "build", "peek_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
+           "--opt", "z", "--lto", "full"]
+    target = OUT / "hosted.wasm" if name == "hosted" else SITE / (name + ".wasm")
+    run(*cmd, "-o", target, cwd=dest)
+    if "--profile" in sys.argv and name in ["app", "hosted", "desktop"]:
+        named = OUT / (name+".named.wasm")
+        run(*cmd, "--symbols", "-o", named, cwd=dest)
+        run(sys.executable, HERE / "size.py", named, target)
 
 live = ["desktop", "paint", "profile", "input", "commands"]
 wasm("desktop", live)
 ui = ["app","kit","qr"]
 wasm("app", ui)
+wasm("hosted", ui)
 if "--compare" in sys.argv:
     wasm("combined", live + ui)
 wasm("tiles", ["tiles"])
@@ -67,6 +87,7 @@ if not welcome.exists() or "--only" not in sys.argv or "welcome" in sys.argv:
     dest = work / "web"
     for old in dest.glob("*.blood"):
         old.unlink()
+    specialize(False)
     package = (HERE / "package.blood").read_text().replace("    caps: []", '    entry: "peek_web.main"\n    caps: [.Stdio]')
     (dest / "package.blood").write_text(package)
     shutil.copy2(HERE / "kit.blood",dest)
@@ -121,7 +142,7 @@ manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts
 (HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
 names = {}
 for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","app.wasm","app.js"]:
-    body = (SITE / file).read_bytes()
+    body = (OUT / "hosted.wasm" if file == "app.wasm" else SITE / file).read_bytes()
     if file.endswith(".js"):
         for before,after in names.items():
             body = body.replace(('"'+before+'"').encode(),('"'+after+'"').encode())
