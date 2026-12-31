@@ -102,13 +102,14 @@ pub fn draw_stats<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
         let count = std.num.max(s.stats.rate.len(),1u64)
         kit.note(mut v,"rates","Average ${per_sec(sum/count.to_f64())} · Peak ${per_sec(peak)}")
         kit.note(mut v,"timing","Host ${milliseconds(s.stats.host)} · Round trip ${milliseconds(s.stats.rtt)} · Client ${milliseconds(s.stats.client)}")
-        kit.note(mut v,"totals","Received ${s.stats.total_in} bytes · Sent ${s.stats.total_out} bytes")
+        kit.note(mut v,"totals","Received ${bytes_label(s.stats.total_in)} · Sent ${bytes_label(s.stats.total_out)}")
         kit.note(mut v,"first","First frame ${milliseconds(s.stats.first)}")
         kit.note(mut v,"sending","Sending ${per_sec(t.bytes_out.to_f64()/1024.0)}")
-        if s.stats.latest.is_object() {
-            kit.note(mut v,"motion","Motion quality ${field(s.stats.latest,"bo").encode()} of ${field(s.stats.latest,"max").encode()} steps down")
-            if s.stats.step.is_object() { kit.note(mut v,"step","Last step · ${text(s.stats.step,"why")}") }
-        }
+        let state = if !s.desktop.live { "offline" } else if s.desktop.sleeping { "paused" } else if s.hidden { "tab hidden" } else { "live" }
+        kit.note(mut v,"state",state)
+        if t.frames == 0 { kit.note(mut v,"rectangles","No frames, screen unchanged") }
+        else { kit.note(mut v,"rectangles","${std.text.fmt_f64_fixed(t.rects.to_f64()/t.frames.to_f64(),1)} rectangles each") }
+        for (label,detail) in host_details(s.stats) { kit.note(mut v,label,"$label · $detail") }
         for name in keys_of(s.desktop.pages) {
             let page = field(s.desktop.pages,name)
             kit.part(mut v,.Section,name,text(page,"title")) { mut v =>

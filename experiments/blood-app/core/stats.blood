@@ -137,8 +137,14 @@ priv fn selected_fields(data: std.json.Value, keys: [str]) -> std.json.Value {
 }
 
 pub fn host_since(stats: Stats, from_ms: f64) -> Vec<std.json.Value> {
-    let records = ordered(stats.hosts)
-    records.retain { h => (field(h,"at").as_f64() ?? 0.0) >= from_ms }
+    let records: Vec<std.json.Value> = []
+    let n = stats.hosts.items.len()
+    for i in 0u64..n {
+        let idx = (stats.hosts.start+i)%n
+        if (field(stats.hosts.items[idx],"at").as_f64() ?? 0.0) >= from_ms {
+            records.push(stats.hosts.items[idx].clone())
+        }
+    }
     records
 }
 
