@@ -1,6 +1,8 @@
 namespace peek_web
 
 extern service Browser {
+    fn replay(id: u64) = "peek_replay"
+    fn hide() = "peek_hide"
     fn open(id: u64, url: [u8]) = "peek_open"
     fn close(id: u64) = "peek_close"
     fn write(data: [u8]) = "peek_write"
@@ -126,7 +128,9 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .Host(data) => cursor(data),
             .Reload => Browser.reload(),
             // Only live, non-plugin sessions here. Stats stay in Stream.
-            .RenewTicket | .Sample(_) | .HidePreview | .Replay => {},
+            .RenewTicket | .Sample(_) => {},
+            .HidePreview => Browser.hide(),
+            .Replay => Browser.replay(d.s.id),
         }
     }
 }
@@ -150,7 +154,7 @@ priv fn geometry(mut d: Desktop, size: peek_stream.Size, w: f64, h: f64, ratio: 
 }
 
 @export("peek_start")
-pub fn start(origin: [u8], hash: [u8], flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
+pub fn start(origin: [u8], hash: [u8], candidate: [u8], started: f64, flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
     let login = peek_stream.page_login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "", read("token")) ?? return 0
     let .Connect { target, store_token, clear_tiles, remove_fragment } = login else { Browser.strip(); Browser.status("-Pairing required", false); return 0 }
     if remove_fragment { Browser.strip() }
@@ -172,7 +176,17 @@ pub fn start(origin: [u8], hash: [u8], flags: u32, w: f64, h: f64, ratio: f64, n
     d.keys.rules.local_codes = ["MetaLeft", "MetaRight"]
     d.pointer.direct = read("touch") == "direct"
     geometry(mut d, peek_stream.Size { w: 16, h: 9 }, w, h, ratio)
-    send(mut d, .Start)
+    // A Boot cannot cross wasm heaps. Reconstruct the offer from current
+    // storage and require byte-for-byte equality before adopting socket 0.
+    if candidate.len() != 0 {
+        let p = peek_stream.Profile { top_level: true, pairing: false, legacy: false, clean: true, monitor: "${c.mon}" }
+        if peek_stream.speculate(d.s, p, started.to_u64()) is .Some((b, list)) && list[0] is .Dial(r) &&
+            peek_stream.socket_url(r) == (std.bytes.to_str(candidate) ?? "") {
+            let effects = peek_stream.adopt(mut d.s, mut b, now.to_u64())
+            run(mut d, move effects, [])
+        }
+    }
+    if d.s.phase == .Idle { send(mut d, .Start) }
     status(d)
     std.hot.box_new<Desktop>(move d)
 }

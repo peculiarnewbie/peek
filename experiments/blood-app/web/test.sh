@@ -1,0 +1,24 @@
+#!/bin/bash
+# Run serially, including across browsers. Each part owns its rig and profile.
+set -eu
+cd "$(dirname "$0")"
+if [ "$#" = 0 ]; then set -- input pixels cache preview; fi
+for part in "$@"; do
+  case "$part" in
+    input|pixels)
+      file=test.ts
+      if [ "$part" = pixels ]; then file=pixels.ts; fi
+      for host in blood rust; do
+        for browser in chromium firefox; do
+          echo "$part $host $browser"
+          nice bun "$file" "$host" "$browser"
+        done
+      done
+      if [ "$part" = pixels ]; then nice bun pixels.ts vp8; fi ;;
+    cache) nice bun cache.ts; nice bun cache.ts rust ;;
+    preview) nice bun preview.ts ;;
+    loads) nice bun measure.ts compare ;;
+    frames) nice bun measure.ts frames ;;
+    *) echo "Unknown part $part" >&2; exit 1 ;;
+  esac
+done

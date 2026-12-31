@@ -2,14 +2,14 @@
 // upgrade, and the upstream is always the isolated fake-compositor rig.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { brotliCompressSync } from 'node:zlib';
+import { brotliCompressSync, constants } from 'node:zlib';
 import { rig,root } from '../../blood-host/tests/rig';
 
 const site = join(import.meta.dir,'../.out/site');
 const resolve = (path:string) => join(process.env.PEEK_BUILD_ROOT || root,path);
 const assets = new Map<string,{body:Uint8Array,type:string}>();
 function asset(path:string,raw:Uint8Array,type:string) {
-  assets.set(path,{body:brotliCompressSync(raw),type});
+  assets.set(path,{body:brotliCompressSync(raw,{params:{[constants.BROTLI_PARAM_QUALITY]:Bun.main.endsWith("/measure.ts")?11:3}}),type});
 }
 for (const path of readdirSync(site)) {
   const file = Bun.file(join(site,path));
@@ -37,6 +37,7 @@ export async function setup(rust=false, secure=false) {
     }
     const offers:number[] = [], videos:number[] = [], images:number[] = [];
     let replay = false, hits = 0, video = 0;
+    let hold:Promise<void>|undefined;
     function inspect(data:ArrayBuffer) {
       const b = Buffer.from(data);
       if (b[0] !== 1) return;
@@ -59,13 +60,14 @@ export async function setup(rust=false, secure=false) {
     const inputs:any[] = [], sockets = new Set<any>();
     const server = Bun.serve<any>({
       hostname:'127.0.0.1',port:0,tls,
-      fetch(req,server) {
+      async fetch(req,server) {
         const url = new URL(req.url);
         if (url.pathname === '/ws' && req.headers.get('origin') === scheme+'://127.0.0.1:'+server.port) {
           if (server.upgrade(req,{data:{query:url.search,queue:[]}})) return;
         }
         if (url.pathname==='/favicon.ico') return new Response(null,{status:204});
         if (url.pathname.startsWith('/api/clip/')) return fetch(r.base+url.pathname,{redirect:'error'});
+        if (url.pathname==='/desktop.wasm' && hold) await hold;
         const file = assets.get(url.pathname);
         if (file) return new Response(file.body,{headers:{'content-encoding':'br','content-type':file.type,
           'cache-control':url.pathname.endsWith('.html')?'no-cache':'max-age=3600'}});
@@ -103,6 +105,7 @@ export async function setup(rust=false, secure=false) {
       url:(path:string) => scheme+'://127.0.0.1:'+server.port+'/'+path+'.html#'+r.token,
       get counts(){return {opens,frames,acks,total,hits,video};},
       replay() { replay=true; },
+      holdDesktop(until:Promise<void>) { hold=until; },
       send(data:string|Uint8Array) { for (const ws of sockets) ws.send(data); },
       close:(code:number) => {for (const ws of sockets) ws.close(code);},
       stop:async()=>{server.stop(true); await r.stop();},

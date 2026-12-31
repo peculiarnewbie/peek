@@ -1,0 +1,73 @@
+/// Optional comparison build. No storage writes, ACK or retries here.
+/// The live module will independently resolve login and rebuild the request.
+namespace peek_web
+
+extern service Early {
+    fn dial(url: [u8]) = "peek_dial"
+    fn timer(at: u64) = "peek_timeout"
+    fn read(key: [u8], mut value: [u8]) -> u32 = "peek_early_read"
+    fn bitmap(start: u32, n: u32, w: u32, h: u32) = "peek_preview"
+    fn show(on: bool) = "peek_show"
+    fn pause() = "peek_pause"
+    fn cancel() = "peek_cancel"
+}
+
+priv fn saved(key: str) -> str needs { Early } {
+    let buf = Vec.filled(256u64, 0u8)
+    let n = Early.read(storage_key(key), mut buf).to_u64()
+    if n > buf.len() { return "invalid" }
+    std.bytes.to_str(buf.view_of()[0..n]) ?? ""
+}
+
+priv fn boot_effects(move list: Vec<peek_stream.BootEffect>) needs { Early } {
+    for e in list {
+        match e {
+            .Dial(r) => Early.dial(peek_stream.socket_url(r)),
+            .Timeout(at) => Early.timer(at),
+            .Preview { start, len, size } => Early.bitmap(start.to_u32(), len.to_u32(), size.w.to_u32(), size.h.to_u32()),
+            .Show => Early.show(true),
+            .Hide => Early.show(false),
+            .Pause => Early.pause(),
+            .Cancel => Early.cancel(),
+        }
+    }
+}
+
+@export("peek_boot")
+pub fn boot(origin: [u8], fragment: [u8], flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Early } {
+    let login = peek_stream.page_login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(fragment) ?? "", saved("token")) ?? return 0
+    let .Connect { target, clear_tiles, .. } = login else { return 0 }
+    if clear_tiles || saved("settings") != "" { return 0 }
+    for key in ["q","scale","soft","lossless","fps","clipimg"] { if saved(key) != "" { return 0 } }
+    let mon = saved("mon")
+    let cfg = configured("", mon, flags & 4 != 0, saved("stats-record") != "0")
+    let features = peek_stream.Features { atlas: flags & 1 != 0, video: if flags & 2 != 0 { 1 } else { 0 },
+        storage: flags & 8 != 0, hint: peek_stream.cache_hint(saved(peek_stream.cache_key(target))) }
+    let size = peek_stream.remembered(saved(peek_stream.monitor_key(target)))
+    let s = peek_stream.stream(move target, cfg, features)
+    s.monitor = size
+    s.active = flags & 16 != 0 && (saved("pause") == "0" || flags & 32 != 0)
+    peek_stream.layout(mut s.view, peek_stream.Size { w: 16, h: 9 }, w, h, ratio)
+    let profile = peek_stream.Profile { top_level: flags & 512 != 0, pairing: false, legacy: false, clean: true,
+        monitor: if mon == "" { "0" } else { mon.clone() } }
+    let .Some((b, effects)) = peek_stream.speculate(s, profile, now.to_u64()) else { return 0 }
+    boot_effects(move effects)
+    std.hot.box_new<peek_stream.Boot>(move b)
+}
+
+@export("peek_early")
+pub fn early(handle: u64, now: f64, kind: u32, data: [u8]) needs { Early } {
+    let .Some(b) = std.hot.try_box_take<peek_stream.Boot>(handle) else { return }
+    defer { std.hot.box_put<peek_stream.Boot>(handle, move b) }
+    let e: peek_stream.Early = match kind {
+        1 => .Open,
+        2 => .Text(std.bytes.to_str(data) ?? return),
+        3 => {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(data)
+            .Packet(move bytes)
+        },
+        4 => .Painted, 5 => .Pause, 6 => .Closed, 7 => .Timeout, _ => .Cancel,
+    }
+    boot_effects(peek_stream.early(mut b, e, now.to_u64()))
+}

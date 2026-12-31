@@ -12,7 +12,14 @@ const hook = `(() => {
     P[method] = function(...args) {
       const result = original.apply(this,args);
       if (!timings.first && ['screen','early'].includes(this.canvas.id) && this.canvas.width>16)
-        timings.first = performance.now();
+        {
+          timings.first = performance.now();
+          requestAnimationFrame(()=>{
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => { timings.present = performance.now(); channel.port1.close(); };
+            channel.port2.postMessage(null);
+          });
+        }
       return result;
     };
   }
@@ -40,6 +47,14 @@ const median = (nums:number[]) => { nums.sort((a,b)=>a-b); return (nums[Math.flo
 const t = await setup(Bun.argv.includes('rust'));
 try {
   const browser = await chromium(['--disable-gpu']);
+  let docId = '', clock = 0, bytes: {time:number,n:number}[] = [];
+  browser.on(({method,params}) => {
+    if (method === 'Network.requestWillBeSent' && params.type === 'Document') {
+      docId = params.requestId; clock = (params.wallTime - params.timestamp)*1000;
+    }
+    if (method === 'Network.dataReceived' && params.requestId!==docId && params.encodedDataLength)
+      bytes.push({time:clock+params.timestamp*1000,n:params.encodedDataLength});
+  });
   const processes = async () => (await browser.call('SystemInfo.getProcessInfo')).processInfo;
   const cpu = async () => (await processes()).reduce((a:number,p:any)=>a+p.cpuTime*1000,0);
   async function memory() {
@@ -56,7 +71,7 @@ try {
     }
     return p;
   };
-  const sites = Bun.argv.includes('compare')?['ship','combined','index']:['ship','index'];
+  const sites = Bun.argv.includes('compare')?['ship','combined','index','preview']:['ship','index'];
   try {
     if (Bun.argv.includes('frames')) {
       for (let i=0;i<2;i++) for (const site of i?sites.toReversed():sites) {
@@ -84,8 +99,10 @@ try {
         const p = await page(slow);
         for(const warm of [false,true]) {
           if (warm) { await p.go('about:blank'); await p.until('location.href==="about:blank"'); }
+          const connections = t.counts.opens;
+          bytes = [];
           await p.go(warm?t.base+'/'+site+'.html':t.url(site));
-          await p.until('window.timings?.first',10000);
+          await p.until('window.timings?.present',10000);
           await p.until(site==='ship'?'window.timings?.cost.length':'!!document.querySelector("#toolbar button")');
           await sleep(80);
           const row = await p.evaluate(`(() => {
@@ -95,9 +112,13 @@ try {
               total+=r.encodedBodySize;
               if(r.responseEnd<=timings.first) before+=r.encodedBodySize;
             }
-            return {first:timings.first,before,total,ws:timings.bytes};
+            return {first:timings.first,present:timings.present,epoch:performance.timeOrigin,html:files[0].encodedBodySize,before,total,ws:timings.bytes};
           })()`);
-          const result = {site,slow,warm,...row,pss:await memory()};
+          const arrived=bytes.reduce((sum,e)=>sum+(e.time<=row.epoch+row.first?e.n:0),0);
+          // CDP may attach the document body to loadingFinished rather than
+          // dataReceived. ResourceTiming supplies that complete response.
+          delete row.epoch;
+          const result = {site,slow,warm,...row,received:Math.min(row.total,Math.max(row.before,arrived+row.html)),opens:t.counts.opens-connections,pss:await memory()};
           results.push(result);
           console.log(JSON.stringify(result));
         }
@@ -105,7 +126,7 @@ try {
       }
       for (const slow of [false,true]) for (const warm of [false,true]) for (const site of sites) {
         const rows=results.filter(r=>r.slow===slow && r.warm===warm && r.site===site);
-        console.error(site,slow?'slow':'fast',warm?'warm':'cold',...['first','before','total','ws','pss'].map(k=>median(rows.map(r=>r[k])).toFixed(1)),Math.max(...rows.map(r=>r.first)).toFixed(1));
+        console.error(site,slow?'slow':'fast',warm?'warm':'cold',...['present','first','received','total','ws','pss'].map(k=>median(rows.map(r=>r[k])).toFixed(1)),Math.max(...rows.map(r=>r.present)).toFixed(1));
       }
     }
   } finally {await browser.stop();}

@@ -56,22 +56,34 @@ async function wakeLock() {
   } catch {} finally { pendingWake = false; }
 }
 const avc = 'avc1.42E01F';
+let overlay, reused, previewPacket, previewImage;
+function attach(ws,id) {
+  generation=id; socket=ws; ws.binaryType='arraybuffer';
+  ws.onopen = () => reply(id,1);
+  ws.onmessage = ({data}) => {
+    if (ws !== socket) return;
+    if (typeof data === 'string') return reply(id,2,0,data);
+    reused = data === previewPacket ? previewImage : null;
+    const len = load(new Uint8Array(data));
+    wasm.peek_packet(handle,id,performance.now(),scratch,len);
+    if (reused) reused.then(bm=>bm.close(),()=>{});
+    reused = previewPacket = previewImage = null;
+  };
+  ws.onclose = e => reply(id,3,e.code);
+}
 const browser = {
   peek_open(id,p,n) {
+    window.peekEarly?.cancel();
     generation = id;
-    try {
-      const ws = socket = new WebSocket(text(p,n));
-      ws.binaryType = 'arraybuffer';
-      ws.onopen = () => reply(id,1);
-      ws.onmessage = ({data}) => {
-        if (ws !== socket) return;
-        if (typeof data === 'string') return reply(id,2,0,data);
-        const len = load(new Uint8Array(data));
-        wasm.peek_packet(handle,id,performance.now(),scratch,len);
-      };
-      ws.onclose = e => reply(id,3,e.code);
-    } catch { later(id,3,1006); }
+    try { attach(new WebSocket(text(p,n)),id); } catch { later(id,3,1006); }
   },
+  peek_replay(id) {
+    const {socket:ws,queue,preview,packet,image} = window.peekEarly.take();
+    overlay=preview; previewPacket=packet; previewImage=image;
+    attach(ws,id);
+    queueMicrotask(() => { for (const e of queue) ws['on'+e.type]?.(e); });
+  },
+  peek_hide() { overlay?.remove(); overlay = null; },
   peek_close(id) {
     if (id !== generation || !socket) return;
     socket.onmessage = socket.onclose = socket.onopen = null;
@@ -178,7 +190,8 @@ const paint = {
     frames.set(seq,frame);
   },
   peek_bitmap(p,n,webp) {
-    decode(createImageBitmap(new Blob([bytes(p,n)],{type:webp?'image/webp':'image/jpeg'})),false);
+    decode(reused ?? createImageBitmap(new Blob([bytes(p,n)],{type:webp?'image/webp':'image/jpeg'})),false);
+    reused = null;
   },
   peek_video(p,n,reset,h264,w,h,key,timestamp) {
     if (reset) {
@@ -357,8 +370,9 @@ async function start() {
   wasm = (await WebAssembly.instantiateStreaming(fetch(src),{env})).instance.exports;
   wasm.__wasm_call_ctors?.();
   const origin = enc.encode(location.origin), fragment = enc.encode(location.hash);
-  const data = new Uint8Array(origin.length+fragment.length);
-  data.set(origin); data.set(fragment,origin.length); load(data);
+  const candidate = enc.encode(window.peekEarly?.wire ?? "");
+  const data = new Uint8Array(origin.length+fragment.length+candidate.length);
+  data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); load(data);
   let recent = false;
   try { recent = Date.now()-Number(sessionStorage.getItem('peek-reloaded')) < 10000; } catch {}
   const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
@@ -366,8 +380,10 @@ async function start() {
     !!(navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
     !document.hidden<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
     /Win/.test(navigator.platform)<<7 | recent<<8;
-  handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,flags,
+  handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,
+    scratch+origin.length+fragment.length,candidate.length,window.peekEarly?.start ?? 0,flags,
     stage.clientWidth,stage.clientHeight,devicePixelRatio,performance.now());
+  window.peekEarly?.cancel();
   if (handle) { listen(); canvas.focus({preventScroll:true}); }
   await toolbar();
 }

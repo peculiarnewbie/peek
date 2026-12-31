@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build a machine page in ../.out/site. --compare adds the combined variant."""
+"""Build a machine page in ../.out/site. --compare adds combined and inline preview variants."""
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -32,6 +33,8 @@ work.mkdir(exist_ok=True)
 shutil.copy2(ROOT / "package.lock", work)
 for name in ["stream", "web"]:
     (work / name).mkdir(exist_ok=True)
+for old in (work / "stream").glob("*.blood"):
+    old.unlink()
 for path in (ROOT / "stream").glob("*.blood"):
     shutil.copy2(path, work / "stream")
 def wasm(name, files):
@@ -60,3 +63,8 @@ html = (HERE / "index.html").read_text()
 (SITE / "index.html").write_text(html)
 if "--compare" in sys.argv:
     (SITE / "combined.html").write_text(html.replace("desktop.wasm", "combined.wasm"))
+    wasm("early", ["profile", "early"])
+    js = subprocess.check_output(["nice", "bun", "build", "early.js", "--minify"], cwd=HERE).decode()
+    inline = js.replace("BOOT_BYTES", base64.b64encode((SITE / "early.wasm").read_bytes()).decode())
+    assert "</script" not in inline and len(inline) > 10000
+    (SITE / "preview.html").write_text(html.replace('<script type="module"', '<script>' + inline + '</script><script type="module"'))
