@@ -281,8 +281,7 @@ pub fn format_cmdline(words: Vec<str>) -> str {
         }
         out.push("\"")
         let bs: u64 = 0
-        for i in 0..w.len() {
-            let b = w.byte(i)
+        for b in w.chars() {
             if b == 92 {
                 bs += 1
             } else if b == 34 {
@@ -291,7 +290,7 @@ pub fn format_cmdline(words: Vec<str>) -> str {
                 bs = 0
             } else {
                 for _ in 0..bs { out.push("\\") }
-                out.push_byte(b)
+                out.push_scalar(b)
                 bs = 0
             }
         }

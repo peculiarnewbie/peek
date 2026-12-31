@@ -800,14 +800,14 @@ pub fn Client.due_at(c: Client, s: peek.screen.Screen, known_at: u64, now: u64) 
 }
 
 /// Draw what is waiting, as the browser would, and answer it.
-fn drawn(mut c: Client, now: u64) {
+priv fn drawn(mut c: Client, now: u64) {
     c.out.clear()
     c.link.ack(c.link.seq, now)
 }
 
 const MS: u64 = 1_000_000
 
-fn test_client() -> Client {
+priv fn test_client() -> Client {
     let c = Client.new(3, .V4(std.sys.Ipv4Addr.UNSPECIFIED), 0)
     c.live = true
     c.link.view = peek.link.View { copy: true, cache: true, palette: true, lossless: true, strip: true }
@@ -815,14 +815,14 @@ fn test_client() -> Client {
 }
 
 /// Noise that no palette or flat run fits.
-fn photo(mut s: peek.screen.Screen, t: u64, seed: u64) {
+priv fn photo(mut s: peek.screen.Screen, t: u64, seed: u64) {
     let (x, y, w, h) = s.tile(t)
     for row in y..y + h { for col in x..x + w { s.own[(row * s.w + col) * 4] = ((row * 31 + col * 17 + seed) * (col + 3) % 251).to_u8() } }
 }
 
 test "what moved goes at once, then sharp when still" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
-        let s = peek.screen.Screen.blank(128, 64)
+        let s = peek.screen.Screen.new(128, 64)
         photo(mut s, 1, 1)
         s.generation = 1
         let c = test_client()
@@ -851,7 +851,7 @@ test "what moved goes at once, then sharp when still" {
 
 test "a scroll goes as a copy when the canvas is known, else as tiles" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
-        let s = peek.screen.Screen.blank(128, 192)
+        let s = peek.screen.Screen.new(128, 192)
         s.generation = 1
         let c = test_client()
         assert c.next_frame(s, s.own, 0, MS)
@@ -885,7 +885,7 @@ test "a scroll goes as a copy when the canvas is known, else as tiles" {
 
 test "half resolution copies only what lands on whole pixels" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
-        let s = peek.screen.Screen.blank(128, 192)
+        let s = peek.screen.Screen.new(128, 192)
         let c = test_client()
         c.link.view.scale = 2
         assert c.next_frame(s, s.own, 0, MS)
@@ -903,7 +903,7 @@ test "half resolution copies only what lands on whole pixels" {
 
 test "a dense first picture starts as a preview" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
-        let s = peek.screen.Screen.blank(1280, 1024)
+        let s = peek.screen.Screen.new(1280, 1024)
         let c = test_client()
         assert preview(s, s.own, 1) == 0
         for i in 0..1280 * 1024u64 { s.own[i * 4] = (i * i % 253).to_u8() }
@@ -949,7 +949,7 @@ test "sustained moving photo region switches to VP8/H.264 video with hysteresis 
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
         for pref in [1u8, 2u8] {
             let t0 = std.sys.Clock.now() - 2_000 * MS
-            let s = peek.screen.Screen.blank(320, 256) // 5x4 = 20 tiles
+            let s = peek.screen.Screen.new(320, 256) // 5x4 = 20 tiles
             for t in 0..20u64 { photo(mut s, t, 1) }
             s.generation = 1
             let c = test_client()

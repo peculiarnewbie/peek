@@ -719,8 +719,8 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
         return
     }
     try { s.message(i, std.json.Cursor.new(payload), now)? } catch {
-        // Not a message we know: a newer client's, say.
-        _ => {},
+        // Ignore a message we do not know, e.g. one from a newer client.
+        std.json.Bad { .. } => { return },
     }
 }
 

@@ -224,7 +224,7 @@ fn hex_symbol(c: u32) -> str {
     let out = "U"
     let shift: u32 = if c > 0xffff { 20 } else { 12 }
     loop {
-        out.push_byte(digits.byte((c >> shift & 15).to_u64()))
+        out.push_scalar(digits.byte((c >> shift & 15).to_u64()).to_u32())
         if shift == 0 { return out }
         shift -= 4
     }

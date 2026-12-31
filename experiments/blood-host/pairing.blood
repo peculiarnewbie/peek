@@ -100,7 +100,7 @@ fn normal(typed: str) -> str {
 pub fn Pairing.new_code(mut p: Pairing, now: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
     let code = ""
     // 256 is a multiple of 32, so every symbol is equally likely.
-    for b in std.sys.Random.bytes(CODE_LEN)? { code.push_byte(ALPHABET.byte((b & 31).to_u64())) }
+    for b in std.sys.Random.bytes(CODE_LEN)? { code.push_scalar(ALPHABET.byte((b & 31).to_u64()).to_u32()) }
     p.codes.retain({ c => c.expires > now })
     if p.codes.len() >= MAX_CODES { let _ = try p.codes.remove(0) }
     p.codes.push(Code { code: code.clone(), expires: now + CODE_SECONDS * SECOND })
@@ -214,7 +214,7 @@ pub fn Pairing.list(p: Pairing) -> str {
     w.finish()
 }
 
-fn test_pairing() -> Pairing { Pairing { dir: "/x", host_id: "h", local_secret: "s", browsers: [], codes: [], failures: [] } }
+priv fn test_pairing() -> Pairing { Pairing { dir: "/x", host_id: "h", local_secret: "s", browsers: [], codes: [], failures: [] } }
 
 test "a code works once, as typed, and gives a token that can be revoked" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
