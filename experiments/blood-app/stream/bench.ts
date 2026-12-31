@@ -1,5 +1,5 @@
 // Temporary harnesses keep clocks, exports and fixtures out of the library.
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { frameHeader, rectangle } from '../../../client/boot-script';
 import { parseCacheDelta, unpackPaletteTile } from '../../../client/src/codecs';
@@ -19,6 +19,7 @@ const cases = [
   { name: 'scroll', bytes: scroll, n: 80 },
   { name: 'first', bytes: first, n: 20 },
   { name: 'tile', bytes: tile, n: 1000 },
+  { name: 'first (fresh buffers)', bytes: first, n: 10 },
 ];
 const pixels = new Uint32Array(4096), colors = new Uint32Array(128);
 function reference(b: Uint8Array, raw: boolean, verify = false) {
@@ -76,10 +77,13 @@ function build(args: string[]) {
 const median = (a:number[]) => a.sort((x,y)=>x-y)[Math.floor(a.length/2)];
 let sink = 0;
 try {
-  for (const path of readdirSync('.').filter(f=>f.endsWith('.blood') && f!=='package.blood')) copyFileSync(path, work+'/'+path);
-  const write = (file:string, s:string) => writeFileSync(work+'/'+file,s);
-  write('package.blood','Package { name: "peek_stream", src: ".", toolchain: "0.0.28", deps: [] }');
-  const runner = `namespace peek_stream
+  mkdirSync(work+'/stream');
+  mkdirSync(work+'/runner');
+  for (const path of readdirSync('.').filter(f=>f.endsWith('.blood'))) copyFileSync(path, work+'/stream/'+path);
+  writeFileSync(work+'/workspace.blood', 'Workspace { toolchain: "0.0.28", members: ["stream","runner"] }');
+  const write = (file:string, s:string) => writeFileSync(work+'/runner/'+file,s);
+  write('package.blood','Package { name: "harness", src: ".", deps: [Dep { name: "peek_stream" }] }');
+  const runner = `namespace harness
 fn fixture(i: u32) -> Vec<u8> {
     let s = match i {
         ${cases.map(({bytes},i)=>i+' => "'+Buffer.from(bytes).toString('hex')+'",').join('\n')}
@@ -87,18 +91,19 @@ fn fixture(i: u32) -> Vec<u8> {
     }
     std.enc.hex_decode_vec(s) ?? []
 }
-fn run(b: [u8], raw: bool, n: u32) -> u64 {
-    let d = Decoder {}
-    let f = Frame {}
+fn run(b: [u8], raw: bool, fresh: bool, n: u32) -> u64 {
+    let d = peek_stream.Decoder {}
+    let f = peek_stream.Frame {}
     let sum: u64 = 0
     for _ in 0..n.to_u64() {
+        if fresh { f = peek_stream.Frame {}; d = peek_stream.Decoder {} }
         if raw {
-            f.head = Header { width: 64, height: 64 }
+            f.head = peek_stream.Header { width: 64, height: 64 }
             f.used = 0
             f.ops.clear()
             let a: u64 = 0
-            palette(b, false, mut f, mut a) ?? return 0
-        } else { decode(mut d, b, mut f) ?? return 0 }
+            peek_stream.palette(b, false, mut f, mut a) ?? return 0
+        } else { peek_stream.decode(mut d, b, mut f) ?? return 0 }
         sum += f.ops.len() + f.used
     }
     if n != 1 { return sum }
@@ -127,27 +132,27 @@ pub fn main() fails { std.sys.IoError } {
         let ns = [${cases.map(t=>t.n+'u32')}]
         for i in 0..ns.len() {
             let b = fixture(i.to_u32())
-            let check = run(b, i == 1, 1)
+            let check = run(b, i == 1, i == 5, 1)
             std.sys.Stdio.write_out("$i 0 $check\\n")?
             for _ in 0..7u64 {
                 let start = std.sys.Clock.now()
-                let answer = run(b, i == 1, ns[i])
+                let answer = run(b, i == 1, i == 5, ns[i])
                 let took = std.sys.Clock.now() - start
                 std.sys.Stdio.write_out("$i $took $answer\\n")?
             }
         }
     }
 }`);
-  build(['peek_stream.main','--release','-o','run']);
+  build(['harness.main','--release','-o','run']);
   const result = Bun.spawnSync(['nice',work+'/run'],{stderr:'inherit'});
   if(!result.success) throw Error('native');
   const times = result.stdout.toString().trim().split('\n').map(s=>s.split(' ').map(Number));
   write('runner.blood', runner + `
 @export("bench")
-pub fn bench(i: u32, n: u32) -> u64 { run(fixture(i), i == 1, n) }
+pub fn bench(i: u32, n: u32) -> u64 { run(fixture(i), i == 1, i == 5, n) }
 `);
-  write("package.blood",'Package { name: "peek_stream", src: ".", toolchain: "0.0.28", deps: [], ffi: Ffi { symbols: ["bench","parse"] } }');
-  const wasm = ['peek_stream','--target','wasm32-unknown-unknown','--emit','cdylib','--release','-o','bench.wasm'];
+  write("package.blood",'Package { name: "harness", src: ".", deps: [Dep { name: "peek_stream" }], ffi: Ffi { symbols: ["bench","parse"] } }');
+  const wasm = ['harness','--target','wasm32-unknown-unknown','--emit','cdylib','--release','-o','bench.wasm'];
   build(wasm);
   const mod = new WebAssembly.Module(readFileSync(work+'/bench.wasm'));
   const instance = new WebAssembly.Instance(mod,{});
@@ -170,31 +175,42 @@ pub fn bench(i: u32, n: u32) -> u64 { run(fixture(i), i == 1, n) }
   if(!sink) throw Error('no data');
   const probes = {
     empty: 'b.len()',
-    decoder: `let f = Frame {}
-    let d = Decoder {}
-    decode(mut d, b, mut f) ?? return 0
+    decoder: `let f = peek_stream.Frame {}
+    let d = peek_stream.Decoder {}
+    peek_stream.decode(mut d, b, mut f) ?? return 0
     f.ops.len() + f.used`,
-    stream: `let t = local("https://host.test", "sample", "") ?? return 0
-    let s = stream(move t, Config {}, Features {})
-    let opened = update(mut s, Msg { id: 0, now: 0, event: .Start })
-    let ready = update(mut s, Msg { id: 1, now: 1, event: .Opened })
+    stream: `let t = peek_stream.local("https://host.test", "sample", "") ?? return 0
+    let s = peek_stream.stream(move t, peek_stream.Config {}, peek_stream.Features {})
+    let opened = peek_stream.update(mut s, peek_stream.Msg { id: 0, now: 0, event: .Start })
+    let ready = peek_stream.update(mut s, peek_stream.Msg { id: 1, now: 1, event: .Opened })
     let data = std.bytes.to_str(b) ?? ""
-    let messages = update(mut s, Msg { id: 1, now: 2, event: .Text(data.clone()) })
-    let d = Decoder {}
-    let f = Frame {}
-    let frame = receive(mut s, 1, 3, mut d, b, mut f)
-    let k = Keyboard {}
-    let keys = key(mut k, Key { code: data.clone(), down: true }, 4)
-    let p = Pointer {}
-    let ev = PointerEvent.Down { id: 0, at: Point { x: b.len().to_f64() } }
-    let a = pointer(mut p, mut s.view, mut k, ev, 5)
-    let index = restore(b, b.len()) ?? Index {}
-    let info = inventory(index)
-    let name = key_label(data, .Other)
-    opened.len() + ready.len() + messages.len() + frame.len() + keys.messages.len() + a.messages.len() + info.len() + name.len()`,
+    let messages = peek_stream.update(mut s, peek_stream.Msg { id: 1, now: 2, event: .Text(data.clone()) })
+    let d = peek_stream.Decoder {}
+    let f = peek_stream.Frame {}
+    let frame = peek_stream.receive(mut s, 1, 3, mut d, b, mut f)
+    let k = peek_stream.Keyboard {}
+    let keys = peek_stream.key(mut k, peek_stream.Key { code: data.clone(), down: true }, 4)
+    let p = peek_stream.Pointer {}
+    let ev = peek_stream.PointerEvent.Down { id: 0, at: peek_stream.Point { x: b.len().to_f64() } }
+    let a = peek_stream.pointer(mut p, mut s.view, mut k, ev, 5)
+    let index = peek_stream.restore(b, b.len()) ?? peek_stream.Index {}
+    let info = peek_stream.inventory(index)
+    let name = peek_stream.key_label(data, .Other)
+    let caps = if b.len() == 10 { peek_stream.fn_keys() } else { peek_stream.main_keys() }
+    let dock = peek_stream.dock(mut k, .Down(data.clone()), 6)
+    let saved = peek_stream.commit(mut index)
+    let profile = peek_stream.Profile { clean: true, top_level: true, legacy: false, pairing: false, monitor: "0" }
+    let login = peek_stream.local("https://host.test", data, "") ?? return 0
+    let early = peek_stream.stream(move login, peek_stream.Config {}, peek_stream.Features {})
+    let boot = peek_stream.speculate(early, profile, 0)
+    let count = if boot is .Some((boot, _)) {
+        let e = peek_stream.early(mut boot, .Packet(b.to_vec()), 1)
+        e.len() + peek_stream.adopt(mut early, mut boot, 2).len()
+    } else { 0u64 }
+    count + saved.len() + caps.len() + dock.messages.len() + opened.len() + ready.len() + messages.len() + frame.len() + keys.messages.len() + a.messages.len() + info.len() + name.len()`,
   };
   for(const [name,body] of Object.entries(probes)) {
-    write('runner.blood',`namespace peek_stream
+    write('runner.blood',`namespace harness
 @export("parse")
 pub fn parse(b: [u8]) -> u64 {
     ${body}
