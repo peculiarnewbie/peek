@@ -480,6 +480,7 @@ export const ready = loaded.then(() => {
   if (plugin) {
     const login=pluginLogin();
     if (!login.plugin || !login.token) return;
+    history.replaceState(null,'',location.pathname+location.search);
     open(login,'',true);
   }
   else if (!originalHash.startsWith('#code=')) open(null,originalHash,true);

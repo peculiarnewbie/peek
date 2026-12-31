@@ -89,11 +89,6 @@ export async function setup(rust=false, secure=false, hosted=false) {
         if (url.pathname === '/ws' && req.headers.get('origin') === scheme+'://127.0.0.1:'+server.port) {
           if (server.upgrade(req,{data:{query:url.search,queue:[]}})) return;
         }
-        if (!hosted && url.pathname.startsWith('/p/screen/')) {
-          const path=url.pathname.slice('/p/screen/'.length) || 'plugin.html';
-          const file=assets.get('/'+path);
-          if (file) return new Response(file.body,{headers:{'content-encoding':'br','content-type':file.type}});
-        }
         if (url.pathname==='/favicon.ico') return new Response(null,{status:204});
         if (url.pathname.startsWith('/api/clip/')) return fetch(r.base+url.pathname,{redirect:'error'});
         if (url.pathname==='/desktop.wasm' && hold) await hold;
