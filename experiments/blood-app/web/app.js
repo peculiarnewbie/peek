@@ -356,7 +356,7 @@ export async function mount(live,hash,ex) {
   document.body.classList.toggle('touch',touch);
   dispatch('init',{on:direct,plugin,touch,origin:location.origin,ua:navigator.userAgent,hidden:document.hidden,
     lock:!!navigator.keyboard?.lock,scan:!!(navigator.mediaDevices?.getUserMedia && window.BarcodeDetector),
-    tiles:!!(isSecureContext && navigator.storage?.getDirectory && window.Worker && window.OffscreenCanvas)});
+    tiles:!!(isSecureContext && crypto.subtle && globalThis.createImageBitmap && navigator.storage?.getDirectory && window.Worker && window.OffscreenCanvas)});
   if (!direct) navigator.permissions?.query({name:'local-network-access'}).then(status=>{
     const report=()=>dispatch('denied',{on:status.state==='denied'});
     status.addEventListener('change',report); report();

@@ -69,7 +69,7 @@
   bytes(p,origin.length).set(origin); bytes(p+origin.length,hash.length).set(hash);
   const flags = +(typeof OffscreenCanvas==='function') | (typeof VideoDecoder==='function')<<1 |
     !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
-    !!(navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
+    !!(isSecureContext && crypto.subtle && globalThis.createImageBitmap && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
     !document.hidden<<4 | document.hasFocus()<<5 | (window===top && !document.querySelector('#stage').hasAttribute('data-machine-id'))<<9;
   h=ex.peek_boot(p,origin.length,p+origin.length,hash.length,flags,innerWidth,innerHeight,devicePixelRatio,start);
   if (!socket) { stop(); return; }

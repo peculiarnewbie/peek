@@ -434,7 +434,7 @@ function open(selection,hash,active) {
   data.set(origin); data.set(fragment,origin.length); data.set(candidate,origin.length+fragment.length); data.set(spec,origin.length+fragment.length+candidate.length); load(data);
   const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
     !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
-    !!(!plugin && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
+    !!(!plugin && isSecureContext && crypto.subtle && globalThis.createImageBitmap && navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
     !!(active && !document.hidden)<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
     /Win/.test(navigator.platform)<<7;
   handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,

@@ -107,6 +107,7 @@ pub struct Features {
     pub palette: bool = true
     /// 0 none, 1 VP8 with asynchronous H.264 probe, 2 H.264.
     pub video: u8 = 0
+    /// Platform permits persistent storage in this secure context (including loopback).
     pub storage: bool = false
     /// 0 disabled, 1 on, 2 warm.
     pub hint: u8 = 0
@@ -134,8 +135,7 @@ priv fn options(t: Target, c: Config, cap: Features, scale: u8, active: bool, ex
     std.enc.push_percent(mut token, t.secret, .Form)
     let wire = "${t.base}?v=$PROTOCOL&$field=$token&q=${quality(c.quality)}&scale=$scale&auto=${flag(c.resolution == 0)}&fps=${c.fps}&soft=${flag(c.soft)}&lossless=${flag(c.lossless)}&mon=${c.mon}&vis=${flag(active)}"
     wire.push("&copy=${flag(extras)}&strip=${flag(extras)}&pal=${flag(extras && cap.palette)}&cache=${flag(extras && cap.atlas)}&webp=${flag(extras)}&vid=${if extras { cap.video } else { 0 }}&stat=${flag(c.stats || c.record)}")
-    let persistent: u8 = if !t.plugin && extras && t.secret != "" && scale == 1 && cap.storage && cap.atlas &&
-        t.origin.starts_with("https://") && cap.hint <= 2 { cap.hint } else { 0 }
+    let persistent: u8 = if !t.plugin && extras && t.secret != "" && scale == 1 && cap.storage && cap.atlas && cap.hint <= 2 { cap.hint } else { 0 }
     if persistent != 0 { wire.push("&pcache=$persistent") }
     if !t.plugin { wire.push("&clipurl=1") }
     Request { address: t.base.clone(), origin: t.origin.clone(), persistent, wire: move wire }
@@ -203,4 +203,10 @@ test "pairing code never becomes a token and a new token clears old tiles" {
     assert login is .Connect { clear_tiles, remove_fragment, .. } && clear_tiles && remove_fragment
     let empty = page_login("http://localhost:9182", "", "")?
     assert empty is .Connect { store_token, .. } && store_token is .None
+}
+
+test "the browser can grant storage to a secure loopback context" {
+    let t = local("http://127.0.0.1:9333","key","")?
+    assert options(t,Config {},Features { storage:true,hint:2 },1,true,true).persistent == 2
+    assert options(t,Config {},Features { storage:false,hint:2 },1,true,true).persistent == 0
 }
