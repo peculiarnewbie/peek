@@ -23,6 +23,7 @@ pub struct Machine {
     /// Everything else the client keeps, including fields from newer versions.
     pub data: std.json.Value
     priv token: Secret
+    pub updating: HostUpdate = HostUpdate {}
     pub inventory: Inventory = Inventory {}
     pub panels: Vec<Panel> = []
     priv probe: u64 = 0
@@ -170,6 +171,7 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
 
 priv fn probe_all(mut s: State, mut out: Vec<Effect>) {
     if s.direct || !s.current.is_empty() || s.hidden { return }
+    if s.android && s.app.timer == 0 { app_event(mut s,.Check,mut out) }
     s.poll = s.issue()
     out.push(.After(s.poll, 10000))
     for i in 0u64..s.machines.len() {
@@ -191,7 +193,7 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         learn(mut s.machines[i], info)
         if before != s.machines[i].data { save_machines(s, mut out) }
     }
-    if reach == .Up { inventory(mut s,i,false,r.now,mut out) }
+    if reach == .Up { inventory(mut s,i,false,r.now,mut out); auto_check(mut s,r.now,mut out) }
     else { s.machines[i].inventory = Inventory {} }
     reconcile_panels(mut s,i,mut out)
     if reach == .Up { refresh_cards(mut s,i,false,mut out) }

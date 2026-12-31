@@ -22,6 +22,8 @@ pub struct State {
     pub section: str = ""
     pub scope: str = ""
     pub pairing: Pairing = Pairing {}
+    pub checks: std.json.Value = .Null
+    pub app: AppUpdate = AppUpdate {}
     pub stats: Stats = Stats {}
     pub frame: Frame = Frame {}
     pub op: Operation = Operation {}
@@ -67,6 +69,7 @@ pub enum Effect {
     Remove(str)
     StatsContext(u64)
     Download(str,str)
+    App(u64,str)
     Http(Request)
     Abort(u64)
     Random(u64,u64)
@@ -98,6 +101,8 @@ pub enum Msg {
     Provider(ProviderMsg)
     Frame(FrameMsg)
     Operation(OperationMsg)
+    App(AppMsg)
+    Host(str,HostAction)
     Plugin(PluginMsg)
     Go(str)
     History(str)
@@ -168,6 +173,8 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
         else { connect(mut s, mut out) }
         return
     }
+    s.checks = json(text(raw,"peek-update-checks"))
+    if s.android && path == "/" && search == "?updates" { app_event(mut s,.Open(true),mut out) }
     s.machines = load_machines(text(raw, "peek-machines"))
     restore_cards(mut s, json(text(raw,"peek-cards")))
     let pins = json(text(raw, "peek-toolbar-pins"))
@@ -210,6 +217,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
         return
     }
     for i in 0u64..s.machines.len() {
+        if s.machines[i].updating.request == r.id { host_reply(mut s,i,r,mut out); return }
         if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); return }
         if s.machines[i].inventory.write == r.id { plugin_reply(mut s,i,r,mut out); return }
         for j in 0u64..s.machines[i].panels.len() {
@@ -245,13 +253,18 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             }
         },
         .Reply(r) => reply(mut s, r, mut out),
-        .Timer(id, _) => {
+        .Timer(id, now) => {
             if id != 0 {
+                if id == s.app.timer {
+                    s.app.timer = 0
+                    if s.current.is_empty() && !s.hidden { app_event(mut s,.Check,mut out) }
+                }
                 if id == s.frame.timer { ticket(mut s,mut out) }
                 if id == s.frame.changed { s.frame.changed = 0; discover(mut s,mut out) }
                 if id == s.op.id && !s.op.reference.is_empty() { refused(mut s,"Request cancelled.",mut out) }
                 panel_timer(mut s,id,mut out)
                 for i in 0u64..s.machines.len() {
+                    if id == s.machines[i].updating.timer { host_timer(mut s,i,now,mut out) }
                     if s.machines[i].inventory.retry != id { continue }
                     s.machines[i].inventory.retry = 0
                     if s.hidden { continue }
@@ -266,6 +279,15 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Pair(p) => pair(mut s, move p, mut out),
         .Frame(f) => frame(mut s,move f,mut out),
         .Operation(o) => operation(mut s,move o,mut out),
+        .App(a) => app_event(mut s,move a,mut out),
+        .Host(id,action) => {
+            for i in 0u64..s.machines.len() {
+                if id == s.machines[i].id || (id.is_empty() && (action == .Check ||
+                    (action == .Upgrade && !text(s.machines[i].data,"update").is_empty()))) {
+                    host_action(mut s,i,action,false,mut out)
+                }
+            }
+        },
         .Plugin(p) => plugin(mut s,move p,mut out),
         .Provider(p) => provider(mut s,move p,mut out),
         .Probe => probe_all(mut s, mut out),
