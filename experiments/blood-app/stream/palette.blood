@@ -28,17 +28,42 @@ pub fn palette(raw: [u8], argb: bool, mut f: Frame, mut area: u64) fails { std.M
         let bits: u32 = if n <= 2 { 1 } else if n <= 4 { 2 } else if n <= 16 { 4 } else { 8 }
         let mask = (1u32 << bits) - 1
         if p + (count * bits.to_u64() + 7) / 8 > raw.len() { fail std.Malformed { at: p } }
-        f.ops.push(.Pixels { dst, start: f.pixels.len() })
-        f.pixels.reserve(count)
+        let start = f.used
+        if start > 50_000_000 - count { fail std.Malformed { at: p } }
+        f.used += count
+        f.ops.push(.Pixels { dst, start })
+        if f.used > f.pixels.len() {
+            f.pixels.reserve(f.used - f.pixels.len())
+            while f.pixels.len() < f.used { f.pixels.push(0) }
+        }
+        let out = f.pixels.slice_mut(start, f.used)
         let left = count
+        if bits == 1 {
+            // The common two-color case has no invalid index and eight
+            // pixels per byte. Only the last byte can be incomplete.
+            while left >= 8 {
+                let i = count - left
+                let b = raw[p].to_u64()
+                p += 1
+                out[i] = colors[b & 1]
+                out[i+1] = colors[(b >> 1) & 1]
+                out[i+2] = colors[(b >> 2) & 1]
+                out[i+3] = colors[(b >> 3) & 1]
+                out[i+4] = colors[(b >> 4) & 1]
+                out[i+5] = colors[(b >> 5) & 1]
+                out[i+6] = colors[(b >> 6) & 1]
+                out[i+7] = colors[b >> 7]
+                left -= 8
+            }
+        }
         while left > 0 {
             let byte = raw[p].to_u32()
             p += 1
             let chunk = std.num.min(left, 8 / bits.to_u64())
-            for _ in 0..chunk {
+            for j in 0..chunk {
                 let i = (byte & mask).to_u64()
                 if i >= n { fail std.Malformed { at: p - 1 } }
-                f.pixels.push(colors[i])
+                out[count - left + j] = colors[i]
                 byte >>= bits
             }
             left -= chunk

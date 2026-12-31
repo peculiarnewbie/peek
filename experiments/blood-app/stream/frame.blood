@@ -54,6 +54,7 @@ pub struct Frame {
     pub images: Vec<Image> = []
     pub jpeg: Vec<u8> = []
     pub pixels: Vec<u32> = []
+    pub used: u64 = 0
     pub copies: u64 = 0
     pub video: bool = false
     pub lossless: bool = false
@@ -166,7 +167,7 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
     f.ops.clear()
     f.images.clear()
     f.jpeg.clear()
-    f.pixels.clear()
+    f.used = 0
     f.video = false
     f.lossless = false
     f.moving_webp = false
