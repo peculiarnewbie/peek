@@ -102,10 +102,9 @@ priv fn external(mut s: Screen, kind: i32, bytes: [u8]) needs { Host, ui.WindowH
     if kind == 1 { send(mut s, .Opened) }
     else if kind == 2 { send(mut s, .Text(std.bytes.to_str(b) ?? return)) }
     else if kind == 3 && b.len() == 4 { send(mut s, .Closed(std.bytes.load_u32_le(b, 0))) }
-    else if kind == 4 {
-        let effects = peek_stream.receive(mut s.stream, id, s.now, mut s.decoder, b, mut s.frame)
-        run(mut s, move effects, b)
-    } else if kind == 5 { send(mut s, .Tick) }
+    else if kind == 4 { receive(mut s, b) }
+    else if kind == 23 && b.len() == 1 { complete(mut s, b[0]) }
+    else if kind == 5 { send(mut s, .Tick) }
     else if kind == 6 { send(mut s, .Animate) }
     else if kind == 10 { send(mut s, .Copied(b.to_vec())) }
     else if s.stream.active && s.stream.phase == .Open {

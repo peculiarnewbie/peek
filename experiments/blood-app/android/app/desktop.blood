@@ -9,15 +9,21 @@ extern service Host {
     fn command(owner: u64, kind: i32, id: u64, at: u64, data: [u8], extra: [u8]) = "peek_command"
     fn place(owner: u64, left: f32, top: f32, width: f32, height: f32, x: f32, y: f32, w: f32, h: f32, cx: f32, cy: f32) = "peek_place"
     fn present(owner: u64, rgba: [u8], w: u64, h: u64) -> bool = "peek_present"
-    fn still(data: [u8], mut rgba: [u8], w: u64, h: u64) -> bool = "peek_still"
-    fn video(data: [u8], mut rgba: [u8], w: u64, h: u64, reset: bool, avc: bool, cw: u64, ch: u64, key: bool, micros: u32) -> bool = "peek_video"
-    fn forget() = "peek_forget"
+    fn worker(owner: u64, generation: u64) -> u64 = "peek_worker"
+    fn queue(worker: u64, data: [u8], w: u64, h: u64, reset: bool, avc: bool, cw: u64, ch: u64, key: bool, micros: u32) -> bool = "peek_queue"
+    fn dispatch(worker: u64) -> bool = "peek_dispatch"
+    fn result(worker: u64, mut rgba: [u8]) = "peek_result"
+    fn cancel(worker: u64) = "peek_cancel"
     fn now() -> u64 = "peek_now"
 }
 
 struct Screen {
     owner: u64
     handle: u64 = 0
+    worker: u64 = 0
+    busy: bool = false
+    queued: Vec<Vec<u8>> = []
+    waiting: u64 = 0
     surface: ui.android.Surface<Msg>
     panel: Panel
     stream: peek_stream.Stream
@@ -44,30 +50,53 @@ priv fn status(s: peek_stream.Stream) -> str {
     }
 }
 
-priv fn jobs(mut p: peek_android.Picture, f: peek_stream.Frame, b: [u8]) -> Option<peek_stream.Failure> needs { Host } {
-    if !peek_android.prepare(mut p, f) { return .Some(.Frame) }
+priv fn enqueue(mut s: Screen, b: [u8]) -> bool needs { Host } {
+    if s.worker == 0 { s.worker = Host.worker(s.owner, s.stream.id) }
+    if s.worker == 0 { return false }
+    let f = s.frame
     for op in f.ops {
         if op is .Draw { dst: r, image } {
             let i = f.images[image]
-            let a = peek_android.offset(p, image)
-            let end = a + r.w * r.h * 4
             let stop = i.start + i.len
-            match i.source {
-                .Video { codec, reset, key, micros } => {
-                    if !Host.video(b[i.start..stop], mut p.decoded[a..end], r.w, r.h, reset, codec.h264, codec.w, codec.h, key, micros) {
-                        return .Some(.Video)
-                    }
-                },
-                .Spliced => {
-                    if !Host.still(f.jpeg.view_of()[i.start..stop], mut p.decoded[a..end], r.w, r.h) { return .Some(.Frame) }
-                },
-                .Jpeg | .Webp => {
-                    if !Host.still(b[i.start..stop], mut p.decoded[a..end], r.w, r.h) { return .Some(.Frame) }
-                },
+            let ok = match i.source {
+                .Video { codec, reset, key, micros } =>
+                    Host.queue(s.worker, b[i.start..stop], r.w, r.h, reset, codec.h264, codec.w, codec.h, key, micros),
+                .Spliced => Host.queue(s.worker, f.jpeg.view_of()[i.start..stop], r.w, r.h, false, false, 0, 0, false, 0),
+                .Jpeg | .Webp => Host.queue(s.worker, b[i.start..stop], r.w, r.h, false, false, 0, 0, false, 0),
             }
+            if !ok { return false }
         }
     }
-    .None
+    Host.dispatch(s.worker)
+}
+
+priv fn receive(mut s: Screen, b: [u8]) needs { Host, ui.WindowHost } {
+    if s.busy {
+        if s.queued.len() >= 31 || s.waiting + b.len() > 134217728 { send(mut s, .Fail(.Frame)); return }
+        s.waiting += b.len()
+        s.queued.push(b.to_vec())
+        return
+    }
+    let id = s.stream.id
+    let effects = peek_stream.receive(mut s.stream, id, s.now, mut s.decoder, b, mut s.frame)
+    run(mut s, move effects, b)
+}
+
+priv fn pop_packet(mut s: Screen) -> Vec<u8> { s.queued.remove(0) ?? [] }
+
+priv fn complete(mut s: Screen, error: u8) needs { Host, ui.WindowHost } {
+    if !s.busy { return }
+    s.busy = false
+    if error == 2 { send(mut s, .Fail(.Video)); return }
+    if error != 0 { send(mut s, .Fail(.Frame)); return }
+    Host.result(s.worker, mut s.pic.decoded[..])
+    let seq = s.frame.head.seq
+    send(mut s, .Ready(seq))
+    while !s.busy && !s.queued.is_empty() {
+        let packet = pop_packet(mut s)
+        s.waiting -= packet.len()
+        receive(mut s, packet)
+    }
 }
 
 priv fn place(mut s: Screen) needs { Host } {
@@ -105,8 +134,7 @@ priv fn command(s: Screen, kind: i32, at: u64) needs { Host } {
     Host.command(s.owner, kind, s.stream.id, at, [], [])
 }
 
-/// All decoding and paint are synchronous on BloodView's worker. The packet
-/// stays borrowed and there is exactly one reusable in-flight Frame.
+/// One checked Frame at a time. Only image bytes cross to the codec thread.
 priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) needs { Host, ui.WindowHost } {
     for effect in effects {
         match effect {
@@ -120,10 +148,10 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
             .Schedule(at) => command(s, 5, at),
             .Animate => command(s, 6, 0),
             .Decode(seq) => {
-                let failure = jobs(mut s.pic, s.frame, packet)
-                s.now = Host.now()
-                if failure is .Some(reason) { send(mut s, .Fail(reason)) }
-                else { send(mut s, .Ready(seq)) }
+                if !peek_android.prepare(mut s.pic, s.frame) { send(mut s, .Fail(.Frame)) }
+                else if s.frame.images.is_empty() { send(mut s, .Ready(seq)) }
+                else if enqueue(mut s, packet) { s.busy = true }
+                else { send(mut s, .Fail(.Frame)) }
             },
             .Paint(seq) => {
                 if !peek_android.paint(mut s.pic, s.frame) { send(mut s, .Fail(.Atlas)); continue }
@@ -134,7 +162,11 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
                 send(mut s, .Drawn(seq))
             },
             .Forget => {
-                Host.forget()
+                Host.cancel(s.worker)
+                s.worker = 0
+                s.busy = false
+                s.queued.clear()
+                s.waiting = 0
                 s.pic = peek_android.Picture {}
                 s.frame = peek_stream.Frame {}
                 s.decoder = peek_stream.Decoder { wait_for_key: true }

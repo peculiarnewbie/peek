@@ -187,6 +187,8 @@ public final class MainActivity extends Activity {
         });
     }
 
+    void decoded(long id, int error) { event(id, 23, new byte[]{(byte)error}); }
+
     boolean present(ByteBuffer bytes, int w, int h) { return display.publish(bytes, w, h); }
 
     private final class Display extends View {

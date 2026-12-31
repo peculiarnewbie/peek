@@ -6,6 +6,7 @@
 #include <time.h>
 
 static JavaVM *vm;
+JavaVM *peek_vm(void) { return vm; }
 static jclass activity;
 static jfieldID current, options;
 static jmethodID command, place, present, shutdown, read_pref;

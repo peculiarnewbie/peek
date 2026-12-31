@@ -21,7 +21,7 @@ Package {
         ]
         common: Link {
             c_sources: [
-                "bridge.c", "codec.c",
+                "bridge.c", "codec.c", "jobs.c",
                 "android/host/native_activity.c",
                 "android/host/vulkan_android.c",
                 "android/host/vulkan_text_android.c",
