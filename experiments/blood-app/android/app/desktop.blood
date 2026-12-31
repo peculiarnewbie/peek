@@ -14,9 +14,10 @@ extern service Host {
     fn worker(owner: u64, generation: u64) -> u64 = "peek_worker"
     fn queue(worker: u64, data: [u8], w: u64, h: u64, reset: bool, avc: bool, cw: u64, ch: u64, key: bool, micros: u32) -> bool = "peek_queue"
     fn dispatch(worker: u64) -> bool = "peek_dispatch"
-    fn result(worker: u64, mut rgba: [u8]) = "peek_result"
+    fn result(worker: u64, mut rgba: [u8]) -> u64 = "peek_result"
     fn cancel(worker: u64) = "peek_cancel"
     fn wall() -> u64 = "peek_wall"
+    fn micros() -> u64 = "peek_micros"
     fn now() -> u64 = "peek_now"
 }
 
@@ -25,6 +26,8 @@ struct Screen {
     session: u64 = 0
     received: u64 = 0
     arrived: u64 = 0
+    decoded: u64 = 0
+    client_us: u64 = 0
     capture: str = ""
     capture_first: std.json.Value = .Null
     history: Vec<str> = []
@@ -91,7 +94,7 @@ priv fn receive(mut s: Screen, b: [u8]) needs { Host, ui.WindowHost } {
         return
     }
     let id = s.stream.id
-    s.arrived = s.now
+    s.arrived = Host.micros()
     s.received = b.len()
     let effects = peek_stream.receive(mut s.stream, id, s.now, mut s.decoder, b, mut s.frame)
     run(mut s, move effects, b)
@@ -104,7 +107,7 @@ priv fn complete(mut s: Screen, error: u8) needs { Host, ui.WindowHost } {
     s.busy = false
     if error == 2 { send(mut s, .Fail(.Video)); return }
     if error != 0 { send(mut s, .Fail(.Frame)); return }
-    Host.result(s.worker, mut s.pic.decoded[..])
+    s.decoded = Host.result(s.worker, mut s.pic.decoded[..])
     s.now = Host.now()
     let seq = s.frame.head.seq
     send(mut s, .Ready(seq))
@@ -154,9 +157,9 @@ priv fn publish(mut s:Screen,seq:u32) needs { Host,ui.WindowHost } {
     let size = peek_stream.Size { w:s.pic.width,h:s.pic.height }
     if size != s.view.canvas { layout(mut s,size) }
     if !present(mut s) { send(mut s,.Fail(.Frame)); return }
-    let done = Host.now()
+    let done = Host.micros()
     record(mut s,done)
-    s.now = done
+    s.now = done/1000
     send(mut s,.Drawn(seq))
 }
 
@@ -169,6 +172,7 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
     for effect in effects {
         match effect {
             .Open { id, request } => {
+                s.client_us = 0
                 s.origin = request.origin.clone()
                 Host.command(s.owner, 1, id, 0, peek_stream.socket_url(request), s.origin)
             },
@@ -179,7 +183,7 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
             .Animate => command(s, 6, 0),
             .Decode(seq) => {
                 if !peek_android.prepare(mut s.pic, s.frame) { send(mut s, .Fail(.Frame)) }
-                else if s.frame.images.is_empty() { send(mut s, .Ready(seq)) }
+                else if s.frame.images.is_empty() { s.decoded = Host.micros(); send(mut s, .Ready(seq)) }
                 else if enqueue(mut s, packet) { s.busy = true }
                 else { send(mut s, .Fail(.Frame)) }
             },
@@ -194,6 +198,7 @@ priv fn run(mut s: Screen, move effects: Vec<peek_stream.Effect>, packet: [u8]) 
                 Host.cancel(s.worker)
                 s.worker = 0
                 s.busy = false
+                s.client_us = 0
                 s.queued.clear()
                 s.waiting = 0
                 s.pic = peek_android.Picture {}

@@ -62,7 +62,7 @@ priv fn thumbnail(mut s:Screen,ok:bool) needs { Host,ui.WindowHost } {
     let id = ui.ImageId.none()
     if ok && !s.panel.open {
         let buf = Vec.filled(job.w*job.h*4,0u8)
-        Host.result(job.worker,mut buf[..])
+        let _ = Host.result(job.worker,mut buf[..])
         id = ui.ImageId { raw:ui.WindowHost.image(s.handle,0,buf,job.w,job.h).to_u32() }
     }
     Host.cancel(job.worker)

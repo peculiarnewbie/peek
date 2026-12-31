@@ -51,11 +51,12 @@ uint32_t peek_options(uint64_t owner) {
     return (*e)->GetIntField(e, (jobject)owner, options);
 }
 
-uint64_t peek_now(void) {
+uint64_t peek_micros(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000uLL + t.tv_nsec / 1000000;
+    return t.tv_sec * 1000000uLL + t.tv_nsec / 1000;
 }
+uint64_t peek_now(void) { return peek_micros() / 1000; }
 
 static jbyteArray array(JNIEnv *e, const uint8_t *p, size_t n) {
     if (!n) return NULL;

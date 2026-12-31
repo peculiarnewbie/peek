@@ -1,0 +1,16 @@
+namespace peek_phone
+
+// Stream samples contain averages. Core's Tick expects sums over the interval.
+priv fn totals(t:peek_stream.Sample,client_us:u64,now:u64) -> peek_core.Tick {
+    peek_core.Tick { at:now,bytes_in:t.received,bytes_out:t.sent,frames:t.frames,rects:t.rects,
+        host:t.host_ms*t.frames.to_f64(),client:client_us.to_f64()/1000.0,
+        rtt:t.rtt_ms*t.pongs.to_f64(),pongs:t.pongs }
+}
+
+test "latency includes exactly one half round trip and one frame of decoding" {
+    let s = sample("desktop-stats")
+    let t = totals(peek_stream.Sample { frames:3,pongs:2,host_ms:1.5,rtt_ms:5.0 },18300,1000)
+    let _ = peek_core.update(mut s,.Stats(s.desktop.session,.Tick(move t)))
+    let delay = peek_core.latency(s.stats) ?? 0.0
+    assert delay > 10.09 && delay < 10.11
+}

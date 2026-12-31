@@ -118,15 +118,19 @@ priv fn host_message(mut s: Screen, body: str) needs { Host } {
 }
 
 priv fn report(mut s:Screen,t:peek_stream.Sample) {
-    post(mut s,.Stats(s.session,.Tick(peek_core.Tick { at:s.now,
-        bytes_in:t.received,bytes_out:t.sent,frames:t.frames,rects:t.rects,
-        host:t.host_ms,client:t.draw_ms,rtt:t.rtt_ms,pongs:t.pongs })))
+    let tick = totals(t,s.client_us,s.now)
+    s.client_us = 0
+    post(mut s,.Stats(s.session,.Tick(move tick)))
 }
 
 priv fn record(mut s:Screen, done:u64) {
+    // Like StreamTransport, stop the decode clock before queuing paint.
+    // Keep arrival-to-publication separately in the downloadable log.
     let h = s.frame.head
+    let decode = s.decoded-s.arrived
+    s.client_us += decode
     peek_core.record_frame(mut s.panel.shared.stats,peek_core.FrameSample {
-        at:done.to_f64(),seq:h.seq.to_u64(),bytes:s.received,w:h.width,h:h.height,
+        at:s.arrived.to_f64()/1000.0,seq:h.seq.to_u64(),bytes:s.received,w:h.width,h:h.height,
         rects:h.count,q:h.quality.to_u64(),flags:h.flags.to_u64(),copies:s.frame.copies,stretch:0,
-        host:h.host_us.to_f64()/1000.0,decoded:(s.now-s.arrived).to_f64(),drawn:(done-s.now).to_f64() })
+        host:h.host_us.to_f64()/1000.0,decoded:decode.to_f64()/1000.0,drawn:(done-s.arrived).to_f64()/1000.0 })
 }
