@@ -76,7 +76,7 @@ priv fn metric(mut v:ui.View<Msg>,title:str,value:str) {
 }
 priv fn legend(mut v:ui.View<Msg>,shade:u32,title:str,ms:Option<f64>) {
     v.row(title,ui.Box { w:.Hug,gap:6.0,align:.Center }) { mut v =>
-        v.spacer_styled("swatch",.Fixed {pt:8.0},.Fixed {pt:8.0},v.style(ui.Style { bg:.Some(color(shade)),radius:2.0 }))
+        block(mut v,"swatch",.Fixed {pt:8.0},.Fixed {pt:8.0},v.style(ui.Style { bg:.Some(color(shade)),radius:2.0 }))
         metric(mut v,title,if ms is .Some(t) { "${std.text.fmt_f64_fixed(t,if t<10.0 { 1 } else { 0 })} ms" } else { "–" })
     }
 }
@@ -98,7 +98,7 @@ priv fn stats(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         v.row("bar",ui.Box { gap:2.0,h:.Fixed {pt:8.0},style:v.style(ui.Style { bg:.Some(color(RAISED)),radius:4.0 }) }) { mut v =>
             for (ms,shade,key) in [(host,BLUE,"h"),(network,0xd95926u32,"n"),(client,0x199e70u32,"c")] {
                 if ms is .Some(t) && sum>0.0 && t>0.0 {
-                    v.spacer_styled(key,.Fixed { pt:(254.0*t/sum).to_f32() },.Fill,v.style(ui.Style { bg:.Some(color(shade)) }))
+                    block(mut v,key,.Fixed { pt:(254.0*t/sum).to_f32() },.Fill,v.style(ui.Style { bg:.Some(color(shade)) }))
                 }
             }
         }
@@ -117,7 +117,7 @@ priv fn stats(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         }
     }
     v.button_box("details",if kit.menu == "details" { "⌄ Details" } else { "› Details" },.Hug,.Hug,
-        v.style(label_style(13.0,18.0,INK_2,false)),.Menu(if kit.menu=="details" { "" } else { "details" }))
+        v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.all(0.0),..label_style(13.0,18.0,INK_2,false) }),.Menu(if kit.menu=="details" { "" } else { "details" }))
     if kit.menu == "details" {
         for (k,t) in p.details { line(mut v,k,"$k · $t",.Quiet) }
     }

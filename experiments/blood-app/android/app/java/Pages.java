@@ -34,7 +34,7 @@ final class Pages {
         View root = activity.findViewById(android.R.id.content);
         android.graphics.Insets insets = root.getRootWindowInsets().getInsets(
             android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime());
-        int top = insets.top + Math.round(52 * activity.getResources().getDisplayMetrics().density);
+        int top = insets.top + Math.round(44 * activity.getResources().getDisplayMetrics().density);
         return new JSONObject().put("id",document).put("viewport",root.getWidth()).put("left",insets.left)
             .put("top",top).put("width",root.getWidth()-insets.left-insets.right)
             .put("height",Math.max(0,root.getHeight()-top-insets.bottom));

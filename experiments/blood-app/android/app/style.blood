@@ -1,7 +1,7 @@
 namespace peek_phone
 
 pub const PAGE: u32 = 0x0d0d0du32
-const PANEL: u32 = 0x191918u32
+const PANEL: u32 = 0x191919u32
 const RAISED: u32 = 0x2c2c2au32
 const INK: u32 = 0xf0efecu32
 const INK_2: u32 = 0xc3c2b7u32
@@ -59,11 +59,16 @@ priv fn figure(mut v: ui.View<Msg>, key: str, value: str, what: str) {
 }
 
 const GOOD:u32 = 0x0ca30c
+// Spacers reserve layout but do not paint in the Android renderer.
+priv fn block(mut v:ui.View<Msg>,key:str,w:ui.Sizing,h:ui.Sizing,style:ui.StyleId) {
+    v.col(key,ui.Box { w,h,style }) { mut _v => }
+}
+priv fn clear() -> ui.Color { ui.Color.from_rgb(0u32,0.0) }
 priv fn dot(mut v:ui.View<Msg>,shade:u32) {
-    v.spacer_styled("dot",.Fixed { pt:8.0 },.Fixed { pt:8.0 },v.style(ui.Style { radius:4.0,bg:.Some(color(shade)) }))
+    block(mut v,"dot",.Fixed { pt:8.0 },.Fixed { pt:8.0 },v.style(ui.Style { radius:4.0,bg:.Some(color(shade)) }))
 }
 priv fn rule(mut v:ui.View<Msg>,key:str) {
-    v.spacer_styled(key,.Fill,.Fixed {pt:1.0},v.style(ui.Style { bg:.Some(line_ink()) }))
+    block(mut v,key,.Fill,.Fixed {pt:1.0},v.style(ui.Style { bg:.Some(line_ink()) }))
 }
 priv fn gap(mut v:ui.View<Msg>,key:str,h:f32) { v.spacer(key,.Fill,.Fixed {pt:h}) }
 priv fn label_style(size:f32,h:f32,shade:u32,strong:bool) -> ui.Style {
@@ -95,7 +100,7 @@ priv fn tap(mut v:ui.View<Msg>,b:peek_core.Button) {
     let quiet = b.kind is .Quiet | .Link
     let tag = b.kind == .Tag
     let main = b.kind == .Primary
-    let bg:Option<ui.Color> = if main { .Some(color(BLUE)) } else if b.selected || (!quiet && !tag) { .Some(color(RAISED)) } else { .None }
+    let bg:Option<ui.Color> = if main { .Some(color(BLUE)) } else if b.selected || (!quiet && !tag) { .Some(color(RAISED)) } else { .Some(clear()) }
     let shade = if main { 0xffffffu32 } else if quiet || tag { INK_2 } else { INK }
     let style = v.style(ui.Style { text_align:.Some(.Center),bg,pressed_bg:.Some(color(0x383835)),
         border_w:if tag { 1.0 } else { 0.0 },border:if tag { .Some(line_ink()) } else { .None },
@@ -111,7 +116,7 @@ priv fn tabs(mut v:ui.View<Msg>,list:Vec<peek_core.Button>) {
     let style = v.style(ui.Style { bg:.Some(color(PANEL)),border_w:1.0,border:.Some(line_ink()),radius:19.0 })
     v.row("pill",ui.Box { style,w:.Hug,gap:2.0,pad:ui.Insets.all(4.0) }) { mut v =>
         for b in list {
-            let item = v.style(ui.Style { bg:if b.selected { .Some(color(RAISED)) } else { .None },
+            let item = v.style(ui.Style { bg:if b.selected { .Some(color(RAISED)) } else { .Some(clear()) },
                 radius:15.0,pad:ui.Insets.xy(10.0,6.0),..label_style(13.0,18.0,if b.selected { INK } else { INK_2 },false) })
             v.button_box(b.key,b.label,.Hug,.Hug,item,action(b))
             v.describe_radio(b.selected)
@@ -120,6 +125,7 @@ priv fn tabs(mut v:ui.View<Msg>,list:Vec<peek_core.Button>) {
 }
 
 priv fn footer(mut v:ui.View<Msg>,h:peek_core.Header) {
-    gap(mut v,"before-foot",8.0)
-    line(mut v,"foot",h.footer,.Quiet)
+    v.col("footer",ui.Box { pad:ui.Insets {left:0.0,right:0.0,top:8.0,bottom:0.0} }) { mut v =>
+        line(mut v,"foot",h.footer,.Quiet)
+    }
 }

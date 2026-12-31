@@ -31,6 +31,7 @@ struct Panel {
     icons:Vec<ui.ImageId> = []
     qr:ui.ImageId = ui.ImageId.none()
     qr_id:u64 = 0
+    scale:f32 = 1.0
     opened:u64 = 0
     age:u64 = 0
     held:str = ""
@@ -99,7 +100,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x1a1a19)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { held:s.held.clone(),latched:s.latched.clone(),sleeping:state.desktop.sleeping,fn_keys:state.desktop.fn_keys,dock:s.dock,age:s.age,latency:(state.stats.host,state.stats.rtt,state.stats.client),menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { scale:s.scale,held:s.held.clone(),latched:s.latched.clone(),sleeping:state.desktop.sleeping,fn_keys:state.desktop.fn_keys,dock:s.dock,age:s.age,latency:(state.stats.host,state.stats.rtt,state.stats.client),menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
@@ -110,7 +111,7 @@ impl ui.App<Msg> for Panel {
                 let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
                 let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
                 let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
-                let pad = ui.Insets.xy(if state.desktop.keys { 18.0 } else { 8.0 },8.0)
+                let pad = ui.Insets.xy(if state.desktop.keys { 18.0 } else if centered { 0.0 } else { 8.0 },8.0)
                 if !centered && !state.desktop.keys && state.pref("stats") == "open" {
                     let p = state.chart.position
                     pad.left = p.x.to_f32()
@@ -120,11 +121,11 @@ impl ui.App<Msg> for Panel {
                 v.col("over",ui.Box { h:.Fill,pad,style,align }) { mut v =>
                     if centered { v.space() }
                     let box = panel(mut v)
-                    let limit = if centered { 380.0f32 } else if state.desktop.keys { 270.0f32 } else { 280.0f32 }
-                    let height = if centered { 166.0f32 } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
-                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets {left:11.0,right:11.0,top:2.0,bottom:2.0} }) { mut v =>
+                    let limit = if centered { 384.0f32 } else if state.desktop.keys { 270.0f32 } else { 280.0f32 }
+                    let height = if state.desktop.sleeping { 150.0f32 } else if centered { 166.0f32 } else if state.desktop.blocked { 126.0f32 } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
+                    v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets {left:11.0,right:11.0,top:if state.desktop.sleeping { 21.0 } else { 2.0 },bottom:2.0} }) { mut v =>
                         // The title receives two-axis drags outside the scrolling details.
-                        if state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
+                        if !centered && !state.desktop.keys && state.pref("stats") == "open" { stats_header(kit,mut v,peek_core.stats_view(state)) }
                         v.scroll("details",ui.Box { h:.Fill }) { mut v =>
                             v.col("body",ui.Box { gap:if state.desktop.keys { 1.0 } else { 12.0 } }) { mut v =>
                                 peek_core.draw(state,kit,mut v)
@@ -144,7 +145,7 @@ impl ui.App<Msg> for Panel {
             else {
                 let key = if full { "dialog" } else if screen { "desktop" } else if state.pairing.open { "pair" } else { state.path.clone() }
                 v.scroll(key,ui.Box { h:.Fill }) { mut v =>
-                    let pad = if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(std.num.max(16.0f32,(kit.width-760.0)/2.0),28.0) }
+                    let pad = if full { ui.Insets.all(16.0) } else if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(std.num.max(16.0f32,(kit.width-760.0)/2.0),28.0) }
                     v.col("page",ui.Box { gap:if state.machines.is_empty() { 18.0 } else { 14.0 },pad }) { mut v =>
                         if state.pairing.open && !full { kit.pair(mut v,peek_core.pair_form(state)) }
                         else { peek_core.draw(state,kit,mut v) }

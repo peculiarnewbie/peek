@@ -61,8 +61,11 @@ public final class MainActivity extends Activity {
     @Override protected void attachBaseContext(Context context) {
         Configuration now = context.getResources().getConfiguration();
         Configuration own = new Configuration();
-        own.fontScale = 1f;
-        own.densityDpi = Math.round(now.densityDpi * Math.min(now.fontScale, Math.max(1f, now.smallestScreenWidthDp / 320f)));
+        // Keep controls at least a 320 dp layout. Give the rest of the
+        // requested increase to wrapping text via BloodView's TEXT_SCALE.
+        float zoom = Math.min(now.fontScale, Math.max(1f, now.smallestScreenWidthDp / 320f));
+        own.fontScale = now.fontScale / zoom;
+        own.densityDpi = Math.round(now.densityDpi * zoom);
         super.attachBaseContext(context);
         applyOverrideConfiguration(own);
     }

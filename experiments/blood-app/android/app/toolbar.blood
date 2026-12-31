@@ -33,7 +33,7 @@ priv fn glyph(i:peek_core.Icon) -> str {
 priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
     let bg = v.style(ui.Style { bg:.Some(color(PANEL)),radius:20.0,border:.Some(line_ink()),border_w:1.0,
         opacity:if p.open { 1.0 } else { 0.6 },shadow_blur:24.0,shadow_dy:6.0,shadow_alpha:0.4 })
-    let width = if kit.width<350.0 { 28.0f32 } else { 32.0f32 }
+    let width = if kit.width<350.0 { 28.0f32 } else { 31.0f32 }
     v.row("bar",ui.Box { h:.Fixed {pt:BAR},align:.Start,pad:ui.Insets {left:0.0,right:0.0,top:8.0,bottom:0.0} }) { mut v =>
         v.space()
         v.row("pill",ui.Box { w:.Hug,style:bg,align:.Center,gap:2.0,pad:ui.Insets.all(5.0) }) { mut v =>
@@ -43,7 +43,7 @@ priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
             v.on_click(.Core(.Control(.Bar)));v.describe_label(p.label)
             if p.open {
                 v.row("sep",ui.Box { w:.Hug,pad:ui.Insets.xy(4.0,0.0) }) { mut v =>
-                    v.spacer_styled("line",.Fixed {pt:1.0},.Fixed {pt:18.0},v.style(ui.Style { bg:.Some(line_ink()) }))
+                    block(mut v,"line",.Fixed {pt:1.0},.Fixed {pt:18.0},v.style(ui.Style { bg:.Some(line_ink()) }))
                 }
                 if p.home is .Some(b) { tool(kit,mut v,b,.Back,width,30.0,16.0) }
                 for b in p.actions { tool(kit,mut v,b,b.icon,width,30.0,16.0) }
@@ -114,9 +114,11 @@ priv fn keyboard(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
                             let w = ui.Sizing.fixed(k.width*unit)
                             let name = match k.kind { .Key(c) => cap(c),.Gap => "",.Function => "Fn",.Text => "✎" }
                             let down = match k.kind { .Key(c) => kit.held==c || kit.latched.contains(c),.Function => kit.fn_keys,_ => false }
-                            let size = if name.len()>2 && name.len()<=5 { 8.0f32 } else { 13.0f32 }
+                            let small = name.len()>2 && name.len()<=5 && !name.starts_with("⌫") && !name.starts_with("↵") && !name.starts_with("⇧")
+                            let size = if small { 8.0f32 } else if kit.width<350.0 { 11.0f32 } else { 13.0f32 }
+                            let pad = std.num.max(0.0f32,((kit.dock-19.0)/5.0-size-3.0)/2.0)
                             let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(if down { 0x454541 } else { 0x000000 })),
-                                radius:4.0,pressed_bg:.Some(color(RAISED)),..label_style(size,size+3.0,INK,false) })
+                                radius:4.0,pad:ui.Insets.xy(0.0,pad),pressed_bg:.Some(color(RAISED)),..label_style(size,size+3.0,INK,false) })
                             match k.kind {
                                 .Key(code) => {
                                     v.button_box(code,if code.starts_with("Key") { std.text.ascii_lower_str(name) } else { name },w,.Fill,style,.Stroke(code.clone()))
