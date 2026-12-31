@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>peek, desktop</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #0d0d0d; overflow: hidden }
+  #screen { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; outline: none }
+  /* ui.web takes every pointer on #surface. Let them through to the desktop, except on Blood's own controls. */
+  #surface { position: absolute !important; inset: 0; pointer-events: none }
+  :is(#access, #access-overlay) :is(button, input) { pointer-events: auto !important }
+</style>
+<canvas id="screen" tabindex="0" width="1920" height="1080"></canvas>
+<div id="surface" role="group" aria-label="Toolbar">
+  <canvas id="back"></canvas>
+  <canvas id="labels"></canvas>
+  <div id="access"></div>
+</div>
+<p id="error" role="alert" hidden></p>
+<script type="module">
+  // Stands in for Peek's decoder: frames keep arriving on a canvas Blood knows nothing about.
+  const seen = window.seen = { frames: 0, down: 0, move: 0, wheel: 0, keys: '' };
+  const c = document.querySelector('#screen'), g = c.getContext('2d', { alpha: false });
+  const frame = t => {
+    g.fillStyle = '#24476b'; g.fillRect(0, 0, 1920, 1080);
+    g.fillStyle = '#e0b050'; g.fillRect(t / 4 % 1920, 200, 300, 600);
+    seen.frames++;
+    if (!location.hash.includes('still')) requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+  c.onpointerdown = () => { seen.down++; c.focus(); };
+  c.onpointermove = () => seen.move++;
+  c.onwheel = () => seen.wheel++;
+  addEventListener('keydown', e => { if (!e.defaultPrevented) seen.keys += e.key; });
+  // host.js keeps the instance to itself, so the app's own export is reached from around it.
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async (...args) => {
+    const { module, instance } = await instantiate(...args), e = instance.exports;
+    const open_surface = (...size) => { const h = e.open_surface(...size); e.show_desktop(h); return h; };
+    const step_surface = (...all) => { seen.steps = (seen.steps ?? 0) + 1; return e.step_surface(...all); };
+    return { module, instance: { exports: { ...e, open_surface, step_surface } } };
+  };
+  const surface = document.querySelector('#surface');
+  if (location.hash.includes('strip')) surface.style.cssText = 'inset: 0 0 auto; height: 64px';
+  if (location.hash.includes('html')) {
+    surface.outerHTML = '<div style="position:absolute;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:6px;padding:6px;border-radius:10px;background:#191918cc;color:#f0efec;font:13px system-ui"><button>Keys</button><button>Fit</button><span>0 taps</span></div>';
+  } else if (location.hash.includes('bare')) surface.remove();
+  else await import('./app.js');
+</script>
+</html>

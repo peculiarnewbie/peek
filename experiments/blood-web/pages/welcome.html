@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>peek</title>
+<link rel="icon" href="data:,">
+<link rel="modulepreload" href="app.js">
+<link rel="preload" href="surface.wasm" as="fetch" crossorigin>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d0d0d }
+  #surface { position: relative; height: 100%; overflow: hidden; touch-action: none }
+</style>
+<div id="surface" data-capture-scroll="true" role="group" aria-label="peek">
+  <canvas id="back"></canvas>
+  <canvas id="labels"></canvas>
+  <div id="access"></div>
+</div>
+<p id="error" role="alert" hidden></p>
+<script type="module" src="app.js"></script>
+</html>

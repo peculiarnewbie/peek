@@ -1,0 +1,122 @@
+diff --git a/render.js b/render.js
+index 291272d..7e21055 100644
+--- a/render.js
++++ b/render.js
+@@ -15,6 +15,48 @@ const FACES = {
+   [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
+ }
+ 
++// The width of each ASCII character in every face, in em: what text.blood lays text out with, and
++// what lines are broken with here.
++const CODES = 95
++let table = null
++export function advances() {
++  if (table) return table
++  table = new Float32Array(7 * CODES)
++  const ink = document.createElement('canvas').getContext('2d')
++  for (let face = 0; face < 7; face++) {
++    ink.font = FACES[face].replace('{s}', '100')
++    for (let i = 0; i < CODES; i++) table[face * CODES + i] = ink.measureText(String.fromCharCode(32 + i)).width / 100
++  }
++  return table
++}
++const widthOf = (s, face) => {
++  let w = 0
++  for (const ch of s) {
++    const c = ch.codePointAt(0)
++    w += c < 32 ? 0 : c < 127 ? advances()[face * CODES + c - 32] : c >= 0x3000 ? 1 : 0.6
++  }
++  return w
++}
++const broken = new Map()
++function breakLines(text, face, size, width) {
++  const key = `${face} ${size} ${Math.round(width * 4)} ${text}`
++  let lines = broken.get(key)
++  if (lines) return lines
++  if (broken.size > 500) broken.clear()
++  lines = []
++  for (const part of text.split('\n')) {
++    let line = '', x = 0
++    for (const m of part.matchAll(/( *)([^ ]+)/g)) {
++      const gap = widthOf(m[1], face) * size, word = widthOf(m[2], face) * size
++      if (x > 0 && x + gap + word > width + 0.05) { lines.push(line); line = m[2]; x = word }
++      else { line += m[0]; x += gap + word }
++    }
++    lines.push(line)
++  }
++  broken.set(key, lines)
++  return lines
++}
++
+ export const load = async path => {
+   const r = await fetch(path)
+   if (!r.ok) throw Error(`${path}: HTTP ${r.status}`)
+@@ -1276,7 +1318,11 @@ function paintRun(ink, r, scale) {
+     ink.fillStyle = fill
+     const tx = x + (align & 3) * w / 2
+     const cy = Math.round((y + h / 2) * scale) / scale
+-    if (scaleY !== 1) {
++    const lines = h > size * 2 ? breakLines(text, face, size, w) : null
++    if (lines && lines.length > 1) {
++      const pitch = h / lines.length
++      lines.forEach((s, i) => ink.fillText(s, tx, Math.round((y + pitch * (i + 0.5)) * scale) / scale))
++    } else if (scaleY !== 1) {
+       ink.translate(0, cy)
+       ink.scale(1, scaleY)
+       ink.fillText(text, tx, 0)
+diff --git a/surface.blood b/surface.blood
+index 79439d8..d80bb0c 100644
+--- a/surface.blood
++++ b/surface.blood
+@@ -123,6 +123,7 @@ pub struct Surface<Msg> {
+     priv focus_value_at: u32 = 0u32
+     priv focus_value_len: u32 = 0u32
+     priv field_control_nodes: Vec<u32> = []
++    pub text: WebText = WebText {}
+ }
+ 
+ /// Opens a browser surface with `DEFAULT_CAPACITY` reserved slots.
+@@ -543,7 +544,7 @@ pub fn Surface.step_with<A, Msg: std.Clone + std.Storable>(
+         .Idle
+     }
+     let .Some(changed) = settle_step_event(mut s, snap, outcome) else { return quit_header() }
+-    let _ = s.win.step_with(app, mut s.shell, ui.OutlineText {}, draw)
++    let _ = s.win.step_with(app, mut s.shell, s.text, draw)
+     finish_step(mut s, changed)
+ }
+ 
+@@ -569,7 +570,7 @@ pub fn Surface.step<A: ui.App<Msg>, Msg: std.Clone>(
+         .Idle
+     }
+     let .Some(changed) = settle_step_event(mut s, snap, outcome) else { return quit_header() }
+-    let _ = s.win.step(app, mut s.shell, ui.OutlineText {})
++    let _ = s.win.step(app, mut s.shell, s.text)
+     finish_step(mut s, changed)
+ }
+ 
+diff --git a/window.js b/window.js
+index 049d5b1..343512c 100644
+--- a/window.js
++++ b/window.js
+@@ -3,7 +3,7 @@ import {
+   FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
+   HEADER, STRIDE, A11Y, SURFACE, decodeWakeup,
+ } from './abi.js'
+-import { readRuns } from './render.js'
++import { readRuns, advances } from './render.js'
+ import { formatTrap } from './trap.js'
+ 
+ export { ABI_VERSION, HEADER_WORDS, MAX_EDIT_BYTES }
+@@ -118,6 +118,12 @@ export async function openWindow(bytes, width, height, reduced) {
+   if (typeof e.__wasm_call_ctors === 'function') callExport(() => e.__wasm_call_ctors())
+   const handle = callExport(() => e.open_surface(width, height, reduced ? 1 : 0))
+   if (!handle) throw Error('Failed to open window')
++  if (e.set_advances) {
++    const table = advances(), at = alloc(table.byteLength)
++    new Float32Array(e.memory.buffer, at, table.length).set(table)
++    callExport(() => e.set_advances(handle, at, table.length))
++    callExport(() => e.blood_free(at, table.byteLength))
++  }
+ 
+   let headerPtr
+   try {

@@ -1,0 +1,33 @@
+/// What the screen needs of Android, from experiments/blood-android's first version. Here only to
+/// check that welcome.blood is one file for both: build.py --android-check.
+namespace peek_ui
+
+@derive(Copy, Eq)
+pub enum Msg { Pair }
+
+pub struct Peek {
+    pub host: ui.android.Editor
+    pub code: ui.android.Editor
+    pub insets: ui.android.Insets = ui.android.Insets.zero()
+}
+
+pub fn Peek.new() -> Peek {
+    Peek {
+        host: ui.android.Editor {
+            placeholder: "my-pc.tail1234.ts.net or pairing link", hint_rgb: 0x757575u32, keyboard: .Link,
+            action: .Next, size: 13.0, line_height: 18.0, height: 34.0, rgb: INK
+        }
+        code: ui.android.Editor {
+            placeholder: "Code", hint_rgb: 0x757575u32, keyboard: .Plain,
+            action: .Done, size: 13.0, line_height: 18.0, height: 34.0, rgb: INK
+        }
+    }
+}
+
+pub fn host_text(s: Peek) -> str { s.host.value.clone() }
+pub fn code_text(s: Peek) -> str { s.code.value.clone() }
+pub fn edges(s: Peek) -> ui.Insets {
+    ui.Insets { left: s.insets.left, top: s.insets.top, right: s.insets.right, bottom: s.insets.bottom }
+}
+pub fn host_field(s: Peek, mut v: ui.View<Msg>, style: ui.Style) { s.host.declare(mut v, "host", "Machine", style) }
+pub fn code_field(s: Peek, mut v: ui.View<Msg>, style: ui.Style) { s.code.declare(mut v, "code", "Code", style) }

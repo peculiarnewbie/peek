@@ -1,0 +1,15 @@
+/// Peek's first screen in the browser, drawn by Blood's pkg/ui: an experiment. See README.md.
+Package {
+    name: "peek_ui"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    src: "."
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.web", source: .Blood },
+        Dep { name: "ui.authority", source: .Blood },
+        Dep { name: "ui.doc", source: .Blood },
+        Dep { name: "abi", source: .Blood },
+    ]
+    ffi: Ffi { symbols: ["open_surface", "set_advances", "show_desktop", "close_surface", "step_surface", "edit_surface", "read_surface_*"] }
+}
