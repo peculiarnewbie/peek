@@ -252,7 +252,9 @@ const paint = {
       const current = decoder = new VideoDecoder({
         output(vf) {
           const job = decoder === current && waiting.shift();
-          if (job) createImageBitmap(vf).then(job.resolve,job.reject).finally(()=>vf.close());
+          // Canvas accepts VideoFrame directly. discard() closes it after
+          // paint, including cancellation and stale generations.
+          if (job) job.resolve(vf);
           else vf.close();
         },
         error() { if (decoder === current) reply(id,7,1); },
