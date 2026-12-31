@@ -11,6 +11,9 @@ pub fn sample(page:str) -> peek_core.State {
         values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
     s.machines[0].reach = .Up
     s.machines[1].reach = .Down
+    if page == "machines-settings" {
+        for id in ["desk","laptop"] { let _ = peek_core.update(mut s,.TileStatus(id.clone(),false)) }
+    }
     if desk && page != "desktop" {
         let id = s.desktop.session
         let _ = peek_core.update(mut s,.Desktop(id,.Live))

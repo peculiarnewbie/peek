@@ -222,8 +222,8 @@ priv fn plugin_rows(mut v:web.View<peek_core.Msg>, p:peek_core.Plugins) {
         }
     }
 }
-priv fn choose(mut v:web.View<peek_core.Msg>, options:Vec<peek_core.Button>) {
-    v.select(class:"sselect",label:"Choose a value") { v =>
+priv fn choose(mut v:web.View<peek_core.Msg>, options:Vec<peek_core.Button>,label:str = "Choose a value",shortcut:bool = false) {
+    v.select(class:if shortcut { "sselect app-shortcut" } else { "sselect" },label:label) { v =>
         v.on_change { move val =>
             let i = std.num.parse_u64(val) ?? return peek_core.Msg.Nothing
             if i < options.len() && options[i].enabled { options[i].msg.clone() } else { .Nothing }
@@ -299,7 +299,7 @@ priv fn settings_row(mut v:web.View<peek_core.Msg>, r:peek_core.SettingsRow) {
         v.div(class:"srow-ctl") { v =>
             match r.control {
                 .Value => {},
-                .Choice(opts) => choose(mut v,opts),
+                .Choice(opts) => choose(mut v,opts,r.title,r.key.starts_with("shortcut-")),
                 .Switch(b) => v.div(class:"seg",role:"radiogroup",label:r.title) { v =>
                     for on in [false,true] {
                         v.el("button",role:"radio") { v =>
@@ -326,6 +326,27 @@ priv fn settings_row(mut v:web.View<peek_core.Msg>, r:peek_core.SettingsRow) {
                     for b in p.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "btn small alt" }) }
                 },
             }
+        }
+    }
+}
+
+priv fn machine_group(mut v:web.View<peek_core.Msg>,g:peek_core.Group,reach:peek_core.Reach) {
+    v.div(class:"sm-machine") { v =>
+        v.div(class:"sm-head") { v =>
+            v.leaf("span",class:if reach == .Up { "mdot up" } else if reach == .Checking { "mdot" } else { "mdot down" })
+            v.cls_text("span","sm-name",g.title)
+            v.cls_text("span","sm-host",g.note)
+            v.cls_text("span","sm-status",g.status)
+        }
+        for r in g.rows {
+            if r.key == "tiles" || r.key == "pair" { settings_row(mut v,r); continue }
+            if !r.value.is_empty() { v.cls_text("p","vtext sm-version",r.value) }
+            if r.control is .Actions(list) {
+                v.div(class:"vrow sm-actions") { v =>
+                    for b in list { action(mut v,b,if b.kind == .Primary { "btn small" } else { "btn small alt" }) }
+                }
+            }
+            if !g.help.is_empty() { v.cls_text("p",if g.tone == .Error { "vtext wrong" } else { "vtext busy" },g.help) }
         }
     }
 }
@@ -404,13 +425,26 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                 v.div(id:"s-body") { v =>
                     if !p.scopes.is_empty() { v.div(class:"scope") { v => v.span { v => v.text(p.scope_label) }; choose(mut v,p.scopes) } }
                     if p.fleet is .Some(f) { fleet(mut v,f) }
-                    for g in p.groups {
+                    let shortcuts = p.sections.any { b => b.selected && b.key == "toolbar" }
+                    for i in 0u64..p.groups.len() {
+                        let g = p.groups[i]
+                        if g.reach is .Some(reach) { machine_group(mut v,g,reach); continue }
+                        if shortcuts && i >= 2 {
+                            v.div(class:"toolbar-settings-machine") { v =>
+                                v.div(class:"toolbar-settings-head") { v =>
+                                    v.el("strong") { v => v.text(g.title) }; v.span { v => v.text(g.note) }
+                                }
+                                if !g.help.is_empty() { v.cls_text("p","vtext quiet",g.help) }
+                                for row in g.rows { v.div(class:"toolbar-settings-provider") { v => settings_row(mut v,row) } }
+                            }
+                            continue
+                        }
                         if !g.title.is_empty() { v.h3(class:"sgroup") { v => v.text(g.title); v.span { v => v.text(g.note) } } }
                         if !g.status.is_empty() { v.cls_text("p","sm-status",g.status) }
-                        if !g.help.is_empty() { v.cls_text("p","srow-desc",g.help) }
+                        if !g.help.is_empty() { v.cls_text("p",if shortcuts && i == 1 { "srow-desc toolbar-settings-intro" } else { "srow-desc" },g.help) }
                         for r in g.rows { settings_row(mut v,r) }
                     }
-                    if p.plugins is .Some(plugins) { plugin_rows(mut v,plugins) }
+                    if p.plugins is .Some(plugins) { v.div(class:"sp-hosted") { v => plugin_rows(mut v,plugins) } }
                 }
             }
         }

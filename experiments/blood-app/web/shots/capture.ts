@@ -1,5 +1,9 @@
 import {chromium} from '../../../blood-web/browser';
 import {pathToFileURL} from 'node:url';
+// The static Kit has no event loop. Run the live adapter's viewport
+// placement for the open menu after layout.
+const app=await Bun.file(new URL('../app.js',import.meta.url)).text();
+const placement=app.slice(app.indexOf('function placeKeys()'),app.indexOf('function resize()'));
 const b=await chromium(['--disable-gpu','--hide-scrollbars','--host-resolver-rules=MAP * ~NOTFOUND']);
 try {
   for (const [width,height] of [[1366,768],[390,844]]) {
@@ -10,6 +14,7 @@ try {
       await p.until('location.href==="about:blank"');
       await p.go(url+'#'+name);
       await p.until('document.readyState==="complete" && !!document.querySelector("#root :is(#bar,#devices)")',3000);
+      if (name==='keys' && site==='blood') await p.evaluate(`(()=>{const $=s=>document.querySelector(s);${placement};placeKeys()})()`);
       await Bun.sleep(350);
       if (p.log.some(v=>v.startsWith('exception:'))) throw Error(name+' failed to render');
       await p.shot('screenshots/'+site+'-'+name+'-'+width+'.png');
