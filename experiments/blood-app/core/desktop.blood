@@ -48,7 +48,7 @@ pub enum DesktopMsg {
 
 pub enum StreamCommand {
     Release
-    Visible(bool)
+    Visible { active:bool, awake:bool }
     Configure(std.json.Value)
     Combo(std.json.Value)
     Sas
@@ -79,6 +79,8 @@ pub enum Control {
 pub fn config(s: State) -> std.json.Value {
     let cfg = s.settings.resolve(if s.direct { "" } else { s.current.clone() })
     put(mut cfg, "mon", number(std.num.parse_u64(s.pref("mon")) ?? 0))
+    put(mut cfg,"stats",boolean(s.pref("stats") == "open"))
+    put(mut cfg,"record",boolean(s.pref("stats-record") != "0"))
     put(mut cfg, "autoSleep", boolean(s.pref("pause") != "0"))
     cfg
 }
@@ -86,7 +88,7 @@ pub fn config(s: State) -> std.json.Value {
 pub fn active(s: State) -> bool { !s.hidden && !s.desktop.sleeping && s.page.is_empty() }
 
 priv fn visibility(s: State, mut out: Vec<Effect>) {
-    if s.desktop.session != 0 { out.push(.Stream(s.desktop.session, .Visible(active(s)))) }
+    if s.desktop.session != 0 { out.push(.Stream(s.desktop.session, .Visible { active:active(s), awake:!s.hidden && !s.desktop.sleeping })) }
 }
 
 priv fn disconnect(mut s: State, mut out: Vec<Effect>) {

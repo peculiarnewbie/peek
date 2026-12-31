@@ -233,6 +233,10 @@ priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
         learn(mut s.machines[i], info)
         if before != s.machines[i].data { save_machines(s, mut out) }
     }
+    if !s.machines[i].inventory.after.is_empty() && s.machines[i].inventory.retry == 0 {
+        reconcile_panels(mut s,i,mut out)
+        return
+    }
     if reach == .Up { inventory(mut s,i,false,r.now,mut out); auto_check(mut s,r.now,mut out) }
     else { s.machines[i].inventory = Inventory {} }
     reconcile_panels(mut s,i,mut out)

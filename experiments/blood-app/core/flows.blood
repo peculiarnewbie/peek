@@ -409,3 +409,20 @@ test "a plugin no machine lists cannot hide unrelated cards" {
     s.machines[0].reach = .Down
     assert plugin_availability(s.machines[0]) == "Offline"
 }
+
+test "diagnostics retry waits for the list and descriptor and stops while hidden" {
+    let s = loaded("/")
+    let _ = answer(mut s,s.machines[0].probe,JOBS)
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"list","items":[{"name":"jobs","on":true}]}"#)
+    let _ = update(mut s,.Plugin(.Turn("first","jobs",false)))
+    let _ = answer(mut s,s.machines[0].inventory.write,r#"{"t":"ok"}"#)
+    assert s.machines[0].inventory.retry == 0
+    let _ = answer(mut s,s.machines[0].inventory.read,r#"{"t":"list","items":[]}"#)
+    assert s.machines[0].inventory.retry == 0
+    let out = answer(mut s,s.machines[0].probe,JOBS)
+    assert (out.any { e => e is .After(_,1500) })
+    let id = s.machines[0].inventory.retry
+    let _ = update(mut s,.Hidden(true))
+    assert update(mut s,.Timer(id,1000)).is_empty()
+    assert ago(90000,0) == "2 min ago" && ago(129600000,0) == "2 days ago"
+}

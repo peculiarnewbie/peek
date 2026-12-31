@@ -142,6 +142,10 @@ priv fn reconcile_panels(mut s: State, i: u64, mut out: Vec<Effect>) {
     while j > 0 {
         j -= 1
         let p = s.machines[i].panels[j]
+        if s.machines[i].reach != .Up && !p.toolbar {
+            s.machines[i].panels[j] = Panel { name:p.name.clone(),toolbar:false,view:clean_view(p.view,false) }
+            continue
+        }
         if s.machines[i].reach != .Up || !advertised(s.machines[i], p.name, if p.toolbar { "toolbar" } else { "card" }) {
             let _ = s.machines[i].panels.remove(j) ?? return
         }

@@ -37,6 +37,8 @@ pub struct State {
     pub tile_settings: std.json.Value = .Null
     pub pairing: Pairing = Pairing {}
     pub checks: std.json.Value = .Null
+    pub now: u64 = 0
+    pub fleet: Fleet = Fleet {}
     pub app: AppUpdate = AppUpdate {}
     pub stats: Stats = Stats {}
     pub frame: Frame = Frame {}
@@ -240,6 +242,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
 
 priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     if r.id == 0 { return }
+    s.now = std.num.max(s.now,r.now)
     if r.id == s.frame.request { frame_reply(mut s,r,mut out); return }
     if operation_reply(mut s,r,mut out) { return }
     if r.id == s.pairing.request { paired(mut s, r, mut out); return }
@@ -265,7 +268,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
     }
     for i in 0u64..s.machines.len() {
         if s.machines[i].updating.request == r.id { host_reply(mut s,i,r,mut out); return }
-        if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); return }
+        if s.machines[i].inventory.read == r.id { inventory_reply(mut s,i,r,mut out); after_change(mut s,i,mut out); return }
         if s.machines[i].inventory.write == r.id { plugin_reply(mut s,i,r,mut out); return }
         for j in 0u64..s.machines[i].panels.len() {
             if s.machines[i].panels[j].read == r.id || s.machines[i].panels[j].write == r.id {
@@ -273,7 +276,7 @@ priv fn reply(mut s: State, r: Reply, mut out: Vec<Effect>) {
                 return
             }
         }
-        if s.machines[i].probe == r.id { probed(mut s, i, r, mut out); return }
+        if s.machines[i].probe == r.id { probed(mut s,i,r,mut out); after_change(mut s,i,mut out); return }
     }
 }
 
@@ -321,6 +324,7 @@ priv fn confirm(mut s: State, dialog: u64, ok: bool, mut out: Vec<Effect>) {
 }
 
 priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
+    s.now = std.num.max(s.now,now)
     if id != 0 {
         if id == s.copy_id { s.copy_id = 0; s.copied = false }
         if id == s.desktop.offer_timer { offer_timer(mut s,now,mut out) }
@@ -340,10 +344,8 @@ priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
             if id == s.machines[i].updating.timer { host_timer(mut s,i,now,mut out) }
             if s.machines[i].inventory.retry != id { continue }
             s.machines[i].inventory.retry = 0
-            if s.hidden { continue }
-            inventory(mut s,i,true,0,mut out)
-            s.machines[i].probe = s.issue()
-            about(mut out,s.machines[i].probe,s.machines[i].host,5000)
+            if s.hidden { s.machines[i].inventory.after = ""; continue }
+            refresh_changed(mut s,i,mut out)
         }
     }
     if id != 0 && id == s.poll { probe_all(mut s, mut out) }
@@ -392,12 +394,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Operation(o) => operation(mut s,move o,mut out),
         .App(a) => app_event(mut s,move a,mut out),
         .Host(id,action) => {
-            for i in 0u64..s.machines.len() {
-                if id == s.machines[i].id || (id.is_empty() && (action == .Check ||
-                    (action == .Upgrade && !text(s.machines[i].data,"update").is_empty()))) {
-                    host_action(mut s,i,action,false,mut out)
-                }
-            }
+            if id.is_empty() { start_fleet(mut s,action,mut out) }
+            else if s.index(id) is .Some(i) { host_action(mut s,i,action,false,mut out) }
         },
         .Plugin(p) => plugin(mut s,move p,mut out),
         .Provider(p) => provider(mut s,move p,mut out),
@@ -469,6 +467,9 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
                 if key == "stats-record" { set_recording(mut s.stats,v != "0") }
+                if one_of(key,["pause","stats","stats-record"]) && s.desktop.session != 0 {
+                    out.push(.Stream(s.desktop.session,.Configure(config(s))))
+                }
             }
         },
         .Stats(session,event) => {
@@ -490,6 +491,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .AccessDenied(v) => s.denied = v,
         .Nothing => {},
     }
+    finish_fleet(mut s)
     if watch { watch_pages(mut s,mut out) }
     if s.loading == 0 { watch_updates(mut s,mut out) }
     out

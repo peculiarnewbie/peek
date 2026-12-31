@@ -8,6 +8,8 @@ pub struct Inventory {
     priv read: u64 = 0
     priv write: u64 = 0
     priv retry: u64 = 0
+    priv after: str = ""
+    priv repeat: bool = false
     priv source: str = ""
     priv version: str = ""
     priv stage: str = ""
@@ -287,13 +289,40 @@ priv fn plugin_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
     }
     s.machines[i].panels.retain { panel => panel.name != p.changing }
     save_cards(s,mut out)
+    s.machines[i].inventory.after = p.changing.clone()
+    s.machines[i].inventory.repeat = true
+    s.machines[i].inventory.retry = 0
+    refresh_changed(mut s,i,mut out)
+}
+
+priv fn refresh_changed(mut s: State, i: u64, mut out: Vec<Effect>) {
     inventory(mut s,i,true,0,mut out)
     s.machines[i].probe = s.issue()
     about(mut out,s.machines[i].probe,s.machines[i].host,5000)
-    if !s.hidden {
-        s.machines[i].inventory.retry = s.issue()
-        out.push(.After(s.machines[i].inventory.retry,1500))
-    }
+}
+
+/// The supervisor can reply before a newly started provider registers.
+/// Wait for both the descriptor and the summary before starting the grace period.
+priv fn after_change(mut s: State, i: u64, mut out: Vec<Effect>) {
+    let inv = s.machines[i].inventory
+    if inv.after.is_empty() || inv.retry != 0 || inv.read != 0 || s.machines[i].probe != 0 { return }
+    let name = inv.after.clone()
+    if inv.repeat && !s.hidden {
+        let id = s.issue()
+        s.machines[i].inventory.repeat = false
+        s.machines[i].inventory.retry = id
+        out.push(.After(id,1500))
+    } else { s.machines[i].inventory.after = "" }
+    if s.machines[i].reach == .Up { read_panel(mut s,i,name,false,true,mut out) }
+}
+
+pub fn ago(now: u64, at: u64) -> str {
+    let seconds = (std.num.max(now,at)-at+500)/1000
+    if seconds < 90 { return "just now" }
+    let minutes = (seconds+30)/60
+    if minutes < 90 { return "$minutes min ago" }
+    let hours = (minutes+30)/60
+    if hours < 36 { "$hours h ago" } else { "${(hours+12)/24} days ago" }
 }
 
 priv fn reviewed(mut s: State, ok: bool, mut out: Vec<Effect>) {
