@@ -149,3 +149,29 @@ worker = (CLIENT / "site/sw.js").read_text().replace("'%SHELL%'",json.dumps(shel
 worker = worker.replace("request.destination === 'style'", "request.destination === 'style' || request.destination === ''")
 worker = worker.replace("(js|css)", "(js|css|wasm)").replace("javascript(?:;", "(?:javascript|wasm)(?:;")
 (HOSTED / "sw.js").write_text(worker)
+
+# The plugin host serves this directory at /p/<name>/. Its resources are
+# relative to that path and it has no service worker or app manifest.
+plugin = OUT / "plugin"
+plugin.mkdir(exist_ok=True)
+shutil.copy2(SITE / "plugin.html", plugin / "index.html")
+for name in ["app.js","app.wasm","desktop.js","desktop.wasm","icon.svg"]:
+    shutil.copy2(SITE / name,plugin)
+# Match the hosted site's Tailscale origins and immutable asset policy.
+# All production scripts are external, including the entry point.
+(HOSTED / "_headers").write_text("""/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.ts.net:* wss://*.ts.net:*; frame-src https://*.ts.net:*; manifest-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/
+  Cache-Control: no-cache
+/index.html
+  Cache-Control: no-cache
+/sw.js
+  Cache-Control: no-cache
+/manifest.webmanifest
+  Cache-Control: no-cache
+""")
