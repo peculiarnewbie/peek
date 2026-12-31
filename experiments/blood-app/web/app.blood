@@ -127,6 +127,7 @@ priv fn host_event(mut page:Page, mut c:web.Cmds<Ui>, session:u64, v:std.json.Va
         "hello" => {
             let monitors:Vec<(u64,u64)> = []
             for m in peek_core.elements(peek_core.field(data,"monitors")) { monitors.push((num(m,"w"),num(m,"h"))) }
+            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",data.clone())),mut c)
             update_page(mut page,.Stats(session,.Info(data.clone())),mut c)
             .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard") }
         },
@@ -218,12 +219,23 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
             .Desktop(id,.FirstFrame)
         },
         "scale" => .Desktop(id,.Scale(if x == 2.0 { 2 } else { 1 })),
-        "phase" => .Desktop(id,match value {
+        "phase" => {
+            let name = if value == "live" { "open" } else { "close" }
+            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,.Null)),mut c)
+            .Desktop(id,match value {
             "live" => .Live, "token" => .BadToken, "origin" => .BadOrigin, "outdated" => .Outdated, _ => .Lost(num(v,"attempts")),
-        }),
+            })
+        },
+        "frames" => {
+            if id == session {
+                let batch = std.json.decode<Vec<peek_core.FrameSample>>(value) ?? return
+                for f in move batch { peek_core.record_frame(mut page.state.stats,move f) }
+            }
+            c.skip_draw()
+            return
+        },
         "sample" => {
-            let tick = peek_core.Tick { at:real(v,"at").to_u64(),bytes_in:num(data,"received"),bytes_out:num(data,"sent"),frames:num(data,"frames"),
-                rects:num(data,"rects"),host:real(data,"host_ms"),client:real(data,"draw_ms"),rtt:real(data,"rtt_ms"),pongs:num(data,"pongs") }
+            let tick = interval(data,real(v,"at").to_u64())
             update_page(mut page,.Stats(id,.Tick(tick)),mut c)
             if page.state.pref("stats") != "open" { c.skip_draw() }
             return
@@ -246,4 +258,18 @@ priv fn on(mut page:Page, move event:Ui, mut c:web.Cmds<Ui>) {
 pub fn bw_call(op:u32,h:u64,arg:u32,input:[u8],mut out:[u8]) -> u64 {
     let app = web.App.from("peek",initial,draw,on).listen(listen)
     web.host.dispatch_prod(app,op,h,arg,input,mut out)
+}
+
+// Stream publishes averages. Core accepts accumulated durations.
+priv fn interval(data:std.json.Value,at:u64) -> peek_core.Tick {
+    let frames = num(data,"frames")
+    let pongs = num(data,"pongs")
+    peek_core.Tick { at,bytes_in:num(data,"received"),bytes_out:num(data,"sent"),frames,
+        rects:num(data,"rects"),host:real(data,"host_ms")*frames.to_f64(),client:real(data,"draw_ms")*frames.to_f64(),
+        rtt:real(data,"rtt_ms")*pongs.to_f64(),pongs }
+}
+
+test "averages survive a multi-frame sample" {
+    let t = interval(peek_core.json(r#"{"frames":3,"pongs":2,"host_ms":2.5,"draw_ms":4,"rtt_ms":13}"#),1000)
+    assert t.host == 7.5 && t.client == 12.0 && t.rtt == 26.0
 }

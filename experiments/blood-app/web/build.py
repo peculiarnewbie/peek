@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a machine page in ../.out/site. --compare adds combined and inline preview variants."""
+"""Build ../.out/site and ../.out/hosted. --compare adds combined and inline preview variants."""
 import base64
 import os
 import json
@@ -100,12 +100,12 @@ for old in SITE.glob("blood-*.min.js"): old.unlink()
 (SITE / "index.html").write_text(html.replace("<!--welcome-->",""))
 (SITE / "plugin.html").write_text(html.replace("<!--welcome-->","").replace('data-mode="direct"','data-mode="plugin"').replace('<link rel="manifest" href="manifest.webmanifest">',''))
 if "--compare" in sys.argv:
-    (SITE / "combined.html").write_text(html.replace("desktop.wasm", "combined.wasm"))
+    (SITE / "combined.html").write_text(html.replace("<!--welcome-->","").replace("desktop.wasm", "combined.wasm"))
     wasm("early", ["profile", "early"])
     js = subprocess.check_output(["nice", "bun", "build", "early.js", "--minify"], cwd=HERE).decode()
     inline = js.replace("BOOT_BYTES", base64.b64encode((SITE / "early.wasm").read_bytes()).decode())
     assert "</script" not in inline and len(inline) > 10000
-    (SITE / "preview.html").write_text(html.replace('<script type="module"', '<script>' + inline + '</script><script type="module"'))
+    (SITE / "preview.html").write_text(html.replace("<!--welcome-->","").replace('<script type="module"' , '<script>' + inline + '</script><script type="module"'))
 else:
     # A normal build after a benchmark must not serve stale variants.
     for file in ["combined.html", "combined.wasm", "preview.html", "early.wasm"]:
@@ -142,6 +142,11 @@ for path in ["pair","plugins"]:
     (HOSTED/path/"index.html").write_text(home)
 (HOSTED/"_redirects").write_text("/screen/* /index.html 200\n")
 shell = {"/":"sha256-"+base64.b64encode(hashlib.sha256(home.encode()).digest()).decode()}
+# Both assets are already needed on the first visit, before installation
+# controls this tab. Keep the offline list usable after that single visit.
+for part in ["app.js","app.wasm"]:
+    path = "assets/"+names[part]
+    shell["/"+path] = "sha256-"+base64.b64encode(hashlib.sha256((HOSTED/path).read_bytes()).digest()).decode()
 scripts = ["/assets/"+name for name in names.values()]
 worker = (CLIENT / "site/sw.js").read_text().replace("'%SHELL%'",json.dumps(shell)).replace("'%SCRIPTS%'",json.dumps(scripts))
 worker = worker.replace("request.destination === 'style'", "request.destination === 'style' || request.destination === ''")

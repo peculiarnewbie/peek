@@ -37,7 +37,7 @@ priv fn test_send(mut stream:peek_stream.Stream, move event:peek_stream.Event) -
 priv fn report(mut s:peek_core.State,session:u64,t:peek_stream.Sample) {
     let _ = peek_core.update(mut s,.Stats(session,.Tick(peek_core.Tick { at:1000,
         bytes_in:t.received,bytes_out:t.sent,frames:t.frames,rects:t.rects,
-        host:t.host_ms,client:t.draw_ms,rtt:t.rtt_ms,pongs:t.pongs })))
+        host:t.host_ms*t.frames.to_f64(),client:t.draw_ms*t.frames.to_f64(),rtt:t.rtt_ms*t.pongs.to_f64(),pongs:t.pongs })))
 }
 
 test "the session adapter keeps the app session separate from the socket generation" {

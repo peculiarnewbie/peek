@@ -41,7 +41,12 @@ let wake, wanted = false, pendingWake = false;
 const direct = document.body.dataset.mode !== 'hosted';
 const plugin = document.body.dataset.mode === 'plugin';
 const originalHash = location.hash;
-let session, deliver, pending = [];
+let session, deliver, cacheKey, pending = [];
+let unblock;
+const painted=new Promise(resolve=>unblock=resolve);
+export function storageLost(key) {
+  if (key===cacheKey) reply(generation,14,1);
+}
 function notify(t, fields) {
   const event = {t,at:performance.now(),now:Date.now(),...fields};
   if (deliver && session) deliver({...event,id:session});
@@ -125,18 +130,23 @@ const browser = {
       reply(id,4,+(await VideoDecoder.isConfigSupported(cfg)).supported);
     } catch { later(id,4,0); }
   },
-  peek_first(elapsed) { performance.mark('peek-first'); notify('first',{x:Number(elapsed)}); },
+  peek_first(elapsed) { performance.mark('peek-first'); unblock(); notify('first',{x:Number(elapsed)}); },
   peek_message(p,n,q,m) {
     const t=text(p,n), data=text(q,m);
     if (t==='renew') { if (plugin && parent!==window) parent.postMessage({t:'renew-ticket'},'*'); return; }
-    const value=JSON.parse(data);
+    if (t==='frames') { notify(t,{value:data}); return; }
+    let value;
+    try { value=JSON.parse(data); } catch { return; }
+    if (t==='phase' && value.value!=='live') unblock();
     notify(t,t==='phase'?value:t==='scale'?{x:value}:{data:value});
   },
   peek_status(p,n,on) { stage.dataset.status = text(p,n).slice(1); wanted = !!on; void wakeLock(); },
   peek_strip() { history.replaceState(null,'',location.pathname+location.search); },
   peek_read(p,n,q,cap) {
     try {
-      const value = enc.encode(localStorage.getItem(text(p,n)) ?? '');
+      const key=text(p,n);
+      if (key.startsWith('peek-pcache:')) cacheKey=key;
+      const value = enc.encode(localStorage.getItem(key) ?? '');
       if (value.length <= cap) bytes(q,value.length).set(value);
       return value.length;
     } catch { return 0; }
@@ -453,8 +463,18 @@ function pluginLogin() {
 }
 export const ready = loaded.then(() => {
   if (!direct) return;
-  if (plugin) open(pluginLogin(),'',true);
+  if (plugin) {
+    const login=pluginLogin();
+    if (!login.plugin || !login.token) return;
+    open(login,'',true);
+  }
   else if (!originalHash.startsWith('#code=')) open(null,originalHash,true);
   if (stage.hasAttribute('data-machine-id')) return;
-  import(new URL('app.js',import.meta.url)).then(m=>m.mount({connect,stop,stream,touch,wipe},plugin?'':originalHash,wasm.bw_call?wasm:null));
+  // Leave bandwidth and compilation to the first picture. A machine
+  // waiting on a socket still gets controls after a short timeout.
+  const mount=()=>import(new URL('app.js',import.meta.url)).then(m=>
+    m.mount({connect,stop,stream,touch,wipe,storageLost},plugin?'':originalHash,wasm.bw_call?wasm:null));
+  if (!handle) return mount();
+  const deadline=setTimeout(unblock,350);
+  painted.then(()=>{ clearTimeout(deadline); setTimeout(mount,0); });
 });

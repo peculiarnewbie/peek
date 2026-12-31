@@ -134,7 +134,11 @@ const service={
     if (key==='peek-touch') desktop?.touch(value==='direct');
   },
   tiles(){ dispatch('tiles',{data:storage()}); },
-  async wipe(key,dir){ await (desktop??await getDesktop()).wipe(key,dir); },
+  async wipe(key,dir){
+    const d=desktop??await getDesktop();
+    d.storageLost(key);
+    await d.wipe(key,dir);
+  },
   http(id,host,path,timeout,...args){ void http(id,host,path,...args,timeout); },
   abort(id){ requests.get(id)?.abort(); requests.delete(id); },
   clock(id){ dispatch('clock',{id}); },
@@ -236,7 +240,7 @@ function events() {
   addEventListener('storage',e=>{
     if (e.key?.startsWith('peek-pcache:')) {
       service.tiles();
-      if (!e.newValue) desktop?.storageLost?.(e.key);
+      if (!e.newValue) desktop?.storageLost(e.key);
     }
     if (e.key==='peek-settings' || (e.key==='peek-token' && direct && !plugin)) location.reload();
     if (!direct && e.key==='peek-machines') {

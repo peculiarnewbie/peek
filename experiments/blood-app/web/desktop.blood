@@ -38,6 +38,8 @@ struct Desktop {
     s: peek_stream.Stream
     decoder: peek_stream.Decoder = peek_stream.Decoder {}
     pending: Vec<peek_stream.Frame> = []
+    timing: Vec<(f64,u64,f64)> = []
+    samples: Vec<peek_core.FrameSample> = []
     free: Vec<peek_stream.Frame> = []
     keys: peek_stream.Keyboard = peek_stream.Keyboard {}
     pointer: peek_stream.Pointer = peek_stream.Pointer {}
@@ -117,6 +119,7 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
                 Browser.forget()
                 d.watching.clear()
                 d.pending.clear()
+                d.timing.clear()
                 d.free.clear()
                 d.paste_until = 0
                 d.decoder = peek_stream.Decoder {}
@@ -135,7 +138,14 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .Host(data) => cursor(data),
             .Reload => Browser.reload(),
             .RenewTicket => Browser.message("renew",""),
-            .Sample(t) => Browser.message("sample","{\"received\":${t.received},\"sent\":${t.sent},\"frames\":${t.frames},\"rects\":${t.rects},\"host_ms\":${t.host_ms},\"draw_ms\":${t.draw_ms},\"rtt_ms\":${t.rtt_ms},\"pongs\":${t.pongs}}"),
+            .Sample(t) => {
+                // One transfer per second to the separate UI heap.
+                if !d.samples.is_empty() {
+                    Browser.message("frames",std.json.encode(d.samples))
+                    d.samples.clear()
+                }
+                Browser.message("sample","{\"received\":${t.received},\"sent\":${t.sent},\"frames\":${t.frames},\"rects\":${t.rects},\"host_ms\":${t.host_ms},\"draw_ms\":${t.draw_ms},\"rtt_ms\":${t.rtt_ms},\"pongs\":${t.pongs}}")
+            },
             .HidePreview => Browser.hide(),
             .Replay => Browser.replay(d.s.id),
         }
@@ -245,7 +255,10 @@ pub fn packet(handle: u64, id: u64, now: f64, b: [u8]) needs { Browser, Canvas }
     d.now = now.to_u64()
     let f = d.free.pop() ?? peek_stream.Frame {}
     let effects = peek_stream.receive(mut d.s, id, d.now, mut d.decoder, b, mut f)
-    if effects.len() > 0 && effects[0] is .Decode(_) { d.pending.push(move f) }
+    if effects.len() > 0 && effects[0] is .Decode(_) {
+        d.timing.push((now,b.len(),0.0))
+        d.pending.push(move f)
+    }
     else { d.free.push(move f) }
     run(mut d, move effects, b)
     if d.s.phase != .Open { status(d); report_phase(d) }
@@ -274,7 +287,12 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
             send(mut d, .Closed(n))
         },
         4 => send(mut d, .H264(n != 0)),
-        5 => send(mut d, .Ready(n)),
+        5 => {
+            for i in 0u64..d.pending.len() {
+                if d.pending[i].head.seq == n { d.timing[i].2 = now - d.timing[i].0; break }
+            }
+            send(mut d, .Ready(n))
+        },
         6 => {
             if d.pending.len() == 0 || d.pending[0].head.seq != n { return }
             let f = d.pending.remove(0) ?? return
@@ -283,8 +301,16 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
                 let (w,h,r) = (d.view.width, d.view.height, d.view.dpr)
                 geometry(mut d, size, w, h, r)
             }
+            let (at,len,decoded) = d.timing.remove(0) ?? return
+            let h = f.head
+            let copies = f.copies
             d.free.push(move f)
             send(mut d, .Drawn(n))
+            if d.samples.len() < 240 {
+                d.samples.push(peek_core.FrameSample { at,seq:n.to_u64(),bytes:len,w:h.width,h:h.height,rects:h.count,
+                    q:h.quality.to_u64(),flags:h.flags.to_u64(),copies,stretch:if h.flags & 4 == 0 { 1 } else { 2 },
+                    host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at })
+            }
         },
         7 => send(mut d, .Fail(match n { 1 => .Video, 2 => .Atlas, 3 => .File, _ => .Frame })),
         8 => send(mut d, .Tick),

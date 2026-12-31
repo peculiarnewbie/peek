@@ -45,6 +45,7 @@ priv fn dispatch(mut d:Desktop,raw:str) needs { Browser, Canvas, Input } fails {
         "release" => { point(mut d,.Reset); send(mut d,.Contact(.Reset)) },
         "configure" => {
             let cfg = apply_config(mut d,m.field("cfg")?)?
+            if !cfg.record { d.samples.clear() }
             if cfg != d.s.config { send(mut d,.Set(cfg)) }
         },
         "watch" => {

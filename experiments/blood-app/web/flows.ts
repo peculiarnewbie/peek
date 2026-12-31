@@ -67,7 +67,7 @@ try {
       await click('#stats-head button');
       await wait('!!document.querySelector("#chart rect")');
       await js(`(()=>{const a=URL.createObjectURL; URL.createObjectURL=blob=>{blob.text().then(v=>{const d=JSON.parse(v);
-        window.downloaded=d.peek==='stats' && d.canvas.w>0 && d.seconds.length>0 && !v.includes('Bearer ');});return a(blob)};
+        window.downloaded=d.peek==='stats' && d.canvas.w>0 && d.seconds.length>0 && d.frames.length>0 && d.events.length>0 && !v.includes('Bearer ');});return a(blob)};
         const click=HTMLAnchorElement.prototype.click; HTMLAnchorElement.prototype.click=function(){if (this.download) window.filename=this.download;else click.call(this)};})()`);
       await click('#stats [data-action="download"]');
       await wait('window.downloaded && window.filename.startsWith("peek-stats-")');
