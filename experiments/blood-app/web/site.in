@@ -1,0 +1,51 @@
+/// The same editorial HTML, styles, metadata and public files as client/site.
+/// The two Tier 0 pages need no browser runtime.
+namespace peek_site
+
+priv fn head(path:str,title:str,description:str,preview:str) -> str {
+    let url = "https://peek.peculiarnewbie.com$path"
+    let html = "<title>$title</title>\n"
+    html.push("<meta name=\"description\" content=\"$description\">\n")
+    html.push("<link rel=\"canonical\" href=\"$url\">\n")
+    html.push("<meta name=\"theme-color\" content=\"#0d0d0d\">\n")
+    html.push("<link rel=\"apple-touch-icon\" href=\"/icon-192.png\">\n")
+    for (key,value) in [("type","website"),("site_name","peek"),("title",title.clone()),("description",preview.clone()),
+        ("url",url.clone()),("image","https://peek.peculiarnewbie.com/og.png"),("image:width","1200"),("image:height","630"),
+        ("image:alt","peek: a small, fast remote desktop, tailored for short sessions")] {
+        html.push("<meta property=\"og:$key\" content=\"$value\">\n")
+    }
+    html.push("<meta name=\"twitter:card\" content=\"summary_large_image\">\n")
+    html
+}
+
+priv fn build() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let site = web.build.Site.new("output")
+    site.clean = true
+    site.emit_manifest = false
+    site.emit_sitemap = false
+    site.emit_robots = false
+    site.emit_cf_headers = false
+    for file in ["robots.txt","llms.txt","sitemap.xml","og.png"] { site.add_raw_file(file,"input/$file")? }
+    let docs = "How to set up peek: a remote desktop for your own machines over Tailscale that connects instantly."
+    let changes = "What changed in each version of peek, a small, fast remote desktop over Tailscale."
+    for (name,description,preview) in [("docs",docs,"Set up peek: a small, fast remote desktop for your own machines over Tailscale, tailored for short sessions."),
+        ("changelog",changes.clone(),changes.clone())] {
+        let css = site.add_asset("$name.css","input/$name.css")?
+        let body = std.sys.Fs.read_text("input/$name.html")?
+        let html = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        html.push(head("/$name/","peek $name",description,preview))
+        html.push("<link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\"><link rel=\"manifest\" href=\"/manifest.webmanifest\">\n")
+        html.push("<link rel=\"stylesheet\" href=\"$css\"></head>\n<body><main>$body</main></body></html>\n")
+        site.add_html("/$name/",move html)
+    }
+    let report = site.build()?
+    std.sys.Stdio.write_out(report.format_table())?
+    let description = "peek is a small, fast remote desktop for your own Windows and Linux machines, used from any browser over Tailscale and tailored for short sessions. Free and open source."
+    std.sys.write_text("home-head",head("/","peek: a small, fast remote desktop",description,"A small, fast remote desktop, tailored for short sessions."))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { build()?; 0u8 } catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in page"); 1u8 }, e => { std.sys.Stdio.eprintln("Page build failed: $e"); 1u8 } }
+    }
+}

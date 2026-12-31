@@ -134,11 +134,39 @@ else:
     for file in ["combined.html", "combined.wasm", "preview.html", "early.wasm"]:
         (SITE / file).unlink(missing_ok=True)
 
+# Keep the native static builder out of the wasm workspace. Use the
+# same pinned checkout as the DOM runtime and the shipping source files.
+manual = OUT / "manual"
+manual.mkdir(exist_ok=True)
+docs = manual / "site"
+(docs / "input").mkdir(parents=True,exist_ok=True)
+(manual / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["web","web/build","web/runtime","site"] }')
+for part in ["web","web/build","web/runtime","web/diff","web/internal"]:
+    target = manual / part
+    target.mkdir(exist_ok=True)
+    for src in (WEB / "pkg" / part).glob("*.blood"):
+        shutil.copy2(src,target)
+(docs / "package.blood").write_text('''Package {
+    name: "peek_site"
+    src: "."
+    entry: "peek_site.main"
+    caps: [.Fs,.Stdio]
+    test_caps: []
+    deps: [Dep { name: "web.build", caps: [.Fs,.Stdio] }]
+}''')
+shutil.copy2(HERE/"site.in",docs/"site.blood")
+for src in [*(CLIENT/"site/pages").glob("*"),*(CLIENT/"hosted").glob("*")]:
+    if src.is_file() and src.name != "og.svg": shutil.copy2(src,docs/"input")
+if "--only" not in sys.argv or "docs" in sys.argv or not (docs/"home-head").exists():
+    run(BLOOD,"pkg","lock",cwd=manual)
+    run(BLOOD,"run",cwd=docs)
+
 # The hosted URL always points at the root, including under /screen/...
 # Resolve leaves first so names cover the full dependency graph.
 for path in (HOSTED / "assets").glob("*"):
     path.unlink()
 (HOSTED / "assets").mkdir(exist_ok=True)
+shutil.copytree(docs/"output",HOSTED,dirs_exist_ok=True)
 for icon in (CLIENT / "public").glob("icon*"):
     shutil.copy2(icon,HOSTED)
 manifest = json.loads((SITE / "manifest.webmanifest").read_text())
@@ -157,6 +185,7 @@ for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","list.wasm","ap
     names[file] = name
     (HOSTED/"assets"/name).write_bytes(body)
 home = html.replace('data-mode="direct"','data-mode="hosted" class="home"')
+home = home.replace("<title>peek</title>",(docs/"home-head").read_text())
 home = home.replace('<link rel="preload" data-desktop href="desktop.wasm" as="fetch" crossorigin>', '')
 home = home.replace('src="desktop.js"','src="/assets/'+names["app.js"]+'"').replace("<!--welcome-->",welcome.read_text())
 home = home.replace('href="manifest.webmanifest"', 'href="/manifest.webmanifest"').replace('href="icon.svg"','href="/icon.svg"')
@@ -200,5 +229,9 @@ for name in ["app.js","app.wasm","desktop.js","desktop.wasm","icon.svg"]:
 /sw.js
   Cache-Control: no-cache
 /manifest.webmanifest
+  Cache-Control: no-cache
+/docs/*
+  Cache-Control: no-cache
+/changelog/*
   Cache-Control: no-cache
 """)

@@ -24,6 +24,7 @@ for part in "$@"; do
       done ;;
     provider) nice bun provider.ts; nice bun provider.ts mixed; nice bun provider.ts rust ;;
     hosted) nice bun measure.ts hosted ;;
+    docs) python3 site_test.py ;;
     shots) python3 shots/run.py ;;
     controls) nice bun controls.ts ;;
     screen) nice bun screen.ts ;;
