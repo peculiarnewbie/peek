@@ -59,6 +59,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
       tls = {key:Bun.file(key),cert:Bun.file(cert)};
     }
     const offers:number[] = [], videos:number[] = [], images:number[] = [];
+    let alternate:Awaited<ReturnType<typeof rig>>|undefined;
     let replay = false, hits = 0, video = 0;
     let hold:Promise<void>|undefined;
     function inspect(data:ArrayBuffer) {
@@ -100,7 +101,8 @@ export async function setup(rust=false, secure=false, hosted=false) {
           if (req.headers.has('origin') && req.headers.get('origin')!==origin) return new Response(null,{status:403});
           if (hosted) headers.set('origin',web);
           else if (req.headers.has('origin')) headers.set('origin',r.base);
-          return fetch(r.base+url.pathname+url.search,{method:req.method,headers,
+          const target=url.hostname==="peer.localhost" && alternate ? alternate : r;
+          return fetch(target.base+url.pathname+url.search,{method:req.method,headers,
             body:req.method==='POST'?await req.arrayBuffer():undefined,redirect:'error'});
         }
         const path=url.pathname==='/' || (hosted && /^\/(screen\/|pair|plugins)/.test(url.pathname))?'/index.html':url.pathname;
@@ -140,6 +142,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
     return {r,host,inputs,offers,videos,images,base:scheme+'://127.0.0.1:'+server.port,
       url:(path:string) => scheme+'://127.0.0.1:'+server.port+'/'+path+'.html#'+r.token,
       get counts(){return {opens,frames,acks,total,hits,video};},
+      peer(other:Awaited<ReturnType<typeof rig>>) { alternate=other; },
       shipping(value:boolean) { shipping=value; },
       replay() { replay=true; },
       holdDesktop(until:Promise<void>) { hold=until; },

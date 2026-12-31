@@ -31,6 +31,22 @@ try {
       assert(t.counts.hits>before.hits);
       if (!Bun.argv.includes('rust')) assert(t.counts.total-before.total<6000);
       console.log('OPFS return matches the original canvas');
+      // Same origin and browser context, a second document and stream.
+      await p.evaluate(`window.second=window.open('/index.html','second');void 0`);
+      await p.until('!!window.second?.document.querySelector("#bar [data-action=settings]")',6000);
+      const click=async(selector:string)=>{
+        const q='second.document.querySelector('+JSON.stringify(selector)+')';
+        await p.until('!!'+q);
+        await p.evaluate(q+'.click()');
+      };
+      await click('#bar [data-action=settings]');
+      await click('.s-tab:last-child');
+      await click('[data-action=tiles]');
+      await p.until('!localStorage.getItem('+key+')');
+      await p.until(`(async()=>{for await(const dir of (await navigator.storage.getDirectory()).keys())
+        if(dir.startsWith('peek-tiles-'))return false;return true})()`,6500);
+      await p.evaluate('second.close()');
+      console.log('turning off storage in another tab cleared the live tile directory');
     } catch(e) {
       console.log(t.counts,t.offers); throw e;
     } finally { await p.close(); }

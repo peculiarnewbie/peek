@@ -5,12 +5,21 @@ import {chromium,firefox} from '../../blood-web/browser';
 import {until,sleep} from '../../blood-host/tests/rig';
 import {setup} from './rig';
 const ff=Bun.argv.includes('firefox'), hosted=Bun.argv.includes('hosted');
+// The shared BiDi driver uses default capabilities. Request the test TLS
+// exception for this disposable Firefox profile only.
+async function firefoxTLS() {
+  const driver=readFileSync(new URL('../../blood-web/browser.ts',import.meta.url),'utf8');
+  const source=driver.replace('capabilities: {}','capabilities: { alwaysMatch: { acceptInsecureCerts: true } }');
+  assert(source!==driver);
+  const code=new Bun.Transpiler({loader:'ts'}).transformSync(source);
+  return (await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))).firefox();
+}
 const t=await setup(Bun.argv.includes('rust'),hosted,hosted);
 try {
   const key=readFileSync(t.r.dir+'/config/local-secret','utf8').trim();
   const {code}=await (await fetch(t.r.base+'/api/pair-code',{method:'POST',headers:{Authorization:'Bearer '+key}})).json();
   assert(code);
-  const browser=ff?await firefox():await chromium(['--disable-gpu','--ignore-certificate-errors',
+  const browser=ff?await (hosted?firefoxTLS():firefox()):await chromium(['--disable-gpu','--ignore-certificate-errors',
     '--host-resolver-rules=MAP desk.localhost 127.0.0.1, MAP peer.localhost 127.0.0.1']);
   try {
     const p=await browser.page();
@@ -96,6 +105,14 @@ try {
         await p.go(t.base+'/?favorite'); await connected();
         await click('#bar a'); await wait('!!document.querySelector(".dopen")');
         await click('.dopen'); await connected(); await click('#bar a');
+        if ('targetId' in p) {
+          await wait('!!navigator.serviceWorker.controller');
+          await p.call('Network.emulateNetworkConditions',{offline:true,latency:0,downloadThroughput:0,uploadThroughput:0});
+          await p.go('about:blank'); await sleep(80); await p.go(t.base+'/');
+          await wait('!!document.querySelector(".dopen")');
+          await p.call('Network.emulateNetworkConditions',{offline:false,latency:0,downloadThroughput:-1,uploadThroughput:-1});
+          console.log('offline list');
+        }
         await click('.dforget'); await click('dialog [data-action="yes"]');
         await wait('!!document.querySelector(".intro") && !JSON.parse(localStorage.getItem("peek-machines")).length');
         console.log('list, plugins, back, forward, favorite, reopen, forget');
