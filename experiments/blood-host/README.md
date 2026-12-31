@@ -1,7 +1,7 @@
 # peek's host in Blood
 
 An experiment: feature-complete Linux and Windows parity with peek's Rust host
-(`src/`), written in [Blood](https://github.com/anomalyco/blood) 0.0.26. It
+(`src/`), written in [Blood](https://github.com/anomalyco/blood) 0.0.28. It
 serves the ordinary browser client from `client/dist` (with Brotli and gzip
 pre-compression) and speaks protocol 4 on Linux (Wayland `wlr-screencopy`:
 niri, sway, …) and Windows (DXGI Desktop Duplication + GDI fallback, `SendInput`,

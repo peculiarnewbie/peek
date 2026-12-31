@@ -80,7 +80,7 @@ const check = (what: string, ok: boolean, detail: unknown = '') => {
   else console.log(`  ok    ${what}`);
 };
 
-console.log('1) 1080p animated video bandwidth comparison (Blood 0.0.26)');
+console.log('1) 1080p animated video bandwidth comparison (Blood 0.0.28)');
 const mJpeg = await measureMode(9361, 'JPEG (webp=0, vid=0)', { webp: '0', vid: '0', copy: '1' });
 const mWebp = await measureMode(9362, 'Lossy WebP (webp=1)', { webp: '1', vid: '0', copy: '1' });
 const mVp8  = await measureMode(9363, 'Hybrid VP8 (vid=1)', { webp: '1', vid: '1', copy: '1' });
