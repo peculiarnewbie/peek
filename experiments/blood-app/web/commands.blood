@@ -80,6 +80,9 @@ priv fn dispatch(mut d:Desktop,raw:str) needs { Browser, Canvas, Input } fails {
                 peek_stream.dock(mut d.keys,dock,d.now)
             }
             let _ = act(mut d,move actions)
+            if kind == "key" {
+                Browser.message("modifiers","{\"latched\":${std.json.encode(d.keys.latched)},\"locked\":${std.json.encode(d.keys.locked)}}")
+            }
         },
     }
 }

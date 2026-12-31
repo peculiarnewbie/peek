@@ -101,6 +101,11 @@ pub fn input(handle: u64, id: u64, now: f64, kind: u32, flags: u32, code: [u8], 
         let a = peek_stream.paste(mut d.keys, text)
         return act(mut d, move a)
     } else if kind == 12 { Input.lock() }
+    else if kind == 13 {
+        if d.s.view_only || d.s.blocked { return false }
+        point(mut d,.Wheel { delta:peek_stream.Point { y:-y*1.25 }, mode:0 })
+        return true
+    }
     else if kind >= 20 && kind <= 24 {
         let touch = flags & 256 != 0
         let locked = flags & 512 != 0

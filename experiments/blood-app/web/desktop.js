@@ -134,6 +134,15 @@ const browser = {
   peek_message(p,n,q,m) {
     const t=text(p,n), data=text(q,m);
     if (t==='renew') { if (plugin && parent!==window) parent.postMessage({t:'renew-ticket'},'*'); return; }
+    if (t==='modifiers') {
+      const {latched,locked}=JSON.parse(data);
+      for (const key of document.querySelectorAll('[data-mod]')) {
+        const code=key.dataset.code;
+        key.classList.toggle('locked',locked.includes(code));
+        key.setAttribute('aria-pressed',String(locked.includes(code)||latched.includes(code)));
+      }
+      return;
+    }
     if (t==='frames') { notify(t,{value:data}); return; }
     let value;
     try { value=JSON.parse(data); } catch { return; }
@@ -449,6 +458,7 @@ export function stream(id,cmd) {
   const n = load(JSON.stringify(cmd));
   wasm.peek_command(handle,performance.now(),scratch,n);
 }
+export function scrollStrip(dy) { input(13,0,null,0,0,dy); }
 export function touch(direct) { input(4,+direct); }
 export function connect(send,id,host,token,cfg,active) {
   deliver=send;
@@ -473,7 +483,7 @@ export const ready = loaded.then(() => {
   // Leave bandwidth and compilation to the first picture. A machine
   // waiting on a socket still gets controls after a short timeout.
   const mount=()=>import(new URL('app.js',import.meta.url)).then(m=>
-    m.mount({connect,stop,stream,touch,wipe,storageLost},plugin?'':originalHash,wasm.bw_call?wasm:null));
+    m.mount({connect,stop,stream,touch,wipe,storageLost,scrollStrip},plugin?'':originalHash,wasm.bw_call?wasm:null));
   if (!handle) return mount();
   const deadline=setTimeout(unblock,350);
   painted.then(()=>{ clearTimeout(deadline); setTimeout(mount,0); });

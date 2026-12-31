@@ -1,6 +1,6 @@
 namespace peek_web
 @derive(Copy)
-pub struct Adapter {}
+pub struct Adapter { plugin:bool = false }
 priv fn icon(mut v:web.View<peek_core.Msg>, i:peek_core.Icon) {
     let name = match i { .None => return, .Pause => "pause",.Play => "play",.Sliders => "sliders",.Chart => "chart",.Expand => "expand",.Shrink => "shrink",.Pin => "pin",.X => "x",.Chev => "chev",.Shield => "shield",.Trackpad => "trackpad",.Hand => "hand",.Keyboard => "keyboard",.Backspace => "backspace",.Enter => "enter",.Monitor => "monitor",.Back => "back",.Plus => "plus",.Qr => "qr",.Copy => "copy",.Check => "check",.Star => "star",.Undo => "undo",.Picture => "picture",.Gear => "gear",.Puzzle => "puzzle",.Keys => "keys",.Download => "download",.Out => "out",.Grid => "grid",.List => "list", }
     v.el("svg",class:"i") { v => v.el("use") { v => v.attr("href","#i-$name") } }
@@ -13,10 +13,10 @@ priv fn action(mut v:web.View<peek_core.Msg>, b:peek_core.Button, cls:str) {
         if b.kind == .Link { v.attr("href",b.href) }
         else if b.enabled { v.on_click(b.msg.clone()) }
         if b.kind != .Link && b.kind != .Primary { v.aria(.Pressed(b.selected)) }
-        if b.kind == .Icon { v.aria(.Label(b.label.clone())) }
+        if b.kind == .Icon || cls == "tb" { v.aria(.Label(b.label.clone())) }
         if b.icon != .Out { icon(mut v,b.icon) }
         if b.kind != .Icon {
-            if b.icon == .None || b.kind == .Link { v.text(b.label) }
+            if b.icon == .None || (b.kind == .Link && b.icon != .Back) { v.text(b.label) }
             else { v.span { v => v.text(b.label) } }
         }
         if b.icon == .Out && b.kind != .Icon { icon(mut v,b.icon) }
@@ -300,7 +300,18 @@ priv fn settings_row(mut v:web.View<peek_core.Msg>, r:peek_core.SettingsRow) {
             match r.control {
                 .Value => {},
                 .Choice(opts) => choose(mut v,opts),
-                .Switch(b) => action(mut v,b,"modchip"),
+                .Switch(b) => v.div(class:"seg",role:"radiogroup",label:r.title) { v =>
+                    for on in [false,true] {
+                        v.el("button",role:"radio") { v =>
+                            v.aria(.Checked(b.selected == on))
+                            if b.enabled && b.selected != on {
+                                v.attr("data-action",b.key)
+                                v.on_click(b.msg.clone())
+                            }
+                            v.text(if on { "On" } else { "Off" })
+                        }
+                    }
+                },
                 .Actions(actions) => buttons(mut v,actions,"btn small alt"),
                 .PairCode { id,code,duration,.. } => v.div(class:"pair") { v =>
                     if id != 0 { v.div(class:"qr") { v => v.attr("data-qr","$id") } }
@@ -367,7 +378,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
     }
     fn pair(kit:Self,mut v:web.View<peek_core.Msg>,f:peek_core.PairForm) {
         v.div(id:"pairhere") { v => v.div(class:"card panel") { v =>
-            v.cls_text("div","t",f.title); v.div(class:"s") { v => paragraph(mut v,f.help) }
+            icon(mut v,.Monitor); v.cls_text("div","t",f.title); v.div(class:"s") { v => paragraph(mut v,f.help) }
             v.el("form",class:"mform-row") { v => editor(mut v,f.code,"field"); action(mut v,f.submit,"btn") }
             if !f.error.is_empty() { v.cls_text("p","err",f.error) }
         } }
@@ -378,6 +389,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
             v.attr("style","z-index:8")
             v.nav(id:"s-nav") { v =>
                 for b in p.sections {
+                    if kit.plugin && (b.key == "plugins" || b.key == "machines") { continue }
                     v.el("button",class:"s-tab") { v =>
                         if b.selected { v.attr("aria-current","page") }
                         v.on_click(b.msg.clone()); icon(mut v,b.icon); v.span { v => v.text(b.label) }
@@ -406,7 +418,9 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
     fn toolbar(kit:Self,mut v:web.View<peek_core.Msg>,bar:peek_core.Toolbar) {
         v.div(id:"bar",class:if bar.open { "panel open" } else { "panel" }) { v =>
             if !bar.failure.is_empty() { v.cls_text("p","panel toolbar-error",bar.failure) }
-            v.div(id:"status") { v =>
+            v.div(id:"status",role:"button",label:bar.label) { v =>
+                v.attr("tabindex","0")
+                v.attr("aria-expanded",if bar.open { "true" } else { "false" })
                 v.leaf("span",id:"dot",class:match bar.state { .Connecting => "",.Live => "on",.Paused => "asleep" })
                 v.span(id:"status-text") { v => v.text(bar.label) }
             }
@@ -425,7 +439,8 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
         v.div(id:match c.kind { .Message => "msg",.Paused => "sleep",.Blocked => "blocked" },class:"show") { v =>
             v.div(class:"card panel") { v =>
                 icon(mut v,c.icon); if !c.title.is_empty() { v.cls_text("div","t",c.title) }
-                v.cls_text("div","s",c.message); if c.action is .Some(b) { action(mut v,b,"btn") }
+                v.cls_text("div","s",c.message)
+                if c.action is .Some(b) { action(mut v,b,if c.kind == .Paused { "btn resume" } else { "btn" }) }
             }
         }
     }
@@ -529,7 +544,14 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                             v.el(if gap { "div" } else { "button" },class:if gap { "key gap" } else { "key" }) { v =>
                                 v.attr("style","flex-grow:${k.width}")
                                 match k.kind {
-                                    .Key(code) => { v.attr("data-code",code);v.attr("aria-label",code);v.text(peek_stream.key_label(code,.Other)) },
+                                    .Key(code) => {
+                                        v.attr("data-code",code)
+                                        v.attr("aria-label",peek_stream.key_label(code,.Other))
+                                        if peek_stream.modifier(code) is .Some(m) {
+                                            v.attr("data-mod","1")
+                                            v.text(peek_stream.mod_label(m,.Other))
+                                        } else { v.text(dock_name(code)) }
+                                    },
                                     .Function => { v.on_click(p.function.clone()); v.text("Fn") },
                                     .Text => { v.on_click(p.text.clone());v.text("Text") },
                                     .Gap => {},
@@ -604,4 +626,14 @@ pub fn combo(c:peek_core.Chord) -> peek_stream.Combo {
 pub fn label(c:peek_core.Chord) -> str {
     if c.mods.is_empty() && peek_stream.modifier(c.key) is .Some(m) { return peek_stream.mod_label(m,.Other) }
     peek_stream.combo_label(combo(c),.Other)
+}
+
+priv fn dock_name(code:str) -> str {
+    match code {
+        "Escape" => "Esc", "Backspace" => "⌫", "Enter" | "NumpadEnter" => "↵", "CapsLock" => "Caps",
+        "PageUp" => "PgUp", "PageDown" => "PgDn", "Insert" => "Ins", "Delete" => "Del",
+        "PrintScreen" => "PrtSc", "ScrollLock" => "ScrLk", "NumLock" => "Num", "ContextMenu" => "Menu",
+        "ArrowUp" => "↑", "ArrowDown" => "↓", "ArrowLeft" => "←", "ArrowRight" => "→",
+        _ => peek_stream.key_label(code,.Other),
+    }
 }

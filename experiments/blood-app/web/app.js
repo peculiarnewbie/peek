@@ -211,13 +211,22 @@ const service={
   },
 };
 
+function placeKeys() {
+  const menu=$('#keys-menu'), key=$('#bar [data-action=keys]');
+  if (!menu || !key) return;
+  const r=key.getBoundingClientRect(), margin=8+menu.offsetWidth/2;
+  menu.style.left=Math.min(innerWidth-margin,Math.max(margin,r.left+r.width/2))+'px';
+  menu.style.top=($('#bar').getBoundingClientRect().bottom+8)+'px';
+}
 function resize() {
+  placeKeys();
   document.body.style.setProperty('--bottom-inset',($('#kbd')?.offsetHeight??0)+'px');
   if ($('#stats')) dispatch('resize',{x:innerWidth,y:innerHeight,panel:$('#stats').offsetWidth});
 }
 let drag, dock, panel, dialog, settings;
 const observer=new ResizeObserver(resize);
 function reconcile() {
+  placeKeys();
   const home=!!$('#devices');
   for (const img of document.querySelectorAll("img[data-jpeg]")) { const url="data:image/jpeg;base64,"+img.dataset.jpeg; if (img.src!==url) img.src=url; }
   document.body.classList.toggle('home',home);
@@ -251,7 +260,8 @@ function events() {
       service.tiles();
       if (!e.newValue) desktop?.storageLost(e.key);
     }
-    if (e.key==='peek-settings' || (e.key==='peek-token' && direct && !plugin)) location.reload();
+    if (e.key==='peek-settings') dispatch('settings',{data:storage()});
+    if (e.key==='peek-token' && direct && !plugin) location.reload();
     if (!direct && e.key==='peek-machines') {
       const identities=raw=>JSON.stringify(JSON.parse(raw||'[]').map(m=>[m.id,m.host,m.token]));
       try { if (identities(e.oldValue)!==identities(e.newValue)) location.reload(); } catch {}
@@ -273,6 +283,9 @@ function events() {
     if (key && !e.detail) for (const down of [true,false]) desktop?.stream(session,{t:'key',code:key.dataset.code,down});
   });
   document.addEventListener('keydown',e=>{
+    if (e.target.id==='status' && (e.key===' ' || e.key==='Enter')) {
+      e.preventDefault(); dispatch('bar'); return;
+    }
     if (capture) {
       e.preventDefault(); e.stopImmediatePropagation();
       const {id,key}=capture;
@@ -289,7 +302,14 @@ function events() {
       e.preventDefault(); $('#kbd [data-action="send"]').click();
     }
   },true);
+  let strip;
+  const held=new Map();
   document.addEventListener('pointerdown',e=>{
+    if ($('#keys-menu') && !e.target.closest('#keys-menu,#bar [data-action=keys]')) dispatch('escape');
+    if (e.target.id==='scroll-strip' && !strip) {
+      e.preventDefault(); e.target.setPointerCapture(e.pointerId);
+      strip={id:e.pointerId,y:e.clientY}; e.target.classList.add('held'); return;
+    }
     if (e.button!==0) return;
     const head=e.target.closest('#stats-head'), key=e.target.closest('[data-code]');
     if (head && !e.target.closest('button')) {
@@ -299,15 +319,24 @@ function events() {
     if (key) {
       e.preventDefault(); key.setPointerCapture(e.pointerId);
       desktop?.stream(session,{t:'key',code:key.dataset.code,down:true});
+      if (key.hasAttribute('data-mod')) {
+        const id=session, code=key.dataset.code;
+        held.set(e.pointerId,setTimeout(()=>desktop?.stream(id,{t:'key',code,down:true,lock:true}),500));
+      }
     }
   });
   document.addEventListener('pointermove',e=>{
+    if (strip?.id===e.pointerId) {
+      desktop?.scrollStrip(e.clientY-strip.y); strip.y=e.clientY;
+    }
     if (e.pointerId===drag) dispatch('move',{id:drag,x:e.clientX,y:e.clientY});
     const chart=e.target.closest('#chart');
     if (chart) dispatch('hover',{x:e.clientX-chart.getBoundingClientRect().left,y:chart.clientWidth});
   });
   document.addEventListener('pointerout',e=>{ if (e.target.id==='chart') dispatch('leave'); });
   document.addEventListener('lostpointercapture',e=>{
+    clearTimeout(held.get(e.pointerId)); held.delete(e.pointerId);
+    if (strip?.id===e.pointerId) { strip=undefined; e.target.classList.remove('held'); }
     if (drag===e.pointerId) { dispatch('end',{id:drag}); drag=undefined; focus(); }
     const key=e.target.closest?.('[data-code]');
     if (key) desktop?.stream(session,{t:'key',code:key.dataset.code,down:false});
@@ -328,6 +357,10 @@ export async function mount(live,hash,ex) {
   dispatch('init',{on:direct,plugin,touch,origin:location.origin,ua:navigator.userAgent,hidden:document.hidden,
     lock:!!navigator.keyboard?.lock,scan:!!(navigator.mediaDevices?.getUserMedia && window.BarcodeDetector),
     tiles:!!(isSecureContext && navigator.storage?.getDirectory && window.Worker && window.OffscreenCanvas)});
+  if (!direct) navigator.permissions?.query({name:'local-network-access'}).then(status=>{
+    const report=()=>dispatch('denied',{on:status.state==='denied'});
+    status.addEventListener('change',report); report();
+  }).catch(()=>{});
   if (!plugin && isSecureContext) navigator.serviceWorker?.register('/sw.js').catch(()=>{});
 }
 if (!direct) void mount(null,location.hash);

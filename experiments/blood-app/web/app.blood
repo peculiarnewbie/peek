@@ -16,7 +16,11 @@ priv fn initial(move _p: Props) -> Page {
 
 priv fn draw(page:Page, mut v:web.View<Ui>) {
     v.scope("peek",|move m:peek_core.Msg| -> Ui { .Action(move m) }) { mut sub =>
-        peek_core.draw(page.state,Adapter {},mut sub)
+        peek_core.draw(page.state,Adapter { plugin:page.plugin },mut sub)
+        let s = page.state
+        if s.touch && s.pref("scroll-strip") == "1" && s.desktop.live && !s.desktop.view_only && peek_core.active(s) {
+            sub.leaf("div",id:"scroll-strip")
+        }
     }
 }
 
@@ -179,6 +183,12 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
         "history" => .History(value),
         "fragment" => .Fragment(value),
         "probe" => .Probe,
+        "denied" => .AccessDenied(on),
+        "settings" => {
+            page.state.settings = peek_core.settings_from(data)
+            if session != 0 { command(mut c,session,.Configure(peek_core.config(page.state))) }
+            return
+        },
         "hidden" => .Hidden(on),
         "focused" => .Control(.Focused(on)),
         "full" => {
