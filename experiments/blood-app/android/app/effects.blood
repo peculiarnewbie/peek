@@ -81,7 +81,8 @@ priv fn effect(mut s: Screen, e: peek_core.Effect) needs { Host, ui.WindowHost }
             }
             preferences(mut s)
         },
-        .LockKeys(_) | .Reload => {},
+        .LockKeys(_) => {},
+        .Reload => Host.command(owner,49,0,0,[],[]),
     }
 }
 

@@ -13,6 +13,11 @@ final class Pages {
     private final MainActivity activity;
     private PluginWebView web;
     private long document, serial;
+    // The provider sends metadata followed by WebMessage array buffers. Only
+    // publish a handle once the last byte has reached the private cache.
+    private JSONObject pending;
+    private File receiving;
+    private String reference;
     private record Upload(File file, long size, String ref) {}
     private final ConcurrentHashMap<Long,Upload> files = new ConcurrentHashMap<>();
     Pages(MainActivity activity) { this.activity = activity; }
@@ -42,18 +47,43 @@ final class Pages {
     private void receive(String what,Object event) {
         if (!(event instanceof JSONObject envelope) || document == 0 || envelope.optLong("id") != document) return;
         if (what.equals("frameLoad")) { activity.event(document,45,null); return; }
+        if (what.equals("frameFile")) {
+            if (pending != null && receiving.getPath().equals(envelope.optString("path"))) {
+                sendFile(pending,receiving,reference,envelope.optBoolean("whole"));
+                pending = null;
+            }
+            return;
+        }
         if (!what.equals("frameMessage")) return;
         JSONObject data = envelope.optJSONObject("data");
         if (data == null) return;
         try {
+            String ref = data.optString("ref");
+            if ("peek-cancel-machine".equals(data.optString("t"))) {
+                if (ref.equals(reference)) pending = null;
+                files.entrySet().removeIf(e -> e.getValue().ref.equals(ref));
+            }
             if (data.remove("file") instanceof JSONObject file) {
                 File path = new File(file.getString("path"));
                 long size = file.getLong("size");
                 File folder = new File(activity.getCacheDir(),"pages");
                 if (size < 0 || size > (64L<<20) || !folder.equals(path.getParentFile()) || !path.isFile()) return;
-                files.put(++serial,new Upload(path,size,data.optString("ref")));
                 file.remove("path");
-                envelope.put("file",file).put("resource",serial);
+                envelope.put("file",file);
+                if (size == 0) sendFile(envelope,path,ref,true);
+                else { pending = envelope; receiving = path; reference = ref; }
+                return;
+            }
+            activity.event(document,46,envelope.toString().getBytes(UTF_8));
+        } catch (JSONException ignored) {}
+    }
+
+    private void sendFile(JSONObject envelope,File path,String ref,boolean complete) {
+        try {
+            long size = envelope.getJSONObject("file").getLong("size");
+            if (complete && path.isFile() && path.length() == size) {
+                files.put(++serial,new Upload(path,size,ref));
+                envelope.put("resource",serial);
             }
             activity.event(document,46,envelope.toString().getBytes(UTF_8));
         } catch (JSONException ignored) {}
@@ -79,6 +109,7 @@ final class Pages {
     void close(long id) {
         if (document != id && id != 0) return;
         if (web != null) web.closeAll();
+        pending = null;
         files.clear();
         document = 0;
     }

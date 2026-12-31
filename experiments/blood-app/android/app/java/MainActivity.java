@@ -149,7 +149,7 @@ public final class MainActivity extends Activity {
 
     private static Request request(byte[] address, byte[] origin) {
         String url = text(address);
-        if (Build.TEST) url = url.replaceFirst("^(?:wss|https)://peek\\.test:19321/", "http://127.0.0.1:19321/");
+        if (Build.TEST) url = url.replaceFirst("^(?:wss|https)://peek\\.test:1932([12])/", "http://127.0.0.1:1932$1/");
         return new Request.Builder().url(url).header("Origin", text(origin)).header("Cache-Control", "no-store").build();
     }
 
@@ -304,6 +304,7 @@ public final class MainActivity extends Activity {
             case 67 -> tiles.stop();
             case 68 -> ui.postAtTime(() -> event(id,68,null),at);
             case 48 -> ui.post(() -> { aside = at != 0; pages.resize(aside); });
+            case 49 -> ui.post(this::recreate);
         }
     }
 

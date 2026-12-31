@@ -14,6 +14,7 @@ function read(name:string) {
 }
 const groups = {still:read('still'),scroll:read('scroll'),video:read('video'),vp8:read('vp8')};
 let tiles=false,pcache='';
+let uploaded=false;
 let rich=false, bad=false, pageReply=false, reject=false;
 let mode:keyof typeof groups='still', client:Bun.ServerWebSocket<unknown>|undefined;
 let frames=groups.still, index=0, opens=0, sent=0, start=0, end=0, playing=false, times:number[]=[];
@@ -23,18 +24,64 @@ function next(){
   sent=performance.now();
   client.sendBinary(frames[index++]);
 }
+const sample=1048577;
+function description(id:string){
+  return Response.json({t:'operations',machine:id,viewOnly:false,installation:'sim',contract:'files.v1',
+    operations:{save:{label:'Save a sample',file:true,effect:'write'}}});
+}
+// Optional second private endpoint. Verify the entire byte stream in memory.
+// Neither test endpoint opens a file from the request.
+if(process.env.FILES==='1')Bun.serve({
+  hostname:'127.0.0.1',port:19322,
+  async fetch(req){
+    const path=new URL(req.url).pathname;
+    const receiver={...about,name:'Receiver',id:'fedcba9876543210',providers:[{name:'files',frame:true}]};
+    if(path==='/.well-known/peek')return Response.json(receiver);
+    if(path==='/api/pair' && req.method==='POST')return Response.json({...receiver,token});
+    if(req.headers.get('authorization')==='Bearer '+token && req.method==='POST'){
+      if(path==='/api/operations/files'){
+        const m=await req.json();
+        if(m.t==='describe')return description(receiver.id);
+        if(m.t==='grant' && m.source===about.id && m.file?.size===sample && m.file?.name==='sample.bin')
+          return Response.json({t:'grant',grant:'local-only'});
+      }
+      if(path==='/api/operations/files/file' && req.headers.get('x-peek-grant')==='local-only'
+          && req.headers.get('x-peek-source')===about.id){
+        const data=new Uint8Array(await req.arrayBuffer());
+        uploaded=data.length===sample && data.every(b=>b===75);
+        return Response.json({t:'result',value:uploaded});
+      }
+    }
+    return new Response('missing',{status:404});
+  }
+});
 const server=Bun.serve({
   hostname:'127.0.0.1',port:19321,
   async fetch(req,server) {
     const url=new URL(req.url);
     if(url.pathname==='/.well-known/peek')return Response.json(rich ? {...about,
       providers:[{name:'files',frame:true}], plugins:{items:[{name:'files',kind:'local',description:'Test files',on:true,missing:[]}],at:1,remoteInstall:false,viewOnly:false}} : about);
+    if(url.pathname==='/api/operations/files' && req.method==='POST' &&
+        req.headers.get('authorization')==='Bearer '+token && (await req.json()).t==='describe')return description(about.id);
     if(url.pathname==='/api/frame/files' && req.method==='POST' && (await req.json()).token===token)
       return Response.json({path:'/p/files/',ticket:'fixture',viewOnly:false,remote:true});
     if(url.pathname==='/p/files/')return new Response(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
       <body style="background:#161615;color:#eee;font:18px sans-serif">Test files
       <script>addEventListener('message', e => {if(e.source===parent && e.origin==='https://peek.peculiarnewbie.com' && e.data.t==='peek-capabilities') {
         document.body.append(' · connected');fetch('/ready',{method:'POST'}) }});
+        if(${process.env.FILES==='1'}){
+          const go=document.createElement('button');go.style='display:block;padding:24px;margin:24px';
+          go.textContent='Send sample';
+          go.onclick=()=>parent.postMessage({t:'peek-pick-machine',ref:'remote:1',operation:'save'},'*');
+          document.body.append(go);
+          addEventListener('message',e=>{
+            const m=e.data;
+            if(e.source!==parent || e.origin!=='https://peek.peculiarnewbie.com'||m.t!=='peek-machine-result')return;
+            if(m.ref==='remote:1' && m.value)parent.postMessage({t:'peek-invoke-machine',ref:'remote:2',handle:m.value,args:null,
+              file:new File([new Uint8Array(${sample}).fill(75)],'sample.bin')},'*');
+            else go.textContent=m.value===true?'Received':'Refused';
+          });
+        }
         parent.postMessage({t:'peek-hello'},'*')</script>`,{headers:{'Content-Type':'text/html'}});
     if(url.pathname==='/android/app.json'){
       const feed=Bun.file(import.meta.dir+'/../.out/test-feed/app.json');
@@ -52,7 +99,7 @@ const server=Bun.serve({
       pcache=tiles ? url.searchParams.get('pcache')||'' : '';
       video=url.searchParams.get('vid')||'';scale=url.searchParams.get('scale')||'';return;
     }
-    if(url.pathname==='/state')return Response.json({mode,opens,video,scale,pageReply,pcache,connected:!!client,index,total:frames.length,events,times,elapsed:end-start});
+    if(url.pathname==='/state')return Response.json({mode,opens,video,scale,pageReply,pcache,uploaded,connected:!!client,index,total:frames.length,events,times,elapsed:end-start});
     if(req.method==='POST'){
       const op=url.pathname.slice(1);
       if(op==='tiles')tiles=true;
