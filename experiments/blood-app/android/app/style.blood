@@ -1,0 +1,125 @@
+namespace peek_phone
+
+pub const PAGE: u32 = 0x0d0d0du32
+const PANEL: u32 = 0x191918u32
+const RAISED: u32 = 0x2c2c2au32
+const INK: u32 = 0xf0efecu32
+const INK_2: u32 = 0xc3c2b7u32
+const MUTED: u32 = 0x898781u32
+const BLUE: u32 = 0x3987e5u32
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn line_ink() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.10) }
+
+priv fn typeface(size: f32, face: u8, line: f32) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, line_height: line, trim_line_height: false }
+}
+
+priv fn ink(size: f32, face: u8, line: f32, color: u32) -> ui.Style {
+    ui.Style { font: typeface(size, face, line), color: .Some(rgb(color)) }
+}
+
+priv fn stroke(color: u32, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: rgb(color), caps: ui.CAP_ROUND }
+}
+
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// A rounded rectangle's outline, as an SVG <rect rx> strokes it.
+priv fn outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.line(at(x + r, y), at(x + w - r, y), st)
+    c.line(at(x + w, y + r), at(x + w, y + h - r), st)
+    c.line(at(x + w - r, y + h), at(x + r, y + h), st)
+    c.line(at(x, y + h - r), at(x, y + r), st)
+    c.quad_bezier(at(x, y + r), at(x, y), at(x + r, y), st)
+    c.quad_bezier(at(x + w - r, y), at(x + w, y), at(x + w, y + r), st)
+    c.quad_bezier(at(x + w, y + h - r), at(x + w, y + h), at(x + w - r, y + h), st)
+    c.quad_bezier(at(x + r, y + h), at(x, y + h), at(x, y + h - r), st)
+}
+
+priv fn logo(mut v: ui.View<Msg>) {
+    let tile = v.style(ui.Style { bg: .Some(rgb(0x141413u32)), radius: 7.0 })
+    v.canvas_static_styled("logo", ui.Size { w: 28.0, h: 28.0 }, tile) { mut c =>
+        let k = 28.0 / 512.0
+        let st = stroke(INK, 22.0 * k)
+        outline(mut c, 136.0 * k, 160.0 * k, 240.0 * k, 166.0 * k, 22.0 * k, st)
+        c.line(at(206.0 * k, 372.0 * k), at(306.0 * k, 372.0 * k), st)
+        let dot = at(256.0 * k, 243.0 * k)
+        c.line(dot, at(dot.x + 0.01, dot.y), stroke(0x0ca30cu32, 60.0 * k))
+    }
+}
+
+priv fn figure(mut v: ui.View<Msg>, key: str, value: str, what: str) {
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        let big = v.style(ink(15.0, ui.FACE_SEMIBOLD, 21.0, INK))
+        let small = v.style(ink(11.5, ui.FACE_REGULAR, 15.5, MUTED))
+        v.text("dt", value, big)
+        v.text_box("dd", what, .Fill, .Hug, small)
+    }
+}
+
+const GOOD:u32 = 0x0ca30c
+priv fn dot(mut v:ui.View<Msg>,shade:u32) {
+    v.spacer_styled("dot",.Fixed { pt:8.0 },.Fixed { pt:8.0 },v.style(ui.Style { radius:4.0,bg:.Some(color(shade)) }))
+}
+priv fn rule(mut v:ui.View<Msg>,key:str) {
+    v.spacer_styled(key,.Fill,.Fixed {pt:1.0},v.style(ui.Style { bg:.Some(line_ink()) }))
+}
+priv fn gap(mut v:ui.View<Msg>,key:str,h:f32) { v.spacer(key,.Fill,.Fixed {pt:h}) }
+priv fn label_style(size:f32,h:f32,shade:u32,strong:bool) -> ui.Style {
+    ink(size,if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR },h,shade)
+}
+priv fn copy(mut v:ui.View<Msg>,key:str,text:str,size:f32,h:f32,shade:u32,strong:bool) {
+    if !text.is_empty() { v.text_box(key,text,.Fill,.Hug,v.style(label_style(size,h,shade,strong))) }
+}
+priv fn panel(mut v:ui.View<Msg>) -> ui.Box {
+    let style = v.style(ui.Style { bg:.Some(color(PANEL)),radius:12.0,border_w:1.0,border:.Some(line_ink()) })
+    ui.Box { style,gap:9.0,pad:ui.Insets.all(17.0) }
+}
+priv fn line(mut v:ui.View<Msg>,key:str,text:str,tone:peek_core.Tone) {
+    let shade = match tone { .Normal => INK,.Good => GOOD,.Warning => 0xfab219u32,
+        .Error => 0xff857bu32,.Busy => 0x88bcffu32,.Quiet => MUTED }
+    copy(mut v,key,text,if tone==.Quiet { 12.0 } else { 13.0 },18.0,shade,false)
+}
+priv fn heading(mut v:ui.View<Msg>,key:str,text:str) {
+    if text.is_empty() { return }
+    copy(mut v,key,text,16.0,22.4,INK,true)
+    v.describe_heading()
+}
+priv fn action(b:peek_core.Button) -> Msg {
+    if !b.enabled { .Core(.Nothing) }
+    else if b.msg is .Nothing && !b.href.is_empty() { .Link(b.href.clone()) }
+    else { .Core(b.msg.clone()) }
+}
+priv fn tap(mut v:ui.View<Msg>,b:peek_core.Button) {
+    let quiet = b.kind is .Quiet | .Link
+    let tag = b.kind == .Tag
+    let main = b.kind == .Primary
+    let bg:Option<ui.Color> = if main { .Some(color(BLUE)) } else if b.selected || (!quiet && !tag) { .Some(color(RAISED)) } else { .None }
+    let shade = if main { 0xffffffu32 } else if quiet || tag { INK_2 } else { INK }
+    let style = v.style(ui.Style { text_align:.Some(.Center),bg,pressed_bg:.Some(color(0x383835)),
+        border_w:if tag { 1.0 } else { 0.0 },border:if tag { .Some(line_ink()) } else { .None },
+        radius:if tag { 14.0 } else { 8.0 },opacity:if b.enabled { 1.0 } else { 0.5 },
+        pad:if main { ui.Insets.xy(16.0,8.0) } else if tag { ui.Insets.xy(8.0,4.0) }
+            else if quiet { ui.Insets.all(0.0) } else { ui.Insets.xy(12.0,5.0) },
+        ..label_style(if tag { 12.0 } else { 13.0 },18.0,shade,!quiet && !tag) })
+    v.button_box(b.key,b.label,.Hug,.Hug,style,action(b))
+}
+priv fn compact(mut v:ui.View<Msg>,b:peek_core.Button) { tap(mut v,b) }
+
+priv fn tabs(mut v:ui.View<Msg>,list:Vec<peek_core.Button>) {
+    let style = v.style(ui.Style { bg:.Some(color(PANEL)),border_w:1.0,border:.Some(line_ink()),radius:19.0 })
+    v.row("pill",ui.Box { style,w:.Hug,gap:2.0,pad:ui.Insets.all(4.0) }) { mut v =>
+        for b in list {
+            let item = v.style(ui.Style { bg:if b.selected { .Some(color(RAISED)) } else { .None },
+                radius:15.0,pad:ui.Insets.xy(10.0,6.0),..label_style(13.0,18.0,if b.selected { INK } else { INK_2 },false) })
+            v.button_box(b.key,b.label,.Hug,.Hug,item,action(b))
+            v.describe_radio(b.selected)
+        }
+    }
+}
+
+priv fn footer(mut v:ui.View<Msg>,h:peek_core.Header) {
+    gap(mut v,"before-foot",8.0)
+    line(mut v,"foot",h.footer,.Quiet)
+}

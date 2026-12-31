@@ -82,7 +82,7 @@ impl ui.App<Msg> for Panel {
         let full = state.app.open || !state.confirm.is_empty() || state.pairing.scan != 0 || state.op.step is .Choose | .Approve
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
-        let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x191918)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
+        let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x1a1a19)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
         let kit = Adapter { images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
@@ -128,8 +128,8 @@ impl ui.App<Msg> for Panel {
             else {
                 let key = if full { "dialog" } else if screen { "desktop" } else if state.pairing.open { "pair" } else { state.path.clone() }
                 v.scroll(key,ui.Box { h:.Fill }) { mut v =>
-                    let pad = if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(16.0,20.0) }
-                    v.col("page",ui.Box { gap:14.0,pad }) { mut v =>
+                    let pad = if screen { ui.Insets.all(0.0) } else { ui.Insets.xy(std.num.max(16.0f32,(kit.width-760.0)/2.0),28.0) }
+                    v.col("page",ui.Box { gap:if state.machines.is_empty() { 18.0 } else { 14.0 },pad }) { mut v =>
                         if state.pairing.open && !full { kit.pair(mut v,peek_core.pair_form(state)) }
                         else { peek_core.draw(state,kit,mut v) }
                     }
