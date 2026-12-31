@@ -1,0 +1,197 @@
+namespace peek_core
+
+pub fn draw_toolbar<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
+    let d = s.desktop
+    kit.part(mut v,.Toolbar,"toolbar",m.name) { mut v =>
+        if !s.direct { kit.action(mut v,destination("/","All machines",false)) }
+        for app in shortcut_apps(m) { kit.action(mut v,button("app-$app",app,.Frame(.Open(app.clone(),"")))) }
+        for p in m.panels {
+            if p.toolbar && !p.view.is_null() && pinned(s,m.id,p.name) && advertised(m,p.name,"toolbar") {
+                kit.item(mut v,"pin-${p.name}",p.view,p.write == 0 && text(p.view,"disabled").is_empty(),.Provider(.Press(p.version,0)))
+            }
+        }
+        kit.action(mut v,button("sleep",if d.sleeping { "Resume" } else { "Pause" },.Control(.Sleep(!d.sleeping))))
+        kit.action(mut v,button("settings","Settings",.Settings("stream",if s.direct { "" } else { s.current.clone() })))
+        let open = s.pref("stats") == "open"
+        kit.action(mut v,Button { selected:open,..button("stats","Stats",.Preference("stats",if open { "off" } else { "open" })) })
+        if !d.view_only {
+            kit.action(mut v,Button { selected:d.keys,..button("send","Send keys",.Control(.Keys)) })
+            kit.action(mut v,Button { selected:d.keyboard,..button("keyboard","Keyboard",.Control(.Keyboard)) })
+        }
+        kit.action(mut v,button("full",if d.fullscreen { "Exit fullscreen" } else { "Fullscreen" },.Control(.Fullscreen)))
+        toggle(s,kit,mut v,"pin","Pin",false)
+    }
+}
+
+pub fn draw_send_keys<V,K: Kit<V>>(s: State, m: Machine, kit: K, mut v: V) {
+    let cfg = config(s)
+    let windows = text(m.data,"os") == "windows"
+    let sas = text(m.data,"sas")
+    kit.part(mut v,.SendKeys,"send-keys","Pressed on the machine") { mut v =>
+        for k in built_ins(windows) {
+            if hidden_combo(field(cfg,"hideKeys"),k) { continue }
+            if text(k,"key") == "Delete" {
+                if sas.is_empty() { continue }
+                kit.action(mut v,Button { enabled:sas == "ready",..button("sas","Ctrl+Alt+Del · Security screen",.Control(.Send(.Sas))) })
+                if sas == "service" { kit.note(mut v,"service","It needs peek running as a service there (peek install --service).") }
+                else if sas == "policy" { kit.note(mut v,"policy","Windows there does not take it from peek yet.") }
+                if !s.desktop.sas.is_empty() { kit.note(mut v,"reply",s.desktop.sas) }
+            } else { kit.item(mut v,text(k,"key"),k,true,.Control(.Send(.Combo(k.clone())))) }
+        }
+        let own = elements(field(cfg,"sendKeys"))
+        for i in 0u64..own.len() { kit.item(mut v,"own-$i",own[i],true,.Control(.Send(.Combo(own[i].clone())))) }
+        kit.action(mut v,button("change","Change these…",.Settings("keyboard",if s.direct { "" } else { m.id.clone() })))
+    }
+}
+
+/// The layer and row geometry belong here. Labels and key handling belong to stream.
+pub fn draw_keyboard<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+    kit.part(mut v,.Keyboard,"keyboard","Keyboard") { mut v =>
+        if s.desktop.text_dock {
+            kit.editor(mut v,.Draft,"Type on the machine",s.desktop.draft,true)
+            kit.action(mut v,button("send","Send",.Control(.SendDraft)))
+            kit.action(mut v,button("keys","Keys",.Control(.Dock(false))))
+        } else if s.desktop.fn_keys {
+            kit.keyboard_row(mut v,0,["Escape","F1","F2","F3","F4","gap","NumLock","NumpadDivide","NumpadMultiply","NumpadSubtract","gap","Insert","Home","PageUp","Backspace"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0])
+            kit.keyboard_row(mut v,1,["Tab","F5","F6","F7","F8","gap","Numpad7","Numpad8","Numpad9","NumpadAdd","gap","Delete","End","PageDown","gap"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0])
+            kit.keyboard_row(mut v,2,["gap","F9","F10","F11","F12","gap","Numpad4","Numpad5","Numpad6","gap","gap","gap","ArrowUp","gap","gap"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0])
+            kit.keyboard_row(mut v,3,["ShiftLeft","PrintScreen","ScrollLock","Pause","gap","gap","Numpad1","Numpad2","Numpad3","NumpadEnter","gap","ArrowLeft","ArrowDown","ArrowRight","ShiftRight"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0])
+            kit.keyboard_row(mut v,4,["fn","ControlLeft","MetaLeft","AltLeft","Space","gap","Numpad0","NumpadDecimal","gap","gap","ControlRight","AltRight","MetaRight","text"],
+                [1.0,1.0,1.0,1.0,1.0,0.4,2.0,1.0,1.0,0.4,1.0,1.0,1.0,1.0])
+        } else {
+            kit.keyboard_row(mut v,0,["Backquote","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9","Digit0","Minus","Equal","Backspace"],
+                [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.5])
+            kit.keyboard_row(mut v,1,["Tab","KeyQ","KeyW","KeyE","KeyR","KeyT","KeyY","KeyU","KeyI","KeyO","KeyP","BracketLeft","BracketRight","Backslash"],
+                [1.5,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0])
+            kit.keyboard_row(mut v,2,["CapsLock","KeyA","KeyS","KeyD","KeyF","KeyG","KeyH","KeyJ","KeyK","KeyL","Semicolon","Quote","Enter"],
+                [1.75,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.75])
+            kit.keyboard_row(mut v,3,["ShiftLeft","KeyZ","KeyX","KeyC","KeyV","KeyB","KeyN","KeyM","Comma","Period","Slash","ShiftRight"],
+                [2.25,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.25])
+            kit.keyboard_row(mut v,4,["fn","ControlLeft","MetaLeft","AltLeft","Space","AltRight","MetaRight","ContextMenu","ControlRight","text"],
+                [1.0,1.0,1.0,1.0,5.5,1.0,1.0,1.0,1.0,1.0])
+        }
+    }
+}
+
+priv fn per_sec(kb: f64) -> str {
+    if kb >= 1024.0 { "${std.text.fmt_f64_fixed(kb/1024.0,1)} MB/s" }
+    else { "${std.text.fmt_f64_fixed(kb,if kb < 10.0 { 1 } else { 0 })} KB/s" }
+}
+
+priv fn milliseconds(n: Option<f64>) -> str {
+    let value = n ?? return "–"
+    "${std.text.fmt_f64_fixed(value,if value < 10.0 { 1 } else { 0 })} ms"
+}
+
+pub fn draw_stats<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+    let t = s.stats.shown
+    kit.part(mut v,.Stats,"stats","Stats") { mut v =>
+        toggle(s,kit,mut v,"stats-pin","Pin",false)
+        kit.action(mut v,button("close","Close",.Preference("stats","off")))
+        kit.note(mut v,"fps","${t.frames} fps")
+        kit.note(mut v,"receiving",per_sec(t.bytes_in.to_f64()/1024.0))
+        kit.note(mut v,"latency",milliseconds(latency(s.stats)))
+        kit.chart(mut v,s.stats.rate.view_of())
+        let sum = 0.0f64
+        let peak = 0.0f64
+        for kb in s.stats.rate { sum += kb; if kb > peak { peak = kb } }
+        let count = std.num.max(s.stats.rate.len(),1u64)
+        kit.note(mut v,"rates","Average ${per_sec(sum/count.to_f64())} · Peak ${per_sec(peak)}")
+        kit.note(mut v,"timing","Host ${milliseconds(s.stats.host)} · Round trip ${milliseconds(s.stats.rtt)} · Client ${milliseconds(s.stats.client)}")
+        kit.note(mut v,"totals","Received ${s.stats.total_in} bytes · Sent ${s.stats.total_out} bytes")
+        kit.note(mut v,"first","First frame ${milliseconds(s.stats.first)}")
+        kit.note(mut v,"sending","Sending ${per_sec(t.bytes_out.to_f64()/1024.0)}")
+        if s.stats.latest.is_object() {
+            kit.note(mut v,"motion","Motion quality ${field(s.stats.latest,"bo").encode()} of ${field(s.stats.latest,"max").encode()} steps down")
+            if s.stats.step.is_object() { kit.note(mut v,"step","Last step · ${text(s.stats.step,"why")}") }
+        }
+        for name in keys_of(s.desktop.pages) {
+            let page = field(s.desktop.pages,name)
+            kit.part(mut v,.Section,name,text(page,"title")) { mut v =>
+                let items = elements(field(page,"items"))
+                for i in 0u64..items.len() {
+                    kit.item(mut v,"$name-$i",items[i],text(items[i],"disabled").is_empty(),.PageItem(s.desktop.session,name.clone(),i))
+                }
+            }
+        }
+        kit.action(mut v,Button { enabled:s.stats.recording,..button("download","Download",.Stats(s.desktop.session,.Download)) })
+    }
+}
+
+pub fn draw_desktop<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+    let i = s.index(s.current) ?? return
+    let m = s.machines[i]
+    let d = s.desktop
+    if s.direct && s.pairing.open { draw_pair(s,kit,mut v); return }
+    if !s.page.is_empty() {
+        kit.part(mut v,.Frame,"frame","${s.page} from ${m.name}") { mut v =>
+            if !s.direct {
+                kit.action(mut v,destination("/","Machines",false))
+                let star = "${m.id}/${s.page}"
+                if !s.route.is_empty() { star.push("/${s.route}") }
+                let on = s.pref("favorite") == star
+                kit.action(mut v,Button { selected:on,..button("star","Favorite",.Shortcut("favorite",if on { "" } else { star.clone() })) })
+            }
+            kit.action(mut v,button("screen","Screen",.Frame(.Open("",""))))
+            if s.frame.id != 0 { kit.embed(mut v,s.frame.id,s.page) }
+            else if s.frame.error.is_empty() { kit.note(mut v,"waiting","Opening…") }
+            else { kit.note(mut v,"error",s.frame.error); kit.action(mut v,button("retry","Retry",.Frame(.Renew))) }
+        }
+        return
+    }
+    draw_toolbar(s,m,kit,mut v)
+    if d.sleeping {
+        kit.part(mut v,.Status,"paused","Paused") { mut v =>
+            kit.note(mut v,"why",if d.auto_slept { "Paused while this window is in the background. It resumes when you come back." }
+                else { "Nothing is being sent. Click anywhere or press Space to resume." })
+            kit.action(mut v,button("resume","Resume",.Control(.Sleep(false))))
+        }
+    } else if !d.message.is_empty() {
+        kit.part(mut v,.Status,"message",d.message) { mut v =>
+            if !d.action.is_empty() {
+                let action: Control = match d.action { "Reload" => .Reload,"Pair again" => .Repair,_ => .Retry }
+                kit.action(mut v,button("action",d.action,.Control(action)))
+            }
+        }
+    }
+    if d.blocked { kit.note(mut v,"blocked","The window in front on the host runs as administrator, so it ignores remote input. Start peek as administrator to control it.") }
+    if s.pref("stats") == "open" { draw_stats(s,kit,mut v) }
+    if d.keys && !d.view_only { draw_send_keys(s,m,kit,mut v) }
+    if (d.keyboard || s.touch) && !d.view_only { draw_keyboard(s,kit,mut v) }
+}
+
+pub fn draw_app<V,K: Kit<V>>(s: State, kit: K, mut v: V) {
+    let app = s.app
+    if !app.open {
+        kit.action(mut v,button("updates",headline(app),.App(.Open(true))))
+        return
+    }
+    kit.part(mut v,.AppUpdates,"updates","App updates") { mut v =>
+        kit.action(mut v,button("done","Done",.App(.Open(false))))
+        kit.note(mut v,"headline",headline(app))
+        match app.status {
+            .Available => {
+                kit.note(mut v,"size","${app.size} bytes to download. Your machines stay paired.")
+                kit.action(mut v,Button { enabled:!app.checking,..button("download","Download update",.App(.Download)) })
+            },
+            .Downloading => kit.action(mut v,Button { enabled:!app.cancelling,..button("cancel","Cancel",.App(.Cancel)) }),
+            .Permission | .Ready | .Installer => {
+                if app.status == .Permission { kit.note(mut v,"permission","Turn on “Allow from this source” for Peek, then come back.") }
+                if app.status == .Installer { kit.note(mut v,"installer","Android is asking you to approve the update.") }
+                kit.action(mut v,button("install","Install update",.App(.Install)))
+                if app.status == .Ready && app.offer_notice { kit.action(mut v,button("notify","Notify me when it is installed",.App(.Notify))) }
+            },
+            .Installing => kit.note(mut v,"restart","Peek closes and opens again when it is done."),
+            .None => kit.note(mut v,"choice","You choose when to download and install an update."),
+        }
+        if !app.failure.is_empty() { kit.note(mut v,"error",app.failure) }
+        if app.status is .None | .Available {
+            kit.action(mut v,Button { enabled:!app.checking,..button("check","Check for updates",.App(.Check)) })
+        }
+        if !app.installed.is_empty() { kit.note(mut v,"version","Peek ${app.installed}, build ${app.installed_build}") }
+    }
+}

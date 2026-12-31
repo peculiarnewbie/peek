@@ -1,6 +1,15 @@
 namespace peek_core
 
 pub struct Desktop {
+    pub draft: str = ""
+    pub text_dock: bool = true
+    pub fn_keys: bool = false
+    pub pages: std.json.Value = .Null
+    pub offer_code: str = ""
+    pub offer_left: u64 = 0
+    pub offer_id: u64 = 0
+    priv offer_until: u64 = 0
+    priv offer_timer: u64 = 0
     pub session: u64 = 0
     pub message: str = ""
     pub action: str = ""
@@ -24,6 +33,8 @@ pub struct Desktop {
 pub enum DesktopMsg {
     Live
     FirstFrame
+    Page(str,std.json.Value)
+    PairOffer { code:str, link:Secret, expires:u64, now:u64 }
     Lost(u64)
     BadToken
     BadOrigin
@@ -42,6 +53,8 @@ pub enum StreamCommand {
     Sas
     Key(str, bool)
     PairCode
+    Provider(str,std.json.Value)
+    Type(str)
 }
 
 pub enum Control {
@@ -50,6 +63,9 @@ pub enum Control {
     Retry
     Repair
     Reload
+    Dock(bool)
+    Fn
+    SendDraft
     Monitor(u64)
     Fullscreen
     Keyboard
@@ -129,12 +145,22 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
     let name = s.machines[i].name.clone()
     if event is .Lost(_) | .BadToken | .BadOrigin | .Outdated | .Live {
         s.desktop.live = event is .Live
+        if !s.desktop.live { s.desktop.pages = .Null }
         s.desktop.blocked = false
         s.desktop.action = ""
         s.desktop.message = ""
     }
     match event {
         .Live => visibility(s, mut out),
+        .Page(name,data) => from_provider(mut s,name,data),
+        .PairOffer { code,link,expires,now } => {
+            if !s.desktop.live || s.desktop.view_only { return }
+            s.desktop.offer_id = s.issue()
+            s.desktop.offer_code = code.clone()
+            s.desktop.offer_until = now + std.num.min(expires,86400u64)*1000
+            out.push(.Qr(s.desktop.offer_id,link.clone()))
+            offer_timer(mut s,now,mut out)
+        },
         .FirstFrame => {
             s.desktop.ready = true
             if !s.direct { refresh_toolbar(mut s,i,false,mut out) }
@@ -207,6 +233,21 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
             visit(mut s, "/", true, false, mut out)
         },
         .Reload => out.push(.Reload),
+        .Dock(text) => {
+            s.desktop.text_dock = text
+            if text { out.push(.Stream(session,.Release)) }
+        },
+        .Fn => s.desktop.fn_keys = !s.desktop.fn_keys,
+        .SendDraft => {
+            if !s.desktop.live || s.desktop.view_only { return }
+            if s.desktop.draft.is_empty() {
+                out.push(.Stream(session,.Key("Enter",true)))
+                out.push(.Stream(session,.Key("Enter",false)))
+            } else {
+                out.push(.Stream(session,.Type(s.desktop.draft.clone())))
+                s.desktop.draft = ""
+            }
+        },
         .Monitor(n) => {
             if n >= s.desktop.monitors.len() { return }
             preference(mut s, "mon", "$n", mut out)
@@ -215,6 +256,7 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
         .Fullscreen => out.push(.Fullscreen(!s.desktop.fullscreen)),
         .Keyboard => {
             s.desktop.keyboard = !s.desktop.keyboard
+            if s.desktop.keyboard { s.desktop.text_dock = false }
             if !s.desktop.keyboard { out.push(.Stream(session, .Release)) }
             out.push(.Focus)
         },
