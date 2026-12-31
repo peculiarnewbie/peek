@@ -19,7 +19,7 @@ const touch = readFileSync(join(site,'index.html'),'utf8').replace('<body data-m
 <script>const nativeMatch=matchMedia; window.matchMedia=q=>q==='(pointer:coarse)'?{matches:true}:nativeMatch(q);localStorage.setItem('peek-pin','1');</script>`);
 asset('/touch.html',Buffer.from(touch),'text/html');
 export async function setup(rust=false, secure=false, hosted=false) {
-  const host = resolve(rust?'target/release/peek':'experiments/blood-host/peek-blood');
+  const host = rust?resolve('target/release/peek'):join(import.meta.dir,'../../blood-host/peek-blood');
   if (!existsSync(host)) throw Error('Build the test host or set PEEK_BUILD_ROOT');
   const port = rust ? 19582 : 19581;
   if (Bun.spawnSync(['ss','-ltnH','sport = :'+port]).stdout.length) throw Error('test port in use');
@@ -47,7 +47,7 @@ export async function setup(rust=false, secure=false, hosted=false) {
   }
   const r = await rig(port,[host,...(hosted?['--web',web]:[]),...(rust?['--no-clipboard']:[]),'--bind','127.0.0.1']);
   try {
-    const html = await (await fetch(r.base+'/')).bytes();
+    const html = readFileSync(resolve('client/dist/index.html'));
     asset('/ship.html',html,'text/html');
     const scheme = secure?'https':'http';
     let tls;

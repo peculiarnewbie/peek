@@ -22,7 +22,7 @@ for part in "$@"; do
         nice bun flows.ts "$host" chromium hosted
         nice bun flows.ts "$host" firefox hosted
       done ;;
-    provider) nice bun provider.ts; nice bun provider.ts rust ;;
+    provider) nice bun provider.ts; nice bun provider.ts mixed; nice bun provider.ts rust ;;
     hosted) nice bun measure.ts hosted ;;
     shots) python3 shots/run.py ;;
     controls) nice bun controls.ts ;;
