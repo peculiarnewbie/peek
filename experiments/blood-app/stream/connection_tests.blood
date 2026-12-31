@@ -168,3 +168,41 @@ test "stats, clipboard and scale debounce" {
     let _ = step(mut s, 1001, .Tick)
     assert s.stats.rates.len() == 1 && s.stats.current.pongs == 0
 }
+
+test "truncated control messages cannot partially apply or leak a request" {
+    let s = session(0)?
+    for text in [HELLO, r#"{"t":"clip","s":"secret"}"#, r#"{"t":"clipimg","id":"id"}"#,
+        r#"{"t":"blocked","v":true}"#, r#"{"t":"cur","c":"text"}"#, r#"{"t":"pong","n":1}"#,
+        r#"{"t":"paircode","code":"x"}"#, r#"{"t":"stat","n":2}"#, r#"{"t":"from","p":"x"}"#, r#"{"t":"sas","ok":true}"#] {
+        for i in 0..text.len() {
+            assert step(mut s, 2, .Text(text[..i].clone())).len() == 0
+        }
+    }
+    assert s.monitor.w == 0 && s.view_only
+    assert step(mut s, 3, .Text(r#"{"t":"hello","mon":18446744073709551615,"monitors":[]}"#)).len() == 0
+}
+
+test "binary dispatch isolates clipboard, random control and file inputs" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Text(HELLO))
+    let d = Decoder {}
+    let f = Frame {}
+    let id = s.id
+    assert receive(mut s, id, 3, mut d, [2], mut f).len() == 0
+    assert receive(mut s, id, 4, mut d, [2,137,80], mut f)[0] is .Image(b) && b == [137u8,80]
+    let seed = 57u32
+    for i in 1..500u64 {
+        let b: Vec<u8> = [2]
+        let text = ""
+        for _ in 0..i % 85 {
+            let byte = random(mut seed)
+            b.push(byte)
+            text.push_byte(byte & 127)
+        }
+        let _ = receive(mut s, id, 5, mut d, b, mut f)
+        assert step(mut s, 5, .Text(move text)).len() == 0
+        assert (try restore(b, TILE_BYTES)) is .Err(_)
+    }
+    let _ = receive(mut s, id, 6, mut d, [], mut f)
+    assert s.phase == .Waiting
+}

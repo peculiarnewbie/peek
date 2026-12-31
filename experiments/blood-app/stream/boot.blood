@@ -1,0 +1,211 @@
+/// Speculative connection. The platform queues the original socket events
+/// (including binary buffers) without copying. Only Replay transfers ownership.
+namespace peek_stream
+
+pub struct Profile {
+    pub top_level: bool
+    pub pairing: bool
+    pub legacy: bool
+    /// Result of the settings reader's schema and unknown-key check.
+    pub clean: bool
+    pub monitor: str
+}
+
+pub struct Boot {
+    request: Request
+    secret: str
+    started: u64
+    mon: u64
+    scale: u8
+    stat: bool
+    expected: Size = Size {}
+    open: bool = false
+    first: bool = true
+    visible: bool = true
+    pending: bool = false
+    closed: bool = false
+    adopted: bool = false
+    painted: Option<u64> = .None
+}
+
+pub enum Early {
+    Open
+    Text(str)
+    Packet(Vec<u8>)
+    Painted
+    Pause
+    Closed
+    Cancel
+    Timeout
+}
+
+pub enum BootEffect {
+    Dial(Request)
+    Timeout(u64)
+    Pause
+    Preview { start: u64, len: u64, size: Size }
+    Show
+    Hide
+    Cancel
+}
+
+pub fn speculate(s: Stream, p: Profile, now: u64) -> Option<(Boot, Vec<BootEffect>)> {
+    if !p.top_level || p.pairing || p.legacy || !p.clean || !s.active || !s.awake ||
+        s.target.hosted || s.target.plugin || s.phase != .Idle { return .None }
+    let n = s.target.secret.len()
+    if (n != 48 && n != 64) || !valid_hex(s.target.secret, true) { return .None }
+    if s.config.mon > 9007199254740991 || p.monitor != "${s.config.mon}" { return .None }
+    let scale = scale(s.view, s.config.resolution, s.monitor)
+    let r = options(s.target, s.config, s.features, scale, true, true)
+    let effects: Vec<BootEffect> = [.Dial(r.clone()), .Timeout(later(now, 10000))]
+    let boot = Boot { request: move r, secret: s.target.secret.clone(), started: now, mon: s.config.mon, scale, stat: s.config.stats || s.config.record }
+    .Some((move boot, move effects))
+}
+
+pub fn preview(b: [u8], size: Size) -> bool {
+    let h = header(b) ?? return false
+    if b.len() < 33 || h.seq != 1 || h.host_us != 0 || h.flags != 4 || h.count != 1 ||
+        h.width != size.w || h.height != size.h { return false }
+    rect(b, 17) == Rect { x: 0, y: 0, w: size.w, h: size.h } &&
+        std.bytes.load_u32_le(b, 25).to_u64() == b.len() - 29 &&
+        word(b, 29) == 0xd8ff && word(b, b.len() - 2) == 0xd9ff
+}
+
+fn announce(mut b: Boot, data: str) -> bool fails { std.json.Bad } {
+    let m = std.json.Cursor.new(data)
+    let kind = m.field("t")?.as_str()?
+    if kind == "blocked" && m.bool_or("v", false)? { return false }
+    if kind != "hello" { return true }
+    if b.expected.w != 0 || m.field("mon")?.as_u64()? != b.mon { return false }
+    let mon = m.field("monitors")?.index(b.mon)?
+    let w = mon.field("w")?.as_u64()?
+    let h = mon.field("h")?.as_u64()?
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return false }
+    let k = b.scale.to_u64()
+    b.expected = Size { w: (w + k - 1) / k, h: (h + k - 1) / k }
+    true
+}
+
+pub fn early(mut b: Boot, event: Early, now: u64) -> Vec<BootEffect> {
+    if b.adopted || b.closed { return [] }
+    match event {
+        .Open => { b.open = true; if !b.visible { return [.Pause] } },
+        .Text(data) => { if !(announce(mut b, data) ?? false) { b.visible = false; return [.Hide] } },
+        .Packet(bytes) => {
+            if b.first && b.visible {
+                b.first = false
+                if preview(bytes, b.expected) {
+                    b.pending = true
+                    return [.Preview { start: 29, len: bytes.len() - 29, size: b.expected }]
+                }
+            }
+        },
+        .Painted => {
+            if b.pending && b.visible && b.open {
+                b.pending = false
+                b.painted = .Some(now)
+                return [.Show]
+            }
+        },
+        .Pause => {
+            b.visible = false
+            if b.open { return [.Hide, .Pause] }
+            return [.Hide]
+        },
+        .Closed => { b.visible = false; b.open = false; return [.Hide] },
+        .Cancel => { b.closed = true; return [.Hide, .Cancel] },
+        .Timeout => {
+            if elapsed(now, b.started) >= 10000 { b.closed = true; return [.Hide, .Cancel] }
+        },
+    }
+    []
+}
+
+/// Only a matching address, token and cache mode may inherit the early socket.
+/// Replay installs the live callbacks before draining the queued events.
+pub fn adopt(mut s: Stream, mut b: Boot, now: u64) -> Vec<Effect> {
+    if b.adopted || s.phase != .Idle { return [] }
+    b.adopted = true
+    s.now = now
+    let out: Vec<Effect> = []
+    let requested = scale(s.view, s.config.resolution, s.monitor)
+    let r = options(s.target, s.config, s.features, requested, s.active, s.extras)
+    if b.closed || s.target.hosted || s.target.plugin || b.request.address != r.address ||
+        b.request.persistent != r.persistent || b.secret != s.target.secret {
+        if !b.closed { out.push(.Close(0)) }
+        out.push(.HidePreview)
+        begin(mut s, mut out)
+        return move out
+    }
+    s.id += 1
+    s.phase = .Connecting
+    s.subscribed = requested
+    s.reconcile = r.wire != b.request.wire
+    s.asked_stats = b.stat
+    s.files.mode = r.persistent
+    s.files.waiting = r.persistent == 2
+    if s.files.waiting { open_files(mut s, mut out) }
+    if s.active { s.started = .Some(b.started) }
+    if s.active && b.mon == s.config.mon && b.visible && b.painted is .Some(_) { s.preview = b.painted }
+    else { out.push(.HidePreview) }
+    out.push(.Replay)
+    move out
+}
+
+priv fn candidate() -> Stream fails { std.Malformed } {
+    stream(local("https://a.test", "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef", "")?, Config { resolution: 1 }, Features {})
+}
+
+priv fn profile() -> Profile { Profile { top_level: true, pairing: false, legacy: false, clean: true, monitor: "0" } }
+
+test "instant boot excludes pairing, legacy data, invalid monitor and hidden loads" {
+    let s = candidate()?
+    let p = profile()
+    assert speculate(s, p, 0) is .Some(_)
+    p.legacy = true
+    assert speculate(s, p, 0) is .None
+    p.legacy = false
+    p.pairing = true
+    assert speculate(s, p, 0) is .None
+    p.pairing = false
+    p.monitor = "00"
+    assert speculate(s, p, 0) is .None
+    s.active = false
+    assert speculate(s, profile(), 0) is .None
+}
+
+test "early preview is only a complete cached JPEG of the announced size" {
+    let s = candidate()?
+    let .Some((b,_)) = speculate(s, profile(), 4) else { fail std.Malformed { at: 0 } }
+    let bytes: Vec<u8> = [1,1,0,0,0,192,3,28,2,1,0,0,0,0,0,65,4,0,0,0,0,192,3,28,2,4,0,0,0,255,216,255,217]
+    let size = Size { w: 960, h: 540 }
+    for i in 0..bytes.len() { assert !preview(bytes.view_of()[0..i], size) }
+    assert preview(bytes, size)
+    for i in [1u64,5,9,11,16,17,25,29,32] {
+        bytes[i] ^= 1
+        assert !preview(bytes, size)
+        bytes[i] ^= 1
+    }
+    let _ = early(mut b, .Open, 5)
+    let _ = early(mut b, .Text(r#"{"t":"hello","monitors":[{"w":960,"h":540}],"mon":0}"#), 6)
+    assert early(mut b, .Packet(move bytes), 7)[0] is .Preview { .. }
+    assert early(mut b, .Painted, 9)[0] is .Show
+    s.config.resolution = 2
+    assert adopt(mut s, mut b, 10)[0] is .Replay
+    assert s.reconcile && s.preview == .Some(9) && s.started == .Some(4)
+    assert adopt(mut s, mut b, 11).len() == 0
+}
+
+test "a changed identity cancels early work, a buffered auth close does not reopen" {
+    let s = candidate()?
+    let .Some((b,_)) = speculate(s, profile(), 0) else { fail std.Malformed { at: 0 } }
+    s.target.secret = "changed"
+    let list = adopt(mut s, mut b, 1)
+    assert list[0] is .Close(0) && list[2] is .Open { .. }
+    let same = candidate()?
+    let .Some((c,_)) = speculate(same, profile(), 0) else { fail std.Malformed { at: 0 } }
+    let _ = early(mut c, .Closed, 10)
+    let _ = adopt(mut same, mut c, 11)
+    let _ = update(mut same, Msg { id: 1, now: 12, event: .Closed(4403) })
+    assert same.phase == .Auth
+}
