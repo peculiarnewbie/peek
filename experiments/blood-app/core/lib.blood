@@ -1,0 +1,4 @@
+/// Peek without a platform: see ../PLAN.md.
+namespace peek_core
+
+pub const APP: str = "peek"
