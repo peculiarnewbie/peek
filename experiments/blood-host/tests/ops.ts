@@ -231,18 +231,17 @@ async function testTailscaleServe(check: Check) {
     s.setTs(null);
     const pairHost = Bun.spawn([bloodBin, 'pair', '--view-only', '--port', String(port2)],
       { env: s.env, stdout: 'pipe', stderr: 'ignore' });
-    let pairOut = '';
-    const reader = pairHost.stdout.getReader();
-    const dec = new TextDecoder();
-    await until('pair starts host and prints code', async () => {
-      const { value, done } = await Promise.race([reader.read(), sleep(50).then(() => ({ value: undefined, done: false }))]);
-      if (value) pairOut += dec.decode(value, { stream: true });
-      return /[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}/.test(pairOut);
-    });
-    const probe = await fetch(`http://127.0.0.1:${port2}/.well-known/peek`);
-    check('pair with no host running starts host and prints code', probe.status === 200 && /[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}/.test(pairOut), pairOut);
-    pairHost.kill();
-    await pairHost.exited;
+    try {
+      let pairOut = '';
+      void (async () => { for await (const part of pairHost.stdout.pipeThrough(new TextDecoderStream())) pairOut += part; })();
+      const code = /[2-9A-Z]{4}-[2-9A-Z]{4}-[2-9A-Z]{4}/;
+      await until('pair starts host and prints code', async () => code.test(pairOut));
+      const probe = await fetch(`http://127.0.0.1:${port2}/.well-known/peek`);
+      check('pair with no host running starts host and prints code', probe.status === 200 && code.test(pairOut), pairOut);
+    } finally {
+      pairHost.kill();
+      await pairHost.exited;
+    }
   } finally {
     if (host) { host.kill(); await host.exited; }
     s.cleanup();
