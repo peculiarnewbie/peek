@@ -1,0 +1,206 @@
+namespace peek_stream
+
+/// Never derive Show for credentials, requests, or objects containing them.
+pub struct Target {
+    priv base: str
+    priv origin: str
+    priv secret: str
+    priv plugin: bool
+    priv hosted: bool
+}
+
+priv fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn valid_hex(s: str, upper: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !digit(b) && !(b >= 97 && b <= 102) && !(upper && b >= 65 && b <= 70) { return false }
+    }
+    true
+}
+
+priv fn port(s: str) -> bool {
+    if s.len() == 0 || s.len() > 5 { return false }
+    for i in 0..s.len() { if !digit(s.byte(i)) { return false } }
+    let n = std.num.parse_u64(s) ?? return false
+    n > 0 && n <= 65535
+}
+
+priv fn authority(s: str, full: bool) -> bool {
+    if s.len() == 0 || s.len() > 260 { return false }
+    if !full && s.starts_with("[") {
+        let pair = s[1..].split_once("]") ?? return false
+        if (try std.sys.Ipv6Addr.parse(pair.before)) is .Err(_) { return false }
+        return pair.after == "" || (pair.after.starts_with(":") && port(pair.after[1..]))
+    }
+    let pieces = s.split(":")
+    if pieces.len() > 2 || (pieces.len() == 2 && !port(pieces[1])) { return false }
+    let labels = pieces[0].split(".")
+    if full && labels.len() < 2 { return false }
+    for label in labels {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !letter(c) && !digit(c) && c != 45 { return false }
+        }
+    }
+    !full || letter(labels[labels.len() - 1].byte(0))
+}
+
+priv fn valid_origin(s: str) -> bool {
+    (s.starts_with("https://") && authority(s[8..], false)) ||
+    (s.starts_with("http://") && authority(s[7..], false))
+}
+
+/// Use the actual page origin, never a URL parameter. Plugins supply their ticket.
+pub fn local(origin: str, secret: str, plugin: str) -> Target fails { std.Malformed } {
+    if !valid_origin(origin) || plugin.len() > 96 { fail std.Malformed { at: 0 } }
+    for i in 0..plugin.len() {
+        let c = plugin.byte(i)
+        if !letter(c) && !digit(c) && c != 45 && c != 95 { fail std.Malformed { at: i } }
+    }
+    let path = if plugin == "" { "/ws" } else { "/api/frame/$plugin/ws" }
+    Target { base: "ws${origin[4..]}$path", origin: origin.clone(), secret: secret.clone(), plugin: plugin != "", hosted: false }
+}
+
+/// Host and token must come from one stored machine. Strict mode requires the
+/// Android app's paired token and supplies its fixed Origin.
+pub fn remote(host: str, token: str, page: str, strict: bool) -> Target fails { std.Malformed } {
+    let origin = if strict { "https://peek.peculiarnewbie.com" } else { page.clone() }
+    if !valid_origin(origin) || !authority(host, true) || (strict && (token.len() != 64 || !valid_hex(token, false))) {
+        fail std.Malformed { at: 0 }
+    }
+    Target { base: "wss://$host/ws", origin: move origin, secret: token.clone(), plugin: false, hosted: true }
+}
+
+pub fn address(t: Target) -> str { t.base.clone() }
+pub fn monitor_key(t: Target) -> str { "mon-size:${t.base}" }
+pub fn cache_key(t: Target) -> str { "peek-pcache:${t.base}" }
+pub fn remembered(s: str) -> Size {
+    let pair = s.split_once("x") ?? return Size {}
+    let w = std.num.parse_u64(pair.before) ?? return Size {}
+    let h = std.num.parse_u64(pair.after) ?? return Size {}
+    if w == 0 || h == 0 { return Size {} }
+    Size { w, h }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quality { Lowest, Low, Med, High }
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub quality: Quality = .Med
+    pub resolution: u8 = 0
+    pub fps: u64 = 60
+    pub soft: bool = false
+    pub lossless: bool = true
+    pub mon: u64 = 0
+    pub images: bool = false
+    pub stats: bool = false
+    pub record: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Features {
+    pub atlas: bool = true
+    pub palette: bool = true
+    /// 0 none, 1 VP8 with asynchronous H.264 probe, 2 H.264.
+    pub video: u8 = 0
+    pub storage: bool = false
+    /// 0 disabled, 1 on, 2 warm.
+    pub hint: u8 = 0
+    pub reload: bool = true
+    pub viewport: u8 = 2
+}
+
+pub struct Request {
+    pub origin: str
+    pub address: str
+    pub persistent: u8
+    priv wire: str
+}
+
+pub fn socket_url(request: Request) -> str { request.wire.clone() }
+
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+priv fn quality(q: Quality) -> str {
+    match q { .Lowest => "lowest", .Low => "low", .Med => "med", .High => "high" }
+}
+
+priv fn options(t: Target, c: Config, cap: Features, scale: u8, active: bool, extras: bool) -> Request {
+    let field = if t.plugin { "ticket" } else { "token" }
+    let token = ""
+    std.enc.push_percent(mut token, t.secret, .Form)
+    let wire = "${t.base}?v=$PROTOCOL&$field=$token&q=${quality(c.quality)}&scale=$scale&auto=${flag(c.resolution == 0)}&fps=${c.fps}&soft=${flag(c.soft)}&lossless=${flag(c.lossless)}&mon=${c.mon}&vis=${flag(active)}"
+    wire.push("&copy=${flag(extras)}&strip=${flag(extras)}&pal=${flag(extras && cap.palette)}&cache=${flag(extras && cap.atlas)}&webp=${flag(extras)}&vid=${if extras { cap.video } else { 0 }}&stat=${flag(c.stats || c.record)}")
+    let persistent: u8 = if !t.plugin && extras && t.secret != "" && scale == 1 && cap.storage && cap.atlas &&
+        t.origin.starts_with("https://") && cap.hint <= 2 { cap.hint } else { 0 }
+    if persistent != 0 { wire.push("&pcache=$persistent") }
+    if !t.plugin { wire.push("&clipurl=1") }
+    Request { address: t.base.clone(), origin: t.origin.clone(), persistent, wire: move wire }
+}
+
+priv fn cfg(c: Config, cap: Features, scale: u8, extras: bool) -> str {
+    let vid = if extras { cap.video } else { 0 }
+    "{\"t\":\"cfg\",\"q\":\"${quality(c.quality)}\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless},\"mon\":${c.mon},\"copy\":$extras,\"strip\":$extras,\"pal\":${extras && cap.palette},\"cache\":${extras && cap.atlas},\"webp\":$extras,\"vid\":$vid}"
+}
+
+test "only the selected authority receives a percent-encoded token" {
+    for name in ["", "x", "x.net:", "x.net:0", "a.net:65536", "a.net@b.net", "a.net/x", "a.net?x", "a.net#x", "a.net\\x", "1.2.3.4", "a..net", "a.-net"] {
+        assert (try remote(name, "s", "https://site.test", false)) is .Err(_)
+    }
+    let t = remote("host.tail.ts.net:123", "a&b=c# +", "https://site.test", false)?
+    let r = options(t, Config {}, Features { storage: true, hint: 2 }, 1, true, true)
+    assert address(t) == "wss://host.tail.ts.net:123/ws" && r.persistent == 2
+    assert r.wire.contains("token=a%26b%3Dc%23+%2B&") && !cache_key(t).contains("a&b")
+    assert options(t, Config {}, Features { storage: true, hint: 2 }, 2, true, true).persistent == 0
+    assert (try remote("x.net", "a", "", true)) is .Err(_)
+    let plugin = local("http://[::1]:9182", "a", "screen-x")?
+    let p = options(plugin, Config {}, Features {}, 1, true, true)
+    assert p.address == "ws://[::1]:9182/api/frame/screen-x/ws" && !p.wire.contains("token") && !p.wire.contains("clipurl")
+    assert remembered("1280x720") == Size { w: 1280, h: 720 }
+}
+
+/// A local login transition. Store the token in "token" only in the origin
+/// that supplied it. Pair consumes a code and must not start a socket.
+pub enum Login {
+    Pair(str)
+    Connect { target: Target, store_token: Option<str>, clear_tiles: bool, remove_fragment: bool }
+}
+
+pub fn page_login(origin: str, fragment: str, stored: str) -> Login fails { std.Malformed } {
+    if !valid_origin(origin) || (fragment != "" && !fragment.starts_with("#")) { fail std.Malformed { at: 0 } }
+    if fragment.starts_with("#code=") {
+        let code = std.enc.percent_decode_bytes(fragment[6..])?
+        return .Pair(std.bytes.to_str(code)?)
+    }
+    let take = fragment.len() > 1
+    let token = if take { fragment[1..].clone() } else { stored.clone() }
+    let clear_tiles = take && stored != "" && token != stored
+    let target = local(origin, token, "")?
+    let store_token: Option<str> = if take { .Some(move token) } else { .None }
+    .Connect { target: move target, store_token: move store_token, clear_tiles, remove_fragment: take }
+}
+
+pub fn cache_hint(value: str) -> u8 {
+    if value == "warm" { 2 } else if value == "on" { 1 } else { 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset { Saver, Balanced, Crisp }
+
+pub fn preset(mut c: Config, level: Preset) {
+    c.quality = match level { .Saver => .Low, .Balanced => .Med, .Crisp => .High }
+    c.resolution = flag(level == .Crisp)
+    c.soft = level == .Saver
+    c.fps = if c.soft { 30 } else { 60 }
+}
+
+test "pairing code never becomes a token and a new token clears old tiles" {
+    assert page_login("https://a.test", "#code=A%2DB", "old")? is .Pair(code) && code == "A-B"
+    let login = page_login("http://localhost:9182", "#new", "old")?
+    assert login is .Connect { clear_tiles, remove_fragment, .. } && clear_tiles && remove_fragment
+    let empty = page_login("http://localhost:9182", "", "")?
+    assert empty is .Connect { store_token, .. } && store_token is .None
+}

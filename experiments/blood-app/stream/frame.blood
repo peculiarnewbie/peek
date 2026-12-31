@@ -1,0 +1,265 @@
+/// One Decoder per socket. Frame storage can be pooled independently.
+namespace peek_stream
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Codec { pub h264: bool, pub id: u64, pub w: u64, pub h: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Jpeg
+    Webp
+    Spliced
+    Video { codec: Codec, reset: bool, key: bool, micros: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Image { pub source: Source, pub start: u64, pub len: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Tile {
+    pub dst: Rect
+    pub slot: u64
+    pub file: bool
+    pub hash: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Copy { dst: Rect, sx: u64, sy: u64 }
+    Reset
+    Get(Tile)
+    Draw { dst: Rect, image: u64 }
+    Fill { dst: Rect, color: u32 }
+    Pixels { dst: Rect, start: u64 }
+    Put(Tile)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub seq: u32 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub count: u64 = 0
+    pub host_us: u32 = 0
+    pub quality: u8 = 0
+    pub flags: u8 = 0
+}
+
+pub struct Frame {
+    pub head: Header = Header {}
+    pub ops: Vec<Op> = []
+    pub images: Vec<Image> = []
+    pub jpeg: Vec<u8> = []
+    pub pixels: Vec<u32> = []
+    pub used: u64 = 0
+    pub copies: u64 = 0
+    pub file_hits: bool = false
+    pub file_puts: bool = false
+    pub video: bool = false
+    pub lossless: bool = false
+    pub moving_webp: bool = false
+}
+
+pub struct Decoder {
+    pub argb: bool = false
+    /// A decoder that can warm up may skip deltas until a new key frame.
+    pub wait_for_key: bool = false
+    // receive() tracks socket references. decode() alone also accepts
+    // standalone deltas for inspection, without needing earlier packets.
+    tracking: bool = false
+    slots: [u64; 16] = [0u64; 16]
+    templates: Vec<Vec<u8>> = []
+    video: Option<Codec> = .None
+    raw: Vec<u8> = []
+    scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+}
+
+priv fn word(b: [u8], p: u64) -> u64 { std.bytes.load_u16_le(b, p).to_u64() }
+
+priv fn rect(b: [u8], p: u64) -> Rect {
+    Rect { x: word(b, p), y: word(b, p + 2), w: word(b, p + 4), h: word(b, p + 6) }
+}
+
+priv fn inside(r: Rect, h: Header) -> bool {
+    r.x + r.w <= h.width && r.y + r.h <= h.height && r.w > 0 && r.h > 0
+}
+
+pub fn header(b: [u8]) -> Header fails { std.Malformed } {
+    if b.len() < 17 || b[0] != 1 { fail std.Malformed { at: 0 } }
+    let h = Header {
+        seq: std.bytes.load_u32_le(b, 1), width: word(b, 5), height: word(b, 7),
+        count: word(b, 9), host_us: std.bytes.load_u32_le(b, 11), quality: b[15], flags: b[16],
+    }
+    if h.width == 0 || h.height == 0 || h.width > 8192 || h.height > 8192 ||
+        h.width * h.height > 25_000_000 || h.count > 4096 { fail std.Malformed { at: 5 } }
+    h
+}
+
+priv fn cache_ops(mut d: Decoder, b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std.Malformed } {
+    let file = mode == 4
+    let step: u64 = if file && put { 12 } else { 4 }
+    let size: u64 = if mode & 2 != 0 { 32 } else { 64 }
+    let cols = (f.head.width + size - 1) / size
+    if p + 2 > b.len() { fail std.Malformed { at: p } }
+    let n = word(b, p)
+    if file && n > 0 { if put { f.file_puts = true } else { f.file_hits = true } }
+    p += 2
+    if n > 8192 || p + step * n > b.len() { fail std.Malformed { at: p } }
+    for _ in 0..n {
+        let t = word(b, p)
+        let slot = word(b, p + 2)
+        let x = t % cols * size
+        let y = t / cols * size
+        if y >= f.head.height || slot >= 8192 || (!file && slot >= 1024) { fail std.Malformed { at: p } }
+        if !file && d.tracking {
+            let mask = 1u64 << (slot % 64).to_u32()
+            if put { d.slots[slot / 64] |= mask }
+            else if d.slots[slot / 64] & mask == 0 { fail std.Malformed { at: p } }
+        }
+        let dst = Rect { x, y, w: std.num.min(size, f.head.width - x), h: std.num.min(size, f.head.height - y) }
+        let hash = if step == 12 { std.bytes.load_u64_le(b, p + 4) } else { 0 }
+        let tile = Tile { dst, slot, file, hash }
+        if put { f.ops.push(.Put(tile)) } else { f.ops.push(.Get(tile)) }
+        p += step
+    }
+}
+
+priv fn strippable(b: [u8]) -> bool {
+    b.len() >= 625 && word(b, 0) == 0xd8ff && word(b, 20) == 0xc0ff &&
+    word(b, 39) == 0xdbff && word(b, 609) == 0xdaff && word(b, 611) == 0x0c00 &&
+    word(b, b.len() - 2) == 0xd9ff
+}
+
+priv fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Option<Image> fails { std.Malformed } {
+    let index = f.head.quality.to_u64() * 2 + (f.head.flags & 1).to_u64()
+    let img = Image { source: .Jpeg, start: at, len: b.len() }
+    if fmt == 0 {
+        if (index >= d.templates.len() || d.templates[index].len() == 0) && strippable(b) {
+            if index >= d.templates.len() {
+                d.templates.reserve(index + 1 - d.templates.len())
+                while index >= d.templates.len() { d.templates.push([]) }
+            }
+            d.templates[index].push_bytes(b[0..623])
+        }
+    } else if fmt == 1 {
+        img.source = .Webp
+        if f.head.flags & 2 != 0 { f.lossless = true } else { f.moving_webp = true }
+    } else if fmt == 2 {
+        if b.len() < 4 || index >= d.templates.len() || d.templates[index].len() != 623 {
+            fail std.Malformed { at }
+        }
+        img.source = .Spliced
+        img.start = f.jpeg.len()
+        f.jpeg.push_bytes(d.templates[index])
+        for i in 0..4u64 { f.jpeg[img.start + 25 + i] = b[i] }
+        f.jpeg.push_bytes(b[4..b.len()])
+        f.jpeg.push(255)
+        f.jpeg.push(217)
+        img.len = f.jpeg.len() - img.start
+    } else if fmt == 4 {
+        f.video = true
+        if b.len() <= 11 || b[0] & 14 > 2 { fail std.Malformed { at } }
+        let codec = Codec { h264: b[0] & 2 != 0, id: word(b, 1), w: word(b, 3), h: word(b, 5) }
+        let reset = d.video != .Some(codec)
+        let key = b[0] & 1 != 0
+        if codec.w < 16 || codec.h < 16 || codec.w > 4096 || codec.h > 4096 {
+            fail std.Malformed { at }
+        }
+        if reset && !key {
+            if !d.wait_for_key { fail std.Malformed { at } }
+            d.video = .None
+            return .None
+        }
+        d.video = .Some(codec)
+        img.source = .Video { codec, reset, key, micros: std.bytes.load_u32_le(b, 7) }
+        img.start += 11
+        img.len -= 11
+    } else { fail std.Malformed { at } }
+    .Some(img)
+}
+
+/// Parse in arrival order. On failure discard the frame and restart the session.
+pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
+    f.ops.clear()
+    f.images.clear()
+    f.jpeg.clear()
+    f.used = 0
+    f.video = false
+    f.lossless = false
+    f.moving_webp = false
+    f.copies = 0
+    f.file_hits = false
+    f.file_puts = false
+    // Bound the extra storage for a hostile run of stripped images.
+    if b.len() > 134217728 { fail std.Malformed { at: 0 } }
+    let h = header(b)?
+    f.head = h
+    let p: u64 = 17
+    if h.flags & 16 != 0 {
+        if p + 2 > b.len() { fail std.Malformed { at: p } }
+        f.copies = word(b, p)
+        p += 2
+        if p + 12 * f.copies > b.len() { fail std.Malformed { at: p } }
+        for _ in 0..f.copies {
+            let sx = word(b, p)
+            let sy = word(b, p + 2)
+            let dst = rect(b, p + 4)
+            if !inside(dst, h) || sx + dst.w > h.width || sy + dst.h > h.height { fail std.Malformed { at: p } }
+            f.ops.push(.Copy { dst, sx, sy })
+            p += 12
+        }
+    }
+    // Skip the puts now. Emit them only once every source pixel is in place.
+    let puts: u64 = 0
+    let mode: u8 = 0
+    if h.flags & 32 != 0 {
+        if p >= b.len() { fail std.Malformed { at: p } }
+        mode = b[p]
+        if mode > 4 { fail std.Malformed { at: p } }
+        if mode & 1 != 0 || mode == 4 {
+            d.slots = [0u64; 16]
+            f.ops.push(.Reset)
+        }
+        p += 1
+        cache_ops(mut d, b, mut p, mode, false, mut f)?
+        puts = p
+        if p + 2 > b.len() { fail std.Malformed { at: p } }
+        let stride: u64 = if mode == 4 { 12 } else { 4 }
+        p += 2 + word(b, p) * stride
+        if p > b.len() { fail std.Malformed { at: p } }
+    }
+    let area: u64 = 0
+    let inflated: u64 = 0
+    let formats = h.flags & 8 != 0
+    let prefix: u64 = if formats { 13 } else { 12 }
+    for _ in 0..h.count {
+        if p + prefix > b.len() { fail std.Malformed { at: p } }
+        let dst = rect(b, p)
+        let fmt = if formats { b[p + 8] } else { 0 }
+        p += prefix
+        let len = std.bytes.load_u32_le(b, p - 4).to_u64()
+        if !inside(dst, h) || len == 0 || len > 0x7fff_ffff || p + len > b.len() { fail std.Malformed { at: p } }
+        if fmt == 3 {
+            f.lossless = true
+            d.raw.clear()
+            let opts = std.compress.deflate.Options { max_out: 16_777_216 - inflated }
+            let result = std.compress.deflate.inflate_consumed_with_scratch_into(b[p..p + len], opts, 32768, mut d.scratch, mut d.raw) ?? fail std.Malformed { at: p }
+            if result.consumed != len { fail std.Malformed { at: p } }
+            inflated += result.written
+            palette(d.raw, d.argb, mut f, mut area)?
+        } else {
+            area += dst.w * dst.h
+            if area > 50_000_000 { fail std.Malformed { at: p } }
+            if image(mut d, mut f, fmt, p, b[p..p + len])? is .Some(img) {
+                f.ops.push(.Draw { dst, image: f.images.len() })
+                f.images.push(img)
+            }
+        }
+        p += len
+    }
+    if p != b.len() { fail std.Malformed { at: p } }
+    if puts != 0 { cache_ops(mut d, b, mut puts, mode, true, mut f)? }
+}

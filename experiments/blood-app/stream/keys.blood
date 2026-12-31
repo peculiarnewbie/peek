@@ -1,0 +1,295 @@
+/// Physical codes cross the wire. The remote OS supplies the typing layout.
+namespace peek_stream
+
+pub struct Shortcut { pub source: Combo, pub target: Combo }
+pub struct Rules {
+    pub keys: Vec<(str,str)> = []
+    pub shortcuts: Vec<Shortcut> = []
+    pub local_codes: Vec<str> = []
+    pub mac: bool = false
+    pub altgr: bool = false
+}
+
+@derive(Copy, Eq)
+enum HeldState { Local, Waiting, Sent, Used }
+
+struct Held {
+    physical: str
+    code: str
+    state: HeldState
+    role: Option<Mod> = .None
+    added: Vec<str> = []
+}
+
+pub struct Keyboard {
+    pub rules: Rules = Rules {}
+    held: Vec<Held> = []
+    ctrl: Option<u64> = .None
+    fake_ctrl: bool = false
+    paste: Option<u64> = .None
+    cmd_paste: bool = false
+    swallow_v: bool = false
+    pub latched: Vec<str> = []
+    pub locked: Vec<str> = []
+    repeating: str = ""
+    repeat_at: u64 = 0
+}
+
+pub struct Key {
+    pub code: str
+    pub down: bool
+    pub repeat: bool = false
+    pub graph: bool = false
+    /// None when no physical modifier snapshot is available.
+    pub held: Option<Vec<Mod>> = .None
+    pub clipboard: bool = false
+}
+
+pub struct Actions {
+    pub messages: Vec<str> = []
+    pub browser: bool = false
+    pub schedule: Option<u64> = .None
+    pub animate: bool = false
+    pub vibrate: bool = false
+}
+
+priv fn stroke(mut a: Actions, code: str, down: bool) {
+    a.messages.push("{\"t\":\"k\",\"c\":${std.json.encode(code)},\"d\":${flag(down)}}")
+}
+
+priv fn mapped(k: Keyboard, code: str) -> str {
+    let i = k.rules.keys.len()
+    while i > 0 {
+        i -= 1
+        if k.rules.keys[i].0 == code { return k.rules.keys[i].1.clone() }
+    }
+    code.clone()
+}
+
+priv fn find_key(k: Keyboard, code: str) -> Option<u64> {
+    for i in 0..k.held.len() { if k.held[i].physical == code { return .Some(i) } }
+    .None
+}
+
+priv fn combo_match(k: Keyboard, code: str) -> Option<u64> {
+    let mods: Vec<Mod> = []
+    for h in k.held { if h.role is .Some(m) && !mods.contains(m) { mods.push(m) } }
+    for i in 0..k.rules.shortcuts.len() {
+        let c = k.rules.shortcuts[i].source
+        if c.key != code { continue }
+        let same = true
+        for m in c.mods { if !mods.contains(m) { same = false } }
+        for m in mods { if !c.mods.contains(m) { same = false } }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+priv fn local_mod(k: Keyboard) -> bool {
+    for h in k.held { if h.role is .Some(_) && h.state == .Local { return true } }
+    false
+}
+
+pub fn kept_here(k: Keyboard, code: str) -> bool {
+    let key = mapped(k, code)
+    modifier(key) is .None && local_mod(k) && combo_match(k, key) is .None
+}
+
+priv fn let_go(h: Held, mut a: Actions) {
+    if h.state == .Waiting { stroke(mut a, h.code, true) }
+    if h.state == .Sent || h.state == .Waiting { stroke(mut a, h.code, false) }
+    let i = h.added.len()
+    while i > 0 { i -= 1; stroke(mut a, h.added[i], false) }
+}
+
+priv fn release_key(mut k: Keyboard, code: str, mut a: Actions) {
+    let .Some(i) = find_key(k, code) else { stroke(mut a, mapped(k, code), false); return }
+    let h = k.held.remove(i) ?? return
+    a.browser = h.state == .Local && h.role is .None
+    let_go(h, mut a)
+    if h.role is .Some(_) && k.rules.mac && modifier(code) == .Some(.Meta) {
+        for other in k.held { if other.role is .None { let_go(other, mut a) } }
+        k.held.retain({ other => other.role is .Some(_) })
+    }
+}
+
+pub fn sync_keys(mut k: Keyboard, held: Vec<Mod>, except: str, graph: bool, mut a: Actions) {
+    let i: u64 = 0
+    while i < k.held.len() {
+        let code = k.held[i].physical.clone()
+        if modifier(code) is .Some(m) && code != except && !held.contains(m) && !(graph && code == "AltRight") {
+            if k.held[i].state == .Waiting { k.held[i].state = .Used }
+            release_key(mut k, code, mut a)
+        } else { i += 1 }
+    }
+}
+
+priv fn press_modifier(mut k: Keyboard, physical: str, code: str, m: Mod, mut a: Actions) {
+    let state = HeldState.Sent
+
+    let taken = for h in mut k.held {
+        if h.added.contains(code) {
+            h.added.retain({ item => item != code })
+
+            break true
+        }
+    } else { false }
+    if !taken {
+        if code == physical && k.rules.local_codes.contains(code) { state = .Local }
+        else {
+            for r in k.rules.shortcuts { if r.source.mods.contains(m) { state = .Waiting } }
+        }
+        if state == .Sent { stroke(mut a, code, true) }
+    }
+    k.held.push(Held { physical: physical.clone(), code: code.clone(), state, role: .Some(m) })
+}
+
+priv fn settle(mut k: Keyboard, mut a: Actions) {
+    if k.ctrl is .None { return }
+    k.ctrl = .None
+    press(mut k, "ControlLeft", false, mut a)
+}
+
+pub fn flush_keys(mut k: Keyboard, mut a: Actions) {
+    settle(mut k, mut a)
+    for h in mut k.held {
+        if h.role is .Some(_) && (h.state == .Waiting || h.state == .Used) {
+            stroke(mut a, h.code, true)
+            h.state = .Sent
+        }
+    }
+}
+
+priv fn shortcut(mut k: Keyboard, physical: str, index: u64, mut a: Actions) {
+    let to = k.rules.shortcuts[index].target
+    let sent: Vec<Mod> = []
+    for h in mut k.held {
+        if h.role is .Some(m) {
+            if h.state == .Sent && !to.mods.contains(m) {
+                stroke(mut a, h.code, false)
+                h.state = .Used
+            } else if h.state == .Waiting { h.state = .Used }
+            if h.state == .Sent { sent.push(m) }
+        }
+    }
+    let added: Vec<str> = []
+    for m in to.mods {
+        if sent.contains(m) { continue }
+        sent.push(m)
+        let code = left(m)
+        stroke(mut a, code, true)
+        added.push(move code)
+    }
+    stroke(mut a, to.key, true)
+    k.held.push(Held { physical: physical.clone(), code: to.key.clone(), state: .Sent, added: move added })
+}
+
+priv fn press(mut k: Keyboard, physical: str, repeat: bool, mut a: Actions) {
+    if find_key(k, physical) is .Some(i) {
+        if k.held[i].role is .Some(_) { return }
+        if repeat {
+            if k.held[i].state == .Local { a.browser = true }
+            else { stroke(mut a, k.held[i].code, true) }
+            return
+        }
+        release_key(mut k, physical, mut a)
+        a.browser = false
+    }
+    let code = mapped(k, physical)
+    if modifier(code) is .Some(m) { press_modifier(mut k, physical, code, m, mut a); return }
+    if combo_match(k, code) is .Some(i) { shortcut(mut k, physical, i, mut a); return }
+    a.browser = local_mod(k)
+    if !a.browser {
+        flush_keys(mut k, mut a)
+        stroke(mut a, code, true)
+    }
+    let state = if a.browser { HeldState.Local } else { HeldState.Sent }
+    k.held.push(Held { physical: physical.clone(), code: move code, state })
+}
+
+priv fn physical_key(mut k: Keyboard, e: Key, now: u64, mut a: Actions) {
+    if k.rules.altgr {
+        if !e.down && e.code == "ControlLeft" && k.fake_ctrl { k.fake_ctrl = false; return }
+        if e.down && k.ctrl is .Some(at) && e.code == "AltRight" && e.graph && elapsed(now, at) < 50 {
+            k.ctrl = .None
+            k.fake_ctrl = true
+        } else { settle(mut k, mut a) }
+        if e.down && e.code == "ControlLeft" {
+            if k.fake_ctrl && e.repeat { return }
+            k.fake_ctrl = false
+            if !e.repeat && find_key(k, e.code) is .None {
+                k.ctrl = .Some(now)
+                a.schedule = .Some(later(now, 100))
+                return
+            }
+        }
+        if !e.down && e.code == "AltRight" { k.fake_ctrl = false }
+    }
+    if e.down { press(mut k, e.code, e.repeat, mut a) }
+    else { release_key(mut k, e.code, mut a) }
+}
+
+pub fn key(mut k: Keyboard, e: Key, now: u64) -> Actions {
+    let a = Actions {}
+    if e.code == "" || e.code == "Unidentified" { a.browser = true; return move a }
+    if e.code == "KeyV" {
+        if e.down && !e.repeat && e.clipboard && e.held is .Some(flags) {
+            let required = if k.rules.mac { Mod.Meta } else { Mod.Ctrl }
+            if flags.len() == 1 && flags[0] == required {
+                let known = false
+                for h in k.held { if modifier(h.physical) is .Some(_) { known = true } }
+                k.cmd_paste = k.rules.mac && (kept_here(k, "KeyV") || (!known && k.rules.local_codes.contains("MetaLeft")))
+                k.swallow_v = true
+                if k.paste is .None { k.paste = .Some(later(now, 300)) }
+                a.schedule = k.paste
+                a.browser = true
+                return move a
+            }
+        }
+        if k.swallow_v {
+            if !e.down { k.swallow_v = false }
+            return move a
+        }
+    }
+    if e.held is .Some(flags) { sync_keys(mut k, flags, e.code, e.graph, mut a) }
+    physical_key(mut k, e, now, mut a)
+    move a
+}
+
+pub fn combo(c: Combo) -> Actions {
+    let a = Actions {}
+    let added: Vec<str> = []
+    for m in c.mods {
+        let code = left(m)
+        if code == c.key || added.contains(code) { continue }
+        stroke(mut a, code, true)
+        added.push(move code)
+    }
+    stroke(mut a, c.key, true)
+    stroke(mut a, c.key, false)
+    while added.len() > 0 { stroke(mut a, added.pop() ?? break, false) }
+    move a
+}
+
+/// If an image was offered, send PasteImage before calling this with empty text.
+pub fn paste(mut k: Keyboard, text: str) -> Actions {
+    let a = Actions {}
+    if k.paste is .None { return move a }
+    k.paste = .None
+    if text != "" && text.len() <= 1048576 { a.messages.push("{\"t\":\"clip\",\"s\":${std.json.encode(text)}}") }
+    if k.cmd_paste {
+        let v = combo(Combo { mods: [.Ctrl], key: "KeyV" })
+        a.messages.append_move(move v.messages)
+    } else {
+        settle(mut k, mut a)
+        press(mut k, "KeyV", false, mut a)
+        release_key(mut k, "KeyV", mut a)
+    }
+    move a
+}
+
+pub fn reset_keys(mut k: Keyboard) -> Actions {
+    let rules = std.mem.replace(mut k.rules, Rules {})
+    k = Keyboard { rules: move rules }
+    Actions { messages: [r#"{"t":"rel"}"#] }
+}

@@ -1,0 +1,156 @@
+/// The two OPFS files. Only the platform opens handles or schedules I/O.
+namespace peek_stream
+
+pub const TILE_BYTES: u64 = 16384
+const END: u64 = 8192
+
+@derive(Copy)
+struct Entry {
+    hash: u64 = 0
+    crc: u32 = 0
+    prev: u64 = END
+    next: u64 = END
+    used: bool = false
+}
+
+pub struct Index {
+    entries: Vec<Entry> = []
+    first: u64 = END
+    last: u64 = END
+    pub due: Option<u64> = .None
+}
+
+pub fn enough_space(available: u64, pixels: u64) -> bool {
+    available > 1048576 && pixels <= END * TILE_BYTES && available >= END * TILE_BYTES + 1048576 - pixels
+}
+
+priv fn touch(mut c: Index, slot: u64) {
+    let e = c.entries[slot]
+    if e.used {
+        if slot == c.last { return }
+        if e.prev == END { c.first = e.next } else { c.entries[e.prev].next = e.next }
+        c.entries[e.next].prev = e.prev
+    }
+    if c.last == END { c.first = slot } else { c.entries[c.last].next = slot }
+    c.entries[slot].prev = c.last
+    c.entries[slot].next = END
+    c.entries[slot].used = true
+    c.last = slot
+}
+
+/// Verify the whole index before publishing even the first record.
+pub fn restore(b: [u8], pixels: u64) -> Index fails { std.Malformed } {
+    if b.len() == 0 { return Index {} }
+    if b.len() < 12 || b.len() > 12 + END * 14 || std.bytes.load_u32_be(b, 0) != 0x50433031 {
+        fail std.Malformed { at: 0 }
+    }
+    let n = std.bytes.load_u32_le(b, 4).to_u64()
+    let end = b.len() - 4
+    if n == 0 || end != 8 + 14 * n || pixels < n * TILE_BYTES || pixels > END * TILE_BYTES ||
+        std.hash.crc32(b[0..end]) != std.bytes.load_u32_le(b, end) { fail std.Malformed { at: 4 } }
+    let c = Index { entries: Vec.filled(n, Entry {}) }
+    let hashes: Set<u64> = Set.new()
+    for i in 0..n {
+        let p = 8 + i * 14
+        let hash = std.bytes.load_u64_le(b, p)
+        let slot = word(b, p + 8)
+        if slot >= n || c.entries[slot].used || !hashes.insert(hash) { fail std.Malformed { at: p } }
+        c.entries[slot].hash = hash
+        c.entries[slot].crc = std.bytes.load_u32_le(b, p + 10)
+        touch(mut c, slot)
+    }
+    move c
+}
+
+priv fn records(c: Index, disk: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(12 + c.entries.len() * 14)
+    if disk {
+        out.push_bytes([80,67,48,49])
+        out.push_u32_le(c.entries.len().to_u32())
+    }
+    let slot = c.first
+    while slot != END {
+        let e = c.entries[slot]
+        out.push_u64_le(e.hash)
+        out.push_u16_le(slot.to_u16())
+        if disk { out.push_u32_le(e.crc) }
+        slot = e.next
+    }
+    if disk {
+        let crc = std.hash.crc32(out)
+        out.push_u32_le(crc)
+    }
+    move out
+}
+
+pub fn inventory(c: Index) -> Vec<u8> { records(c, false) }
+
+/// Flush pixels first, then write, truncate and flush the returned index.
+pub fn commit(mut c: Index) -> Vec<u8> {
+    c.due = .None
+    if c.entries.len() == 0 { return [] }
+    records(c, true)
+}
+
+/// Given tight RGBA rows, zero-pad edge tiles into one reusable disk block.
+pub fn block(dst: Rect, rgba: [u8], mut out: Vec<u8>) fails { std.Malformed } {
+    if dst.w == 0 || dst.h == 0 || dst.w > 64 || dst.h > 64 || rgba.len() != dst.w * dst.h * 4 {
+        fail std.Malformed { at: 0 }
+    }
+    out.clear()
+    out.reserve_u8(TILE_BYTES)
+    for y in 0..dst.h {
+        out.push_bytes(rgba[y * dst.w * 4..(y + 1) * dst.w * 4])
+        out.resize_u8((y + 1) * 256, 0)
+    }
+    out.resize_u8(TILE_BYTES, 0)
+}
+
+/// Record a successful full block write at slot * TILE_BYTES.
+pub fn saved(mut c: Index, slot: u64, hash: u64, bytes: [u8], now: u64) fails { std.Malformed } {
+    if slot >= END || slot > c.entries.len() || bytes.len() != TILE_BYTES { fail std.Malformed { at: slot } }
+    if slot == c.entries.len() { c.entries.push(Entry {}) }
+    c.entries[slot].hash = hash
+    c.entries[slot].crc = std.hash.crc32(bytes)
+    touch(mut c, slot)
+    if c.due is .None { c.due = .Some(std.num.min(now, std.u64.MAX - 120) + 120) }
+}
+
+pub fn recalled(mut c: Index, slot: u64, bytes: [u8]) fails { std.Malformed } {
+    if slot >= c.entries.len() || bytes.len() != TILE_BYTES || c.entries[slot].crc != std.hash.crc32(bytes) {
+        fail std.Malformed { at: slot }
+    }
+    touch(mut c, slot)
+}
+
+test "PC01 inventory is LRU first, flushes coalesce and reads alone never flush" {
+    let c = Index {}
+    let tile: Vec<u8> = []
+    block(Rect { x: 0, y: 0, w: 1, h: 2 }, [1,2,3,4,5,6,7,8], mut tile)?
+    assert tile.len() == TILE_BYTES && tile[4] == 0 && tile[256] == 5
+    saved(mut c, 0, 77, tile, 1)?
+    saved(mut c, 1, 88, tile, 100)?
+    assert c.due == .Some(121)
+    recalled(mut c, 0, tile)?
+    let b = commit(mut c)
+    let r = restore(b, TILE_BYTES * 3)?
+    assert inventory(r) == [88u8,0,0,0,0,0,0,0,1,0,77,0,0,0,0,0,0,0,0,0]
+    recalled(mut r, 1, tile)?
+    assert r.due is .None
+    tile[0] = 0
+    assert (try recalled(mut r, 1, tile)) is .Err(_)
+    for i in 1..b.len() { assert (try restore(b.view_of()[0..i], TILE_BYTES * 2)) is .Err(_) }
+    assert (try restore(b, TILE_BYTES)) is .Err(_)
+    b[17] = 0xff
+    assert (try restore(b, TILE_BYTES * 2)) is .Err(_)
+}
+
+test "damaged slot maps and quota" {
+    let c = Index {}
+    let tile = Vec.filled(TILE_BYTES, 0u8)
+    assert (try saved(mut c, 1, 1, tile, 0)) is .Err(_)
+    saved(mut c, 0, 1, tile, 0)?
+    saved(mut c, 1, 1, tile, 0)?
+    assert (try restore(commit(mut c), TILE_BYTES * 2)) is .Err(_)
+    assert !enough_space(1048576, 0) && enough_space(1048577, TILE_BYTES * 8192)
+}
