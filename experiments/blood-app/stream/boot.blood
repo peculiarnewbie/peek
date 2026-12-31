@@ -13,7 +13,7 @@ pub struct Profile {
 
 pub struct Boot {
     request: Request
-    secret: str
+    priv secret: str
     started: u64
     mon: u64
     scale: u8
@@ -71,7 +71,7 @@ pub fn preview(b: [u8], size: Size) -> bool {
         word(b, 29) == 0xd8ff && word(b, b.len() - 2) == 0xd9ff
 }
 
-fn announce(mut b: Boot, data: str) -> bool fails { std.json.Bad } {
+priv fn announce(mut b: Boot, data: str) -> bool fails { std.json.Bad } {
     let m = std.json.Cursor.new(data)
     let kind = m.field("t")?.as_str()?
     if kind == "blocked" && m.bool_or("v", false)? { return false }

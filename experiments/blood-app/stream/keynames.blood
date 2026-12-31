@@ -14,7 +14,7 @@ pub fn modifier(code: str) -> Option<Mod> {
     .None
 }
 
-fn left(m: Mod) -> str {
+priv fn left(m: Mod) -> str {
     match m { .Ctrl => "ControlLeft", .Alt => "AltLeft", .Shift => "ShiftLeft", .Meta => "MetaLeft" }
 }
 

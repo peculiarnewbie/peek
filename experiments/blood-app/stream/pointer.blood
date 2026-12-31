@@ -47,19 +47,19 @@ pub enum PointerEvent {
     Reset
 }
 
-fn unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
-fn distance(a: Point, b: Point) -> f64 {
+priv fn unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+priv fn distance(a: Point, b: Point) -> f64 {
     let x = a.x - b.x
     let y = a.y - b.y
     (x * x + y * y).sqrt()
 }
 
-fn location(v: View, at: Point) -> Point {
+priv fn location(v: View, at: Point) -> Point {
     let r = shown(v)
     Point { x: unit((at.x - r.left) / r.w), y: unit((at.y - r.top) / r.h) }
 }
 
-fn move_to(mut p: Pointer, at: Point, mut a: Actions) {
+priv fn move_to(mut p: Pointer, at: Point, mut a: Actions) {
     p.cursor = at
     if p.queued { p.pending = true; return }
     a.messages.push("{\"t\":\"m\",\"x\":${at.x},\"y\":${at.y}}")
@@ -67,18 +67,18 @@ fn move_to(mut p: Pointer, at: Point, mut a: Actions) {
     p.queued = true
 }
 
-fn button(mut p: Pointer, b: u8, down: bool, mut a: Actions) {
+priv fn button(mut p: Pointer, b: u8, down: bool, mut a: Actions) {
     p.pending = false
     a.messages.push("{\"t\":\"b\",\"b\":$b,\"d\":${flag(down)},\"x\":${p.cursor.x},\"y\":${p.cursor.y}}")
 }
 
-fn click(mut p: Pointer, b: u8, mut k: Keyboard, mut a: Actions) {
+priv fn click(mut p: Pointer, b: u8, mut k: Keyboard, mut a: Actions) {
     flush_keys(mut k, mut a)
     button(mut p, b, true, mut a)
     button(mut p, b, false, mut a)
 }
 
-fn mouse(mut p: Pointer, at: Point, buttons: u8, mut k: Keyboard, mut a: Actions) {
+priv fn mouse(mut p: Pointer, at: Point, buttons: u8, mut k: Keyboard, mut a: Actions) {
     if buttons == p.held { move_to(mut p, at, mut a); return }
     if buttons & ~p.held != 0 { flush_keys(mut k, mut a) }
     p.cursor = at
@@ -88,7 +88,7 @@ fn mouse(mut p: Pointer, at: Point, buttons: u8, mut k: Keyboard, mut a: Actions
     p.held = buttons
 }
 
-fn wheel(mut w: Point, mut k: Keyboard, mut a: Actions) -> bool {
+priv fn wheel(mut w: Point, mut k: Keyboard, mut a: Actions) -> bool {
     if !w.x.is_finite() || !w.y.is_finite() { w = Point {}; return false }
     let dx = std.num.clamp(w.x, -12000.0, 12000.0).to_i64()
     let dy = std.num.clamp(w.y, -12000.0, 12000.0).to_i64()
@@ -100,30 +100,30 @@ fn wheel(mut w: Point, mut k: Keyboard, mut a: Actions) -> bool {
     true
 }
 
-fn center(mut v: View, cursor: Point, z: f64) {
+priv fn center(mut v: View, cursor: Point, z: f64) {
     let b = shown(v)
     let anchor = Point { x: cursor.x * b.w / v.z, y: cursor.y * b.h / v.z }
     let mid = Point { x: v.width / 2.0, y: v.height / 2.0 }
     zoom(mut v, z, anchor, mid)
 }
 
-fn relative(p: Pointer, v: View, dx: f64, dy: f64) -> Point {
+priv fn relative(p: Pointer, v: View, dx: f64, dy: f64) -> Point {
     let r = shown(v)
     Point { x: unit(p.cursor.x + dx / r.w), y: unit(p.cursor.y + dy / r.h) }
 }
 
-fn middle(p: Pointer) -> Point {
+priv fn middle(p: Pointer) -> Point {
     let x = p.fingers[0].at
     let y = p.fingers[1].at
     Point { x: (x.x + y.x) / 2.0, y: (x.y + y.y) / 2.0 }
 }
 
-fn finger(p: Pointer, id: u64) -> Option<u64> {
+priv fn finger(p: Pointer, id: u64) -> Option<u64> {
     for i in 0..p.fingers.len() { if p.fingers[i].id == id { return .Some(i) } }
     .None
 }
 
-fn start_touch(mut p: Pointer, v: View, f: Finger, mut a: Actions) {
+priv fn start_touch(mut p: Pointer, v: View, f: Finger, mut a: Actions) {
     if finger(p, f.id) is .Some(_) { return }
     p.fingers.push(f)
     if p.fingers.len() == 1 {
@@ -146,7 +146,7 @@ fn start_touch(mut p: Pointer, v: View, f: Finger, mut a: Actions) {
     }
 }
 
-fn two(mut p: Pointer, mut v: View, mut k: Keyboard, mut a: Actions) {
+priv fn two(mut p: Pointer, mut v: View, mut k: Keyboard, mut a: Actions) {
     let mid = middle(p)
     let spread = distance(p.fingers[0].at, p.fingers[1].at)
     if p.gesture == .Multi {
@@ -165,7 +165,7 @@ fn two(mut p: Pointer, mut v: View, mut k: Keyboard, mut a: Actions) {
     }
 }
 
-fn touch_move(mut p: Pointer, mut v: View, f: Finger, mut k: Keyboard, mut a: Actions) {
+priv fn touch_move(mut p: Pointer, mut v: View, f: Finger, mut k: Keyboard, mut a: Actions) {
     let .Some(i) = finger(p, f.id) else { return }
     let old = p.fingers[i]
     p.fingers[i].at = f.at

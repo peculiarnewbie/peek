@@ -2,17 +2,17 @@ namespace peek_stream
 
 /// Never derive Show for credentials, requests, or objects containing them.
 pub struct Target {
-    base: str
-    origin: str
-    secret: str
-    plugin: bool
-    hosted: bool
+    priv base: str
+    priv origin: str
+    priv secret: str
+    priv plugin: bool
+    priv hosted: bool
 }
 
-fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
-fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
 
-fn valid_hex(s: str, upper: bool) -> bool {
+priv fn valid_hex(s: str, upper: bool) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         if !digit(b) && !(b >= 97 && b <= 102) && !(upper && b >= 65 && b <= 70) { return false }
@@ -20,14 +20,14 @@ fn valid_hex(s: str, upper: bool) -> bool {
     true
 }
 
-fn port(s: str) -> bool {
+priv fn port(s: str) -> bool {
     if s.len() == 0 || s.len() > 5 { return false }
     for i in 0..s.len() { if !digit(s.byte(i)) { return false } }
     let n = std.num.parse_u64(s) ?? return false
     n > 0 && n <= 65535
 }
 
-fn authority(s: str, full: bool) -> bool {
+priv fn authority(s: str, full: bool) -> bool {
     if s.len() == 0 || s.len() > 260 { return false }
     if !full && s.starts_with("[") {
         let pair = s[1..].split_once("]") ?? return false
@@ -48,7 +48,7 @@ fn authority(s: str, full: bool) -> bool {
     !full || letter(labels[labels.len() - 1].byte(0))
 }
 
-fn valid_origin(s: str) -> bool {
+priv fn valid_origin(s: str) -> bool {
     (s.starts_with("https://") && authority(s[8..], false)) ||
     (s.starts_with("http://") && authority(s[7..], false))
 }
@@ -118,13 +118,13 @@ pub struct Request {
     pub origin: str
     pub address: str
     pub persistent: u8
-    wire: str
+    priv wire: str
 }
 
 pub fn socket_url(request: Request) -> str { request.wire.clone() }
 
-fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
-fn quality(q: Quality) -> str {
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+priv fn quality(q: Quality) -> str {
     match q { .Lowest => "lowest", .Low => "low", .Med => "med", .High => "high" }
 }
 
@@ -141,7 +141,7 @@ priv fn options(t: Target, c: Config, cap: Features, scale: u8, active: bool, ex
     Request { address: t.base.clone(), origin: t.origin.clone(), persistent, wire: move wire }
 }
 
-fn cfg(c: Config, cap: Features, scale: u8, extras: bool) -> str {
+priv fn cfg(c: Config, cap: Features, scale: u8, extras: bool) -> str {
     let vid = if extras { cap.video } else { 0 }
     "{\"t\":\"cfg\",\"q\":\"${quality(c.quality)}\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless},\"mon\":${c.mon},\"copy\":$extras,\"strip\":$extras,\"pal\":${extras && cap.palette},\"cache\":${extras && cap.atlas},\"webp\":$extras,\"vid\":$vid}"
 }

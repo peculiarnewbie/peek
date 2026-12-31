@@ -53,11 +53,11 @@ pub struct Actions {
     pub vibrate: bool = false
 }
 
-fn stroke(mut a: Actions, code: str, down: bool) {
+priv fn stroke(mut a: Actions, code: str, down: bool) {
     a.messages.push("{\"t\":\"k\",\"c\":${std.json.encode(code)},\"d\":${flag(down)}}")
 }
 
-fn mapped(k: Keyboard, code: str) -> str {
+priv fn mapped(k: Keyboard, code: str) -> str {
     let i = k.rules.keys.len()
     while i > 0 {
         i -= 1
@@ -66,12 +66,12 @@ fn mapped(k: Keyboard, code: str) -> str {
     code.clone()
 }
 
-fn find_key(k: Keyboard, code: str) -> Option<u64> {
+priv fn find_key(k: Keyboard, code: str) -> Option<u64> {
     for i in 0..k.held.len() { if k.held[i].physical == code { return .Some(i) } }
     .None
 }
 
-fn combo_match(k: Keyboard, code: str) -> Option<u64> {
+priv fn combo_match(k: Keyboard, code: str) -> Option<u64> {
     let mods: Vec<Mod> = []
     for h in k.held { if h.role is .Some(m) && !mods.contains(m) { mods.push(m) } }
     for i in 0..k.rules.shortcuts.len() {
@@ -85,7 +85,7 @@ fn combo_match(k: Keyboard, code: str) -> Option<u64> {
     .None
 }
 
-fn local_mod(k: Keyboard) -> bool {
+priv fn local_mod(k: Keyboard) -> bool {
     for h in k.held { if h.role is .Some(_) && h.state == .Local { return true } }
     false
 }
@@ -95,14 +95,14 @@ pub fn kept_here(k: Keyboard, code: str) -> bool {
     modifier(key) is .None && local_mod(k) && combo_match(k, key) is .None
 }
 
-fn let_go(h: Held, mut a: Actions) {
+priv fn let_go(h: Held, mut a: Actions) {
     if h.state == .Waiting { stroke(mut a, h.code, true) }
     if h.state == .Sent || h.state == .Waiting { stroke(mut a, h.code, false) }
     let i = h.added.len()
     while i > 0 { i -= 1; stroke(mut a, h.added[i], false) }
 }
 
-fn release_key(mut k: Keyboard, code: str, mut a: Actions) {
+priv fn release_key(mut k: Keyboard, code: str, mut a: Actions) {
     let .Some(i) = find_key(k, code) else { stroke(mut a, mapped(k, code), false); return }
     let h = k.held.remove(i) ?? return
     a.browser = h.state == .Local && h.role is .None
@@ -124,7 +124,7 @@ pub fn sync_keys(mut k: Keyboard, held: Vec<Mod>, except: str, graph: bool, mut 
     }
 }
 
-fn press_modifier(mut k: Keyboard, physical: str, code: str, m: Mod, mut a: Actions) {
+priv fn press_modifier(mut k: Keyboard, physical: str, code: str, m: Mod, mut a: Actions) {
     let state = HeldState.Sent
 
     let taken = for h in mut k.held {
@@ -144,7 +144,7 @@ fn press_modifier(mut k: Keyboard, physical: str, code: str, m: Mod, mut a: Acti
     k.held.push(Held { physical: physical.clone(), code: code.clone(), state, role: .Some(m) })
 }
 
-fn settle(mut k: Keyboard, mut a: Actions) {
+priv fn settle(mut k: Keyboard, mut a: Actions) {
     if k.ctrl is .None { return }
     k.ctrl = .None
     press(mut k, "ControlLeft", false, mut a)
@@ -160,7 +160,7 @@ pub fn flush_keys(mut k: Keyboard, mut a: Actions) {
     }
 }
 
-fn shortcut(mut k: Keyboard, physical: str, index: u64, mut a: Actions) {
+priv fn shortcut(mut k: Keyboard, physical: str, index: u64, mut a: Actions) {
     let to = k.rules.shortcuts[index].target
     let sent: Vec<Mod> = []
     for h in mut k.held {
@@ -184,7 +184,7 @@ fn shortcut(mut k: Keyboard, physical: str, index: u64, mut a: Actions) {
     k.held.push(Held { physical: physical.clone(), code: to.key.clone(), state: .Sent, added: move added })
 }
 
-fn press(mut k: Keyboard, physical: str, repeat: bool, mut a: Actions) {
+priv fn press(mut k: Keyboard, physical: str, repeat: bool, mut a: Actions) {
     if find_key(k, physical) is .Some(i) {
         if k.held[i].role is .Some(_) { return }
         if repeat {
@@ -207,7 +207,7 @@ fn press(mut k: Keyboard, physical: str, repeat: bool, mut a: Actions) {
     k.held.push(Held { physical: physical.clone(), code: move code, state })
 }
 
-fn physical_key(mut k: Keyboard, e: Key, now: u64, mut a: Actions) {
+priv fn physical_key(mut k: Keyboard, e: Key, now: u64, mut a: Actions) {
     if k.rules.altgr {
         if !e.down && e.code == "ControlLeft" && k.fake_ctrl { k.fake_ctrl = false; return }
         if e.down && k.ctrl is .Some(at) && e.code == "AltRight" && e.graph && elapsed(now, at) < 50 {

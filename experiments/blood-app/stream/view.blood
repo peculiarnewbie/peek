@@ -20,9 +20,9 @@ pub struct View {
     base: Box = Box { left: 0.0, top: 0.0, w: 1.0, h: 1.0 }
 }
 
-fn limit(v: View) -> f64 { std.num.max(2.0, 3.0 * v.canvas.w.to_f64() / v.base.w) }
+priv fn limit(v: View) -> f64 { std.num.max(2.0, 3.0 * v.canvas.w.to_f64() / v.base.w) }
 
-fn constrain(offset: f64, origin: f64, width: f64, area: f64) -> f64 {
+priv fn constrain(offset: f64, origin: f64, width: f64, area: f64) -> f64 {
     if width <= area { (area - width) / 2.0 - origin }
     else { std.num.clamp(offset, area - width - origin, -origin) }
 }
@@ -69,7 +69,7 @@ pub fn scale(v: View, mode: u8, mon: Size) -> u8 {
     if mode == 0 && v.z <= 1.25 && (mon.w.to_f64() > v.width * v.dpr * 1.4 || mon.h.to_f64() > v.height * v.dpr * 1.4) { 2 } else { 1 }
 }
 
-fn cells(start: f64, size: f64, area: f64) -> Option<(u64,u64)> {
+priv fn cells(start: f64, size: f64, area: f64) -> Option<(u64,u64)> {
     if !start.is_finite() || !size.is_finite() || !area.is_finite() || size <= 0.0 || area <= 0.0 { return .None }
     let a = std.num.max(0.0, -start / size)
     let b = std.num.min(1.0, (area - start) / size)
@@ -85,7 +85,7 @@ pub fn grid(b: Box, width: f64, height: f64) -> Option<[u64; 4]> {
     .Some([l,t,r,d])
 }
 
-fn eligible(v: View, mon: Size) -> Option<[u64; 4]> {
+priv fn eligible(v: View, mon: Size) -> Option<[u64; 4]> {
     if v.canvas != mon || v.z <= 1.0 || mon.w > 8192 || mon.h > 8192 { return .None }
     let .Some(r) = grid(shown(v), v.width, v.height) else { return .None }
     let w = (r[2] * mon.w + 15) / 16 - r[0] * mon.w / 16

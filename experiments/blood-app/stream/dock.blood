@@ -10,7 +10,7 @@ pub enum Dock {
     Sas
 }
 
-fn up_dock(mut k: Keyboard, mut a: Actions) {
+priv fn up_dock(mut k: Keyboard, mut a: Actions) {
     if k.repeating == "" { return }
     stroke(mut a, k.repeating, false)
     k.repeating = ""

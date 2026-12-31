@@ -75,13 +75,13 @@ pub struct Decoder {
     scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
 }
 
-fn word(b: [u8], p: u64) -> u64 { std.bytes.load_u16_le(b, p).to_u64() }
+priv fn word(b: [u8], p: u64) -> u64 { std.bytes.load_u16_le(b, p).to_u64() }
 
-fn rect(b: [u8], p: u64) -> Rect {
+priv fn rect(b: [u8], p: u64) -> Rect {
     Rect { x: word(b, p), y: word(b, p + 2), w: word(b, p + 4), h: word(b, p + 6) }
 }
 
-fn inside(r: Rect, h: Header) -> bool {
+priv fn inside(r: Rect, h: Header) -> bool {
     r.x + r.w <= h.width && r.y + r.h <= h.height && r.w > 0 && r.h > 0
 }
 
@@ -96,7 +96,7 @@ pub fn header(b: [u8]) -> Header fails { std.Malformed } {
     h
 }
 
-fn cache_ops(mut d: Decoder, b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std.Malformed } {
+priv fn cache_ops(mut d: Decoder, b: [u8], mut p: u64, mode: u8, put: bool, mut f: Frame) fails { std.Malformed } {
     let file = mode == 4
     let step: u64 = if file && put { 12 } else { 4 }
     let size: u64 = if mode & 2 != 0 { 32 } else { 64 }
@@ -125,13 +125,13 @@ fn cache_ops(mut d: Decoder, b: [u8], mut p: u64, mode: u8, put: bool, mut f: Fr
     }
 }
 
-fn strippable(b: [u8]) -> bool {
+priv fn strippable(b: [u8]) -> bool {
     b.len() >= 625 && word(b, 0) == 0xd8ff && word(b, 20) == 0xc0ff &&
     word(b, 39) == 0xdbff && word(b, 609) == 0xdaff && word(b, 611) == 0x0c00 &&
     word(b, b.len() - 2) == 0xd9ff
 }
 
-fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Image fails { std.Malformed } {
+priv fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Image fails { std.Malformed } {
     let index = f.head.quality.to_u64() * 2 + (f.head.flags & 1).to_u64()
     let img = Image { source: .Jpeg, start: at, len: b.len() }
     if fmt == 0 {

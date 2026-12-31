@@ -24,7 +24,7 @@ pub fn enough_space(available: u64, pixels: u64) -> bool {
     available > 1048576 && pixels <= END * TILE_BYTES && available >= END * TILE_BYTES + 1048576 - pixels
 }
 
-fn touch(mut c: Index, slot: u64) {
+priv fn touch(mut c: Index, slot: u64) {
     let e = c.entries[slot]
     if e.used {
         if slot == c.last { return }
@@ -62,7 +62,7 @@ pub fn restore(b: [u8], pixels: u64) -> Index fails { std.Malformed } {
     move c
 }
 
-fn records(c: Index, disk: bool) -> Vec<u8> {
+priv fn records(c: Index, disk: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(12 + c.entries.len() * 14)
     if disk {
         out.push_bytes([80,67,48,49])

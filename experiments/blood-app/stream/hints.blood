@@ -28,14 +28,14 @@ struct Hints {
     down: Vec<(u64,bool)> = []
 }
 
-fn clear_hint(mut s: Stream, mut out: Vec<Effect>) {
+priv fn clear_hint(mut s: Stream, mut out: Vec<Effect>) {
     if s.hints.last is .Some(last) {
         send(mut s, mut out, "{\"t\":\"viewport\",\"mon\":${last.mon},\"w\":${last.size.w},\"h\":${last.size.h},\"r\":null,\"drag\":false}")
         s.hints.last = .None
     }
 }
 
-fn hint(mut s: Stream, mut out: Vec<Effect>) {
+priv fn hint(mut s: Stream, mut out: Vec<Effect>) {
     if !s.hints.armed { return }
     let v = s.view.canvas
     let r: Option<[u64; 4]> = if s.active && s.config.lossless && s.subscribed == 1 { eligible(s.view, s.monitor) } else { .None }
@@ -48,13 +48,13 @@ fn hint(mut s: Stream, mut out: Vec<Effect>) {
     send(mut s, mut out, "{\"t\":\"viewport\",\"mon\":${next.mon},\"w\":${v.w},\"h\":${v.h},\"r\":[${cells[0]},${cells[1]},${cells[2]},${cells[3]}],\"drag\":$drag}")
 }
 
-fn changed(mut s: Stream, mut out: Vec<Effect>) {
+priv fn changed(mut s: Stream, mut out: Vec<Effect>) {
     if !s.hints.armed || s.hints.queued { return }
     s.hints.queued = true
     out.push(.Animate)
 }
 
-fn bind_hint(mut s: Stream, level: u64, mut out: Vec<Effect>) {
+priv fn bind_hint(mut s: Stream, level: u64, mut out: Vec<Effect>) {
     s.generation += 1
     let offered = if s.extras && level <= 2 { std.num.min(level.to_u8(), s.features.viewport) } else { 0 }
     if offered == 2 && s.hints.watch {
@@ -68,13 +68,13 @@ fn bind_hint(mut s: Stream, level: u64, mut out: Vec<Effect>) {
     }
 }
 
-fn release_contact(mut s: Stream, mut out: Vec<Effect>) {
+priv fn release_contact(mut s: Stream, mut out: Vec<Effect>) {
     s.hints.moved = .None
     s.hints.refresh = false
     if s.hints.last is .Some(last) && last.drag { hint(mut s, mut out) }
 }
 
-fn contact(mut s: Stream, event: Contact, mut out: Vec<Effect>) {
+priv fn contact(mut s: Stream, event: Contact, mut out: Vec<Effect>) {
     if !s.hints.watch || !s.active { return }
     match event {
         .Down { id, touch, primary } => {

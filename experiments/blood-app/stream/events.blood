@@ -1,6 +1,6 @@
 namespace peek_stream
 
-fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Bad } {
+priv fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Bad } {
     let doc = std.json.Cursor.new(data)
     doc.skip_value()?
     if !doc.at_end() { return }
@@ -58,7 +58,7 @@ fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Bad } {
     out.push(.Host(data.clone()))
 }
 
-fn paint(mut s: Stream, mut out: Vec<Effect>) {
+priv fn paint(mut s: Stream, mut out: Vec<Effect>) {
     if s.pending.len() == 0 || !s.pending[0].ready { return }
     if s.pending[0].hits {
         if s.files.recall is .None {
@@ -71,7 +71,7 @@ fn paint(mut s: Stream, mut out: Vec<Effect>) {
     out.push(.Paint(s.pending[0].head.seq))
 }
 
-fn ready(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
+priv fn ready(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
     for i in 0..s.pending.len() {
         if s.pending[i].head.seq == seq && !s.pending[i].ready {
             s.pending[i].ready = true
@@ -81,7 +81,7 @@ fn ready(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
     }
 }
 
-fn drawn(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
+priv fn drawn(mut s: Stream, seq: u32, mut out: Vec<Effect>) {
     if s.pending.len() == 0 || !s.pending[0].ready || s.pending[0].head.seq != seq { return }
     let p = s.pending.remove(0) ?? return
     s.files.recall = .None

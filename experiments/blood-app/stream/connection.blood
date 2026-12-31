@@ -158,26 +158,26 @@ pub fn stream(move t: Target, config: Config, features: Features) -> Stream {
     Stream { target: move t, config, features }
 }
 
-fn later(now: u64, delta: u64) -> u64 { std.num.min(now, std.u64.MAX - delta) + delta }
-fn elapsed(now: u64, start: u64) -> u64 { now - std.num.min(start, now) }
+priv fn later(now: u64, delta: u64) -> u64 { std.num.min(now, std.u64.MAX - delta) + delta }
+priv fn elapsed(now: u64, start: u64) -> u64 { now - std.num.min(start, now) }
 
-fn count_in(mut s: Stream, n: u64) {
+priv fn count_in(mut s: Stream, n: u64) {
     s.stats.total_in = later(s.stats.total_in, n)
     s.stats.current.received = later(s.stats.current.received, n)
 }
 
-fn count_out(mut s: Stream, n: u64) {
+priv fn count_out(mut s: Stream, n: u64) {
     s.stats.total_out = later(s.stats.total_out, n)
     s.stats.current.sent = later(s.stats.current.sent, n)
 }
 
-fn send(mut s: Stream, mut out: Vec<Effect>, move data: str) {
+priv fn send(mut s: Stream, mut out: Vec<Effect>, move data: str) {
     if s.phase != .Open { return }
     count_out(mut s, data.len())
     out.push(.Write(move data))
 }
 
-fn binary(mut s: Stream, mut out: Vec<Effect>, kind: u8, b: [u8]) {
+priv fn binary(mut s: Stream, mut out: Vec<Effect>, kind: u8, b: [u8]) {
     if s.phase != .Open { return }
     let bytes: Vec<u8> = Vec.with_capacity(1 + b.len())
     bytes.push(kind)
@@ -186,11 +186,11 @@ fn binary(mut s: Stream, mut out: Vec<Effect>, kind: u8, b: [u8]) {
     out.push(.Binary(move bytes))
 }
 
-fn visible(mut s: Stream, mut out: Vec<Effect>) {
+priv fn visible(mut s: Stream, mut out: Vec<Effect>) {
     if !s.files.waiting { send(mut s, mut out, "{\"t\":\"vis\",\"v\":${s.active}}") }
 }
 
-fn open_files(mut s: Stream, mut out: Vec<Effect>) {
+priv fn open_files(mut s: Stream, mut out: Vec<Effect>) {
     s.files.opening = true
     s.files.timeout = later(s.now, if s.files.waiting { 100 } else { 3000 })
     out.push(.OpenTiles {
@@ -200,7 +200,7 @@ fn open_files(mut s: Stream, mut out: Vec<Effect>) {
     out.push(.Schedule(s.files.timeout))
 }
 
-fn negotiate(mut s: Stream, mut out: Vec<Effect>) {
+priv fn negotiate(mut s: Stream, mut out: Vec<Effect>) {
     if !s.files.supported || s.files.active { return }
     if s.files.offer is .Some(b) {
         binary(mut s, mut out, 3, b)
@@ -213,14 +213,14 @@ fn negotiate(mut s: Stream, mut out: Vec<Effect>) {
     }
 }
 
-fn cancel_files(mut s: Stream, mut out: Vec<Effect>) {
+priv fn cancel_files(mut s: Stream, mut out: Vec<Effect>) {
     let resume = s.files.waiting
     if s.files.opening { out.push(.CloseTiles) }
     s.files = Files {}
     if resume { visible(mut s, mut out) }
 }
 
-fn drop_socket(mut s: Stream, mut out: Vec<Effect>) {
+priv fn drop_socket(mut s: Stream, mut out: Vec<Effect>) {
     if s.phase == .Open || s.phase == .Connecting { out.push(.Close(s.id)) }
     if s.hints.watch { out.push(.Watch(false)) }
     if s.files.opening { out.push(.CloseTiles) }
@@ -239,7 +239,7 @@ fn drop_socket(mut s: Stream, mut out: Vec<Effect>) {
     out.push(.Forget)
 }
 
-fn begin(mut s: Stream, mut out: Vec<Effect>) {
+priv fn begin(mut s: Stream, mut out: Vec<Effect>) {
     s.id += 1
     s.phase = .Connecting
     if !s.active { s.started = .None }
@@ -253,13 +253,13 @@ fn begin(mut s: Stream, mut out: Vec<Effect>) {
     if s.files.waiting { open_files(mut s, mut out) }
 }
 
-fn retry(mut s: Stream, delay: u64, mut out: Vec<Effect>) {
+priv fn retry(mut s: Stream, delay: u64, mut out: Vec<Effect>) {
     s.phase = .Waiting
     s.due = later(s.now, delay)
     if s.awake { out.push(.Schedule(s.due)) }
 }
 
-fn recover(mut s: Stream, reason: Failure, mut out: Vec<Effect>) {
+priv fn recover(mut s: Stream, reason: Failure, mut out: Vec<Effect>) {
     if s.phase != .Open && s.phase != .Connecting { return }
     if reason == .File { s.extras = false }
     let video = reason == .Video && s.features.video != 0
@@ -273,7 +273,7 @@ fn recover(mut s: Stream, reason: Failure, mut out: Vec<Effect>) {
     retry(mut s, s.delay, mut out)
 }
 
-fn closed(mut s: Stream, code: u32, mut out: Vec<Effect>) {
+priv fn closed(mut s: Stream, code: u32, mut out: Vec<Effect>) {
     drop_socket(mut s, mut out)
     s.started = .None
     if code == 4403 {
@@ -300,14 +300,14 @@ fn closed(mut s: Stream, code: u32, mut out: Vec<Effect>) {
     }
 }
 
-fn configure(mut s: Stream, mut out: Vec<Effect>) {
+priv fn configure(mut s: Stream, mut out: Vec<Effect>) {
     s.subscribed = scale(s.view, s.config.resolution, s.monitor)
     s.scale_due = .None
     send(mut s, mut out, cfg(s.config, s.features, s.subscribed, s.extras))
     hint(mut s, mut out)
 }
 
-fn check_scale(mut s: Stream, mut out: Vec<Effect>, immediate: bool) {
+priv fn check_scale(mut s: Stream, mut out: Vec<Effect>, immediate: bool) {
     s.scale_due = .None
     let want = scale(s.view, s.config.resolution, s.monitor)
     if s.phase != .Open || want == s.subscribed { return }
@@ -322,7 +322,7 @@ fn check_scale(mut s: Stream, mut out: Vec<Effect>, immediate: bool) {
     }
 }
 
-fn subscriptions(mut s: Stream, mut out: Vec<Effect>) {
+priv fn subscriptions(mut s: Stream, mut out: Vec<Effect>) {
     let stat = s.config.stats || s.config.record
     if stat != s.asked_stats {
         send(mut s, mut out, "{\"t\":\"cfg\",\"stat\":$stat}")
@@ -330,7 +330,7 @@ fn subscriptions(mut s: Stream, mut out: Vec<Effect>) {
     }
 }
 
-fn sampling(mut s: Stream, mut out: Vec<Effect>) {
+priv fn sampling(mut s: Stream, mut out: Vec<Effect>) {
     s.stats.current = Sample {}
     s.stats.pending = false
     s.stats.next = later(s.now, 1000)
@@ -340,7 +340,7 @@ fn sampling(mut s: Stream, mut out: Vec<Effect>) {
     }
 }
 
-fn opened(mut s: Stream, mut out: Vec<Effect>) {
+priv fn opened(mut s: Stream, mut out: Vec<Effect>) {
     s.phase = .Open
     s.retry = 250
     s.attempts = 0
@@ -352,7 +352,7 @@ fn opened(mut s: Stream, mut out: Vec<Effect>) {
     if s.extras && s.features.video == 1 { out.push(.ProbeH264) }
 }
 
-fn tick(mut s: Stream, mut out: Vec<Effect>) {
+priv fn tick(mut s: Stream, mut out: Vec<Effect>) {
     if s.phase == .Waiting && s.awake && s.now >= s.due { begin(mut s, mut out) }
     if s.files.opening && !s.files.active && s.files.offer is .None && s.now >= s.files.timeout {
         cancel_files(mut s, mut out)
