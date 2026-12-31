@@ -1,0 +1,121 @@
+namespace peek_phone
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view" }
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, _reserved: u64) -> i32 needs { Bridge, Host } {
+    if Host.load(vm) == 0 { return -1 }
+    Bridge.register(vm)
+}
+
+@export("blood_android_open")
+pub fn open(_snapshot: [u8]) -> u64 needs { Host } {
+    let owner = Host.attach()
+    if owner == 0 { return 0 }
+    let options = Host.options(owner)
+    let target = peek_stream.remote("peek.test:19321", "0000000000000000000000000000000000000000000000000000000000000000", "", true) ?? return 0
+    let buf = Vec.filled(64u64, 0u8)
+    let n = Host.read(owner, peek_stream.monitor_key(target), mut buf)
+    let stream = peek_stream.stream(move target, peek_stream.Config { images: true },
+        peek_stream.Features { video: 2, viewport: 1, reload: false })
+    if n <= buf.len() { stream.monitor = peek_stream.remembered(std.bytes.to_str(buf.view_of()[0..n]) ?? "") }
+    let s = Screen {
+        owner, stream: move stream, surface: ui.android.Surface.new<Msg>(128, .Dark),
+        panel: Panel { test_host: options & 1 != 0 }, vulkan: options & 2 != 0,
+    }
+    match std.hot.try_box_new<Screen>(move s) { .Ok(raw) => raw, .Err(_) => { Host.release(owner); 0u64 } }
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool needs { Host } {
+    let .Some(s) = std.hot.try_box_take<Screen>(handle) else { return false }
+    Host.forget()
+    Host.release(s.owner)
+    true
+}
+
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+priv fn active(s: Screen) -> ui.Id {
+    if s.panel.open && s.surface.inner.window.focused() == draft_id() { draft_id() } else { ui.Id.none() }
+}
+
+priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce_motion: bool, data: [u8]) -> u32
+    needs { ui.WindowHost, ui.AndroidViewHost, Host } {
+    s.handle = handle
+    s.now = Host.now()
+    s.surface.inner.window.prefer(if reduce_motion { .Instant } else { .Full })
+    if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(data) is .Some(edges) {
+            s.panel.edge = edges.combined()
+            s.surface.inner.window.invalidate()
+            if s.panel.open { let size = s.view.canvas; layout(mut s, size) }
+        }
+    } else if ev.kind == ui.android.EV_EXTERNAL {
+        external(mut s, ev.a, data)
+    } else if ev.kind == ui.android.EV_EDIT {
+        if s.panel.draft.receive(draft_id(), ev, data) { s.surface.inner.window.invalidate() }
+    } else if ev.kind == ui.android.EV_EDITOR_READY && !s.vulkan {
+        // No native overlay is visible through the field chrome in this mode.
+    } else if ev.kind == ui.android.EV_SUBMIT {
+        if !active(s).is_none() { s.panel.ask = .Send }
+    } else {
+        ui.android.route(mut s.surface.inner.window, mut s.panel, ev)
+        if ev.kind == ui.engine.EV_RESIZE {
+            s.width = ev.a.to_f32() / 16.0
+            s.height = ev.b.to_f32() / 16.0
+            let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+            if ui.WindowHost.window_display(handle, mut slot) == 1 { s.density = slot[0].scale.to_f64() }
+            if s.panel.open { let size = s.view.canvas; layout(mut s, size) }
+        }
+    }
+    if s.panel.ask != .None { request(mut s) }
+    if s.panel.open {
+        let title = status(s.stream)
+        let ctrl = s.keys.latched.len() != 0
+        if title != s.panel.status || ctrl != s.panel.ctrl {
+            s.panel.status = move title
+            s.panel.ctrl = ctrl
+            s.surface.inner.window.invalidate()
+        }
+    }
+    if ev.kind == ui.engine.EV_TICK {
+        s.surface.step(s.panel, handle)
+        // The translucent surface is above the native editor. Keep its
+        // text, caret and selection in the scene as well as the InputConnection.
+        if s.vulkan { let _ = s.surface.overlay(active(s)) }
+        if !s.marked && !s.panel.image.is_none() { command(s, 16, 0); s.marked = true }
+        s.surface.show(handle)
+    }
+    let editing: u32 = if active(s).is_none() { 0 } else { 1 }
+    s.surface.view_requests(handle, editing, false) | (if s.panel.open { ui.android.REQ_BACK } else { 0u32 })
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32
+    needs { ui.WindowHost, ui.AndroidViewHost, Host } {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    std.hot.try_with_box_mut<Screen, u32>(handle, |mut s| handle_event(mut s, handle, ev, reduce_motion, text)).unwrap_or(0u32)
+}
+
+priv fn write_editor(s: Screen, mut out: [u8]) -> u64 {
+    let id = active(s)
+    if !id.is_none() { return s.panel.draft.write(s.surface, id, mut out) }
+    0
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    // The box lends its value to a closure that cannot write to `out`, so the bytes come back in a Vec.
+    let cap = out.len()
+    let data = std.hot.try_with_box_mut<Screen, Vec<u8>>(handle, |mut s| {
+        let none: Vec<u8> = []
+        let size = write_editor(s, mut none[..])
+        let bytes: Vec<u8> = Vec.filled(size, 0u8)
+        let _ = write_editor(s, mut bytes[..])
+        bytes
+    }).unwrap_or([])
+    if data.len() <= cap { for i in 0u64..data.len() { out[i] = data[i] } }
+    data.len()
+}
