@@ -204,6 +204,12 @@ public final class MainActivity extends Activity {
     }
 
     byte[] read(byte[] name) {
+        if (text(name).startsWith(":date:")) {
+            try {
+                var date = new java.util.Date(Long.parseLong(text(name).substring(6)));
+                return java.text.DateFormat.getDateTimeInstance(3,3).format(date).getBytes(UTF_8);
+            } catch (RuntimeException e) { return new byte[0]; }
+        }
         var prefs = getPreferences(0);
         return ("*".equals(text(name)) ? new JSONObject(prefs.getAll()).toString() : prefs.getString(text(name), "")).getBytes(UTF_8);
     }
@@ -305,6 +311,10 @@ public final class MainActivity extends Activity {
             case 68 -> ui.postAtTime(() -> event(id,68,null),at);
             case 48 -> ui.post(() -> { aside = at != 0; pages.resize(aside); });
             case 49 -> ui.post(this::recreate);
+            case 58 -> ui.post(() -> {
+                try { startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(text(data))).addCategory(Intent.CATEGORY_BROWSABLE)); }
+                catch (android.content.ActivityNotFoundException ignored) {}
+            });
         }
     }
 
@@ -322,7 +332,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    void decoded(long id, int error) { event(id, 23, new byte[]{(byte)error}); }
+    void decoded(long id, int error) { event(id, id == 0 ? 57 : 23, new byte[]{(byte)error}); }
 
     boolean present(ByteBuffer bytes, int w, int h) { return display.publish(bytes, w, h); }
 

@@ -24,6 +24,8 @@ function next(){
   sent=performance.now();
   client.sendBinary(frames[index++]);
 }
+// A deterministic, tiny provider image, never taken from a display.
+const picture=process.env.CARD==='1'?Bun.spawnSync(['magick','-size','220x120','gradient:#204090-#75ce87','jpg:-']).stdout.toString('base64'):'';
 const sample=1048577;
 function description(id:string){
   return Response.json({t:'operations',machine:id,viewOnly:false,installation:'sim',contract:'files.v1',
@@ -59,7 +61,10 @@ const server=Bun.serve({
   hostname:'127.0.0.1',port:19321,
   async fetch(req,server) {
     const url=new URL(req.url);
-    if(url.pathname==='/.well-known/peek')return Response.json(rich ? {...about,
+    if(url.pathname==='/api/provider/sample' && picture && req.method==='POST' && (await req.json()).token===token)
+      return Response.json({t:'view',view:{title:'Test image',items:[{kind:'thumbnail',jpeg:picture,alt:'Test gradient'}]}});
+    if(url.pathname==='/.well-known/peek')return Response.json(picture && rich ?
+      {...about,providers:[{name:'sample',places:['card']}]} : rich ? {...about,
       providers:[{name:'files',frame:true}], plugins:{items:[{name:'files',kind:'local',description:'Test files',on:true,missing:[]}],at:1,remoteInstall:false,viewOnly:false}} : about);
     if(url.pathname==='/api/operations/files' && req.method==='POST' &&
         req.headers.get('authorization')==='Bearer '+token && (await req.json()).t==='describe')return description(about.id);

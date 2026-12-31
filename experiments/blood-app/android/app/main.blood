@@ -29,6 +29,7 @@ pub fn close(handle: u64) -> bool needs { Host } {
     let .Some(s) = std.hot.try_box_take<Screen>(handle) else { return false }
     close_tiles(mut s)
     Host.cancel(s.worker)
+    Host.cancel(s.card.worker)
     Host.release(s.owner)
     true
 }
@@ -93,6 +94,10 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
             if ui.WindowHost.window_display(handle, mut slot) == 1 { s.density = slot[0].scale.to_f64() }
             if s.panel.open { let size = s.view.canvas; layout(mut s, size) }
         }
+    }
+    if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.android.EV_EDGES {
+        let e = s.panel.edge
+        post(mut s,.Chart(.Resize { width:(s.width-e.left-e.right).to_f64(),height:(s.height-e.top-e.bottom).to_f64(),panel:280.0 }))
     }
     dispatch(mut s)
     if ev.kind == ui.engine.EV_TICK {

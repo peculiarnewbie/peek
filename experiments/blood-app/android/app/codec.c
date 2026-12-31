@@ -128,3 +128,16 @@ bool peek_video(const uint8_t *src, size_t n, uint8_t *out, size_t cap, uint64_t
     }
     return false;
 }
+
+// Provider thumbnails have no destination rectangle. Only query the header.
+// The bounded decode itself runs on the same kind of worker as stream images.
+uint64_t peek_size(const uint8_t *src, size_t len) {
+    pthread_once(&loaded, load_image);
+    if (!create || !header || !get_width || !get_height || !destroy) return 0;
+    AImageDecoder *d = NULL;
+    if (create(src, len, &d) != 0) return 0;
+    const AImageDecoderHeaderInfo *info = header(d);
+    uint64_t size = ((uint64_t)get_width(info) << 32) | (uint32_t)get_height(info);
+    destroy(d);
+    return size;
+}

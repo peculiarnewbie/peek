@@ -88,7 +88,7 @@ if "--check" in sys.argv:
         run("nice", BLOOD, action, cwd=stage, env=env)
     # A Linux headless test must not link the Android-only JNI entry points.
     # Keep the same UI package, including the native editor declarations.
-    for name in ("desktop", "input", "main", "session", "effects", "tiles"):
+    for name in ("desktop", "input", "main", "session", "effects", "tiles", "cards"):
         (package / (name + ".blood")).unlink()
     manifest = package / "package.blood"
     manifest.write_text(manifest.read_text().split("    ffi:")[0].replace('entry: "peek_phone.main"', 'src: "."') + "}\n")

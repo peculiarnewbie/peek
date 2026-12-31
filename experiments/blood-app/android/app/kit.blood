@@ -1,6 +1,8 @@
 namespace peek_phone
 
 struct Adapter {
+    images:Vec<Thumb>
+    stamps:Vec<(u64,str)>
     width:f32
     overlay:bool
     icons:Vec<ui.ImageId>
@@ -33,7 +35,8 @@ priv fn tap(mut v:ui.View<Msg>,b:peek_core.Button) {
     let bg = if b.kind == .Primary { 0x217335u32 } else if b.selected { 0x333332u32 } else { 0x292927u32 }
     let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(ui.Color.from_rgb(bg,1.0)),radius:8.0,pad:ui.Insets.xy(8.0,7.0),..font(13.0,if b.enabled { 0xf0efec } else { 0x8d8c84 }) })
     let text = b.label.clone()
-    v.button_box(b.key,text,.Fill,.Hug,style,if b.enabled { .Core(b.msg.clone()) } else { .Core(.Nothing) })
+    let msg:Msg = if !b.enabled { .Core(.Nothing) } else if b.msg is .Nothing && !b.href.is_empty() { .Link(b.href.clone()) } else { .Core(b.msg.clone()) }
+    v.button_box(b.key,text,.Fill,.Hug,style,move msg)
 }
 priv fn compact(mut v:ui.View<Msg>,b:peek_core.Button) {
     let style = v.style(ui.Style { radius:8.0,bg:.Some(color(0x2c2c2b)),pad:ui.Insets.xy(12.0,7.0),..font(13.0,0xf0efec) })
@@ -95,8 +98,13 @@ priv fn pair(kit:Adapter,mut v:ui.View<Msg>,f:peek_core.PairForm) {
         if f.cancel is .Some(b) { tap(mut v,b) }
     }
 }
-priv fn provider(mut v:ui.View<Msg>,p:peek_core.ProviderView) {
+priv fn provider(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.ProviderView) {
     v.col(p.name,ui.Box { gap:6.0 }) { mut v =>
+        line(mut v,"title",p.title,.Normal)
+        line(mut v,"aside",p.aside,.Quiet)
+        for (at,text) in kit.stamps {
+            if at == p.timestamp { line(mut v,"time",text,.Quiet);break }
+        }
         for i in 0u64..p.items.len() {
             v.col_ix(i,ui.Box { gap:4.0 }) { mut v =>
                 match p.items[i] {
@@ -109,7 +117,17 @@ priv fn provider(mut v:ui.View<Msg>,p:peek_core.ProviderView) {
                     .Meters(meters) => {
                         for m in meters { line(mut v,m.label,"${m.label}   ${m.text}",.Normal) }
                     },
-                    .Thumbnail { alt,.. } => line(mut v,"alt",alt,.Quiet),
+                    .Thumbnail { jpeg,alt } => {
+                        let key = thumb_key(jpeg)
+                        let found = for t in kit.images {
+                            if t.key != key || t.id.is_none() { continue }
+                            let w = std.num.min(t.w,std.num.max(1.0f32,kit.width-72.0))
+                            v.image("preview",ui.Size { w,h:t.h*w/t.w },t.id)
+                            v.describe_label(alt)
+                            break true
+                        } else { false }
+                        if !found { line(mut v,"alt",alt,.Quiet) }
+                    },
                 }
             }
         }
@@ -254,7 +272,7 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
                     line(mut v,"update",u.message.text,u.message.tone)
                     if u.upgrade is .Some(b) { tap(mut v,b) }
                 }
-                for item in c.providers { provider(mut v,item) }
+                for item in c.providers { provider(kit,mut v,item) }
                 if c.comparison is .Some(info) { cell(mut v,info) }
                 actions(mut v,c.tags);line(mut v,"last",c.last_seen,.Quiet)
             }
@@ -320,6 +338,14 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
         if kit.dialog { return }
         v.row("stats",ui.Box { gap:3.0,align:.Center }) { mut v =>
             line(mut v,"title",p.title,.Normal)
+            v.on_drag { e =>
+                let event:peek_core.ChartMsg = match e.kind {
+                    .Start => .Start(1,e.x.to_f64(),e.y.to_f64()),
+                    .Move => .Move(1,e.x.to_f64(),e.y.to_f64()),
+                    .End | .Cancel => .End(1),
+                }
+                .Some(.Core(.Chart(event)))
+            }
             icon(kit,mut v,p.pin,.Pin);icon(kit,mut v,p.close,.X)
         }
         v.row("figures",ui.Box { gap:4.0 }) { mut v =>
@@ -342,8 +368,13 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
                 v.col("bar-$i",ui.Box { w:.Fill,h:.Fixed {pt:h},style:bar }) { mut _v => }
             }
         }
+        v.on_drag { e =>
+            if e.kind is .Cancel | .End { .Some(.Core(.Chart(.Leave))) }
+            else { .Some(.Core(.Chart(.Hover((e.x-e.rect.x+34.0).to_f64(),(e.rect.w+34.0).to_f64())))) }
+        }
+        if !chart.tip.is_empty() { line(mut v,"tip","${chart.time} · ${chart.tip}",.Quiet) }
         for (k,t) in p.details { line(mut v,k,"$k · $t",.Normal) }
-        for item in p.providers { provider(mut v,item) }
+        for item in p.providers { provider(kit,mut v,item) }
         tap(mut v,p.download)
     }
     fn send_keys(kit:Self,mut v:ui.View<Msg>,p:peek_core.SendMenu) {

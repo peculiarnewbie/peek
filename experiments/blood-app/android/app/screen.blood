@@ -6,9 +6,15 @@ enum Msg {
     Focus(ui.Id,Target,ui.android.Editor)
     Back
     Stroke(str)
+    Link(str)
 }
 
+struct Thumb { key:str, id:ui.ImageId, w:f32, h:f32 }
+priv fn thumb_key(jpeg:str) -> str { std.enc.hex_str(std.crypto.sha256(jpeg)) }
+
 struct Panel {
+    images:Vec<Thumb> = []
+    stamps:Vec<(u64,str)> = []
     shared: peek_core.State
     mail: Vec<peek_core.Msg> = []
     open: bool = false
@@ -23,6 +29,7 @@ struct Panel {
     icons:Vec<ui.ImageId> = []
     qr:ui.ImageId = ui.ImageId.none()
     qr_id:u64 = 0
+    link:str = ""
     previous: str = ""
 }
 
@@ -60,6 +67,7 @@ impl ui.App<Msg> for Panel {
         match m {
             .Core(msg) => s.mail.push(msg.clone()),
             .Back => s.mail.push(back(s)),
+            .Link(href) => s.link = href.clone(),
             .Focus(id,target,editor) => { s.field = id; s.target = target.clone(); s.editor = editor.clone() },
             .Stroke(code) => {
                 s.mail.push(.Control(.Send(.Key(code.clone(),true))))
@@ -75,7 +83,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x191918)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
@@ -86,7 +94,14 @@ impl ui.App<Msg> for Panel {
                 let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
                 let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
                 let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
-                v.col("over",ui.Box { h:.Fill,pad:ui.Insets.xy(8.0,4.0),style,align }) { mut v =>
+                let pad = ui.Insets.xy(8.0,4.0)
+                if !centered && !state.desktop.keys && state.pref("stats") == "open" {
+                    let p = state.chart.position
+                    pad.left = p.x.to_f32()
+                    pad.right = 0.0
+                    pad.top = std.num.clamp(p.y.to_f32()-BAR,0.0,std.num.max(0.0,v.height()-edge.top-edge.bottom-BAR-s.dock-64.0))
+                }
+                v.col("over",ui.Box { h:.Fill,pad,style,align }) { mut v =>
                     if centered { v.space() }
                     let box = panel(mut v)
                     let limit = if centered { 380.0f32 } else { 280.0f32 }
@@ -97,6 +112,10 @@ impl ui.App<Msg> for Panel {
                         }
                     }
                     if centered { v.space() }
+                }
+                if state.desktop.sleeping {
+                    v.on_click(.Core(.Control(.Sleep(false))))
+                    v.key(.Space,ui.Mods {},.Core(.Control(.Sleep(false))))
                 }
                 if !state.desktop.view_only { keyboard(kit,mut v,peek_core.keyboard_view(state)) }
             }
