@@ -47,7 +47,7 @@ priv fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Ba
         return
     } else if kind == "clipimg" {
         let id = m.field("id")?.as_str()?
-        if s.clipboard && s.config.images && !s.target.plugin && id != "" && id != "." && id != ".." {
+        if s.active && s.clipboard && s.config.images && !s.target.plugin && id != "" && id != "." && id != ".." {
             let component = ""
             std.enc.push_percent(mut component, id, .Component)
             let url = s.target.base
@@ -126,7 +126,7 @@ pub fn receive(mut s: Stream, id: u64, now: u64, mut d: Decoder, b: [u8], mut f:
     if id != s.id || s.phase != .Open { return [] }
     if b.len() > 0 && b[0] == 2 {
         count_in(mut s, b.len())
-        if !s.clipboard || !s.config.images || b.len() <= 1 || b.len() > 8388609 { return [] }
+        if !s.active || !s.clipboard || !s.config.images || b.len() <= 1 || b.len() > 8388609 { return [] }
         let bytes: Vec<u8> = []
         bytes.push_bytes(b[1..b.len()])
         return [.Image(move bytes)]
@@ -150,6 +150,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
             begin(mut s, mut out)
         },
         .Stop => {
+            send(mut s, mut out, r#"{"t":"rel"}"#)
             drop_socket(mut s, mut out)
             s.id += 1
             s.started = .None
@@ -193,6 +194,10 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
         },
         .Visibility { active, awake } => {
             let resume = awake && !s.awake
+            if s.active && (!active || !awake) {
+                send(mut s, mut out, r#"{"t":"rel"}"#)
+                s.preview = .None
+            }
             s.awake = awake
             s.active = active && awake
             if s.phase == .Waiting && resume {
@@ -226,7 +231,9 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
         .Arrived { head, bytes, file_hits, file_puts } => {
             if s.phase == .Open {
                 count_in(mut s, bytes)
-                if (file_hits || file_puts) && !s.files.active { recover(mut s, .File, mut out) }
+                let duplicate = for p in s.pending { if p.head.seq == head.seq { break true } } else { false }
+                if duplicate { recover(mut s, .Frame, mut out) }
+                else if (file_hits || file_puts) && !s.files.active { recover(mut s, .File, mut out) }
                 else if s.pending.len() >= 32 { recover(mut s, .Frame, mut out) }
                 else {
                     s.pending.push(Pending { head, bytes, arrived: s.now, hello: s.generation, puts: file_puts, hits: file_hits })
@@ -246,7 +253,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
             }
         },
         .Copied(b) => {
-            if s.phase == .Open && s.clipboard && s.config.images && b.len() > 0 && b.len() <= 8388608 {
+            if s.phase == .Open && s.active && s.clipboard && s.config.images && b.len() > 0 && b.len() <= 8388608 {
                 count_in(mut s, b.len())
                 out.push(.Image(b.clone()))
             }

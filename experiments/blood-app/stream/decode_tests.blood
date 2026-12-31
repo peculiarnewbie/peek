@@ -211,3 +211,18 @@ test "palette with twelve colors at half scale is dense and has no row padding" 
         }
     }
 }
+
+test "warm video decoders wait for a key after a stream switch" {
+    let d = Decoder { wait_for_key: true }
+    let f = Frame {}
+    let b = single(4, [0,1,0,64,1,240,0,0,0,0,0,9])
+    decode(mut d, b, mut f)?
+    assert f.images.len() == 0 && f.ops.len() == 0
+    b[30] = 1
+    decode(mut d, b, mut f)?
+    assert f.images[0].source is .Video { reset, key, .. } && reset && key
+    b[30] = 0
+    b[31] = 2
+    decode(mut d, b, mut f)?
+    assert f.ops.len() == 0
+}

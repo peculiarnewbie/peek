@@ -65,6 +65,8 @@ pub struct Frame {
 
 pub struct Decoder {
     pub argb: bool = false
+    /// A decoder that can warm up may skip deltas until a new key frame.
+    pub wait_for_key: bool = false
     // receive() tracks socket references. decode() alone also accepts
     // standalone deltas for inspection, without needing earlier packets.
     tracking: bool = false
@@ -131,7 +133,7 @@ priv fn strippable(b: [u8]) -> bool {
     word(b, b.len() - 2) == 0xd9ff
 }
 
-priv fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Image fails { std.Malformed } {
+priv fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Option<Image> fails { std.Malformed } {
     let index = f.head.quality.to_u64() * 2 + (f.head.flags & 1).to_u64()
     let img = Image { source: .Jpeg, start: at, len: b.len() }
     if fmt == 0 {
@@ -163,15 +165,20 @@ priv fn image(mut d: Decoder, mut f: Frame, fmt: u8, at: u64, b: [u8]) -> Image 
         let codec = Codec { h264: b[0] & 2 != 0, id: word(b, 1), w: word(b, 3), h: word(b, 5) }
         let reset = d.video != .Some(codec)
         let key = b[0] & 1 != 0
-        if codec.w < 16 || codec.h < 16 || codec.w > 4096 || codec.h > 4096 || (reset && !key) {
+        if codec.w < 16 || codec.h < 16 || codec.w > 4096 || codec.h > 4096 {
             fail std.Malformed { at }
+        }
+        if reset && !key {
+            if !d.wait_for_key { fail std.Malformed { at } }
+            d.video = .None
+            return .None
         }
         d.video = .Some(codec)
         img.source = .Video { codec, reset, key, micros: std.bytes.load_u32_le(b, 7) }
         img.start += 11
         img.len -= 11
     } else { fail std.Malformed { at } }
-    img
+    .Some(img)
 }
 
 /// Parse in arrival order. On failure discard the frame and restart the session.
@@ -246,9 +253,10 @@ pub fn decode(mut d: Decoder, b: [u8], mut f: Frame) fails { std.Malformed } {
         } else {
             area += dst.w * dst.h
             if area > 50_000_000 { fail std.Malformed { at: p } }
-            let img = image(mut d, mut f, fmt, p, b[p..p + len])?
-            f.ops.push(.Draw { dst, image: f.images.len() })
-            f.images.push(img)
+            if image(mut d, mut f, fmt, p, b[p..p + len])? is .Some(img) {
+                f.ops.push(.Draw { dst, image: f.images.len() })
+                f.images.push(img)
+            }
         }
         p += len
     }

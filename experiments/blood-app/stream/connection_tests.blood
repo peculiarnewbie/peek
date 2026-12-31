@@ -230,9 +230,67 @@ test "the socket rejects atlas references before a store or after reset" {
     let id = s.id
     let put = packet(32, 0, [0,0,0,1,0,0,0,255,3])
     let hit = packet(32, 0, [0,1,0,0,0,255,3,0,0])
+    hit[1] = 10
     assert receive(mut s, id, 1, mut d, put, mut f)[0] is .Decode(_)
     assert receive(mut s, id, 2, mut d, hit, mut f)[0] is .Decode(_)
     hit[17] = 1
+    hit[1] = 11
     let _ = receive(mut s, id, 3, mut d, hit, mut f)
     assert s.phase == .Waiting && s.pending.len() == 0
+}
+
+test "duplicate in-flight sequence cannot acknowledge two pictures" {
+    let s = session(0)?
+    let _ = step(mut s, 2, arrival(10))
+    let _ = step(mut s, 3, arrival(10))
+    assert s.phase == .Waiting && s.pending.len() == 0
+    assert step(mut s, 4, .Drawn(10)).len() == 0
+}
+
+test "level one does not watch contacts, level two preserves a pinch over Auto rebind" {
+    let s = session(0)?
+    s.features.viewport = 1
+    let _ = step(mut s, 2, .Text(HELLO))
+    let _ = step(mut s, 3, arrival(1))
+    let _ = step(mut s, 4, .Ready(1))
+    let _ = step(mut s, 5, .Drawn(1))
+    assert s.hints.armed && !s.hints.watch
+    s.features.viewport = 2
+    let _ = step(mut s, 6, .Text(HELLO))
+    let _ = step(mut s, 7, arrival(2))
+    let _ = step(mut s, 8, .Ready(2))
+    let _ = step(mut s, 9, .Drawn(2))
+    let _ = step(mut s, 10, .Contact(.Down { id: 1, touch: true, primary: true }))
+    let _ = step(mut s, 11, .Text(HELLO))
+    assert !s.hints.armed && s.hints.watch
+    let _ = step(mut s, 12, .Contact(.Move(1)))
+    assert s.hints.moved == .Some(12)
+    let _ = step(mut s, 13, .Contact(.Down { id: 2, touch: true, primary: true }))
+    assert s.hints.down.len() == 1 && s.hints.moved is .None
+    let _ = step(mut s, 14, .Contact(.Reset))
+    assert s.hints.down.len() == 0
+}
+
+test "negotiated files time out on a stalled recall and clear corrupted state" {
+    let s = session(2)?
+    let _ = step(mut s, 1, .Text(HELLO))
+    let _ = step(mut s, 2, .Tiles([]))
+    let _ = step(mut s, 3, .Arrived { head: Header { seq: 5 }, bytes: 80, file_hits: true, file_puts: false })
+    let _ = step(mut s, 4, .Ready(5))
+    let list = step(mut s, 3004, .Tick)
+    assert list[0] is .ClearTiles(_) && s.phase == .Waiting && !s.extras
+}
+
+test "cache corruption covers interrupted overwrite, short read, and missing slot" {
+    let c = Index {}
+    let rgba = Vec.filled(TILE_BYTES, 7u8)
+    saved(mut c, 0, 200, rgba, 1)?
+    let data = commit(mut c)
+    assert (try recalled(mut c, 1, rgba)) is .Err(_)
+    assert (try recalled(mut c, 0, rgba.view_of()[0..1000])) is .Err(_)
+    rgba[120] = 6
+    saved(mut c, 0, 201, rgba, 2)?
+    let restored = restore(data, TILE_BYTES)?
+    assert (try recalled(mut restored, 0, rgba)) is .Err(_)
+    assert inventory(restore([], TILE_BYTES)?).len() == 0
 }
