@@ -127,14 +127,15 @@ priv fn place(mut s: Screen) needs { Host } {
     let b = peek_stream.shown(s.view)
     s.panel.box = b
     let c = s.pointer.cursor
-    Host.place(s.owner, e.left, e.top + BAR, s.view.width.to_f32(), s.view.height.to_f32(),
+    Host.place(s.owner, e.left, e.top, s.view.width.to_f32(), s.view.height.to_f32(),
         b.left.to_f32(), b.top.to_f32(), b.w.to_f32(), b.h.to_f32(), c.x.to_f32(), c.y.to_f32())
     if s.vulkan { s.surface.inner.window.invalidate() }
 }
 
 priv fn layout(mut s: Screen, size: peek_stream.Size) needs { Host, ui.WindowHost } {
     let e = s.panel.edge
-    peek_stream.layout(mut s.view, size, (s.width - e.left - e.right).to_f64(), (s.height - e.top - e.bottom - BAR - s.panel.dock).to_f64(), s.density)
+    command(s,26,BAR.to_u64())
+    peek_stream.layout(mut s.view, size, (s.width - e.left - e.right).to_f64(), (s.height - e.top - e.bottom - s.panel.dock).to_f64(), s.density)
     place(mut s)
     let v = s.view.clone()
     send(mut s, .Layout(move v))

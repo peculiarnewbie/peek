@@ -90,6 +90,7 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
         if ev.kind == ui.engine.EV_RESIZE {
             s.width = ev.a.to_f32() / 16.0
             s.height = ev.b.to_f32() / 16.0
+            if s.panel.open { s.panel.dock = dock_height(s.panel.shared,s.height) }
             let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(handle, mut slot) == 1 { s.density = slot[0].scale.to_f64() }
             if s.panel.open { let size = s.view.canvas; layout(mut s, size) }
@@ -110,7 +111,7 @@ priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce
         s.surface.show(handle)
     }
     let editing: u32 = if active(s).is_none() { 0 } else { 1 }
-    let capture = if s.panel.dragging { ui.android.REQ_CAPTURE } else { 0u32 }
+    let capture = if s.panel.dragging || !s.panel.held.is_empty() { ui.android.REQ_CAPTURE } else { 0u32 }
     s.surface.view_requests(handle, editing, false) | capture | (if peek_core.can_go_back(s.panel.shared) || s.panel.shared.pairing.open { ui.android.REQ_BACK } else { 0u32 })
 }
 

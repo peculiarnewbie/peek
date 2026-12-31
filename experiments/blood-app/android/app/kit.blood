@@ -1,6 +1,11 @@
 namespace peek_phone
 
 struct Adapter {
+    held:str
+    latched:Vec<str>
+    sleeping:bool
+    fn_keys:bool
+    dock:f32
     age:u64
     latency:(Option<f64>,Option<f64>,Option<f64>)
     menu:str
@@ -368,15 +373,20 @@ impl peek_core.Kit<ui.View<Msg>> for Adapter {
     }
     fn send_keys(kit:Self,mut v:ui.View<Msg>,p:peek_core.SendMenu) {
         if kit.dialog { return }
-        line(mut v,"menu",p.title,.Quiet)
+        gap(mut v,"top",6.0)
+        copy(mut v,"menu",std.text.ascii_upper_str(p.title),11.5,22.0,MUTED,true)
         for entry in p.entries {
-            v.row(entry.action.key,ui.Box { gap:5.0,align:.Center }) { mut v =>
-                compact(mut v,peek_core.Button { label:label(entry.combo),..entry.action.clone() })
-                line(mut v,"note",entry.note,.Quiet)
+            v.row(entry.action.key,ui.Box { gap:5.0,align:.Center,pad:ui.Insets.xy(5.0,7.0) }) { mut v =>
+                v.text("keys",label(entry.combo),v.style(label_style(13.0,18.0,INK,true)))
+                v.space()
+                v.text("does",entry.action.label,v.style(label_style(12.0,17.0,MUTED,false)))
             }
-            if entry.action.enabled { v.on_click(.Core(entry.action.msg.clone())) }
+            if entry.action.enabled { v.on_click(action(entry.action));v.describe_label("${label(entry.combo)} ${entry.action.label}") }
+            line(mut v,"note-${entry.action.key}",entry.note,.Quiet)
         }
-        tap(mut v,p.change)
+        rule(mut v,"line")
+        gap(mut v,"space",8.0)
+        tap(mut v,peek_core.Button { kind:.Quiet,..p.change.clone() })
     }
     fn keyboard(kit:Self,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
         if kit.dialog || kit.overlay { return }

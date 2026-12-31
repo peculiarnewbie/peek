@@ -6,6 +6,7 @@ enum Msg {
     Focus(ui.Id,Target,ui.android.Editor)
     Back
     Stroke(str)
+    Hold(str,bool)
     Link(str)
     Menu(str)
 }
@@ -32,6 +33,8 @@ struct Panel {
     qr_id:u64 = 0
     opened:u64 = 0
     age:u64 = 0
+    held:str = ""
+    latched:Vec<str> = []
     dragging:bool = false
     menu:str = ""
     link:str = ""
@@ -39,7 +42,7 @@ struct Panel {
 }
 
 const BAR: f32 = 48.0
-const DOCK: f32 = 52.0
+const DOCK: f32 = 51.0
 
 priv fn color(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
@@ -52,8 +55,8 @@ priv fn covered(s:peek_core.State) -> bool {
         !s.desktop.message.is_empty() || s.pref("stats") == "open" || !s.confirm.is_empty()
 }
 
-priv fn dock_height(s:peek_core.State) -> f32 {
-    if s.desktop.view_only { 0.0 } else if s.desktop.text_dock { DOCK } else { 192.0 }
+priv fn dock_height(s:peek_core.State,height:f32) -> f32 {
+    if s.desktop.view_only { 0.0 } else if s.desktop.text_dock { DOCK } else { 1.0+std.num.min(280.0f32,height/2.0) }
 }
 
 priv fn back(s:Panel) -> peek_core.Msg {
@@ -78,6 +81,10 @@ impl ui.App<Msg> for Panel {
             .Back => { if !s.menu.is_empty() { s.menu = "" } else { s.mail.push(back(s)) } },
             .Link(href) => s.link = href.clone(),
             .Focus(id,target,editor) => { s.field = id; s.target = target.clone(); s.editor = editor.clone() },
+            .Hold(code,down) => {
+                s.held = if down { code.clone() } else { "" }
+                s.mail.push(.Control(.Send(.Key(code.clone(),down))))
+            },
             .Stroke(code) => {
                 s.mail.push(.Control(.Send(.Key(code.clone(),true))))
                 s.mail.push(.Control(.Send(.Key(code.clone(),false))))
@@ -92,7 +99,7 @@ impl ui.App<Msg> for Panel {
         let screen = s.open && state.section.is_empty() && !full && state.page.is_empty()
         let opaque = !screen && (state.page.is_empty() || full || !state.section.is_empty())
         let page = v.style(ui.Style { bg:if !state.section.is_empty() { .Some(color(0x1a1a19)) } else if opaque { .Some(color(0x0d0d0d)) } else { .None } })
-        let kit = Adapter { age:s.age,latency:(state.stats.host,state.stats.rtt,state.stats.client),menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
+        let kit = Adapter { held:s.held.clone(),latched:s.latched.clone(),sleeping:state.desktop.sleeping,fn_keys:state.desktop.fn_keys,dock:s.dock,age:s.age,latency:(state.stats.host,state.stats.rtt,state.stats.client),menu:s.menu.clone(),images:s.images.clone(),stamps:s.stamps.clone(),width:v.width()-edge.left-edge.right,overlay:screen && s.cover,icons:s.icons.clone(),qr:s.qr,qr_id:s.qr_id,field:s.field,editor:s.editor.clone(),dialog:full,image:s.image,box:s.box }
         v.key(.Escape,ui.Mods {},.Back)
         v.col("root",ui.Box { h:.Fill,style:page,pad }) { mut v =>
             if !state.section.is_empty() && !full { kit.settings(mut v,peek_core.settings_view(state)) }
@@ -103,7 +110,7 @@ impl ui.App<Msg> for Panel {
                 let centered = state.desktop.sleeping || !state.desktop.message.is_empty()
                 let style = v.style(ui.Style { bg:if centered { .Some(ui.Color.from_rgb(0x0d0d0d,0.66)) } else { .None } })
                 let align:ui.Align = if centered { .Center } else if state.desktop.keys { .End } else { .Start }
-                let pad = ui.Insets.xy(8.0,4.0)
+                let pad = ui.Insets.xy(if state.desktop.keys { 18.0 } else { 8.0 },8.0)
                 if !centered && !state.desktop.keys && state.pref("stats") == "open" {
                     let p = state.chart.position
                     pad.left = p.x.to_f32()
@@ -113,7 +120,7 @@ impl ui.App<Msg> for Panel {
                 v.col("over",ui.Box { h:.Fill,pad,style,align }) { mut v =>
                     if centered { v.space() }
                     let box = panel(mut v)
-                    let limit = if centered { 380.0f32 } else { 280.0f32 }
+                    let limit = if centered { 380.0f32 } else if state.desktop.keys { 270.0f32 } else { 280.0f32 }
                     let height = if centered { 166.0f32 } else if state.desktop.keys { 220.0f32 } else { std.num.max(210.0f32,state.chart.position.height.to_f32()) }
                     v.col("overlay",ui.Box { h:.Fill,max_h:height,max_w:limit,style:box.style,pad:ui.Insets {left:11.0,right:11.0,top:2.0,bottom:2.0} }) { mut v =>
                         // The title receives two-axis drags outside the scrolling details.

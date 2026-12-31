@@ -108,6 +108,7 @@ priv fn host_message(mut s: Screen, body: str) needs { Host } {
                 view_only:s.stream.view_only,clipboard:s.stream.clipboard }))
             post(mut s,.Stats(id,.Info(move m)))
         },
+        "cur" => command(s,25,match peek_core.text(m,"c") { "text" => 1,"none" => 2,_ => 0 }),
         "blocked" => post(mut s,.Desktop(id,.Blocked(s.stream.blocked))),
         "paircode" => post(mut s,.Desktop(id,.PairOffer { data:move m,now:Host.wall() })),
         "from" => post(mut s,.Desktop(id,.Page(peek_core.text(m,"p"),peek_core.field(m,"m")))),

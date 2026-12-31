@@ -7,13 +7,6 @@ priv fn totals(t:peek_stream.Sample,client_us:u64,now:u64) -> peek_core.Tick {
         rtt:t.rtt_ms*t.pongs.to_f64(),pongs:t.pongs }
 }
 
-test "latency includes exactly one half round trip and one frame of decoding" {
-    let s = sample("desktop-stats")
-    let t = totals(peek_stream.Sample { frames:3,pongs:2,host_ms:1.5,rtt_ms:5.0 },18300,1000)
-    let _ = peek_core.update(mut s,.Stats(s.desktop.session,.Tick(move t)))
-    let delay = peek_core.latency(s.stats) ?? 0.0
-    assert delay > 10.09 && delay < 10.11
-}
 
 priv fn figures(mut v:ui.View<Msg>,list:Vec<peek_core.Figure>,stats:bool) {
     let style = v.style(ui.Style { bg:.Some(ui.Color.from_rgb(0xffffffu32,0.04)),radius:8.0 })

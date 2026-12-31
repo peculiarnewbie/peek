@@ -37,7 +37,7 @@ public final class MainActivity extends Activity {
     private WebSocket socket;
     private boolean captured;
     private boolean covered;
-    private float density;
+    private float density, controls;
     private final RectF stage = new RectF();
 
     final Requests requests = new Requests(this);
@@ -290,6 +290,13 @@ public final class MainActivity extends Activity {
             case 16 -> { if (Build.TEST) Log.i("Peek", "frame Vulkan"); }
             case 18 -> ui.post(() -> paste(id));
             case 24 -> ui.post(() -> { covered = at != 0; if (covered) captured = false; });
+            case 25 -> ui.post(() -> {
+                if (display != null && generation == id) {
+                    display.shape = (int)at;
+                    display.invalidate();
+                }
+            });
+            case 26 -> ui.post(() -> controls = at*density);
             case 30 -> requests.start(id,at,text(data));
             case 31 -> getPreferences(0).edit().remove(text(data)).apply();
             case 32 -> ui.postAtTime(() -> event(id,32,null),at);
@@ -348,6 +355,34 @@ public final class MainActivity extends Activity {
         final Paint pointer = new Paint(Paint.ANTI_ALIAS_FLAG);
         final RectF dest = new RectF();
         float px, py;
+        int shape;
+        // The two paths and hotspots used by client/src/touch.ts.
+        final Path arrow = new Path(), beam = new Path();
+        {
+            arrow.moveTo(0,0); arrow.lineTo(0,17); arrow.lineTo(4.5f,12.8f);
+            arrow.lineTo(7.4f,19.5f); arrow.lineTo(10,18.4f); arrow.lineTo(7.2f,11.8f);
+            arrow.lineTo(13,11.8f); arrow.close();
+            beam.moveTo(-3,-9); beam.lineTo(3,-9); beam.moveTo(0,-9); beam.lineTo(0,9);
+            beam.moveTo(-3,9); beam.lineTo(3,9);
+            pointer.setStrokeCap(Paint.Cap.ROUND);
+            pointer.setStrokeJoin(Paint.Join.ROUND);
+        }
+        void cursor(Canvas canvas) {
+            if (shape == 2) return;
+            canvas.save();
+            canvas.translate(px,py);
+            canvas.scale(density,density);
+            if (shape == 0) canvas.translate(1,1);
+            pointer.setStyle(shape == 1 ? Paint.Style.STROKE : Paint.Style.FILL);
+            pointer.setColor(shape == 1 ? Color.BLACK : Color.WHITE);
+            pointer.setStrokeWidth(3.2f);
+            canvas.drawPath(shape == 1 ? beam : arrow,pointer);
+            pointer.setStyle(Paint.Style.STROKE);
+            pointer.setColor(shape == 1 ? Color.WHITE : Color.BLACK);
+            pointer.setStrokeWidth(shape == 1 ? 1.4f : 1.2f);
+            canvas.drawPath(shape == 1 ? beam : arrow,pointer);
+            canvas.restore();
+        }
         // Only pending and spare are writable. A recorded draw can outlive
         // onDraw, so retire its bitmap after the replacement frame commits.
         private Bitmap front, pending, spare;
@@ -367,7 +402,7 @@ public final class MainActivity extends Activity {
                 return true;
             } catch (RuntimeException | OutOfMemoryError e) { return false; }
         }
-        synchronized void clear() { epoch++; front = pending = spare = null; first = false; invalidate(); }
+        synchronized void clear() { epoch++; shape = 0; front = pending = spare = null; first = false; invalidate(); }
         @Override protected synchronized void onDraw(Canvas canvas) {
             if (dest.isEmpty()) return;
             if (pending != null) {
@@ -386,10 +421,7 @@ public final class MainActivity extends Activity {
             if (front == null) return;
             canvas.clipRect(stage);
             canvas.drawBitmap(front, null, dest, filter);
-            pointer.setColor(Color.BLACK);
-            canvas.drawCircle(px, py, 5*density, pointer);
-            pointer.setColor(Color.WHITE);
-            canvas.drawCircle(px, py, 3.5f*density, pointer);
+            cursor(canvas);
             if (Build.TEST && !first) { Log.i("Peek", "frame View"); first = true; }
         }
     }
@@ -402,7 +434,7 @@ public final class MainActivity extends Activity {
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
             if (Build.TEST) Log.i("Peek", "down " + e.getEventTime());
-            captured = !covered && stage.contains(e.getX(), e.getY());
+            captured = !covered && e.getY() >= stage.top + controls && stage.contains(e.getX(), e.getY());
         }
         if (!captured) return super.dispatchTouchEvent(e);
         if (a == MotionEvent.ACTION_CANCEL) motion(3, 0, 0, 0);

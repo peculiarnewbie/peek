@@ -119,7 +119,8 @@ priv fn dispatch(mut s: Screen) needs { Host, ui.WindowHost } {
     if s.panel.open {
         let direct = s.panel.shared.pref("touch") == "direct"
         if direct != s.pointer.direct { reset(mut s); s.pointer.direct = direct }
-        let dock_h = dock_height(s.panel.shared)
+        s.panel.latched = s.keys.latched.clone()
+        let dock_h = dock_height(s.panel.shared,s.height)
         let overlay = covered(s.panel.shared)
         if overlay != s.panel.cover || s.panel.dock != dock_h {
             s.panel.dock = dock_h
