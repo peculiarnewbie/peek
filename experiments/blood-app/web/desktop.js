@@ -1,0 +1,374 @@
+// Imported slices are borrowed until the call returns. No JS exception may
+// escape an import and no wasm export may re-enter a borrowed Desktop.
+const canvas = document.querySelector('#screen'), stage = canvas.parentNode;
+const ctx = canvas.getContext('2d', {alpha:false}), pointer = document.querySelector('#pointer');
+const enc = new TextEncoder(), dec = new TextDecoder();
+let wasm, handle, generation = 0n, socket, scratch = 0, capacity = 0;
+const bytes = (p,n) => new Uint8Array(wasm.memory.buffer,p,n);
+const text = (p,n) => dec.decode(bytes(p,n));
+function load(data) {
+  if (typeof data === 'string') data = enc.encode(data);
+  const n = data.byteLength;
+  if (capacity < n) {
+    if (capacity) wasm.blood_free(scratch,capacity);
+    capacity = Math.max(4096,n);
+    scratch = wasm.blood_alloc(capacity,16);
+    if (!scratch) throw Error('wasm allocation failed');
+  }
+  bytes(scratch,n).set(data);
+  return n;
+}
+function reply(id,kind,n=0,data) {
+  if (generation !== id || !handle) return;
+  const len = data ? load(data) : 0;
+  wasm.peek_event(handle,id,performance.now(),kind,n,scratch,len);
+}
+function later(id,kind,n) { queueMicrotask(() => reply(id,kind,n)); }
+function input(kind,flags=0,data=null,pid=0,x=0,y=0,buttons=0,id=generation) {
+  if (!handle || id !== generation) return;
+  const len = data ? load(data) : 0;
+  return wasm.peek_input(handle,id,performance.now(),kind,flags,scratch,len,pid,x,y,buttons,devicePixelRatio);
+}
+function timer(id,at,run) {
+  const fire = () => {
+    const left = Number(at)-performance.now();
+    if (left > 0) setTimeout(fire,Math.ceil(left));
+    else if (id === generation) run();
+  };
+  setTimeout(fire,Math.max(0,Math.ceil(Number(at)-performance.now())));
+}
+let label = '', wake, wanted = false, pendingWake = false;
+function display() {
+  const field = document.querySelector('#toolbar .bridge');
+  if (field) { field.value = label; field.dispatchEvent(new Event('input',{bubbles:true})); }
+}
+async function wakeLock() {
+  if (!wanted) { await wake?.release(); wake = null; return; }
+  if (wake || pendingWake || !navigator.wakeLock) return;
+  pendingWake = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!wanted) await lock.release();
+    else {
+      wake = lock;
+      lock.onrelease = () => { if (wake === lock) wake = null; };
+    }
+  } catch {} finally { pendingWake = false; }
+}
+const avc = 'avc1.42E01F';
+const browser = {
+  peek_open(id,p,n) {
+    generation = id;
+    try {
+      const ws = socket = new WebSocket(text(p,n));
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => reply(id,1);
+      ws.onmessage = ({data}) => {
+        if (ws !== socket) return;
+        if (typeof data === 'string') return reply(id,2,0,data);
+        const len = load(new Uint8Array(data));
+        wasm.peek_packet(handle,id,performance.now(),scratch,len);
+      };
+      ws.onclose = e => reply(id,3,e.code);
+    } catch { later(id,3,1006); }
+  },
+  peek_close(id) {
+    if (id !== generation || !socket) return;
+    socket.onmessage = socket.onclose = socket.onopen = null;
+    socket.close(); socket = null;
+  },
+  peek_write(p,n) { if (socket?.readyState === 1) socket.send(text(p,n)); },
+  peek_binary(p,n) { if (socket?.readyState === 1) socket.send(bytes(p,n)); },
+  peek_schedule(id,at) { timer(id,at,() => reply(id,8)); },
+  peek_animate(id) { requestAnimationFrame(() => reply(id,9)); },
+  peek_timer(id,at) { timer(id,at,() => input(5)); },
+  peek_motion(id) { requestAnimationFrame(() => input(6,0,null,0,0,0,0,id)); },
+  async peek_probe(id) {
+    try {
+      const cfg = {codec:avc,codedWidth:320,codedHeight:240,optimizeForLatency:true};
+      reply(id,4,+(await VideoDecoder.isConfigSupported(cfg)).supported);
+    } catch { later(id,4,0); }
+  },
+  peek_first() { performance.mark('peek-first'); },
+  peek_status(p,n,on) { label = text(p,n); queueMicrotask(display); wanted = !!on; void wakeLock(); },
+  peek_strip() { history.replaceState(null,'',location.pathname+location.search); },
+  peek_read(p,n,q,cap) {
+    try {
+      const value = enc.encode(localStorage.getItem(text(p,n)) ?? '');
+      if (value.length <= cap) bytes(q,value.length).set(value);
+      return value.length;
+    } catch { return 0; }
+  },
+  peek_store(p,n,q,m) {
+    try { if (m) localStorage.setItem(text(p,n),text(q,m)); else localStorage.removeItem(text(p,n)); } catch {}
+  },
+  peek_reload() {
+    try { sessionStorage.setItem('peek-reloaded',Date.now()); location.reload(); } catch {}
+  },
+  peek_layout(x,y,w,h) {
+    Object.assign(canvas.style,{width:w+'px',height:h+'px',transform:'translate('+x+'px,'+y+'px)'});
+  },
+  peek_point(x,y,on) {
+    pointer.style.visibility = on ? 'visible' : 'hidden';
+    if (on) pointer.style.transform = 'translate('+x+'px,'+y+'px)';
+  },
+  peek_cursor(p,n) { canvas.style.cursor = text(p,n); },
+  peek_vibrate() { navigator.vibrate?.(20); },
+  peek_lock() { try { canvas.requestPointerLock()?.catch(()=>{}); } catch {} },
+  async peek_clip(p,n) {
+    const s = text(p,n);
+    try { await navigator.clipboard.writeText(s); }
+    catch {
+      if (matchMedia('(pointer:coarse)').matches) return;
+      const field = document.createElement('textarea'), active = document.activeElement;
+      field.value = s; document.body.append(field); field.select();
+      try { document.execCommand('copy'); } catch {}
+      field.remove(); active?.focus({preventScroll:true});
+    }
+  },
+  async peek_image(p,n) {
+    try { await navigator.clipboard.write([new ClipboardItem({'image/png':new Blob([bytes(p,n)],{type:'image/png'})})]); } catch {}
+  },
+  async peek_fetch(id,p,n) {
+    try {
+      const r = await fetch(text(p,n),{cache:'no-store',redirect:'error'});
+      if (r.ok) reply(id,16,0,new Uint8Array(await r.arrayBuffer()));
+    } catch {}
+  },
+  async peek_paste(id) {
+    let png = pasted;
+    try {
+      if (png.type !== 'image/png') {
+        const bm = await createImageBitmap(png), c = new OffscreenCanvas(bm.width,bm.height);
+        c.getContext('2d').drawImage(bm,0,0); bm.close();
+        png = await c.convertToBlob({type:'image/png'});
+      }
+      const data = new Uint8Array(await png.arrayBuffer());
+      input(11,0,data,0,0,0,0,id);
+    } catch { queueMicrotask(() => input(11,0,null,0,0,0,0,id)); }
+  },
+};
+
+let frame, atlas, decoder, pasted, worker;
+const frames = new Map(), pool = [], waiting = [];
+function discard(f) {
+  for (const image of f.images) image?.close();
+  f.recalls?.close(); f.recalls = null;
+  f.images.length = f.gets.length = f.puts.length = 0;
+  frames.delete(f.seq);
+}
+function stopVideo() {
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  decoder = null;
+  for (const pending of waiting.splice(0)) pending.reject();
+}
+function decode(promise,video) {
+  const f = frame, i = f.images.length;
+  f.images.push(null); f.left++;
+  promise.then(image => {
+    if (frames.get(f.seq) !== f) { image.close(); return; }
+    f.images[i] = image;
+    if (!--f.left) reply(f.id,5,f.seq);
+  }, () => { if (frames.get(f.seq) === f) reply(f.id,7,+video); });
+}
+const paint = {
+  peek_begin(seq,w,h) {
+    frame = pool.pop() ?? {images:[],gets:[],puts:[]};
+    Object.assign(frame,{seq,w,h,id:generation,left:0});
+    frames.set(seq,frame);
+  },
+  peek_bitmap(p,n,webp) {
+    decode(createImageBitmap(new Blob([bytes(p,n)],{type:webp?'image/webp':'image/jpeg'})),false);
+  },
+  peek_video(p,n,reset,h264,w,h,key,timestamp) {
+    if (reset) {
+      stopVideo();
+      const id = generation;
+      const current = decoder = new VideoDecoder({
+        output(vf) {
+          const job = decoder === current && waiting.shift();
+          if (job) createImageBitmap(vf).then(job.resolve,job.reject).finally(()=>vf.close());
+          else vf.close();
+        },
+        error() { if (decoder === current) reply(id,7,1); },
+      });
+      decoder.configure({codec:h264?avc:'vp8',codedWidth:w,codedHeight:h,optimizeForLatency:true});
+    }
+    decode(new Promise((resolve,reject) => {
+      waiting.push({resolve,reject});
+      decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:timestamp>>>0,data:bytes(p,n)}));
+    }),true);
+  },
+  peek_ready() { if (!frame.left) later(frame.id,5,frame.seq); },
+  peek_surface(seq) {
+    frame = frames.get(seq);
+    if (canvas.width !== frame.w) canvas.width = frame.w;
+    if (canvas.height !== frame.h) canvas.height = frame.h;
+  },
+  peek_copy(x,y,w,h,sx,sy) {
+    // Canvas2D self-draw takes a snapshot before writing, even for overlap.
+    ctx.drawImage(canvas,sx,sy,w,h,x,y,w,h);
+  },
+  peek_reset() { if (atlas) atlas.canvas.width = 0; atlas = null; },
+  peek_tile(put,x,y,w,h,sx,sy) {
+    if (!atlas && put) {
+      const c = new OffscreenCanvas(2048,2048), id = generation;
+      atlas = c.getContext('2d');
+      c.oncontextlost = () => { if (atlas?.canvas === c) reply(id,7,2); };
+    }
+    if (atlas.isContextLost?.()) throw Error('atlas');
+    if (put) atlas.drawImage(canvas,x,y,w,h,sx,sy,w,h);
+    else ctx.drawImage(atlas.canvas,sx,sy,w,h,x,y,w,h);
+  },
+  peek_draw(x,y,w,h,i) { ctx.drawImage(frame.images[i],x,y,w,h); },
+  peek_fill(x,y,w,h,c) {
+    ctx.fillStyle = 'rgb('+(c&255)+','+((c>>>8)&255)+','+((c>>>16)&255)+')';
+    ctx.fillRect(x,y,w,h);
+  },
+  peek_pixels(x,y,w,h,p,n) {
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer,p,n*4),w,h),x,y);
+  },
+  peek_done() {
+    if (ctx.isContextLost?.()) throw Error('canvas');
+    const f = frame;
+    queueMicrotask(() => {
+      if (frames.get(f.seq) !== f) return;
+      reply(f.id,6,f.seq);
+      discard(f); pool.push(f);
+    });
+  },
+  peek_forget() {
+    stopVideo(); paint.peek_reset();
+    for (const f of frames.values()) discard(f);
+    frame = null; pool.length = 0;
+  },
+};
+
+const snapshots = new Map();
+const files = {
+  async peek_clear(p,n,q,m) {
+    const key = text(p,n), dir = text(q,m);
+    try { localStorage.removeItem(key); } catch {}
+    try { await (await navigator.storage.getDirectory()).removeEntry(dir,{recursive:true}); } catch {}
+  },
+  peek_tiles(id,p,n,q,m) {
+    try {
+      const w = worker = new Worker('tiles.js');
+      w.onerror = () => { if (worker === w) reply(id,14); };
+      w.onmessage = ({data:{kind,n,data,bitmap}}) => {
+        if (worker !== w) { bitmap?.close(); return; }
+        if (bitmap) frames.get(n).recalls = bitmap;
+        reply(id,kind,n,data);
+      };
+      w.postMessage({op:'open',machine:text(p,n),epoch:text(q,m)});
+    } catch { later(id,14); }
+  },
+  peek_stop_tiles() {
+    worker?.postMessage({op:'close'}); worker = null;
+    for (const s of snapshots.values()) s.bitmap.close();
+    snapshots.clear();
+  },
+  peek_file(put,slot,hash,x,y,w,h) { (put?frame.puts:frame.gets).push({slot,hash,x,y,w,h}); },
+  peek_recall(seq) {
+    const {w,h,gets} = frames.get(seq);
+    worker.postMessage({op:'recall',seq,w,h,ops:gets});
+  },
+  peek_recalled(x,y,w,h) { ctx.drawImage(frame.recalls,x,y,w,h,x,y,w,h); },
+  peek_snapshot(seq) {
+    const w = worker, id = generation, ops = frames.get(seq).puts.slice();
+    createImageBitmap(canvas).then(bitmap => {
+      if (w !== worker || id !== generation) { bitmap.close(); return; }
+      snapshots.set(seq,{op:'save',bitmap,ops});
+      reply(id,11,seq);
+    }, () => reply(id,14));
+  },
+  peek_save(seq) {
+    const msg = snapshots.get(seq);
+    worker.postMessage(msg,[msg.bitmap]); snapshots.delete(seq);
+  },
+};
+function mods(e) {
+  return +e.ctrlKey | e.altKey<<1 | e.shiftKey<<2 | e.metaKey<<3 | e.repeat<<4 |
+    e.getModifierState?.('AltGraph')<<5 | e.isComposing<<6 | !!document.fullscreenElement<<7;
+}
+function listen() {
+  const layout = () => input(1,0,null,0,stage.clientWidth,stage.clientHeight);
+  new ResizeObserver(layout).observe(stage);
+  addEventListener('resize',layout);
+  const visibility = () => input(2,+!document.hidden | document.hasFocus()<<1);
+  for (const name of ['focus','blur']) addEventListener(name,visibility);
+  document.addEventListener('visibilitychange',visibility);
+  addEventListener('hashchange',() => location.reload());
+  addEventListener('pagehide',() => reply(generation,17));
+  addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
+  canvas.addEventListener('contextlost',() => reply(generation,7));
+  canvas.addEventListener('blur',() => input(3));
+  for (const type of ['keydown','keyup']) canvas.addEventListener(type,e => {
+    if (input(type === 'keydown'?7:8,mods(e),e.code)) e.preventDefault();
+  });
+  canvas.addEventListener('compositionend',e => input(9,0,e.data));
+  canvas.addEventListener('paste',e => {
+    pasted = Array.from(e.clipboardData?.files ?? []).find(f => f.type.startsWith('image/'));
+    if (input(10,+!!pasted,e.clipboardData?.getData('text/plain'))) e.preventDefault();
+    pasted = null;
+  });
+  for (const type of ['contextmenu','mousedown','mouseup','auxclick','dragstart'])
+    stage.addEventListener(type,e => e.preventDefault());
+  const captured = new Set();
+  for (const [type,kind] of Object.entries({pointerdown:20,pointermove:21,pointerup:22,pointercancel:23,lostpointercapture:23})) {
+    stage.addEventListener(type,e => {
+      if (type === 'lostpointercapture' && !captured.has(e.pointerId)) return;
+      if (kind === 20) {
+        canvas.focus({preventScroll:true});
+        try { stage.setPointerCapture(e.pointerId); captured.add(e.pointerId); } catch {}
+      }
+      if (kind >= 22) captured.delete(e.pointerId);
+      const locked = document.pointerLockElement === canvas;
+      const flags = mods(e) | (e.pointerType === 'touch')<<8 | locked<<9 | e.isPrimary<<10;
+      if (input(kind,flags,null,e.pointerId,locked?e.movementX:e.clientX,locked?e.movementY:e.clientY,e.buttons)) e.preventDefault();
+    });
+  }
+  stage.addEventListener('wheel',e => {
+    if (input(24,mods(e),null,0,e.deltaX,e.deltaY,e.deltaMode)) e.preventDefault();
+  },{passive:false});
+  document.addEventListener('pointerlockchange',() => input(3));
+  new MutationObserver(() => input(4,+(document.documentElement.dataset.direct === 'true')))
+    .observe(document.documentElement,{attributes:true,attributeFilter:['data-direct']});
+  // Commands for the future Kit. Neither accepts a socket URL or token.
+  stage.addEventListener('peek-lock',() => input(12));
+  stage.addEventListener('peek-monitor',e => reply(generation,19,e.detail));
+}
+async function toolbar() {
+  const [web,ex] = await Promise.all([import('./blood-core.min.js'),
+    wasm.bw_call ? wasm : WebAssembly.instantiateStreaming(fetch('toolbar.wasm')).then(r=>r.instance.exports)]);
+  if (ex !== wasm) ex.__wasm_call_ctors?.();
+  web.mountIsland(document.querySelector('#toolbar'),web.createRuntime(ex),1,'toolbar');
+  display();
+}
+async function start() {
+  const env = {...browser,...paint,...files};
+  for (const [key,fn] of Object.entries({...paint,...files})) {
+    env[key] = (...args) => {
+      try { return fn(...args); }
+      catch { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0); }
+    };
+  }
+  const src = document.querySelector('link[as=fetch]').href;
+  wasm = (await WebAssembly.instantiateStreaming(fetch(src),{env})).instance.exports;
+  wasm.__wasm_call_ctors?.();
+  const origin = enc.encode(location.origin), fragment = enc.encode(location.hash);
+  const data = new Uint8Array(origin.length+fragment.length);
+  data.set(origin); data.set(fragment,origin.length); load(data);
+  let recent = false;
+  try { recent = Date.now()-Number(sessionStorage.getItem('peek-reloaded')) < 10000; } catch {}
+  const flags = +(typeof OffscreenCanvas === 'function') | (typeof VideoDecoder === 'function')<<1 |
+    !!(isSecureContext && navigator.clipboard?.write && globalThis.ClipboardItem)<<2 |
+    !!(navigator.storage?.getDirectory && globalThis.Worker && globalThis.OffscreenCanvas)<<3 |
+    !document.hidden<<4 | document.hasFocus()<<5 | /Mac|iPhone|iPad/.test(navigator.platform)<<6 |
+    /Win/.test(navigator.platform)<<7 | recent<<8;
+  handle = wasm.peek_start(scratch,origin.length,scratch+origin.length,fragment.length,flags,
+    stage.clientWidth,stage.clientHeight,devicePixelRatio,performance.now());
+  if (handle) { listen(); canvas.focus({preventScroll:true}); }
+  await toolbar();
+}
+void start();
