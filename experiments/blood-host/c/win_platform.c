@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <wctype.h>
 
 // ---- Process init, timer & graceful Ctrl+C / shutdown ----
 
@@ -118,6 +119,13 @@ static int desk_name(HDESK d, wchar_t *buf, DWORD bytes) {
 static volatile LONG epoch = 1;
 static BOOL console_child;
 
+// Names the desktop in the low half of an epoch. Never zero.
+static uint32_t desktop_tag(const wchar_t *name) {
+    uint32_t h = 2166136261u;
+    for (; *name; ++name) h = (h ^ towlower(*name)) * 16777619u;
+    return h ? h : 1;
+}
+
 // During capture reuse the input-desktop lookup we already do each turn.
 // A change, including away and back, invalidates the entire captured state.
 static int follow(uint64_t expected) {
@@ -127,8 +135,8 @@ static int follow(uint64_t expected) {
     HDESK cur_d = GetThreadDesktop(GetCurrentThreadId());
     int ok_w = desk_name(input, wanted, sizeof(wanted));
     int ok_c = cur_d ? desk_name(cur_d, cur, sizeof(cur)) : 0;
-    if (!ok_w || (expected && ((expected >> 1) != (DWORD)epoch ||
-            _wcsicmp(wanted, (expected & 1) ? L"Winlogon" : L"Default")))) {
+    if (!ok_w || (expected && ((expected >> 32) != (DWORD)epoch ||
+            (uint32_t)expected != desktop_tag(wanted)))) {
         CloseDesktop(input);
         return -1;
     }
@@ -140,6 +148,8 @@ static int follow(uint64_t expected) {
 }
 
 int32_t peek_win_desktop_follow(void) { return follow(0) > 0; }
+// Whether input sent now would arrive.
+int32_t peek_win_desktop_ready(void) { return follow(0) >= 0; }
 int32_t peek_win_capture_desktop(uint64_t expected) { return expected && follow(expected) >= 0; }
 
 int32_t peek_win_is_system(void) {
@@ -486,6 +496,9 @@ typedef struct {
     HANDLE in_w;
     HANDLE out_r;
     HANDLE err_r;
+    // A console child's pipe ends and its event, ours until it has copied them.
+    HANDLE starting[4];
+    ULONGLONG start_by;
 } WinChild;
 
 static void close_h(HANDLE *h) {
@@ -679,6 +692,7 @@ int32_t peek_win_proc_poll_exit(uint64_t h) {
     if (!h) return 0;
     WinChild *ch = (WinChild *)(uintptr_t)h;
     if (!ch->proc) return 0;
+    console_started(ch);
     if (WaitForSingleObject(ch->proc, 0) != WAIT_OBJECT_0) return -1;
     DWORD code = 0;
     GetExitCodeProcess(ch->proc, &code);
@@ -704,6 +718,7 @@ void peek_win_proc_close(uint64_t h, uint32_t kill_it) {
     close_h(&ch->err_r);
     close_h(&ch->job);
     close_h(&ch->proc);
+    for (int i = 0; i < 4; ++i) close_h(&ch->starting[i]);
     free(ch);
 }
 

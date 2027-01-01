@@ -78,6 +78,11 @@ pub fn Plugins.new(dir: str, view_only: bool, machine: str) -> Plugins {
     Plugins { dir: dir.clone(), view_only, machine: machine.clone(), links: [], parked: [], staged: [] }
 }
 
+/// What a fetch left behind when the host ended in the middle of it.
+pub fn Plugins.clear_staging(p: Plugins) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("${p.dir}/plugins/$STAGING_DIR")
+}
+
 /// Stop every running provider, before restarting or exiting the host.
 pub fn Plugins.stop_all(mut p: Plugins, mut poll: std.sys.Poller) needs { std.sys.ProcSys, std.sys.Poll, std.os.Libc, peek.win.Win } {
     for l in mut p.links { l.stop(mut poll) }

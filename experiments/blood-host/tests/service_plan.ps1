@@ -15,15 +15,71 @@ function Assert-Order([string[]]$steps) {
         $offset = $index + $step.Length
     }
 }
+# What is sent has no indents or comments. It must still parse.
+$sent = (($scriptText -split "`n").Trim() | Where-Object { $_ -and !$_.StartsWith('#') }) -join "`n"
+$null = [Management.Automation.Language.Parser]::ParseInput($sent, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw "Cannot parse the sent installer $errors" }
 Assert-Order @('Protect $program', 'Protect $machine', 'FreshCopy $p.source $new',
     'Disable-ScheduledTask', 'Stop-ScheduledTask', 'WaitForExit(10000)',
-    'Identity $profileDir $machine', 'Unregister-ScheduledTask', 'New-Service',
-    'failure $name', 'Start-Service $name')
+    'Identity $profileDir $machine', 'New-Service -Name', '$newSvc = $true',
+    'failure $name', 'Start-Service $name', '$done = $true', 'Unregister-ScheduledTask', 'DropIdentity $profileDir $machine')
 Assert-Order @('Stop-Service -Name $name', 'WaitForStatus', 'Identity $machine $profileDir',
-    '-MethodName Delete', 'Register-ScheduledTask', 'Start-ScheduledTask')
+    'Register-ScheduledTask -TaskName', 'RemoveService', 'Start-ScheduledTask')
 Assert-Order @('Cannot verify service flags', 'Cannot verify saved flags', 'Stop-Service -Name $name')
 Assert-Order @('CreateDirectory($path,$acl)', 'Plain $path', 'AreAccessRulesProtected', 'Unsafe permissions')
 Assert-Order @('"{0}" --service --log "{1}\peek-blood.log"', 'PathName=$bin', '-BinaryPathName $bin')
 if ($ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and
     $node.GetCommandName() -in 'Invoke-Expression','cmd','cmd.exe' }, $true)) { throw 'Unsafe evaluation' }
-'ok: parsed installer and verified ordering without invoking it'
+
+# Run single functions of it: the identity ones on a temporary folder, and
+# Restore with every command it uses replaced.
+function Get-Part($name) {
+    $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+}
+foreach ($part in 'Plain','FreshCopy','Identity','DropIdentity') { . ([scriptblock]::Create((Get-Part $part).Extent.Text)) }
+$root = Join-Path ([IO.Path]::GetTempPath()) "peek-plan-$PID"
+$a = "$root\profile"
+$b = "$root\machine"
+[void][IO.Directory]::CreateDirectory($a)
+[void][IO.Directory]::CreateDirectory($b)
+try {
+    function Put($dir,$who) { foreach ($item in 'token','host-id','clients.json') { [IO.File]::WriteAllText("$dir\$item", $who) } }
+    function Is($dir,$who) {
+        foreach ($item in 'token','host-id','clients.json') {
+            $has = if ([IO.File]::Exists("$dir\$item")) { [IO.File]::ReadAllText("$dir\$item") } else { '' }
+            if ($has -ne $who) { throw "$dir\$item is '$has', not '$who'" }
+        }
+    }
+    # An old machine copy never outlives the profile's.
+    Put $b 'stale'; Put $a 'live'
+    Identity $a $b; Is $b 'live'
+    DropIdentity $a $b; Is $a ''; Is $b 'live'
+    Identity $b $a; DropIdentity $b $a; Is $a 'live'; Is $b ''
+    # Nothing is dropped unless the other copy is there.
+    DropIdentity $a $b; Is $a 'live'
+} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+
+$restore = Get-Part 'Restore'
+$fakes = 'Stop-Service','Get-CimInstance','Invoke-CimMethod','Get-Service','Unregister-ScheduledTask','Start-Service',
+    'Enable-ScheduledTask','Start-ScheduledTask','Remove-NetFirewallRule','New-NetFirewallRule'
+$used = $restore.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true) |
+    ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -ne 'Out-Null' }
+if ($used | Where-Object { $_ -notin $fakes }) { throw "Restore runs a command with no fake: $used" }
+foreach ($fake in $fakes) {
+    $gives = if ($fake -eq 'Get-Service') { '$script:there' } elseif ($fake -eq 'Get-CimInstance') { '$true' } else { '' }
+    . ([scriptblock]::Create("function $fake { `$script:ran += '$fake'; $gives }"))
+}
+. ([scriptblock]::Create($restore.Extent.Text))
+function Case($svcWas,$taskWas,$newSvc,$newTask,$wall,$there,$expected) {
+    $name = 'not-a-service'
+    $script:there = $there
+    $script:ran = @()
+    Restore
+    if (($script:ran -join ' ') -ne $expected) { throw "Restore ran '$($script:ran -join ' ')', not '$expected'" }
+}
+Case $true $false $false $false $null $true 'Get-Service Start-Service'
+Case $true $false $false $true $null $true 'Get-Service Unregister-ScheduledTask Start-Service'
+Case $true $false $false $true $null $null 'Get-Service Enable-ScheduledTask Start-ScheduledTask'
+Case $false $true $true $false @{LocalPort=1} $null 'Stop-Service Get-CimInstance Invoke-CimMethod Enable-ScheduledTask Start-ScheduledTask Remove-NetFirewallRule New-NetFirewallRule'
+Case $false $false $true $false $null $null 'Stop-Service Get-CimInstance Invoke-CimMethod'
+'ok: parsed installer, checked its order, identity moves and recovery without installing'

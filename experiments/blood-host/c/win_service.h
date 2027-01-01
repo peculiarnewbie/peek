@@ -19,7 +19,7 @@ static BOOL report_status(DWORD next) {
     s.dwCurrentState = state;
     if (state == SERVICE_RUNNING)
         s.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN |
-                               SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_POWEREVENT;
+                               SERVICE_ACCEPT_SESSIONCHANGE;
     if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING) {
         s.dwCheckPoint = 1;
         s.dwWaitHint = 30000;
@@ -36,18 +36,19 @@ static DWORD WINAPI control(DWORD code, DWORD event, void *data, void *ctx) {
         report_status(SERVICE_STOP_PENDING);
         InterlockedExchange(&g_stop_requested, 1);
         break;
-    case SERVICE_CONTROL_SESSIONCHANGE:
-        if (data && event == WTS_SESSION_LOGOFF) {
-            InterlockedExchange(&ending_session, ((WTSSESSION_NOTIFICATION *)data)->dwSessionId);
+    case SERVICE_CONTROL_SESSIONCHANGE: {
+        // Locks, sleep and other people's sessions are for the screen child,
+        // which watches them itself. Only the end of the console's ends it.
+        DWORD id = data ? ((WTSSESSION_NOTIFICATION *)data)->dwSessionId : 0;
+        if (!id) break;
+        if (event == WTS_SESSION_LOGOFF && id == WTSGetActiveConsoleSessionId()) {
+            InterlockedExchange(&ending_session, id);
             InterlockedExchange64(&ending_until, GetTickCount64() + 2000);
-        } else if (event == WTS_SESSION_LOGON) {
+        } else if (event == WTS_SESSION_LOGON && id == (DWORD)ending_session) {
             InterlockedExchange64(&ending_until, 0);
         }
-        InterlockedIncrement(&epoch);
         break;
-    case SERVICE_CONTROL_POWEREVENT:
-        InterlockedIncrement(&epoch);
-        break;
+    }
     case SERVICE_CONTROL_INTERROGATE: report_status(0); break;
     default: return ERROR_CALL_NOT_IMPLEMENTED;
     }
@@ -167,11 +168,11 @@ int32_t peek_win_machine_safe(const uint8_t *path, size_t n) {
     return ok;
 }
 
+// The session at the screen and keyboard, 0 while there is none.
 uint64_t peek_win_console(void) {
     DWORD id = WTSGetActiveConsoleSessionId();
     if (id == (DWORD)ending_session && GetTickCount64() < (ULONGLONG)ending_until) id = 0;
-    return ((uint64_t)(DWORD)InterlockedCompareExchange(&epoch, 0, 0) << 32) |
-           (id == 0xffffffff ? 0 : id);
+    return id == 0xffffffff ? 0 : id;
 }
 
 // Keep windows and hooks off the thread which calls SetThreadDesktop.
@@ -210,15 +211,15 @@ int32_t peek_win_watch_desktop(void) {
 uint64_t peek_win_desktop_epoch(void) {
     DWORD id;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &id) || !id || id != WTSGetActiveConsoleSessionId()) return 0;
-    HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    HDESK input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     if (!input) return 0;
     wchar_t name[128] = {0};
     BOOL ok = desk_name(input, name, sizeof(name));
     CloseDesktop(input);
     if (!ok) return 0;
-    BOOL secure = console_child && !_wcsicmp(name, L"Winlogon");
-    if (!secure && _wcsicmp(name, L"Default")) return 0;
-    return ((uint64_t)(DWORD)InterlockedCompareExchange(&epoch, 0, 0) << 1) | secure;
+    // A screensaver or another program may have a desktop of its own.
+    if (!console_child && !_wcsicmp(name, L"Winlogon")) return 0;
+    return ((uint64_t)(DWORD)InterlockedCompareExchange(&epoch, 0, 0) << 32) | desktop_tag(name);
 }
 
 // Terminal Services forbids inheriting handles across sessions. Keep these
@@ -258,6 +259,17 @@ static BOOL enable_tcb(HANDLE token) {
         AdjustTokenPrivileges(token, FALSE, &p, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
 }
 
+// Let go of the child's pipe ends once it has them. One that never says so ends.
+static void console_started(WinChild *ch) {
+    if (!ch->starting[3]) return;
+    if (WaitForSingleObject(ch->starting[3], 0) != WAIT_OBJECT_0) {
+        if (GetTickCount64() < ch->start_by) return;
+        TerminateProcess(ch->proc, 1);
+    }
+    for (int i = 0; i < 4; ++i) close_h(&ch->starting[i]);
+}
+
+// Does not wait for the child: console_started, on later turns, does.
 uint64_t peek_win_console_spawn(const uint8_t *cmd, size_t n, DWORD session) {
     if (!scm || !session || session != WTSGetActiveConsoleSessionId()) return 0;
     wchar_t image[4096], line[8192], root[MAX_PATH], sys[MAX_PATH], env[2048] = {0};
@@ -291,9 +303,7 @@ uint64_t peek_win_console_spawn(const uint8_t *cmd, size_t n, DWORD session) {
                    sys, 0, GetCurrentProcessId(), in, out, err, ack, 0, root, 0, root) < 0) goto done;
     if (!CreateProcessAsUserW(token, image, line, NULL, NULL, FALSE,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env, sys, &si, &pi)) goto done;
-    HANDLE wait[] = {ack, pi.hProcess};
-    ok = AssignProcessToJobObject(ch->job, pi.hProcess) && ResumeThread(pi.hThread) != (DWORD)-1 &&
-         WaitForMultipleObjects(2, wait, FALSE, 5000) == WAIT_OBJECT_0;
+    ok = AssignProcessToJobObject(ch->job, pi.hProcess) && ResumeThread(pi.hThread) != (DWORD)-1;
     if (!ok) {
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 2000);
@@ -301,13 +311,15 @@ uint64_t peek_win_console_spawn(const uint8_t *cmd, size_t n, DWORD session) {
     }
     close_h(&pi.hThread);
 done:
-    close_h(&own); close_h(&token); close_h(&ack);
-    close_h(&in); close_h(&out); close_h(&err);
+    close_h(&own); close_h(&token);
     if (!ok) {
+        close_h(&ack); close_h(&in); close_h(&out); close_h(&err);
         close_h(&ch->job); close_h(&ch->in_w); close_h(&ch->out_r); close_h(&ch->err_r);
         free(ch);
         return 0;
     }
     ch->proc = pi.hProcess;
+    ch->starting[0] = in; ch->starting[1] = out; ch->starting[2] = err; ch->starting[3] = ack;
+    ch->start_by = GetTickCount64() + 5000;
     return (uintptr_t)ch;
 }

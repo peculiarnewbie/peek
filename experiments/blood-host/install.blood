@@ -235,11 +235,21 @@ fn base64(data: [u8]) -> str {
     std.bytes.to_str(out) ?? ""
 }
 
+/// The script without indents and comments: Windows limits a command line.
+fn tight(script: str) -> str {
+    let out: Vec<str> = []
+    for line in script.split("\n") {
+        let text = line.trim().clone()
+        if text.len() > 0 && !text.starts_with("#") { out.push(text) }
+    }
+    join_words(out, "\n")
+}
+
 fn ps_params(script: str, json: str) -> str {
     let prefix = r#"$c = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"#
     let suffix = r#"')) | ConvertFrom-Json"#
     let bytes = std.bytes.Bytes.new()
-    for unit in peek.win.utf16_units("$prefix${base64(json)}$suffix\n$script") { bytes.push_u16_le(unit) }
+    for unit in peek.win.utf16_units("$prefix${base64(json)}$suffix\n${tight(script)}") { bytes.push_u16_le(unit) }
     "-NoProfile -NonInteractive -EncodedCommand ${base64(bytes)}"
 }
 
@@ -339,7 +349,6 @@ try {
         if ($me.Name -ne $p.user) { throw 'Use the same administrator account for elevation' }
         Protect $program '(A;OICI;0x1200a9;;;BU)'
         Protect $machine ''
-        if ($service -and $p.legacy -match '(^|\s)--client(=|\s)') { throw 'Use the embedded client for the service' }
     }
     # CreateNew under the destination ACL. Do not import source permissions,
     # alternate streams, or links into an executable or identity file.
@@ -364,6 +373,41 @@ try {
                 [IO.File]::Delete($to)
                 [IO.File]::Move($tmp,$to)
             } else { [IO.File]::Delete($to) }
+        }
+    }
+    # One live copy. A browser unpaired in one must not return with the other.
+    function DropIdentity($dir,$kept) {
+        if (![IO.File]::Exists("$kept\host-id") -or ![IO.Directory]::Exists($dir)) { return }
+        Plain $dir
+        foreach ($item in 'clients.json','token','host-id') { [IO.File]::Delete("$dir\$item") }
+    }
+    function RemoveService {
+        if ((Invoke-CimMethod -InputObject $svc -MethodName Delete).ReturnValue) { throw 'Cannot delete service' }
+        foreach ($f in 'peek-blood.exe','peek-blood.old.exe','peek-blood.prev.exe','peek-blood.new.exe','install-flags.txt') {
+            $path = "$program\$f"
+            if ($f -eq 'peek-blood.exe' -and $p.source -eq $path) {
+                [IO.File]::Move($path,"$program\$([guid]::NewGuid()).old")
+            } else { [IO.File]::Delete($path) }
+        }
+        DropIdentity $machine $profileDir
+    }
+    # After a failure, start what this PC had before.
+    function Restore {
+        if ($newSvc) {
+            Stop-Service -Name $name -ErrorAction SilentlyContinue
+            $made = Get-CimInstance Win32_Service -Filter "Name='peek-blood'"
+            if ($made) { [void](Invoke-CimMethod -InputObject $made -MethodName Delete) }
+        }
+        if ($svcWas -and (Get-Service $name -ErrorAction SilentlyContinue)) {
+            if ($newTask) { Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue }
+            Start-Service $name
+        } elseif ($taskWas -or $newTask) {
+            Enable-ScheduledTask -TaskName $name -TaskPath '\' | Out-Null
+            Start-ScheduledTask -TaskName $name -TaskPath '\'
+        }
+        if ($wall) {
+            Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+            New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -Profile Any @wall | Out-Null
         }
     }
     $dir = [IO.Path]::GetDirectoryName($exe)
@@ -392,10 +436,12 @@ try {
         }
     }
     if ($svc) {
+        $svcWas = $svc.State -ne 'Stopped'
         Stop-Service -Name $name
         (Get-Service $name).WaitForStatus('Stopped','00:00:30')
     }
     if ($task) {
+        $taskWas = $task.State -ne 'Disabled'
         $task | Disable-ScheduledTask | Out-Null
         $task | Stop-ScheduledTask
     }
@@ -406,9 +452,9 @@ try {
             if (!$_.HasExited) { $_.Kill() }
             if (!$_.WaitForExit(10000)) { throw 'Timed out stopping peek-blood.' }
         }
-    if ($service -and !$svc -and ($task -or ![IO.File]::Exists("$machine\host-id"))) { Identity $profileDir $machine }
+    if ($service -and !$svc) { Identity $profileDir $machine }
     if ($svc -and !$service) {
-        if (!$p.remove) {
+        if (!$p.remove -or [IO.File]::Exists("$machine\host-id")) {
             $acl = New-Object Security.AccessControl.DirectorySecurity
             $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$($me.User.Value))")
             [void][IO.Directory]::CreateDirectory($profileDir,$acl)
@@ -416,15 +462,9 @@ try {
             [IO.Directory]::SetAccessControl($profileDir,$acl)
             Identity $machine $profileDir
         }
-        if ((Invoke-CimMethod -InputObject $svc -MethodName Delete).ReturnValue) { throw 'Cannot delete service' }
-        foreach ($f in 'peek-blood.exe','peek-blood.old.exe','peek-blood.prev.exe','peek-blood.new.exe','install-flags.txt') {
-            $path = "$program\$f"
-            if ($f -eq 'peek-blood.exe' -and $p.source -eq $path) {
-                [IO.File]::Move($path,"$program\$([guid]::NewGuid()).old")
-            } else { [IO.File]::Delete($path) }
-        }
+        if ($p.remove) { RemoveService }
     }
-    if ($task -and ($service -or $p.remove)) { $task | Unregister-ScheduledTask -Confirm:$false }
+    if ($task -and $p.remove) { $task | Unregister-ScheduledTask -Confirm:$false }
     if ($p.remove -and [IO.Directory]::Exists($dir)) {
         foreach ($file in @($flags, $old, $new, [IO.Path]::Combine($dir, 'peek-blood.prev.exe'))) {
             [IO.File]::Delete($file)
@@ -441,6 +481,14 @@ try {
             throw
         }
     }
+    $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+    if ($rule) {
+        $wall = @{
+            Program = ($rule | Get-NetFirewallApplicationFilter).Program
+            LocalPort = ($rule | Get-NetFirewallPortFilter).LocalPort
+            RemoteAddress = ($rule | Get-NetFirewallAddressFilter).RemoteAddress
+        }
+    }
     # Every rule for our own copy goes, the block rules too: Windows adds those
     # when nobody answers its prompt, and they win over an allow rule.
     Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue |
@@ -450,8 +498,8 @@ try {
     # same name stays.
     foreach ($rule in @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
         if ($rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') { continue }
-        $program = ($rule | Get-NetFirewallApplicationFilter).Program
-        if ($program -eq 'Any' -and $rule.Profile -eq 'Private') {
+        $for = ($rule | Get-NetFirewallApplicationFilter).Program
+        if ($for -eq 'Any' -and $rule.Profile -eq 'Private') {
             $rule | Remove-NetFirewallRule
         }
     }
@@ -471,21 +519,31 @@ try {
                 if ((Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments $argsMap).ReturnValue) { throw 'Cannot change service' }
             } else {
                 New-Service -Name $name -BinaryPathName $bin -StartupType Automatic | Out-Null
+                $newSvc = $true
             }
             & "$env:SystemRoot\System32\sc.exe" failure $name reset= 86400 actions= restart/2000/restart/5000/restart/30000 | Out-Null
             if ($LASTEXITCODE) { throw 'Cannot set recovery' }
             Start-Service $name
+            $done = $true
+            if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }
+            DropIdentity $profileDir $machine
         } else {
             $action = New-ScheduledTaskAction -Execute $exe -Argument $p.arguments
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $p.user
             $principal = New-ScheduledTaskPrincipal -UserId $p.user -LogonType Interactive -RunLevel Highest
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
             Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+            $newTask = !$task
+            if ($svc) { RemoveService }
             Start-ScheduledTask -TaskName $name -TaskPath '\'
         }
     }
 } catch {
-    $bytes = [Text.Encoding]::UTF8.GetBytes($_.Exception.Message)
+    $why = $_.Exception.Message
+    if (!$done -and !$p.remove -and ($svcWas -or $taskWas -or $newSvc -or $newTask)) {
+        try { Restore } catch { $why += ". Could not put back what ran before: $($_.Exception.Message)" }
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($why)
     $stream = [IO.File]::Open($c.output, 'CreateNew', 'Write')
     try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
     exit 1
@@ -527,7 +585,8 @@ test "installer keeps flags literal across task and elevation boundaries" {
     assert unquote(p.saved) == args
     assert p.arguments == "--detach --log \"D:\\A B\\peek-blood\\peek-blood.log\" ${peek.win.format_cmdline(args)}"
     let params = ps_params(SCRIPT, std.json.encode(p))
-    assert params.len() < 32000 && !params.contains("O'Brien")
+    assert params.len() < 30000 && !params.contains("O'Brien")
+    assert tight("  a 'b  c'\n\n    # note\n  }") == "a 'b  c'\n}"
     assert SCRIPT.contains("-RunLevel Highest") && SCRIPT.contains("-Profile Any") && SCRIPT.contains(r#"-LocalPort $p.port"#)
     assert make_plan(exe, "", "", "", 7, false, false, ["%PATH%"], 9320, false) is .Err(_)
 }
@@ -535,7 +594,7 @@ test "installer keeps flags literal across task and elevation boundaries" {
 /// Install `peek-blood` as a systemd user service (Linux) or Windows logon task
 /// + private-network firewall rule. With `.None`, keeps the flags of the last
 /// install (re-validating them with `check`).
-pub fn install(mode: Option<bool>, service_args: Option<Vec<str>>, check: (Vec<str>) -> Result<(u16, bool), str>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
+pub fn install(mode: Option<bool>, service_args: Option<Vec<str>>, check: (Vec<str>) -> Result<(u16, bool, bool), str>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
     if std.os.target() is .Windows {
         let target = match installed_exe() {
             .Ok(p) => p,
@@ -556,10 +615,12 @@ pub fn install(mode: Option<bool>, service_args: Option<Vec<str>>, check: (Vec<s
                 } else { [] }
             },
         }
-        let (port, tailscale) = match check(flags) {
+        let (port, tailscale, client) = match check(flags) {
             .Ok(v) => v,
             .Err(e) => return .Err("$e. Supply new flags or use install --defaults"),
         }
+        // Before the old host stops: the service would refuse it at start.
+        if service && client { return .Err("the service uses the client built into it: leave out --client") }
         if windows(target, service, false, service_args is .None, flags, port, tailscale) is .Err(e) { return .Err(e) }
         if service { println("$SERVICE runs as SYSTEM from $machine on port $port. Trusted viewers can reach sign-in, lock and UAC desktops.") }
         else { println("$SERVICE now starts at logon from $target on port $port.") }

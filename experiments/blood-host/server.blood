@@ -79,6 +79,9 @@ pub struct Server {
     console: Vec<peek.provider.Link> = []
     session: u64 = 0
     desktop: u64 = 0
+    /// Keys and buttons to let go of once the input desktop can be reached.
+    owed_keys: Vec<str> = []
+    owed_buttons: Vec<u64> = []
     check_at: u64 = 0
     sas_at: Option<u64> = .None
     throughput: Throughput = Throughput {}
@@ -676,7 +679,7 @@ fn Server.shake_hands(mut s: Server, i: u64, r: peek.http.Request) -> bool {
 }
 
 /// Open a viewer's socket.
-fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, peek.win.Win } {
+fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { peek.sys.C, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, peek.win.Win } {
     if !s.shake_hands(i, r) { return }
     let no_token = s.config.token.len() == 0
     let web = s.config.web.contains(r.origin)
@@ -1014,7 +1017,22 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
 fn Server.input(mut s: Server, i: u64, t: str, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } fails { std.json.Bad } {
     let mon = s.clients[i].link.view.mon
     let ms = (now / MS & 0xffff_ffff).to_u32()
-    if std.os.target() is .Windows && t != "rel" && (s.desktop == 0 || peek.win.Win.capture_desktop(s.desktop) == 0) { return }
+    if std.os.target() is .Windows && t != "rel" {
+        let changing = s.desktop == 0 || peek.win.Win.capture_desktop(s.desktop) == 0
+        if changing || (t == "b" && (s.win_cap == 0 || mon >= s.screens.len())) {
+            // Nothing new goes to a desktop the viewer does not see, but what
+            // they held must not stay down for whoever uses this PC next.
+            if t == "k" && m.u64_or("d", 0)? != 1 {
+                let code = m.str_or("c", "")?
+                if s.clients[i].hold_win_key(code, false) { s.let_go([code], []) }
+            } else if t == "b" && m.u64_or("d", 0)? != 1 {
+                let button = m.u64_or("b", 9)?
+                if s.clients[i].hold_button(button, false) { s.let_go([], [button]) }
+            }
+            return
+        }
+        s.let_go([], [])
+    }
     if t == "rel" {
         s.release_held(i, now)
     } else if t == "k" {
@@ -1087,6 +1105,19 @@ fn Server.press(mut s: Server, key: u16, down: bool) needs { std.os.Libc } {
     if s.keyboard >= 0 { peek.keys.press(s.keyboard, key, down) }
 }
 
+/// Let go of these, or later if another desktop has the input.
+fn Server.let_go(mut s: Server, keys: Vec<str>, buttons: Vec<u64>) needs { peek.win.Win } {
+    for k in keys { if !s.owed_keys.contains(k) { s.owed_keys.push(k.clone()) } }
+    for b in buttons { if !s.owed_buttons.contains(b) { s.owed_buttons.push(b) } }
+    if !s.owes() || peek.win.Win.desktop_ready() == 0 { return }
+    for k in s.owed_keys { peek.win.send_key(k, false) }
+    for b in s.owed_buttons { peek.win.Win.mouse_button(b.to_u32(), 0) }
+    s.owed_keys.clear()
+    s.owed_buttons.clear()
+}
+
+fn Server.owes(s: Server) -> bool { s.owed_keys.len() > 0 || s.owed_buttons.len() > 0 }
+
 /// Let go of every key and button a viewer holds.
 fn Server.release_held(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
     let keys = s.clients[i].keys.clone()
@@ -1096,10 +1127,11 @@ fn Server.release_held(mut s: Server, i: u64, now: u64) needs { std.os.Libc, pee
     s.clients[i].keys.clear()
     s.clients[i].win_keys.clear()
     s.clients[i].buttons.clear()
-    for k in keys { s.press(k, false) }
     if std.os.target() is .Windows {
-        for wk in win_keys { peek.win.send_key(wk, false) }
+        s.let_go(win_keys, buttons)
+        return
     }
+    for k in keys { s.press(k, false) }
     if buttons.len() > 0 && mon < s.screens.len() {
         for b in buttons { s.point(mon, .Button { button: b, down: false }, (now / MS & 0xffff_ffff).to_u32()) }
     }
@@ -1140,8 +1172,9 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
     s.retry_at = now + RETRY
     if std.os.target() is .Windows {
         if s.console.len() > 0 { return }
-        s.desktop = peek.win.Win.desktop_epoch()
+        s.check_desktop(now, true)
         if s.desktop == 0 { return }
+        s.retry_at = now + RETRY
         let _ = peek.win.Win.desktop_follow()
         let h = peek.win.Win.capture_open()
         if h == 0 {
@@ -1411,6 +1444,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
         if s.clients.len() > 0 { at = std.num.min(at, now + 50 * MS) }
         if s.win_held { at = std.num.min(at, std.num.max(s.win_release_at(), now + MS)) }
+        if s.owes() { at = std.num.min(at, std.num.max(s.check_at, now + MS)) }
     } else {
         match s.wayland {
             .None => { if s.clients.len() > 0 { at = std.num.min(at, s.retry_at) } },
@@ -1756,7 +1790,7 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
     let host = peek.pipe.Host.new()
     let film = peek.film.Film.new()
     loop {
-        let wait = if s.clients.len() == 0 && !s.win_held { -1 } else { (((s.wait_for(std.sys.Clock.now()) ?? MS) + MS - 1) / MS).to_i32() }
+        let wait = if s.clients.len() == 0 && !s.win_held && !s.owes() { -1 } else { (((s.wait_for(std.sys.Clock.now()) ?? MS) + MS - 1) / MS).to_i32() }
         let .Ok(msg) = try host.hear(wait) else { break }
         let now = std.sys.Clock.now()
         s.check_desktop(now, msg is .Some(m) && m.kind == peek.pipe.OPEN)
@@ -1866,12 +1900,14 @@ fn Server.discard_pictures(mut s: Server) {
     }
 }
 
-fn Server.check_desktop(mut s: Server, now: u64, force: bool) needs { peek.win.Win, std.os.Libc, std.sys.Stdio } {
+fn Server.check_desktop(mut s: Server, now: u64, force: bool) needs { peek.win.Win, peek.sys.C, std.os.Libc, std.sys.Stdio } {
     if !force && now < s.check_at { return }
     s.check_at = now + 50 * MS
     let current = peek.win.Win.desktop_epoch()
     if current == 0 { s.retry_at = s.check_at }
+    s.let_go([], [])
     if current == s.desktop { return }
+    for i in 0..s.clients.len() { s.release_held(i, now) }
     if s.desktop != 0 {
         s.discard_pictures()
         s.screens.clear()
@@ -1883,7 +1919,7 @@ fn Server.check_desktop(mut s: Server, now: u64, force: bool) needs { peek.win.W
 
 fn Server.service_screen(mut s: Server, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
     let current = peek.win.Win.console()
-    let id = (current & 0xffff_ffff).to_u32()
+    let id = current.to_u32()
     if s.session != current {
         s.discard_pictures()
         s.console[0].stop(mut s.poll)
@@ -1915,6 +1951,16 @@ fn Server.screen_reply(mut s: Server, id: u64, opcode: u8, data: [u8]) {
             else { peek.ws.push_message(mut c.out, opcode, data) }
             return
         }
+    }
+}
+
+test "what is still held is let go of soon, even with nobody connected" {
+    provide { std.sys.Host } {
+        let s = screen_server(60, false, true, false, false)?
+        assert !s.owes() && s.wait_for(MS) != .Some(50 * MS)
+        s.check_at = 51 * MS
+        s.owed_buttons.push(0)
+        if std.os.target() is .Windows { assert s.owes() && s.wait_for(MS) == .Some(50 * MS) }
     }
 }
 

@@ -247,6 +247,7 @@ pub shareable extern service Win {
     @target(os: "windows") fn self_exe(mut out: [u8]) -> i64 = "peek_win_self_exe";
     @target(os: "windows") fn is_hidden_path(path: [u8]) -> i32 = "peek_win_is_hidden_path";
     @target(os: "windows") fn desktop_follow() -> i32 = "peek_win_desktop_follow";
+    @target(os: "windows") fn desktop_ready() -> i32 = "peek_win_desktop_ready";
     @target(os: "windows") fn is_system() -> i32 = "peek_win_is_system";
     @target(os: "windows") fn is_elevated() -> i32 = "peek_win_is_elevated";
     @target(os: "windows") fn foreground_elevated() -> i32 = "peek_win_foreground_elevated";

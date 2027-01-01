@@ -14,8 +14,9 @@
 static volatile LONG epoch = 1, g_stop_requested;
 static BOOL console_child;
 static DWORD session, reported;
-static int fail, stage, killed, starts, query, stop;
-typedef struct { HANDLE proc, job, in_w, out_r, err_r; } WinChild;
+static int fail, stage, killed, starts, query, stop, acked;
+typedef struct { HANDLE proc, job, in_w, out_r, err_r, starting[4]; ULONGLONG start_by; } WinChild;
+static uint32_t desktop_tag(const wchar_t *name) { return 1; }
 static void close_h(HANDLE *h) { *h = NULL; }
 static int peek_win_is_system(void) { return 0; }
 static int desk_name(HDESK d, wchar_t *s, DWORD n) { return 0; }
@@ -70,8 +71,8 @@ static DWORD active_session(void) { return session; }
 #define CreateProcessAsUserW(tok,img,line,a,b,inherit,flags,env,cwd,si,pi) create_fake(inherit,flags,env,si,pi)
 #define AssignProcessToJobObject(h,p) (assert(stage==2),stage=3,fail!=3)
 #define ResumeThread(t) (assert(stage==3),stage=4,fail==4?(DWORD)-1:0)
-#define WaitForMultipleObjects(...) (fail==5?WAIT_TIMEOUT:WAIT_OBJECT_0)
-#define WaitForSingleObject(...) WAIT_OBJECT_0
+#define WaitForMultipleObjects(...) WAIT_OBJECT_0
+#define WaitForSingleObject(h,ms) ((h)==(HANDLE)2&&!acked?WAIT_TIMEOUT:WAIT_OBJECT_0)
 #define TerminateProcess(...) (killed++)
 #include "../c/win_service.h"
 
@@ -83,17 +84,35 @@ int main(void) {
     session = 7;
     uint64_t now = peek_win_console();
     assert((DWORD)now == 7);
-    WTSSESSION_NOTIFICATION notice = {sizeof(notice), 7};
+    WTSSESSION_NOTIFICATION notice = {sizeof(notice), 7}, other = {sizeof(other), 9};
+    // A lock, an unlock, and another person's session leave the child alone.
+    control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOCK, &notice, NULL);
+    control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_UNLOCK, &notice, NULL);
+    control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOGOFF, &other, NULL);
+    assert(peek_win_console() == now);
     control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOGOFF, &notice, NULL);
     assert((DWORD)peek_win_console() == 0);
-    assert((DWORD)peek_win_console() == 7 && now != peek_win_console());
+    control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOGON, &other, NULL);
+    assert(peek_win_console() == 7);
     assert(!peek_win_console_spawn(NULL, 0, 8));
-    for (fail=0; fail<=5; fail++) {
+    for (fail=0; fail<=4; fail++) {
         stage = killed = 0;
         WinChild *c = (WinChild *)(uintptr_t)peek_win_console_spawn(NULL, 0, 7);
         assert(stage == (fail && fail < 4 ? fail : 4));
         assert((c != NULL) == !fail);
         assert(killed == (fail >= 3));
+        free(c);
+    }
+    // The launch does not wait. The child's pipe ends stay until it has them,
+    // and a child that never takes them is ended.
+    for (fail=acked=0; acked<=1; acked++) {
+        stage = killed = 0;
+        WinChild *c = (WinChild *)(uintptr_t)peek_win_console_spawn(NULL, 0, 7);
+        assert(c && c->starting[0] && c->starting[3] == (HANDLE)2);
+        console_started(c);
+        assert(!killed && (c->starting[0] == NULL) == acked);
+        for (int i=0; i<9; i++) console_started(c);
+        assert(killed == !acked && !c->starting[0] && !c->starting[3]);
         free(c);
     }
     for (fail=6; fail<=7; ++fail) {
