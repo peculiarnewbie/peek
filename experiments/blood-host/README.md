@@ -121,8 +121,8 @@ restarts a running host in place.
   (`NtQuerySystemInformation`/`TerminateProcess`), `schtasks`/`netsh` install
   and uninstall, detached self-update restart, and Tailscale discovery. Cross-target
   LLVM IR emission (`--target x86_64-pc-windows-msvc --emit ir`) compiles cleanly
-  into 73 shards + `bootstrap.ps1` with zero reachable Linux-only symbols;
-  not yet built/run on a Windows host.
+  into 73 shards + `bootstrap.ps1` with zero reachable Linux-only symbols.
+  Built and run natively too: see [Windows](#windows) for what does not work yet.
 - Lets go of the capture 5 s after the last viewer, and finds the compositor
   again after it restarts.
 
@@ -169,9 +169,7 @@ for the wake packets. Keys are therefore not tested end to end.
 
 ## What is missing
 
-Windows has only been cross-compiled in this experiment.
-[WINDOWS.md](WINDOWS.md) says how to run it there for the first time. This integration
-was exercised on Linux with a fake compositor. The screen-plugin test
+On Windows, see [the first run there](#windows). This integration was otherwise exercised on Linux with a fake compositor. The screen-plugin test
 uses the Rust screen provider inside the sandbox. No physical display,
 real input device, live Tailscale configuration, autostart or system update
 was used. Browser gaps and the client size breakdown are in the
@@ -220,6 +218,58 @@ on it. The times are from opening the page, over loopback, where bytes are free:
 |---|---|---|
 | nothing changed | 283 KB: blurry at 147 ms, sharp at 206 ms | 2 KB: sharp at 177 ms |
 | one small change | 286 KB: blurry at 147 ms, sharp at 212 ms | 6 KB: first picture at 176 ms, complete at 181 ms |
+
+## Windows
+
+First run there, 2027-01-01, following [WINDOWS.md](WINDOWS.md): Windows 11 Pro
+10.0.26300, Ryzen 9 5950X, one 1920x1080 virtual display, Blood 0.0.28, LLVM
+23.1.7, MSVC 14.44, SDK 10.0.26100, Bun 1.4.4, Python 3.12. `build.py`, `embed.ts`
+and `blood check` worked as they were. The native build and the host needed
+five fixes, one commit each: `UNICODE` in the C shim, who connects, sending to
+providers, the sharp pass, and a busy loop on a still screen.
+
+Works: start, page, Ctrl+C (exit 0 in 0.04 s), picture at the right size,
+exact colours, no pixel off once still, after scrolling and after video;
+Vitals, Power, Files (empty list only) and Processes; pointer, five buttons, wheel, keys,
+Unicode typing, cursor shapes, letting go on disconnect; clipboard text both ways.
+
+Does not work:
+
+- Holding a key types it once: `hold_win_key` drops the browser's repeats,
+  which nothing on Windows makes up for.
+- Clipboard images, either way: `put_on_clipboard` takes only text there and
+  `capture_win` reads only text.
+- After the capture was let go, the first frame is flat (0.8 KB). The picture
+  follows 3 to 36 ms later.
+- The capture is let go as soon as the last viewer leaves, not after 5 s, so
+  a reload waits for D3D11 again.
+- `--no-token` refuses everyone, and IPv6 peers are refused: `getsockname` and
+  `getpeername` in `codecs.c` are given Blood's descriptor, not a SOCKET.
+- Vitals names the disks `/`.
+- `blood test`: 90 of 98 pass. Four need codecs, which are stubs on Windows; two
+  need Linux descriptors, one `sh`, and one takes `/usr` for a folder.
+
+Beside the Rust host of the same commit, with other work on the machine:
+
+| | Rust | Blood |
+|---|---|---|
+| first real picture, socket, cold (median of 5) | **37 ms** | 209 ms |
+| the same, soon after another viewer | **39 ms** | 192 ms |
+| first real picture, page opened in Chrome, cold | **90 ms** | 310 ms |
+| still, watched | 0.6 % of a core | 0.6 % |
+| text scrolling, 60 frames/s | 40 % of a core, 6.5 KB a frame | **36 %, 4.8 KB** |
+| 720p video, 60 frames/s | 125 % of a core, 100.8 KB a frame | **54 %, 97.5 KB** |
+| memory, watched, most | 69 MB | 73 MB |
+| start to first answer (median of 10) | 43 ms | **32 ms** |
+| binary | 8,368,640 bytes | **3,620,864** |
+
+The very first picture after a build took 508 ms once, over the limit. Rust
+sends a GDI picture while it opens the duplication; here opening it holds up
+everything.
+
+Not tried: a second monitor, rotation, resolution changes, lock screen, UAC,
+Ctrl+Alt+Del, sleep, file downloads, `install`, `restart`, `uninstall`,
+`update`, `pair`, and `blood test` on Linux with these fixes.
 
 ## Speed that comes and goes
 
