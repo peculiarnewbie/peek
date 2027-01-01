@@ -72,7 +72,7 @@ fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sy
     if !fields.at_end() { r.errors.push("$MANIFEST: trailing data"); return }
     r.name = .Some(c.field("name")?.as_str()?)
     let empty = State { off: [], on: [], settings: [], sources: [], links: [], installations: [] }
-    match read_manifest(text, dir, "", empty)? {
+    match read_manifest(text, dir, "", empty, true)? {
         .Err(why) => r.errors.push(why),
         .Ok(spec) => {
             let path = spec.program.words[0]
@@ -80,9 +80,6 @@ fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sy
             r.program = .Some(path.clone())
         },
     }
-    let count = 0u64
-    for _: u32 in c.str_or("version", "")?.chars() { count += 1 }
-    if count > 64 { r.errors.push("version is longer than 64 characters") }
     let words = strings(c, "run")?
     if direct_script(words) {
         let script = words[1]
