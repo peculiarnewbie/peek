@@ -87,8 +87,8 @@ and optional saved provider announcement without running it.
   UI stays lossless/cached.
 - Return visits: a browser set to keep tiles on disk gets back what it has of
   the first picture, sharp, for four bytes a tile, and only the rest is sent.
-  Unlike the Rust host this includes photos, once sharpened, and a picture
-  only partly known.
+  Only exact pixels go into the file. A refined JPEG can still be reused
+  at matching quality in the in-memory cache.
 - Slow links: paces frames by what the viewer has received, measures the link
   and lowers the quality of motion (and video bitrate ceiling) until it fits,
   as `src/engine.rs` does.
@@ -221,7 +221,7 @@ On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
 - **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
 - **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors
 
-A return visit in Chromium with tiles kept on disk, a page of text with a photo
+Before the exact-only file cache change, a return visit in Chromium with tiles kept on disk, a page of text with a photo
 on it. The times are from opening the page, over loopback, where bytes are free:
 
 | | Rust | Blood |

@@ -135,7 +135,7 @@ async function returning(r: Rig, check: Check) {
     return t.area(...all);
   };
   r.tell('scroll 0 0 1920 1080 0');
-  r.tell('slide 1100 500 700 400 0');
+  // Keep this first visit entirely lossless. Photos are sent again on return.
   await t.open(url);
   await t.js(`localStorage.setItem(${key}, 'on')`);
   const before = await visit();

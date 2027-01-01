@@ -698,16 +698,15 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
     true
 }
 
-/// Have the browser file the sharp tiles its canvas shows. False when there are none.
+/// Have the browser file the exact tiles its canvas shows. False when there are none.
 fn Client.keep(mut c: Client, s: peek.screen.Screen, px: [u8]) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
     if !c.link.view.cache || c.shared.which(c.link.view) == 0 || c.w != s.w || c.h != s.h || c.moves.len() > 0 { return false }
     let shown: Vec<u64> = []
-    for t in 0..c.lossy.len() { if !c.lossy[t] && !c.dirty[t] { shown.push(t) } }
+    for t in 0..c.lossy.len() { if c.exact[t] && !c.lossy[t] && !c.dirty[t] { shown.push(t) } }
     let hashes = std.tasks.par_map_dynamic(shown, 32, { t => peek.cache.hash(s, px, t) })
-    let refined = c.link.params(.Refine, 0, 0)
     let puts: Vec<peek.cache.Op> = []
     for i in 0..shown.len() {
-        let key = if c.exact[shown[i]] { hashes[i] } else { peek.cache.as_jpeg(hashes[i], refined.quality, refined.full_chroma) }
+        let key = hashes[i]
         if c.shared.caches[1].put(key) is .Some(slot) { puts.push(peek.cache.Op { tile: shown[i], slot, key }) }
     }
     if puts.len() == 0 { return false }
@@ -723,7 +722,7 @@ fn Client.keep(mut c: Client, s: peek.screen.Screen, px: [u8]) -> bool needs { s
 fn Client.recalled(mut c: Client, hash: u64, sharp: peek.link.Params) -> Option<(u64, bool)> {
     let which = c.shared.which(c.link.view)
     if c.shared.caches[which].get(hash) is .Some(slot) { return .Some((slot, true)) }
-    if c.shared.caches[which].get(peek.cache.as_jpeg(hash, sharp.quality, sharp.full_chroma)) is .Some(slot) { return .Some((slot, false)) }
+    if which == 0 && c.shared.caches[which].get(peek.cache.as_jpeg(hash, sharp.quality, sharp.full_chroma)) is .Some(slot) { return .Some((slot, false)) }
     .None
 }
 
@@ -908,10 +907,13 @@ test "a dense first picture starts as a preview" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
         let s = peek.screen.Screen.new(1280, 1024)
         let c = test_client()
+        c.offers = true
+        c.offer([], 1)
         assert preview(s, s.own, 1) == 0
         for i in 0..1280 * 1024u64 { s.own[i * 4] = (i * i % 253).to_u8() }
         assert preview(s, s.own, 1) == 2 && c.next_frame(s, s.own, 0, 100 * MS)
         for l in c.lossy { assert l }
+        assert c.shared.caches[1].keys.is_empty()
         assert c.due_at(s, 0, 100 * MS) is .None
         drawn(mut c, 101 * MS)
         assert c.next_frame(s, s.own, 0, 102 * MS)
@@ -1004,6 +1006,35 @@ test "sustained moving photo region switches to VP8/H.264 video with hysteresis 
             assert c.next_frame(s, s.own, 0, std.sys.Clock.now() + 500 * MS) && !c.video.active()
             for t in 0..20u64 { assert !c.lossy[t] }
             c.close_video()
+        }
+    }
+}
+
+test "file puts and late offers exclude JPEG tiles but retain exact pixels" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+        let s = peek.screen.Screen.new(128, 64)
+        photo(mut s, 1, 1)
+        s.generation = 1
+        let exact = peek.cache.hash(s, s.own, 0)
+        let noisy = peek.cache.hash(s, s.own, 1)
+        for early in [true, false] {
+            let c = test_client()
+            c.offers = true
+            if early { c.offer([], 1) }
+            assert c.next_frame(s, s.own, 0, MS)
+            assert c.exact == [true, false] && c.lossy == [false, false]
+            drawn(mut c, 2 * MS)
+            let params = c.link.params(.Refine, 0, 0)
+            let jpeg = peek.cache.as_jpeg(noisy, params.quality, params.full_chroma)
+            if !early {
+                assert c.shared.caches[0].get(jpeg) is .Some(_)
+                c.offer([], 1)
+                assert c.next_frame(s, s.own, 0, 3 * MS)
+            }
+            assert c.shared.caches[1].keys == [exact]
+            assert c.shared.caches[1].put(jpeg) is .Some(_)
+            assert c.recalled(noisy, params) is .None
+            assert c.recalled(exact, params) == .Some((0u64, true))
         }
     }
 }

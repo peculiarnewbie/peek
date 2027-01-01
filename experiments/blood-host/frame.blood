@@ -312,9 +312,11 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
     let puts: Vec<peek.cache.Op> = []
     let which = shared.which(v)
     if v.cache {
-        // Only sharp tiles are worth keeping.
+        // The in-memory atlas can reuse a refined JPEG at matching quality.
+        // The persistent file holds only exact pixels, across all settings.
+        let allow_jpeg = which == 0 && p.refine
         let keep: Vec<u64> = []
-        for t in 0..work.tiles.len() { if work.tiles[t] && !(lossy[t] && !p.refine) { keep.push(t) } }
+        for t in 0..work.tiles.len() { if work.tiles[t] && (!lossy[t] || allow_jpeg) { keep.push(t) } }
         let hashes = std.tasks.par_map_dynamic(keep, 32, { t => if work.hashes[t] != 0 { work.hashes[t] } else { peek.cache.hash(s, px, t) } })
         for i in 0..keep.len() {
             let key = if lossy[keep[i]] { peek.cache.as_jpeg(hashes[i], p.quality, p.full_chroma) } else { hashes[i] }
