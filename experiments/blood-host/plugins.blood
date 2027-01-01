@@ -777,6 +777,27 @@ fn Plugins.describe_staged(p: Plugins, st: Staged, mark: str) -> str needs { std
     w.finish()
 }
 
+pub fn Plugins.commands(p: Plugins) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for entry in read_commands(p.dir) {
+        let name = entry.0.clone()
+        while name.len() < 16 { name.push(" ") }
+        lines.push("$name  ${spaced(entry.1)}")
+    }
+    if lines.is_empty() { lines.push("No providers are added. `peek-blood provider add <name> -- <command>` adds one.") }
+    lines
+}
+
+test "provider list shows only explicitly added commands" {
+    provide { std.sys.MemFs } {
+        let p = Plugins.new("/c", false, "")
+        std.sys.Fs.make_dir_all("/c")?
+        assert p.commands()[0].starts_with("No providers")
+        assert write_commands("/c", [("jobs", ["node", "a b.js"])]) == ""
+        assert p.commands() == ["jobs              node a b.js"]
+    }
+}
+
 /// What there is, a line each, for a command: name, kind, what it runs, and whether it is on.
 pub fn Plugins.lines(p: Plugins) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let out: Vec<str> = []

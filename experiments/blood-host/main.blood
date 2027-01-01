@@ -27,6 +27,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood provider add NAME -- COMMAND...
                                         run a program as a provider
   peek-blood provider remove NAME
+  peek-blood provider list              list added commands
 
   --bind ADDRESS   where to listen (127.0.0.1)
   --port PORT      (9320)
@@ -544,7 +545,8 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
     let p = peek.plugins.Plugins.new(dir, false, "")
     let what = if f.words.len() > 0 { f.words[0].clone() } else { "" }
     if what == "list" || what == "" {
-        for line in p.lines() { print(line) }
+        let lines = if f.command == "provider" { p.commands() } else { p.lines() }
+        for line in lines { print(line) }
         return
     }
     let name = if f.words.len() > 1 { f.words[1].clone() } else { return wrong("${f.command} $what needs a ${if what == "link" { "folder" } else if what == "add" { "source" } else { "name" }}")? }
