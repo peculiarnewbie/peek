@@ -381,12 +381,26 @@ pub fn Plugins.link(p: Plugins, dir: str) -> str needs { std.sys.Env, std.sys.Fs
     match got {
         .Err(why) => why.clone(),
         .Ok(spec) => {
-            if p.specs(s).any({ o => o.name == spec.name && !o.linked }) { return "${spec.name} is there already" }
+            if find(s.links, spec.name) is .Some(_) || (std.sys.Fs.exists("${p.dir}/plugins/${spec.name}") ?? false) || p.specs(s).any({ o => o.name == spec.name }) { return "${spec.name} is there already" }
+            if (try std.sys.Fs.resolve("${p.dir}/plugin-data/${spec.name}")) is .Ok(root) && inside(at, root) {
+                return "the source folder for ${spec.name} is inside its plugin data folder"
+            }
+            s.on.retain({ n => n != spec.name })
+            s.off.retain({ n => n != spec.name })
+            put(mut s.sources, spec.name, at)
             put(mut s.links, spec.name, at)
             new_installation(mut s, spec.name)
             p.save(s)
         },
     }
+}
+
+fn inside(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/") || path.starts_with("$root\\")
+}
+
+pub fn Plugins.enabled(p: Plugins, name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    p.specs(p.state()).any({ o => o.name == name && o.on })
 }
 
 /// Remove a command or a plugin; its data only with `purge`.
@@ -408,7 +422,7 @@ pub fn Plugins.remove(p: Plugins, name: str, purge: bool) -> str needs { std.sys
         if link is .Some(source) {
             let root = std.sys.Fs.resolve(data) ?? return "cannot resolve $data"
             let path = std.sys.Fs.resolve(source) ?? return "cannot resolve $source"
-            if path == root || path.starts_with("$root/") || path.starts_with("$root\\") {
+            if inside(path, root) {
                 return "cannot purge data for $name: it contains the linked source folder"
             }
         }
@@ -424,10 +438,8 @@ pub fn Plugins.remove(p: Plugins, name: str, purge: bool) -> str needs { std.sys
     s.links.retain({ l => l.0 != name })
     s.sources.retain({ src => src.0 != name })
     s.installations.retain({ i => i.0 != name })
-    if purge {
-        s.settings.retain({ v => v.0 != name })
-        if delete_data && (try std.sys.Fs.remove_tree(data)) is .Err(_) { return "cannot remove $data" }
-    }
+    s.settings.retain({ v => v.0 != name })
+    if delete_data && (try std.sys.Fs.remove_tree(data)) is .Err(_) { return "cannot remove $data" }
     for list in [true, false] { if list { s.on.retain({ n => n != name }) } else { s.off.retain({ n => n != name }) } }
     p.save(s)
 }
@@ -1194,6 +1206,7 @@ test "plugins are found, turned off, set and removed" {
 
         assert p.remove("web", false) == "" && std.sys.Fs.exists("/else/web/run")? && p.remove("vitals", false) != "" && p.remove("../plugins", false) != ""
         assert p.remove("notes", false) == "" && !std.sys.Fs.exists("/c/plugins/notes")? && p.remove("jobs", false) == ""
+        assert find(p.state().settings, "notes") is .None
         assert on_now(p) == "vitals " && read_commands("/c").len() == 0
     }
 }
@@ -1228,7 +1241,11 @@ test "purge removes retained data but refuses to delete a linked source" {
         std.sys.Fs.make_dir_all(source)?
         std.sys.write_text("$source/run", "fixture")?
         std.sys.write_text("$source/$MANIFEST", r#"{"name":"jobs","run":["./run"]}"#)?
-        assert p.link(source) == ""
+        assert p.link(source).contains("inside")
+        // A link created by an older host must also be safe at purge time.
+        let state = p.state()
+        put(mut state.links, "jobs", source)
+        assert p.save(state) == ""
         assert p.remove("jobs", true).contains("linked source")
         assert std.sys.Fs.exists("$source/run")?
         assert p.remove("jobs", false) == "" && std.sys.Fs.exists("$source/run")?

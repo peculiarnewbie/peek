@@ -598,6 +598,18 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
     }
     let name = if f.words.len() > 1 { f.words[1].clone() } else { return wrong("${f.command} $what needs a ${if what == "link" { "folder" } else if what == "add" { "source" } else { "name" }}")? }
     let now = std.sys.Clock.now()
+    // The host must release the old executable before Windows will move it.
+    let changing = what == "remove" || (f.command == "plugin" && what == "update")
+    let restore = changing && peek.plugins.name_ok(name) && p.enabled(name)
+    if restore {
+        let why = p.set_on(name, false)
+        if why != "" { return wrong(why)? }
+        let stopped: Option<(str, str)> = try ask(f, "POST", "/api/plugins/reload", "")
+        if stopped is .Some(r) && r.0 != "204" {
+            let _ = p.set_on(name, true)
+            return wrong("could not stop $name")?
+        }
+    }
     let why = if f.command == "provider" && what == "add" { p.add_command(name, f.program) }
         else if what == "remove" { p.remove(name, f.purge) }
         else if f.command == "plugin" && what == "link" { p.link(name) }
@@ -620,8 +632,12 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
         }
         else if f.command == "plugin" && (what == "on" || what == "off") { p.set_on(name, what == "on") }
         else { "there is no command ${f.command} $what" }
-    if why.len() > 0 { return wrong(why)? }
+    if restore && (what != "remove" || why != "") {
+        let restored = p.set_on(name, true)
+        if restored != "" { return wrong(restored)? }
+    }
     let told: Option<(str, str)> = try ask(f, "POST", "/api/plugins/reload", "")
+    if why.len() > 0 { return wrong(why)? }
     print(if told is .Some(t) && t.0 == "204" { "The running peek-blood has it now." } else { "peek-blood reads this when it starts." })
 }
 
