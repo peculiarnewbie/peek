@@ -349,12 +349,17 @@ try {
             throw
         }
     }
-    # Delete only Blood's named inbound rule. Old netsh installs had no
-    # program filter. Do not remove unrelated rules for the executable.
+    # Every rule for our own copy goes, the block rules too: Windows adds those
+    # when nobody answers its prompt, and they win over an allow rule.
+    Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Program -eq $exe } |
+        Get-NetFirewallRule | Remove-NetFirewallRule
+    # Old netsh installs had no program filter. Another program's rule of the
+    # same name stays.
     foreach ($rule in @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
         if ($rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') { continue }
         $program = ($rule | Get-NetFirewallApplicationFilter).Program
-        if ($program -eq $exe -or ($program -eq 'Any' -and $rule.Profile -eq 'Private')) {
+        if ($program -eq 'Any' -and $rule.Profile -eq 'Private') {
             $rule | Remove-NetFirewallRule
         }
     }
