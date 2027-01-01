@@ -557,7 +557,10 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
     }
     if primary.len() > 0 {
         print("Pair a browser with $name:\n\n  $primary\n")
-        print("The code is $code. Open the link on that device. It works once, within 5 minutes.")
+        let art = if std.sys.Stdio.is_tty(1) { peek.qr.drawing(primary) } else { "" }
+        if !art.is_empty() { print(art) }
+        let scan = if art.is_empty() { "" } else { ", or scan it" }
+        print("The code is $code. Open the link on that device$scan. It works once, within 5 minutes.")
         if own.len() == 0 && lan.len() > 1 {
             print("If it does not open, try another of $name's addresses:")
             for idx in 1..lan.len() { print("  ${lan[idx]}") }
