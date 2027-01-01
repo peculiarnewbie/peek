@@ -894,11 +894,26 @@ test "provider list shows only explicitly added commands" {
     }
 }
 
+fn Plugins.kept_data(p: Plugins, s: State, specs: Vec<Spec>) -> Vec<str> needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for entry in (std.sys.Fs.list("${p.dir}/plugin-data") ?? []) {
+        let name = entry.name
+        if !name_ok(name) || find(s.links, name) is .Some(_) || specs.any({ o => o.plugin && o.name == name }) { continue }
+        if !(std.sys.Fs.list("${p.dir}/plugin-data/$name") ?? []).is_empty() { kept.push(name.clone()) }
+    }
+    kept.sort_by { a, b => a.cmp(b) }
+    kept
+}
+
 /// What there is, a line each, for a command: name, kind, what it runs, and whether it is on.
 pub fn Plugins.lines(p: Plugins) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let out: Vec<str> = []
     let s = p.state()
-    for o in p.specs(s) { out.push("${o.name}  ${if o.on { "on " } else { "off" }}  ${o.kind}: ${o.runs}${if o.linked { " (linked)" } else { "" }}") }
+    let specs = p.specs(s)
+    for o in specs { out.push("${o.name}  ${if o.on { "on " } else { "off" }}  ${o.kind}: ${o.runs}${if o.linked { " (linked)" } else { "" }}") }
+    out.push("A browser ${if s.remote_install ?? true { "may" } else { "may not" }} install, remove and change plugins here (`peek plugin remote-install on|off`).")
+    let kept = p.kept_data(s, specs)
+    if !kept.is_empty() { out.push("Kept data: ${spaced(kept)}. Delete with `peek plugin remove <name> --purge`.") }
     out
 }
 
@@ -967,7 +982,8 @@ fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.F
     w.begin_array()
     if !summary { let _ = try w.raw("{\"name\":\"screen\",\"kind\":\"peek's own\",\"on\":true,\"fixed\":true,\"linked\":false,\"description\":\"The screen, keyboard and mouse.\",\"runs\":\"peek-blood\"}") }
     let s = p.state()
-    for o in p.specs(s) {
+    let specs = p.specs(s)
+    for o in specs {
         w.begin_object()
         w.field_str("name", o.name)
         w.field_str("kind", o.kind)
@@ -1016,9 +1032,7 @@ fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.F
     w.field_bool("view_only", p.view_only)
     if !summary {
         w.field_str("machine", p.machine)
-        w.key("kept_data")
-        w.begin_array()
-        w.end_array()
+        raw(mut w, "kept_data", std.json.encode(p.kept_data(s, specs)))
     }
     w.end_object()
     w.finish()
@@ -1320,6 +1334,8 @@ test "purge removes retained data but refuses to delete a linked source" {
         assert p.remove("jobs", false) == "" && std.sys.Fs.exists("$source/run")?
         std.sys.Fs.make_dir_all("/c/plugin-data/other")?
         std.sys.write_text("/c/plugin-data/other/test", "fixture")?
+        assert p.kept_data(p.state(), p.specs(p.state())) == ["jobs", "other"]
+        assert std.json.Cursor.new(p.list(true)).opt_field("kept_data")? is .None
         assert p.remove("other", true) == "" && !std.sys.Fs.exists("/c/plugin-data/other")?
         assert p.remove("../jobs", true) != ""
     }
