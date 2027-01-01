@@ -102,6 +102,8 @@ pub struct Server {
     /// When each monitor was last asked for a picture and had nothing new.
     win_still: Vec<u64>
     win_timer: bool = false
+    /// Whether capture may hold a device and a duplication.
+    win_held: bool = false
     win_clip_seq: u32 = 0
     win_cursor: i32 = -1
     win_blocked: bool = false
@@ -987,6 +989,7 @@ fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek
         if s.win_cap != 0 {
             peek.win.Win.capture_close(s.win_cap)
             s.win_cap = 0
+            s.win_held = false
         }
         s.win_mons.clear()
         s.win_back.clear()
@@ -1189,7 +1192,13 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
     } else if !any_watched && s.win_timer {
         peek.win.Win.timer_end()
         s.win_timer = false
+    }
+    if any_watched {
+        s.win_held = true
+    } else if s.win_held && s.win_release_at() <= now {
+        // Kept for a while, so that a reload need not open it again.
         peek.win.Win.capture_release(s.win_cap)
+        s.win_held = false
     }
     let (anyone, _) = s.wants_clipboard()
     if anyone && now >= s.win_poll_at {
@@ -1221,6 +1230,13 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
     }
 }
 
+/// When the Windows capture goes, if nobody watches until then.
+fn Server.win_release_at(s: Server) -> u64 {
+    let last = 0u64
+    for at in s.watched_at { last = std.num.max(last, at) }
+    last + IDLE_RELEASE
+}
+
 /// Whether anyone is connected to be told of what is copied, and of images.
 fn Server.wants_clipboard(s: Server) -> (bool, bool) {
     let anyone = false
@@ -1249,6 +1265,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         }
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
         if s.clients.len() > 0 { at = std.num.min(at, now + 50 * MS) }
+        if s.win_held { at = std.num.min(at, std.num.max(s.win_release_at(), now + MS)) }
     } else {
         match s.wayland {
             .None => { if s.clients.len() > 0 { at = std.num.min(at, s.retry_at) } },

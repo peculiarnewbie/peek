@@ -225,8 +225,9 @@ First run there, 2027-01-01, following [WINDOWS.md](WINDOWS.md): Windows 11 Pro
 10.0.26300, Ryzen 9 5950X, one 1920x1080 virtual display, Blood 0.0.28, LLVM
 23.1.7, MSVC 14.44, SDK 10.0.26100, Bun 1.4.4, Python 3.12. `build.py`, `embed.ts`
 and `blood check` worked as they were. The native build and the host needed
-five fixes, one commit each: `UNICODE` in the C shim, who connects, sending to
-providers, the sharp pass, and a busy loop on a still screen.
+six fixes, one commit each: `UNICODE` in the C shim, who connects, sending to
+providers, the sharp pass, a busy loop on a still screen, and a first picture
+that waited 200 ms for the D3D11 device.
 
 Works: start, page, Ctrl+C (exit 0 in 0.04 s), picture at the right size,
 exact colours, no pixel off once still, after scrolling and after video;
@@ -239,10 +240,6 @@ Does not work:
   which nothing on Windows makes up for.
 - Clipboard images, either way: `put_on_clipboard` takes only text there and
   `capture_win` reads only text.
-- After the capture was let go, the first frame is flat (0.8 KB). The picture
-  follows 3 to 36 ms later.
-- The capture is let go as soon as the last viewer leaves, not after 5 s, so
-  a reload waits for D3D11 again.
 - `--no-token` refuses everyone, and IPv6 peers are refused: `getsockname` and
   `getpeername` in `codecs.c` are given Blood's descriptor, not a SOCKET.
 - Vitals names the disks `/`.
@@ -253,19 +250,20 @@ Beside the Rust host of the same commit, with other work on the machine:
 
 | | Rust | Blood |
 |---|---|---|
-| first real picture, socket, cold (median of 5) | **37 ms** | 209 ms |
-| the same, soon after another viewer | **39 ms** | 192 ms |
-| first real picture, page opened in Chrome, cold | **90 ms** | 310 ms |
+| first real picture, socket, cold (median of 5) | 35 ms | **29 ms** |
+| the same, soon after another viewer | 39 ms | **0.5 ms** |
+| first real picture, page opened in Chrome, cold | 88 ms | **80 ms** |
 | still, watched | 0.6 % of a core | 0.6 % |
-| text scrolling, 60 frames/s | 40 % of a core, 6.5 KB a frame | **36 %, 4.8 KB** |
-| 720p video, 60 frames/s | 125 % of a core, 100.8 KB a frame | **54 %, 97.5 KB** |
-| memory, watched, most | 69 MB | 73 MB |
+| text scrolling, 60 frames/s | 40 % of a core, 6.5 KB a frame | **37 %, 4.8 KB** |
+| 720p video, 60 frames/s | 125 % of a core, 100.8 KB a frame | **46 %, 97.7 KB** |
+| memory, watched, most | 69 MB | 80 MB |
 | start to first answer (median of 10) | 43 ms | **32 ms** |
-| binary | 8,368,640 bytes | **3,620,864** |
+| binary | 8,368,640 bytes | **3,622,912** |
 
-The very first picture after a build took 508 ms once, over the limit. Rust
-sends a GDI picture while it opens the duplication; here opening it holds up
-everything.
+Creating the D3D11 device takes 180 to 220 ms. As in Rust, a GDI picture goes
+first; here a thread creates the device meanwhile, and it is kept for 5 s
+after the last viewer leaves. Waiting for it made the first picture take 209 ms
+(socket) and 310 ms (Chrome), and once 508 ms, over the limit.
 
 Not tried: a second monitor, rotation, resolution changes, lock screen, UAC,
 Ctrl+Alt+Del, sleep, file downloads, `install`, `restart`, `uninstall`,

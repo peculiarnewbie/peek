@@ -949,6 +949,8 @@ static const GUID PEEK_IID_IDXGIOutput1  = { 0x00cddea8, 0x939b, 0x4b83, { 0xa3,
 static const GUID PEEK_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
 #define MAX_WIN_MONITORS 16
+// Two refreshes at 60 Hz: a changing screen has given a picture by then.
+#define CATCH_UP_MS 35
 
 typedef struct {
     IDXGIAdapter1 *adapter;
@@ -961,7 +963,10 @@ typedef struct {
     IDXGIOutputDuplication *dup;
     ID3D11Texture2D *staging;
     uint32_t st_w, st_h;
-    int seeded;
+    int seeded;          // GDI or duplication has given a picture since the last release
+    HANDLE opening;      // the thread creating `dev` and `ctx`, which are its own until it ends
+    int catch_up;        // what changed while `dev` was being created is still to be looked at
+    ULONGLONG dup_since; // when `dup` started, in ms
 } WinOutput;
 
 typedef struct {
@@ -970,12 +975,18 @@ typedef struct {
 } WinCapture;
 
 static void release_output_dup(WinOutput *o) {
+    if (o->opening) {
+        WaitForSingleObject(o->opening, INFINITE);
+        CloseHandle(o->opening);
+        o->opening = NULL;
+    }
     if (o->staging) { ID3D11Texture2D_Release(o->staging); o->staging = NULL; }
     if (o->dup) { IDXGIOutputDuplication_Release(o->dup); o->dup = NULL; }
     if (o->ctx) { ID3D11DeviceContext_Release(o->ctx); o->ctx = NULL; }
     if (o->dev) { ID3D11Device_Release(o->dev); o->dev = NULL; }
     o->st_w = o->st_h = 0;
     o->seeded = 0;
+    o->catch_up = 0;
 }
 
 uint64_t peek_win_capture_open(void) {
@@ -1034,16 +1045,37 @@ int32_t peek_win_monitor_bounds(uint64_t handle, uint32_t idx, int32_t *out4) {
     return 1;
 }
 
-static int ensure_dup(WinOutput *o) {
-    if (o->dup) return 1;
-    HRESULT hr = D3D11CreateDevice(
+static DWORD WINAPI open_device(LPVOID param) {
+    WinOutput *o = (WinOutput *)param;
+    D3D11CreateDevice(
         (IDXGIAdapter *)o->adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION,
         &o->dev, NULL, &o->ctx
     );
-    if (FAILED(hr) || !o->dev || !o->ctx) { release_output_dup(o); return 0; }
-    hr = IDXGIOutput1_DuplicateOutput(o->output, (IUnknown *)o->dev, &o->dup);
-    if (FAILED(hr) || !o->dup) { release_output_dup(o); return 0; }
+    return 0;
+}
+
+// Creating the device takes about 200 ms, so a thread does it, and the server
+// goes on meanwhile. Returns 1 once duplication runs, 0 while the device is
+// being created, -1 on error.
+static int ensure_dup(WinOutput *o) {
+    if (o->dup) return 1;
+    if (!o->dev && !o->opening) {
+        o->opening = CreateThread(NULL, 0, open_device, o, 0, NULL);
+        return o->opening ? 0 : -1;
+    }
+    if (o->opening) {
+        if (WaitForSingleObject(o->opening, 0) != WAIT_OBJECT_0) return 0;
+        CloseHandle(o->opening);
+        o->opening = NULL;
+    }
+    if (!o->dev || !o->ctx) { release_output_dup(o); return -1; }
+    // Here and not in the thread: it takes under a millisecond, and the desktop
+    // it needs is the one this thread follows.
+    HRESULT hr = IDXGIOutput1_DuplicateOutput(o->output, (IUnknown *)o->dev, &o->dup);
+    if (FAILED(hr) || !o->dup) { release_output_dup(o); return -1; }
+    o->catch_up = 1;
+    o->dup_since = GetTickCount64();
     return 1;
 }
 
@@ -1088,21 +1120,39 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
     size_t need = (size_t)o->w * (size_t)o->h * 4u;
     if (need > out_cap) return -1;
 
-    if (!ensure_dup(o)) {
-        if (!o->seeded) { o->seeded = 1; return gdi_grab(o, out, out_cap); }
-        return -1;
+    // A screenshot takes some 30 ms, the device about 200: show one first, and
+    // start on the device with the next call.
+    if (!o->seeded) {
+        int64_t got = gdi_grab(o, out, out_cap);
+        if (got > 0) { o->seeded = 1; return got; }
     }
+    int ready = ensure_dup(o);
+    if (ready <= 0) return ready;
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(o->dup, timeout_ms, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        if (!o->seeded) { o->seeded = 1; return gdi_grab(o, out, out_cap); }
+        // Duplication only tells of changes after it started. What changed
+        // between the screenshot and then, on a screen still since, takes
+        // another screenshot.
+        if (o->catch_up && GetTickCount64() - o->dup_since >= CATCH_UP_MS) {
+            o->catch_up = 0;
+            return gdi_grab(o, out, out_cap);
+        }
         return 0;
     }
     if (FAILED(hr) || !res) {
         release_output_dup(o);
         return -1;
+    }
+
+    // The first frame of a duplication is black, and one for the pointer alone
+    // is no news: neither was presented.
+    if (info.LastPresentTime.QuadPart == 0) {
+        IDXGIResource_Release(res);
+        IDXGIOutputDuplication_ReleaseFrame(o->dup);
+        return 0;
     }
 
     ID3D11Texture2D *tex = NULL;
@@ -1145,6 +1195,7 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         }
         ID3D11DeviceContext_Unmap(o->ctx, (ID3D11Resource *)o->staging, 0);
         o->seeded = 1;
+        o->catch_up = 0;
         written = (int64_t)need;
     }
     IDXGIOutputDuplication_ReleaseFrame(o->dup);
