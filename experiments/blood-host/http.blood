@@ -267,9 +267,29 @@ pub fn cors(r: Request, web: Vec<str>) -> str {
     "Vary: Origin\r\nAccess-Control-Allow-Origin: ${r.origin}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: content-type, authorization, x-peek-grant, x-peek-source\r\nAccess-Control-Max-Age: 600\r\n$reach"
 }
 
+fn response_head(mut out: std.bytes.Bytes, status: str, content_type: str, extra: str, size: u64) {
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $size\r\n$extra\r\n")
+}
+
 pub fn push_response(mut out: std.bytes.Bytes, status: str, content_type: str, extra: str, body: [u8]) {
-    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\n$extra\r\n")
+    response_head(mut out, status, content_type, extra, body.len())
     out.push_bytes(body)
+}
+
+pub fn reply(mut out: std.bytes.Bytes, r: Request, status: str, content_type: str, extra: str, body: [u8]) {
+    response_head(mut out, status, content_type, extra, body.len())
+    if r.method != "HEAD" { out.push_bytes(body) }
+}
+
+test "HEAD returns GET headers including the representation length, without a body" {
+    let head = std.bytes.Bytes.new()
+    let get = std.bytes.Bytes.new()
+    let r = Request { method: "HEAD", path: "/", query: "", body: [] }
+    reply(mut head, r, "200 OK", "text/plain", "Content-Encoding: br\r\n", "abc")
+    r.method = "GET"
+    reply(mut get, r, "200 OK", "text/plain", "Content-Encoding: br\r\n", "abc")
+    assert head.len() + 3 == get.len() && get.view_range(0, head.len()) == head.view_of()
+    assert std.text.from_utf8_lossy(head).contains("Content-Length: 3\r\n")
 }
 
 test "a request's line and headers are read" {

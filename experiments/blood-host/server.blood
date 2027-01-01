@@ -265,8 +265,8 @@ fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.L
         .Request { request, size } => {
             let close_after = request.close
             s.clients[i].inbox.consume(size)
-            if request.path == "/ws" { s.upgrade(i, request, now) }
-            else if page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
+            if request.method == "GET" && request.path == "/ws" { s.upgrade(i, request, now) }
+            else if request.method == "GET" && page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
             else {
                 s.respond(i, request, now)
                 if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].asking is .None && s.clients[i].upload is .None {
@@ -301,7 +301,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         return
     }
     if s.for_providers(i, r, now) { return }
-    if r.method != "GET" {
+    if r.method != "GET" && r.method != "HEAD" {
         peek.http.push_response(mut s.clients[i].out, "405 Method Not Allowed", "text/plain", "", "")
         return
     }
@@ -316,7 +316,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
-    if r.path.starts_with("/api/clip/") {
+    if r.method == "GET" && r.path.starts_with("/api/clip/") {
         match s.clipboard.fetch(r.path[10..], now) {
             .Some(png) => s.answer(i, r, "200 OK", "image/png", png),
             .None => s.answer(i, r, "404 Not Found", "text/plain", "This image is fetched or expired."),
@@ -327,9 +327,10 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         if a.path == r.path {
             let cache = if a.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
             let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
+            if r.path == "/p/_sdk.js" { head.push("X-Content-Type-Options: nosniff\r\n") }
             let encoding = r.encodings.choose(a.br.len() > 0, a.gzip.len() > 0)
             if encoding == .None {
-                peek.http.push_response(mut s.clients[i].out, "406 Not Acceptable", "text/plain", head, "")
+                peek.http.reply(mut s.clients[i].out, r, "406 Not Acceptable", "text/plain", head, "")
                 return
             }
             if a.etag != "" {
@@ -340,29 +341,29 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 }
             }
             if encoding == .Brotli {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
             } else if encoding == .Gzip {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
             } else if a.body.len() == 0 && a.gzip.len() > 18 {
                 // scripts/embed.ts emits gzip with no optional header fields.
                 if (try std.compress.deflate.inflate_raw(a.gzip.view_of()[10..a.gzip.len()-8], 8388608)) is .Ok(raw) {
-                    peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, raw)
+                    peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, raw)
                 } else {
                     s.answer(i, r, "500 Internal Server Error", "text/plain", "Bad embedded asset")
                 }
             } else {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, a.body)
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, a.body)
             }
             return
         }
     }
-    peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "Not found")
+    peek.http.reply(mut s.clients[i].out, r, "404 Not Found", "text/plain", "", "Not found")
 }
 
 /// Answer a request that a hosted client may read too.
 fn Server.answer(mut s: Server, i: u64, r: peek.http.Request, status: str, content_type: str, body: [u8]) {
     let head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
-    peek.http.push_response(mut s.clients[i].out, status, content_type, head, body)
+    peek.http.reply(mut s.clients[i].out, r, status, content_type, head, body)
 }
 
 /// Trade a one-time code for a token of this browser's own.
@@ -519,8 +520,8 @@ fn Server.command(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     } else if r.path == "/api/pair-code" && r.method == "POST" {
         let offer = s.offer(now, "")
         peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", offer)
-    } else if r.path == "/api/clients" && r.method == "GET" {
-        peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", s.pairing.list())
+    } else if r.path == "/api/clients" && (r.method == "GET" || r.method == "HEAD") {
+        peek.http.reply(mut s.clients[i].out, r, "200 OK", "application/json", "", s.pairing.list())
     } else if r.path == "/api/clients/revoke" && r.method == "POST" {
         let id = std.text.from_utf8_lossy(r.body).trim().clone()
         if !s.pairing.revoke(id) {

@@ -72,7 +72,7 @@ fn without_token(body: [u8]) -> (str, str) fails { std.json.Bad } {
 /// and pages under /p. False when it is none of them.
 fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -> bool
     needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if r.path.starts_with("/p/") && r.path != "/p/_sdk.js" && r.method == "GET" {
+    if r.path.starts_with("/p/") && r.path != "/p/_sdk.js" && (r.method == "GET" || r.method == "HEAD") {
         s.serve_page(i, r)
         return true
     }
@@ -571,7 +571,7 @@ fn Server.serve_page(mut s: Server, i: u64, r: peek.http.Request) needs { std.sy
     }
     let who = "'self'"
     for w in s.config.web { who.push(" $w") }
-    peek.http.push_response(mut s.clients[i].out, "200 OK", content_type(path),
+    peek.http.reply(mut s.clients[i].out, r, "200 OK", content_type(path),
         "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors $who\r\n", found)
 }
 
