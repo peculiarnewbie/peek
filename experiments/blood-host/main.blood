@@ -32,6 +32,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
   --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
+  --verbose, -v    log input events and throughput
   --view-only      show the screen, take no input
   --no-token       accept Tailscale/loopback connections without a token
   --no-clipboard   leave the clipboard alone
@@ -48,6 +49,7 @@ struct Flags {
     ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
     port: u16 = 9320
     fps: u64 = 60
+    verbose: bool = false
     bind_set: bool = false
     port_set: bool = false
     client: str = ""
@@ -111,6 +113,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
     while i < args.len() {
         let name = args[i].clone()
         i += 1
+        if name == "-v" || name == "--verbose" {
+            f.verbose = true
+            continue
+        }
         if name == "--view-only" {
             f.view_only = true
             continue
@@ -373,7 +379,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     }
     let s = peek.server.Server {
         config: peek.server.Config {
-            capture_every: 1_000_000_000 / f.fps,
+            capture_every: 1_000_000_000 / f.fps, verbose: f.verbose,
             ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
             about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
         },
@@ -733,7 +739,9 @@ test "flags are read, and wrong ones refused" {
 }
 
 test "host capture rate defaults to 60 and accepts only 1 through 240" {
-    assert (try flags([])) is .Ok(f) && f.fps == 60
+    assert (try flags(["-v"])) is .Ok(f) && f.verbose
+    assert (try flags(["--verbose"])) is .Ok(f) && f.verbose
+    assert (try flags([])) is .Ok(f) && f.fps == 60 && !f.verbose
     assert (try flags(["--fps", "1"])) is .Ok(f) && f.fps == 1
     assert (try flags(["--fps=240"])) is .Ok(f) && f.fps == 240
     for bad in ["0", "-1", "241", "a", "1.2", ""] {

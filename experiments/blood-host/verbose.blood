@@ -1,0 +1,62 @@
+/// Optional host diagnostics. Never echo typed text, clipboard contents,
+/// unknown key names or raw (possibly malformed) messages to a log.
+namespace peek.server
+
+fn input_summary(t: str, m: std.json.Cursor) -> str fails { std.json.Bad } {
+    let action = if t == "k" || t == "b" {
+        if m.u64_or("d", 0)? == 1 { "down" } else { "up" }
+    } else { "" }
+    match t {
+        "k" => {
+            let key = m.str_or("c", "")?
+            if peek.win.lookup_key(key) is .Some(_) || peek.keys.lookup(key) is .Some(_) { "key $key $action" }
+            else { "key ignored (unmapped)" }
+        },
+        "m" => "move ${m.f64_or("x", 0.0)?},${m.f64_or("y", 0.0)?}",
+        "b" => "button ${m.u64_or("b", 9)?} $action",
+        "w" => "wheel dx=${m.f64_or("dx", 0.0)?} dy=${m.f64_or("dy", 0.0)?}",
+        "type" => {
+            let count = 0u64
+            for _: u32 in m.str_or("s", "")?.chars() { count += 1 }
+            "type $count chars"
+        },
+        "rel" => "release all",
+        "clip" => "clipboard text",
+        "sas" => "Ctrl+Alt+Del",
+        _ => "unknown viewer message",
+    }
+}
+
+struct Throughput {
+    since: u64 = 0
+    frames: u64 = 0
+    bytes: u64 = 0
+}
+
+fn Throughput.frame(mut v: Throughput, now: u64, bytes: u64) {
+    if v.frames == 0 { v.since = now }
+    v.frames += 1
+    v.bytes += bytes
+}
+
+fn Throughput.report(mut v: Throughput, now: u64) -> Option<str> {
+    if v.frames == 0 || now < v.since + 2000 * MS { return .None }
+    let elapsed = (now - v.since) / MS
+    let fps = v.frames * 10000 / elapsed
+    let kb = v.bytes * 1000 / (1024 * elapsed)
+    v = Throughput {}
+    .Some("stats: ${fps / 10}.${fps % 10} frames/s, $kb KB/s")
+}
+
+test "verbose output omits private payloads and uses independent two-second counts" {
+    let m = std.json.Cursor.new(r#"{"s":"秘密","c":"private","d":1}"#)
+    assert input_summary("type", m)? == "type 2 chars"
+    assert input_summary("k", m)? == "key ignored (unmapped)"
+    assert input_summary("clip", m)? == "clipboard text"
+    let v = Throughput {}
+    v.frame(0, 2048)
+    v.frame(1000 * MS, 2048)
+    assert v.report(1999 * MS) is .None
+    assert v.report(2000 * MS) == .Some("stats: 1.0 frames/s, 2 KB/s")
+    assert v.report(4000 * MS) is .None
+}

@@ -52,6 +52,7 @@ pub struct Asset {
 
 pub struct Config {
     capture_every: u64
+    verbose: bool
     ip: std.sys.IpAddr
     port: u16
     view_only: bool
@@ -69,6 +70,7 @@ pub struct Config {
 }
 
 pub struct Server {
+    throughput: Throughput = Throughput {}
     config: Config
     poll: std.sys.Poller
     clients: Vec<peek.client.Client>
@@ -766,7 +768,7 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
     }
     try { s.message(i, std.json.Cursor.new(payload), now)? } catch {
         // Ignore a message we do not know, e.g. one from a newer client.
-        std.json.Bad { .. } => { return },
+        std.json.Bad { .. } => if s.config.verbose { say("bad viewer message") },
     }
 }
 
@@ -892,8 +894,9 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
     } else if t == "paircode" {
         let offer = s.offer(now, "paircode")
         s.clients[i].text(offer)
-    } else if !s.config.view_only {
-        s.input(i, t, m, now)?
+    } else {
+        if s.config.verbose { say(input_summary(t, m)?) }
+        if !s.config.view_only { s.input(i, t, m, now)? }
     }
 }
 
@@ -1494,13 +1497,16 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
                     if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
                 } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
             } else { std.u64.MAX }
-            if mon < s.screens.len() { let _ = s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) }
+            if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
+                s.throughput.frame(now, s.clients[i].out.len())
+            }
             if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
                 let stat = s.clients[i].link.stat(now)
                 s.clients[i].text(stat)
             }
             s.flush(i, now)
         }
+        if s.config.verbose && s.throughput.report(now) is .Some(line) { say(line) }
         s.sweep(now)
         s.warm_previews(film, now)
         s.tend_providers(now)
