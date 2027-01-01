@@ -39,6 +39,11 @@ handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
 all providers), and stores its token in `~/.config/peek-blood` or
 `PEEK_CONFIG_DIR`.
 
+`--fps N` caps capture at 1–240 frames per second (default 60). `--verbose`
+logs input events and throughput. `--log FILE` appends host diagnostics to a
+file. Use `peek-blood logs [-n LINES] [-f]` for the latest messages on the
+running host (50 by default, up to 1,000) and to follow new ones.
+
 `--web ORIGIN` lets a page from elsewhere pair and connect (`--web none`
 refuses them all), `--no-clipboard` leaves the clipboard alone, `--version`
 prints the version. `./peek-blood pair [--serve-port 443|8443|10000]` sets up

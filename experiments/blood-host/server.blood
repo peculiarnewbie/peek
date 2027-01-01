@@ -70,6 +70,7 @@ pub struct Config {
 }
 
 pub struct Server {
+    log: Log
     throughput: Throughput = Throughput {}
     config: Config
     poll: std.sys.Poller
@@ -137,8 +138,6 @@ pub fn brotli(body: [u8]) -> std.bytes.Bytes needs { Brotli } {
 priv fn close(fd: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(fd)) ?? () }
 
 priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
-
-priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("peek: $what") }
 
 priv fn param(query: str, name: str) -> str { peek.http.param(query, name) ?? "" }
 
@@ -298,7 +297,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.handle_restart(i, r, now)
         return
     }
-    if r.path == "/api/pair-code" || r.path == "/api/clients" || r.path == "/api/clients/revoke" {
+    if r.path == "/api/logs" || r.path == "/api/pair-code" || r.path == "/api/clients" || r.path == "/api/clients/revoke" {
         s.command(i, r, now)
         return
     }
@@ -385,7 +384,7 @@ fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { st
     let from = peek.http.client_ip(s.clients[i].ip, r)
     match s.pairing.redeem(code, label, now, wall) ?? .Busy {
         .Paired { browser, label, token } => {
-            say("paired a browser: $label ($browser) from $from")
+            s.log.note("paired a browser: $label ($browser) from $from")
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("token", token)
@@ -396,7 +395,7 @@ fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { st
             s.answer(i, r, "200 OK", "application/json", w.finish())
         },
         .Invalid => {
-            say("wrong pairing code from $from")
+            s.log.note("wrong pairing code from $from")
             s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"code\"}")
         },
         .Busy => s.answer(i, r, "429 Too Many Requests", "application/json", "{\"error\":\"busy\"}"),
@@ -470,7 +469,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
     }
     let back = local && ((try c.bool_or("rollback", false)).ok() ?? false)
     let who = if local { "peek-blood update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
-    say("update: asked by $who")
+    s.log.note("update: asked by $who")
     let done = if back { s.updater.rollback_self(now) } else { s.updater.update_self(channel, now) }
     match done {
         .Ok(.Current { version }) => {
@@ -482,7 +481,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
             s.answer(i, r, "200 OK", JSON, w.finish())
         },
         .Ok(.Changed { from, to }) => {
-            say("update: $from to $to; restarting")
+            s.log.note("update: $from to $to; restarting")
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("t", "updated")
@@ -493,7 +492,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
             s.answer(i, r, "200 OK", JSON, w.finish())
         },
         .Err(why) => {
-            say("update: $why")
+            s.log.note("update: $why")
             s.answer(i, r, "409 Conflict", JSON, refusal(why))
         },
     }
@@ -519,6 +518,10 @@ fn Server.handle_restart(mut s: Server, i: u64, r: peek.http.Request, now: u64) 
 fn Server.command(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Fs, peek.win.Win } {
     if r.origin.len() > 0 || !peek.http.token_ok(r.bearer, s.pairing.local_secret) {
         peek.http.push_response(mut s.clients[i].out, "403 Forbidden", "text/plain", "", "")
+    } else if r.path == "/api/logs" && (r.method == "GET" || r.method == "HEAD") {
+        let after = std.num.parse_u64(param(r.query, "after")) ?? 0
+        let limit = std.num.parse_u64(param(r.query, "limit")) ?? 50
+        peek.http.reply(mut s.clients[i].out, r, "200 OK", "application/json", "Cache-Control: no-store\r\n", s.log.recent(after, limit))
     } else if r.path == "/api/pair-code" && r.method == "POST" {
         let offer = s.offer(now, "")
         peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", offer)
@@ -530,7 +533,7 @@ fn Server.command(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
             peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "")
             return
         }
-        say("unpaired browser $id")
+        s.log.note("unpaired browser $id")
         for c in mut s.clients { if c.open() && c.browser == id { c.refuse(4403, "unpaired") } }
         peek.http.push_response(mut s.clients[i].out, "204 No Content", "text/plain", "", "")
     } else {
@@ -612,6 +615,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     let no_token = s.config.token.len() == 0
     let web = s.config.web.contains(r.origin)
     if !peek.http.origin_ok_trusted(r.host, r.origin, no_token) && !web {
+        s.log.note("viewer refused: bad origin")
         s.clients[i].refuse(4401, "bad origin")
         return
     }
@@ -620,10 +624,12 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.clients[i].browser = browser
     } else if no_token {
         if web {
+            s.log.note("viewer refused: bad token")
             s.clients[i].refuse(4403, "bad token")
             return
         }
     } else if !peek.http.token_ok(token, s.config.token) {
+        s.log.note("viewer refused: bad token")
         s.clients[i].refuse(4403, "bad token")
         return
     }
@@ -631,6 +637,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.clients[i].refuse(4426, "outdated")
         return
     }
+    s.log.note("viewer ${s.clients[i].id} connected")
     s.clients[i].live = true
     s.clients[i].asked_at = now
     if std.os.target() is .Linux && !peek.http.is_loopback(s.clients[i].ip) {
@@ -768,7 +775,7 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
     }
     try { s.message(i, std.json.Cursor.new(payload), now)? } catch {
         // Ignore a message we do not know, e.g. one from a newer client.
-        std.json.Bad { .. } => if s.config.verbose { say("bad viewer message") },
+        std.json.Bad { .. } => if s.config.verbose { s.log.note("bad viewer message") },
     }
 }
 
@@ -795,12 +802,12 @@ fn Server.type_text(mut s: Server, text: str, now: u64) needs { std.os.Libc, pee
     }
     let .Some(w) = s.wayland.take() else { return }
     let failed = try {
-        if !peek.seat.write(mut w, text, (now / MS & 0xffff_ffff).to_u32())? { say("cannot type text: the compositor offers no virtual keyboard, or no layout") }
+        if !peek.seat.write(mut w, text, (now / MS & 0xffff_ffff).to_u32())? { s.log.note("cannot type text: the compositor offers no virtual keyboard, or no layout") }
         ""
     } catch {
         peek.wayland.Error.Lost { why } => why,
         std.os.Errno { code } => {
-            say("cannot type text (errno $code)")
+            s.log.note("cannot type text (errno $code)")
             ""
         },
     }
@@ -895,7 +902,7 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
         let offer = s.offer(now, "paircode")
         s.clients[i].text(offer)
     } else {
-        if s.config.verbose { say(input_summary(t, m)?) }
+        if s.config.verbose { s.log.note(input_summary(t, m)?) }
         if !s.config.view_only { s.input(i, t, m, now)? }
     }
 }
@@ -1013,7 +1020,7 @@ fn Server.release_held(mut s: Server, i: u64, now: u64) needs { std.os.Libc, pee
 
 /// Drop the compositor's connection, to try again soon.
 fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
-    if why != s.lost { say(why) }
+    if why != s.lost { s.log.note(why) }
     s.lost = why.clone()
     if std.os.target() is .Windows {
         if s.win_timer {
@@ -1067,7 +1074,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             let b: [i32; 4] = [0; 4]
             let _ = peek.win.Win.monitor_bounds(h, i.to_u32(), mut b)
             s.win_mons.push(b)
-            say("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
+            s.log.note("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
             s.screens.push(peek.screen.Screen.new())
         }
         s.win_clip_seq = peek.win.Win.clip_seq()
@@ -1090,7 +1097,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             s.watched_at = Vec.filled(w.monitors.len(), 0u64)
             s.asked_at = Vec.filled(w.monitors.len(), 0u64)
             for m in w.monitors {
-                say("${m.name} is ${m.width()}x${m.height()}")
+                s.log.note("${m.name} is ${m.width()}x${m.height()}")
                 s.screens.push(peek.screen.Screen.new())
             }
             s.clipboard.start_over(mut s.poll, w.seat.changes)
@@ -1350,6 +1357,7 @@ fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.w
         }
         if s.clients[i].dead {
             s.release_held(i, now)
+            if s.clients[i].live { s.log.note("viewer ${s.clients[i].id} disconnected") }
             s.clients[i].close_video()
             s.plugins.close(s.clients[i].id)
             s.abort_upload(i)
@@ -1424,11 +1432,13 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
         s.keyboard = -1
     }
     close(listener)
+    s.log.flush()
     let restart = ended?
     if restart {
-        say("restarting peek-blood")
+        s.log.note("restarting peek-blood")
+        s.log.flush()
         let why = s.updater.exec_restart()
-        if why.len() > 0 { say("cannot restart peek-blood: $why") }
+        if why.len() > 0 { s.log.note("cannot restart peek-blood: $why"); s.log.flush() }
     }
 }
 
@@ -1440,6 +1450,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
     let ready: Vec<std.sys.PollEvent> = []
     while true {
         if std.os.target() is .Windows && peek.win.Win.stop_requested() != 0 { return false }
+        s.log.flush()
         let _ = std.sys.Poll.wait(mut s.poll, mut ready, s.wait_for(std.sys.Clock.now()))?
         let now = std.sys.Clock.now()
         let from_compositor = false
@@ -1506,7 +1517,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             }
             s.flush(i, now)
         }
-        if s.config.verbose && s.throughput.report(now) is .Some(line) { say(line) }
+        if s.config.verbose && s.throughput.report(now) is .Some(line) { s.log.note(line) }
         s.sweep(now)
         s.warm_previews(film, now)
         s.tend_providers(now)
@@ -1516,8 +1527,8 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at {
             s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
             match s.updater.check_self() {
-                .Ok(checked) => if checked.update is .Some(v) { say("update: peek-blood $v is available") },
-                .Err(e) => say("update: cannot check for a new version: $e"),
+                .Ok(checked) => if checked.update is .Some(v) { s.log.note("update: peek-blood $v is available") },
+                .Err(e) => s.log.note("update: cannot check for a new version: $e"),
             }
         }
     }

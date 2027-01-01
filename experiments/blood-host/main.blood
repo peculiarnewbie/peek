@@ -8,6 +8,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood                            serve
   peek-blood pair [--serve-port PORT]   make a one-time code for another browser
   peek-blood clients                    list the paired browsers
+  peek-blood logs [-f] [-n LINES]       show recent log lines, optionally following
   peek-blood unpair ID                  disconnect one for good
   peek-blood install [--defaults] [FLAGS...]
                                         start peek-blood in the background at logon
@@ -32,6 +33,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
   --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
+  --log FILE       append host log lines to this file
   --verbose, -v    log input events and throughput
   --view-only      show the screen, take no input
   --no-token       accept Tailscale/loopback connections without a token
@@ -50,6 +52,9 @@ struct Flags {
     port: u16 = 9320
     fps: u64 = 60
     verbose: bool = false
+    log: str = ""
+    lines: u64 = 50
+    follow: bool = false
     bind_set: bool = false
     port_set: bool = false
     client: str = ""
@@ -113,6 +118,14 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
     while i < args.len() {
         let name = args[i].clone()
         i += 1
+        if f.command == "" && name == "logs" {
+            f.command = name.clone()
+            continue
+        }
+        if f.command == "logs" && (name == "--follow" || name == "-f") {
+            f.follow = true
+            continue
+        }
         if name == "-v" || name == "--verbose" {
             f.verbose = true
             continue
@@ -216,11 +229,14 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         }
         let opt = name.clone()
         let inline: Option<str> = .None
-        if (try name.split_once("=")).ok() is .Some(p) && (p.before == "--web" || p.before == "--bind" || p.before == "--port" || p.before == "--client" || p.before == "--fps") {
+        if (try name.split_once("=")).ok() is .Some(p) {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
-        if opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" { return wrong("unknown flag $name")? }
+        let line_count = f.command == "logs" && (opt == "-n" || opt == "--lines")
+        if !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
+            return wrong("unknown flag $name")?
+        }
         let value = match inline {
             .Some(v) => v,
             .None => {
@@ -230,7 +246,12 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 v
             },
         }
-        if opt == "--bind" {
+        if line_count {
+            f.lines = std.num.parse_u64(value) ?? return wrong("--lines needs a number")?
+        } else if opt == "--log" {
+            if value.is_empty() { return wrong("--log needs a file name")? }
+            f.log = value
+        } else if opt == "--bind" {
             f.ip = std.sys.IpAddr.parse(value) ?? return wrong("$value is not an IP address")?
             f.bind_set = true
         } else if opt == "--web" {
@@ -383,6 +404,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
             ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
             about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
         },
+        log: peek.server.Log.new(f.log),
         poll: std.sys.Poll.open()?,
         clients: [],
         screens: [],
@@ -410,6 +432,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let raw_listener = std.os.into_raw(move listener)
     errdefer { std.os.close(std.os.from_raw(raw_listener)) ?? () }
+    s.log.note("listening on ${peek.http.host_url(f.ip)}:${f.port}")
     s.find_screens(std.sys.Clock.now())
     s.plugins.apply(mut s.poll, "")
     if f.no_token {
@@ -644,6 +667,27 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
         }
         let (_, body) = ask(f, "POST", "/api/pair-code", "")?
         print_offer(body, f.ip, f.port)?
+    } else if f.command == "logs" {
+        let after = 0u64
+        let limit = f.lines
+        loop {
+            let (status, body) = ask(f, "GET", "/api/logs?after=$after&limit=$limit", "")?
+            if status == "404" { return wrong("the running peek-blood is too old for logs")? }
+            if status != "200" { return wrong("cannot read logs: the running peek-blood answered $status")? }
+            let reply = std.json.Cursor.new(body)
+            let lines = reply.field("lines")?
+            while lines.next_elem()? is .Some(line) { print(line.as_str()?) }
+            if !f.follow {
+                if reply.field("file")?.decode<Option<str>>()? is .Some(path) {
+                    std.sys.Stdio.eprintln("(the full log is in $path)")
+                }
+                break
+            }
+            let last = reply.field("last")?.as_u64()?
+            after = if last < after { 0u64 } else { last }
+            limit = peek.server.RECENT_LINES
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        }
     } else if f.command == "clients" {
         let (_, body) = ask(f, "GET", "/api/clients", "")?
         let all = std.json.Cursor.new(body)
@@ -747,4 +791,12 @@ test "host capture rate defaults to 60 and accepts only 1 through 240" {
     for bad in ["0", "-1", "241", "a", "1.2", ""] {
         assert (try flags(["--fps", bad.clone()])) is .Err(_)
     }
+}
+
+test "log flags distinguish the host file from the requested line count" {
+    assert (try flags(["--log=a b.log"])) is .Ok(f) && f.log == "a b.log"
+    assert (try flags(["logs", "-n", "0", "-f"])) is .Ok(f) && f.follow && f.lines == 0
+    assert (try flags(["logs", "--lines=20", "--follow"])) is .Ok(f) && f.follow && f.lines == 20
+    assert (try flags(["logs", "-n", "-1"])) is .Err(_)
+    assert (try flags(["--lines", "3"])) is .Err(_)
 }
