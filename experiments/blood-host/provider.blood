@@ -59,6 +59,7 @@ pub struct Link {
     priv view_only: bool
     /// Its process, or 0; when it ends, `ended_fd` can be read (Linux) or `win_proc` polled (Windows).
     priv pid: i32 = 0
+    console: u32 = 0
     priv win_proc: u64 = 0
     priv ended_fd: i32 = -1
     priv to: i32 = -1
@@ -202,7 +203,7 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
             extra.push_byte(0)
         }
         if l.view_only { extra.push_bytes(b"PEEK_VIEW_ONLY=1\x00") }
-        let h = peek.win.Win.proc_spawn(cmdline, l.program.dir, extra)
+        let h = if l.console != 0 { peek.win.Win.console_spawn(cmdline, l.console) } else { peek.win.Win.proc_spawn(cmdline, l.program.dir, extra) }
         if h == 0 {
             l.ended = "cannot start: ${l.program.words[0]}"
             l.note(l.ended.clone(), true)
@@ -211,10 +212,7 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
         }
         l.win_proc = h
         l.starts += 1
-        for c in l.channels {
-            peek.pipe.push(mut l.out, peek.pipe.OPEN, c.id, c.open)
-            if c.watch { peek.pipe.push(mut l.out, peek.pipe.TEXT, c.id, WATCH_PAGE) }
-        }
+        l.replay()
         return
     }
     let spawned = try spawn(l.program, l.view_only)
@@ -240,15 +238,25 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
     for fd in [l.from, l.err, l.ended_fd] {
         if fd >= 0 { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token | fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? () }
     }
+    l.replay()
+}
+
+fn Link.replay(mut l: Link) {
     for c in l.channels {
         peek.pipe.push(mut l.out, peek.pipe.OPEN, c.id, c.open)
         if c.watch { peek.pipe.push(mut l.out, peek.pipe.TEXT, c.id, WATCH_PAGE) }
     }
 }
 
+pub fn Link.change_console(mut l: Link, session: u32) {
+    l.console = session
+    l.wait = 0
+    l.retry_at = 0
+}
+
 /// Quickly after a long run; ever more slowly while it keeps failing.
 fn Link.later(mut l: Link, now: u64) {
-    l.wait = if now > l.started_at + RESTART_MAX { RESTART_FIRST } else { std.num.min(l.wait * 2, RESTART_MAX) }
+    l.wait = if now > l.started_at + RESTART_MAX { RESTART_FIRST } else { std.num.min(std.num.max(RESTART_FIRST, l.wait * 2), RESTART_MAX) }
     l.retry_at = now + l.wait
 }
 
@@ -282,7 +290,7 @@ fn Link.detach(mut l: Link, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
 pub fn Link.stop(mut l: Link, mut poll: std.sys.Poller) needs { std.sys.ProcSys, std.sys.Poll, std.os.Libc, peek.win.Win } {
     if std.os.target() is .Windows {
         if l.win_proc != 0 {
-            peek.win.Win.proc_close(l.win_proc, 1)
+            peek.win.Win.proc_close(l.win_proc, if l.console != 0 { 2 } else { 1 })
             l.win_proc = 0
         }
     } else if l.pid != 0 {
@@ -778,4 +786,27 @@ test "only host operations use frame kind 9 even when the payload is identical" 
     assert peek.pipe.next(link.out.view_of(), mut at) is .Message(a) && a.kind == 3 && a.channel == 7
     assert peek.pipe.next(link.out.view_of(), mut at) is .Message(b) && b.kind == 9 && b.channel == 8
     assert at == link.out.len()
+}
+
+test "console backoff resets on switch and replay contains state but never queued input" {
+    let l = Link.new("screen", "", Program { words: ["fake"], env: [] }, true)
+    l.change_console(4)
+    l.later(0)
+    assert l.due_at() == .Some(SECOND)
+    l.later(SECOND)
+    assert l.due_at() == .Some(3 * SECOND)
+    l.open(1, "{}")
+    l.open(2, "{}")
+    l.close(2)
+    l.text(1, "never replay")
+    provide { std.sys.Host } {
+        let said: Vec<Said> = []
+        l.receive(peek.pipe.Message { kind: peek.pipe.STATE, channel: 1, payload: owned("state") }, false, 0, mut said)
+    }
+    l.change_console(7)
+    assert l.due_at() == .Some(0)
+    l.replay()
+    let at = 0u64
+    assert peek.pipe.next(l.out, mut at) is .Message(m) && m.channel == 1 && m.kind == peek.pipe.OPEN && m.payload == b"state"
+    assert at == l.out.len()
 }

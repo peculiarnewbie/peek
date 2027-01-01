@@ -79,7 +79,7 @@ const STAT_EVERY: u64 = SECOND
 
 const MOVING: [u32; 4] = [30, 45, 70, 85]
 const STILL: [u32; 4] = [65, 75, 90, 95]
-const NAMES: [str; 4] = ["lowest", "low", "med", "high"]
+pub const NAMES: [str; 4] = ["lowest", "low", "med", "high"]
 
 /// The level a quality's name stands for.
 pub fn quality(name: str) -> Option<u64> {

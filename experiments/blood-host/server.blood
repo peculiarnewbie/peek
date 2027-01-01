@@ -76,6 +76,11 @@ pub struct Config {
 
 pub struct Server {
     log: Log
+    console: Vec<peek.provider.Link> = []
+    session: u64 = 0
+    desktop: u64 = 0
+    check_at: u64 = 0
+    sas_at: Option<u64> = .None
     throughput: Throughput = Throughput {}
     config: Config
     poll: std.sys.Poller
@@ -319,7 +324,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 .None => "null",
             }
         }
-        let about = "{${s.config.about}${sas_field()},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        let about = "{${s.config.about}${sas_field(s.console.len() > 0)},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
@@ -698,6 +703,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.clients[i].refuse(4426, "outdated")
         return
     }
+    if std.os.target() is .Windows && s.console.len() == 0 { s.check_desktop(now, true) }
     if std.os.target() is .Windows && s.clipboard.on && !s.wants_clipboard().0 {
         s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64())
     }
@@ -724,14 +730,18 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
             s.clients[i].visible = false
         }
     }
+    if s.console.len() > 0 {
+        s.console[0].open(s.clients[i].id, screen_state(s.clients[i]))
+        return
+    }
     if s.wayland is .Some(_) || s.win_cap != 0 { s.hello(i) }
     let mon = s.clients[i].link.view.mon
     s.clients[i].back = mon < s.watched_at.len() && s.watched_at[mon] > 0 && now < s.watched_at[mon] + BACK
 }
 
-fn sas_field() -> str needs { peek.win.Win } {
+fn sas_field(service: bool) -> str needs { peek.win.Win } {
     if std.os.target() is .Windows {
-        let code = peek.win.Win.sas_state(peek.win.Win.is_system())
+        let code = peek.win.Win.sas_state(if service { 1 } else { 0 })
         return sas_json(code)
     }
     ""
@@ -762,7 +772,7 @@ fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
         }
         count = s.win_mons.len()
         clipboard = s.clipboard.on
-        extra = sas_field()
+        extra = sas_field(peek.win.Win.is_system() != 0)
     } else {
         let .Some(w) = s.wayland else { return }
         for m in w.monitors {
@@ -780,7 +790,7 @@ fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
 
 // ------------------------------------------------------------------- messages
 
-fn Server.take_message(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+fn Server.take_message(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match peek.ws.next(s.clients[i].inbox, MAX_MESSAGE) {
         .Partial => false,
         .Bad => { s.clients[i].refuse(1002, "bad frame"); false },
@@ -799,7 +809,7 @@ fn Server.take_message(mut s: Server, i: u64, now: u64) -> bool needs { std.os.L
 }
 
 /// A message, or a piece of one: browsers send a big image in several.
-fn Server.take_piece(mut s: Server, i: u64, f: peek.ws.Frame, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+fn Server.take_piece(mut s: Server, i: u64, f: peek.ws.Frame, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let more = s.clients[i].pieces_are != 0
     if (f.opcode == peek.ws.MORE) != more || s.clients[i].pieces.len() + f.payload.len() > MAX_MESSAGE {
         s.clients[i].refuse(1002, "unexpected frame")
@@ -820,10 +830,21 @@ fn Server.take_piece(mut s: Server, i: u64, f: peek.ws.Frame, now: u64) needs { 
     }
 }
 
-fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs } {
+fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if s.clients[i].page != "" {
         s.from_page(i, opcode, payload, now)
         return
+    }
+    if std.os.target() is .Windows && s.console.len() > 0 {
+        let t = if opcode == peek.ws.TEXT { (try std.json.Cursor.new(payload).str_or("t", "")).ok() ?? "" } else { "" }
+        if t != "sas" && t != "open" && t != "to" && t != "close" && t != "paircode" && t != "ping" {
+            if opcode == peek.ws.BINARY { s.console[0].binary(s.clients[i].id, payload) }
+            else {
+                if t == "vis" { s.clients[i].visible = (try std.json.Cursor.new(payload).bool_or("v", true)).ok() ?? false }
+                s.console[0].text(s.clients[i].id, payload)
+            }
+            return
+        }
     }
     if opcode == peek.ws.BINARY {
         if payload.len() > 0 && payload[0] == OFFER {
@@ -860,7 +881,6 @@ fn Server.put_on_clipboard(mut s: Server, kind: peek.seat.Kind, bytes: [u8]) nee
 /// Type text as characters, whatever the keyboard layout here.
 fn Server.type_text(mut s: Server, text: str, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
     if std.os.target() is .Windows {
-        let _ = peek.win.Win.desktop_follow()
         peek.win.type_text(text)
         return
     }
@@ -907,8 +927,28 @@ fn Server.spread(mut s: Server, news: peek.clipboard.News, now: u64) needs { std
     }
 }
 
-fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.Process } fails { std.json.Bad } {
+fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let t = m.str_or("t", "")?
+    if std.os.target() is .Windows {
+        if t == "sas" {
+            let service = s.console.len() > 0
+            if s.log.pending.len() + 2 > RECENT_LINES { s.log.flush() }
+            s.log.note("viewer ${s.clients[i].id} requested Ctrl+Alt+Del")
+            let why = sas_refusal(s.config.view_only, peek.win.Win.sas_state(if service { 1 } else { 0 }), s.sas_at, std.sys.Clock.now())
+            if why == "" {
+                if peek.win.Win.send_sas() == 0 { why = "Windows could not send Ctrl+Alt+Del." }
+                s.sas_at = .Some(std.sys.Clock.now())
+            }
+            if why == "" {
+                s.log.note("Ctrl+Alt+Del sent")
+                s.clients[i].text("{\"t\":\"sas\",\"ok\":true}")
+            } else {
+                s.log.note("Ctrl+Alt+Del refused: $why")
+                s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":${std.json.encode(why)}}")
+            }
+            return
+        }
+    }
     if t == "ack" {
         let seq = m.u64_or("s", 0)?
         if seq <= 0xffff_ffff { s.clients[i].link.ack(seq.to_u32(), now) }
@@ -974,29 +1014,14 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
 fn Server.input(mut s: Server, i: u64, t: str, m: std.json.Cursor, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } fails { std.json.Bad } {
     let mon = s.clients[i].link.view.mon
     let ms = (now / MS & 0xffff_ffff).to_u32()
+    if std.os.target() is .Windows && t != "rel" && (s.desktop == 0 || peek.win.Win.capture_desktop(s.desktop) == 0) { return }
     if t == "rel" {
         s.release_held(i, now)
-    } else if t == "sas" {
-        if std.os.target() is .Windows {
-            let st = peek.win.Win.sas_state(peek.win.Win.is_system())
-            if st == 0 {
-                if peek.win.Win.send_sas() != 0 {
-                    s.clients[i].text("{\"t\":\"sas\",\"ok\":true}")
-                } else {
-                    s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"This Windows has no sas.dll to send Ctrl+Alt+Del with.\"}")
-                }
-            } else if st == 1 {
-                s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"Install peek as a Windows service to send Ctrl+Alt+Del.\"}")
-            } else {
-                s.clients[i].text("{\"t\":\"sas\",\"ok\":false,\"why\":\"Enable SoftwareSASGeneration policy to send Ctrl+Alt+Del.\"}")
-            }
-        }
     } else if t == "k" {
         let down = m.u64_or("d", 0)? == 1
         let code = m.str_or("c", "")?
         if std.os.target() is .Windows {
             if peek.win.lookup_key(code) is .Some(_) && s.clients[i].hold_win_key(code, down) {
-                let _ = peek.win.Win.desktop_follow()
                 peek.win.send_key(code, down)
             }
         } else if peek.keys.lookup(code) is .Some(key) {
@@ -1033,7 +1058,6 @@ enum Pointer {
 fn Server.point(mut s: Server, mon: u64, what: Pointer, ms: u32) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
     if std.os.target() is .Windows {
         if mon >= s.win_mons.len() { return }
-        let _ = peek.win.Win.desktop_follow()
         let mb = s.win_mons[mon]
         match what {
             .Move { x, y } => {
@@ -1115,6 +1139,9 @@ fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek
 pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sys.Poll, std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio } {
     s.retry_at = now + RETRY
     if std.os.target() is .Windows {
+        if s.console.len() > 0 { return }
+        s.desktop = peek.win.Win.desktop_epoch()
+        if s.desktop == 0 { return }
         let _ = peek.win.Win.desktop_follow()
         let h = peek.win.Win.capture_open()
         if h == 0 {
@@ -1254,7 +1281,15 @@ fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.fil
 fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Random, peek.win.Win } {
     if !(std.os.target() is .Windows) || s.win_cap == 0 { return }
     let CAPTURE_EVERY = s.config.capture_every
-    let _ = peek.win.Win.desktop_follow()
+    if peek.win.Win.capture_desktop(s.desktop) == 0 {
+        s.discard_pictures()
+        s.screens.clear()
+        s.lose("input desktop unavailable")
+        s.desktop = 0
+        s.retry_at = now + 50 * MS
+        s.check_at = s.retry_at
+        return
+    }
     let any_watched = false
     for i in 0..s.screens.len() {
         let (watched, room) = s.demand(i, now)
@@ -1366,7 +1401,8 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
     let at = now + 60_000 * MS
     if s.clients.len() > 0 { at = now + 1000 * MS }
     if std.os.target() is .Windows {
-        if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
+        if s.console.len() > 0 { at = now + (if s.clients.len() > 0 { 2 } else { 100 }) * MS }
+        else if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
         for i in 0..s.screens.len() {
             let (watched, room) = s.demand(i, now)
             if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + s.config.capture_every), s.win_still[i] + WIN_LOOK_EVERY)) }
@@ -1410,7 +1446,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         if mon < s.screens.len() && (s.wayland is .Some(_) || s.win_cap != 0) && c.due_at(s.screens[mon], known, now) is .Some(due) { at = std.num.min(at, due) }
         if c.asking is .Some(a) { at = std.num.min(at, a.until) }
         if c.upload is .Some(u) { at = std.num.min(at, u.started_at + UPLOAD_WITHIN) }
-        if c.watching() && c.link.stat_at(now) is .Some(due) { at = std.num.min(at, due) }
+        if s.console.len() == 0 && c.watching() && c.link.stat_at(now) is .Some(due) { at = std.num.min(at, due) }
     }
     .Some(if at > now { at - now } else { 0 })
 }
@@ -1436,6 +1472,7 @@ fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.w
             if s.clients[i].live { s.log.note("viewer ${s.clients[i].id} disconnected") }
             s.clients[i].close_video()
             if s.clients[i].plugin_job.take() is .Some(job) { job.cancel() }
+            if s.console.len() > 0 { s.console[0].close(s.clients[i].id) }
             s.plugins.close(s.clients[i].id)
             s.abort_upload(i)
             if s.clients[i].asking is .Some(a) {
@@ -1504,6 +1541,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
         close(s.clients[i].fd)
     }
     s.clients.clear()
+    for l in mut s.console { l.stop(mut s.poll) }
     s.plugins.stop_all(mut s.poll)
     s.lose("")
     if s.keyboard >= 0 {
@@ -1532,6 +1570,10 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         s.log.flush()
         let _ = std.sys.Poll.wait(mut s.poll, mut ready, s.wait_for(std.sys.Clock.now()))?
         let now = std.sys.Clock.now()
+        if std.os.target() is .Windows {
+            if s.console.len() > 0 { s.service_screen(now) }
+            else { s.check_desktop(now, false) }
+        }
         let from_compositor = false
         for ev in ready {
             if ev.token.raw == SIGNAL {
@@ -1571,7 +1613,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             s.flush(i, now)
         }
         if std.os.target() is .Windows {
-            if s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
+            if s.console.len() == 0 && s.desktop != 0 && s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
                 s.find_screens(now)
                 if s.win_cap != 0 { film.clear() }
             }
@@ -1597,7 +1639,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             }
         }
         for i in 0..s.clients.len() {
-            s.queue_frame(i, film, now)
+            if s.console.len() == 0 { s.queue_frame(i, film, now) }
             s.flush(i, now)
         }
         if s.config.verbose && s.throughput.report(now) is .Some(line) { s.log.note(line) }
@@ -1663,7 +1705,7 @@ fn pipe_frames(channel: u64, buf: [u8]) -> std.bytes.Bytes {
     move out
 }
 
-fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Clock } {
     for i in 0..s.clients.len() {
         if s.clients[i].id != m.channel { continue }
         if m.kind == peek.pipe.CLOSE || m.kind == peek.pipe.OPEN {
@@ -1684,6 +1726,10 @@ fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs 
     c.live = true
     c.id = m.channel
     for key in SETTINGS { c.set(key, (try q.str_or(key, "")).ok() ?? "") }
+    c.offers = c.link.view.cache && (try q.str_or("pcache", "")).ok() == .Some("1")
+    c.set("img", (try q.str_or("img", "")).ok() ?? "")
+    // The parent has no access to this process's HTTP clipboard store.
+    c.clip_url = false
     let page = (try q.str_or("from", "")).ok() == .Some("page")
     c.visible = ((try q.str_or("vis", if page { "0" } else { "1" })).ok() ?? "0") != "0"
     if s.clipboard.on && !s.wants_clipboard().0 { s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64()) }
@@ -1706,14 +1752,22 @@ fn screen_server(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: boo
 /// Windows screen plugin. No listener, token, pairing store or nested providers.
 pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.webp.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let s = screen_server(fps, keep, view, clipboard, verbose)?
+    let _ = peek.win.Win.watch_desktop()
     let host = peek.pipe.Host.new()
     let film = peek.film.Film.new()
     loop {
         let wait = if s.clients.len() == 0 && !s.win_held { -1 } else { (((s.wait_for(std.sys.Clock.now()) ?? MS) + MS - 1) / MS).to_i32() }
         let .Ok(msg) = try host.hear(wait) else { break }
         let now = std.sys.Clock.now()
-        if msg is .Some(m) { s.provider_message(m, now) }
-        if s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
+        s.check_desktop(now, msg is .Some(m) && m.kind == peek.pipe.OPEN)
+        if msg is .Some(m) {
+            let t = if m.kind == peek.pipe.TEXT { (try std.json.Cursor.new(m.payload).str_or("t", "")).ok() ?? "" } else { "" }
+            s.provider_message(m, now)
+            if m.kind == peek.pipe.OPEN || t == "vis" || t == "cfg" || t == "clipimg" {
+                for c in s.clients { if c.id == m.channel { let _ = try peek.pipe.say(peek.pipe.STATE, c.id, screen_state(c)) } }
+            }
+        }
+        if s.desktop != 0 && s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
             s.find_screens(now)
             if s.win_cap != 0 { film.clear() }
         }
@@ -1727,6 +1781,7 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
             s.clients[i].out.clear()
         }
         if closed { break }
+        s.warm_previews(film, now)
     }
     for i in 0..s.clients.len() { s.release_held(i, std.sys.Clock.now()); s.clients[i].close_video() }
     s.lose("")
@@ -1769,5 +1824,122 @@ test "fake update responses release the right HTTP request and retry a failed ha
             assert !s.updater.handoff_succeeded("fake failure")
             assert s.updater.restart_soon(15) is .Ok(())
         }
+    }
+}
+
+fn sas_refusal(view: bool, state: i32, last: Option<u64>, now: u64) -> str {
+    if view { return "This host is view-only." }
+    if state == 1 { return "Install peek-blood as a Windows service to send Ctrl+Alt+Del." }
+    if state != 0 { return "Enable SoftwareSASGeneration policy for services." }
+    if last is .Some(at) && now < at + 2000 * MS { return "Sent a moment ago." }
+    ""
+}
+
+fn screen_state(c: peek.client.Client) -> str {
+    let w = std.json.Writer.new()
+    let v = c.link.view
+    w.begin_object()
+    w.field_str("mon", "${v.mon}")
+    w.field_str("scale", "${v.scale}")
+    w.field_str("q", peek.link.NAMES[v.quality])
+    w.field_str("fps", "${v.fps}")
+    w.field_str("vid", "${v.video}")
+    w.field_str("pcache", if c.offers { "1" } else { "0" })
+    for item in [("auto", v.auto_scale), ("lossless", v.lossless), ("copy", v.copy), ("strip", v.strip),
+        ("pal", v.palette), ("cache", v.cache), ("webp", v.webp), ("soft", v.soft), ("stat", v.stat),
+        ("img", c.images), ("vis", c.visible), ("clipurl", c.clip_url)] {
+        w.field_str(item.0, if item.1 { "1" } else { "0" })
+    }
+    w.end_object()
+    w.finish()
+}
+
+// A partly written WebSocket message cannot be retracted. Drop that socket
+// instead of finishing an old picture after the desktop has changed.
+fn Server.discard_pictures(mut s: Server) {
+    for c in mut s.clients {
+        if c.live && c.page == "" && c.out.len() > c.out_at {
+            if c.fd >= 0 { c.dead = true }
+            c.out.clear()
+            c.out_at = 0
+        }
+    }
+}
+
+fn Server.check_desktop(mut s: Server, now: u64, force: bool) needs { peek.win.Win, std.os.Libc, std.sys.Stdio } {
+    if !force && now < s.check_at { return }
+    s.check_at = now + 50 * MS
+    let current = peek.win.Win.desktop_epoch()
+    if current == 0 { s.retry_at = s.check_at }
+    if current == s.desktop { return }
+    if s.desktop != 0 {
+        s.discard_pictures()
+        s.screens.clear()
+        s.lose("input desktop changed")
+    }
+    s.desktop = current
+    s.retry_at = if current == 0 { s.check_at } else { now }
+}
+
+fn Server.service_screen(mut s: Server, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let current = peek.win.Win.console()
+    let id = (current & 0xffff_ffff).to_u32()
+    if s.session != current {
+        s.discard_pictures()
+        s.console[0].stop(mut s.poll)
+        s.console[0].change_console(id)
+        s.session = current
+        s.log.note("console session $id")
+    }
+    if id == 0 { return }
+    if s.console[0].due_at() is .Some(at) && now >= at {
+        s.console[0].start(mut s.poll, 0, now)
+        if !s.console[0].running() { s.log.note("cannot start console screen provider, backing off") }
+    }
+    let said: Vec<peek.provider.Said> = []
+    s.console[0].flush(mut s.poll, 0)
+    s.console[0].poll_win(mut s.poll, false, now, mut said)
+    if current != peek.win.Win.console() { s.discard_pictures(); return }
+    for msg in said {
+        match msg {
+            .Text { channel, payload } => s.screen_reply(channel, peek.ws.TEXT, payload),
+            .Binary { channel, payload } => s.screen_reply(channel, peek.ws.BINARY, payload),
+        }
+    }
+}
+
+fn Server.screen_reply(mut s: Server, id: u64, opcode: u8, data: [u8]) {
+    for c in mut s.clients {
+        if c.live && !c.dead && !c.closing && c.page == "" && c.id == id {
+            if c.out.len() > MAX_OUT { c.dead = true }
+            else { peek.ws.push_message(mut c.out, opcode, data) }
+            return
+        }
+    }
+}
+
+test "SAS refuses viewers, unprivileged hosts, policy and bursts across sockets" {
+    assert sas_refusal(true, 0, .None, 0).contains("view-only")
+    assert sas_refusal(false, 1, .None, 0).contains("service")
+    assert sas_refusal(false, 2, .None, 0).contains("policy")
+    assert sas_refusal(false, 0, .Some(1), 2000 * MS) != ""
+    assert sas_refusal(false, 0, .Some(1), 2000 * MS + 1) == ""
+}
+
+test "desktop invalidation discards partial pictures and leaves provider pages alone" {
+    provide { std.sys.Host } {
+        let s = screen_server(60, false, true, false, false)?
+        for fd in [1i32, -1, 2] {
+            let c = peek.client.Client.new(fd, s.config.ip, 0)
+            c.live = true
+            c.text("old picture")
+            c.out_at = 1
+            if fd == 2 { c.page = "jobs" }
+            s.clients.push(move c)
+        }
+        s.discard_pictures()
+        assert s.clients[0].dead && s.clients[0].out.len() == 0
+        assert !s.clients[1].dead && s.clients[1].out.len() == 0
+        assert !s.clients[2].dead && s.clients[2].out.len() > 0
     }
 }

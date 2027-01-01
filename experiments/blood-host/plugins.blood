@@ -64,6 +64,7 @@ pub struct Plugins {
     dir: str
     view_only: bool
     machine: str
+    service: bool = false
     /// Executable path used to launch built-in providers.
     self_exe: str = "/proc/self/exe"
     links: Vec<peek.provider.Link>
@@ -167,7 +168,7 @@ fn Plugins.state(p: Plugins) -> State needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn Plugins.remote_install(p: Plugins) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    p.state().remote_install ?? true
+    p.state().remote_install ?? !p.service
 }
 
 pub fn Plugins.set_remote_install(p: Plugins, on: bool) -> str needs { std.sys.Fs, std.sys.Stdio } {
@@ -911,7 +912,7 @@ pub fn Plugins.lines(p: Plugins) -> Vec<str> needs { std.sys.Env, std.sys.Fs, st
     let s = p.state()
     let specs = p.specs(s)
     for o in specs { out.push("${o.name}  ${if o.on { "on " } else { "off" }}  ${o.kind}: ${o.runs}${if o.linked { " (linked)" } else { "" }}") }
-    out.push("A browser ${if s.remote_install ?? true { "may" } else { "may not" }} install, remove and change plugins here (`peek plugin remote-install on|off`).")
+    out.push("A browser ${if s.remote_install ?? !p.service { "may" } else { "may not" }} install, remove and change plugins here (`peek plugin remote-install on|off`).")
     let kept = p.kept_data(s, specs)
     if !kept.is_empty() { out.push("Kept data: ${spaced(kept)}. Delete with `peek plugin remove <name> --purge`.") }
     out
@@ -1028,7 +1029,7 @@ fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.F
         w.end_object()
     }
     w.end_array()
-    w.field_bool("remote_install", s.remote_install ?? true)
+    w.field_bool("remote_install", s.remote_install ?? !p.service)
     w.field_bool("view_only", p.view_only)
     if !summary {
         w.field_str("machine", p.machine)
@@ -1373,5 +1374,16 @@ test "text settings count Unicode scalars and invalid saved values fall back" {
         let value = std.json.Cursor.new(std.json.encode("${text}x"))
         assert check_setting("message", std.json.Cursor.new("{}"), value)? == .Ok(std.json.encode(text))
         assert own_values(r#"{"x":{"kind":"switch","default":false}}"#, r#"{"x":"yes"}"#) == r#"{"x":false}"#
+    }
+}
+
+test "service catalog refuses browser installs until an administrator enables them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = Plugins.new("/service", false, "")
+        p.service = true
+        assert !p.remote_install() && p.denial("install") != "" && p.denial("settings") != ""
+        assert p.set_remote_install(true) == "" && p.denial("install") == ""
+        p.view_only = true
+        assert p.denial("install") != ""
     }
 }
