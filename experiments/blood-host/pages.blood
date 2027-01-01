@@ -22,11 +22,37 @@ fn valid(payload: [u8]) -> bool {
     (try c.skip_value()) is .Ok(_) && c.at_end()
 }
 
-/// Whether a message to a provider asks it to act, which a view-only host
-/// refuses for all of them. Looking is always allowed.
-fn acts(m: std.json.Cursor) -> bool {
-    let t = (try m.str_or("t", "")).ok() ?? ""
-    t == "do" || t == "peer"
+/// Whether a view-only host may pass this message on to a provider. It may
+/// look, never act. Providers read JSON their own way (of a repeated key most
+/// take the last, some accept NaN), so only a message that reads the same to
+/// everyone counts as looking: one valid object, naming `t` at most once.
+fn looks(payload: [u8]) -> bool {
+    if !valid(payload) { return false }
+    let m = std.json.Cursor.new(payload)
+    let read = try {
+        let named = 0u64
+        let acts = false
+        while m.next_field()? is .Some(f) {
+            if f.key_str()? != "t" { continue }
+            named += 1
+            let t = (try f.value.as_str()).ok() ?? ""
+            if t == "do" || t == "peer" { acts = true }
+        }
+        named <= 1 && !acts
+    }
+    read.ok() ?? false
+}
+
+test "a view-only host passes on looking, and nothing a provider could read as acting" {
+    for ok in ["{}", "{\"t\":\"view\",\"place\":\"page\"}", "{\"a\":{\"t\":\"do\"},\"t\":\"view\"}", "{\"t\":1}"] { assert looks(ok) }
+    let deep = ""
+    for _ in 0..400u64 { deep.push("[") }
+    for _ in 0..400u64 { deep.push("]") }
+    for bad in [
+        "{\"t\":\"do\"}", "{\"t\":\"peer\"}", "{\"t\":\"view\",\"t\":\"do\"}", "{\"t\":\"do\",\"t\":\"view\"}",
+        "{\"t\":1,\"t\":\"do\"}", "{\"\\u0074\":\"do\"}", "{\"t\":\"view\",\"\\u0074\":\"do\"}", "{\"t\":\"\\u0064o\"}",
+        "{\"x\":NaN,\"t\":\"do\"}", "{\"x\":$deep,\"t\":\"do\"}", "{\"t\":\"view\"} {\"t\":\"do\"}", "[{\"t\":\"do\"}]", "do", "",
+    ] { assert !looks(bad) }
 }
 
 /// Who may ask for something with a token: our own pages and the hosted
@@ -119,7 +145,7 @@ fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -
             s.answer(i, r, "200 OK", JSON, "{\"ticket\":\"${ticket ?? ""}\",\"path\":\"/p/$name/\",\"viewOnly\":${s.config.view_only},\"remote\":$has_remote}")
         }
     } else if s.plugins.at(name) is .Some(at) {
-        if s.config.view_only && acts(std.json.Cursor.new(ask)) {
+        if s.config.view_only && !looks(ask) {
             s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
         } else if !s.plugins.links[at].running() {
             s.answer(i, r, "503 Service Unavailable", JSON, refusal("the provider did not answer"))
@@ -292,7 +318,11 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
         return
     }
     let active_uploads: u64 = 0
-    for c in s.clients { if c.upload is .Some(_) { active_uploads += 1 } }
+    for c in s.clients {
+        // Also those received, while the provider has yet to take the file.
+        let handed = if c.asking is .Some(a) { a.temp_file.len() > 0 } else { false }
+        if c.upload is .Some(_) || handed { active_uploads += 1 }
+    }
     if active_uploads >= MAX_UPLOADS {
         s.answer(i, r, "429 Too Many Requests", JSON, refusal("uploads busy"))
         s.clients[i].closing = true
@@ -630,7 +660,7 @@ fn Server.from_page(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) 
         return
     }
     let ask = std.json.Cursor.new(payload)
-    if s.config.view_only && acts(ask) {
+    if s.config.view_only && !looks(payload) {
         let mark = ""
         if (try ask.opt_field("ref")) is .Ok(.Some(r)) && (try r.raw()) is .Ok(raw) { mark = ",\"ref\":${std.text.from_utf8_lossy(raw)}" }
         s.clients[i].text("{\"t\":\"error\",\"why\":\"$VIEW_ONLY\"$mark}")
@@ -722,7 +752,7 @@ fn Server.for_channel(mut s: Server, i: u64, t: str, m: std.json.Cursor) fails {
     }
     let what = m.field("m")?
     let why = ""
-    if s.config.view_only && acts(what) {
+    if s.config.view_only && !looks(what.raw()?) {
         why = VIEW_ONLY.clone()
     } else if at is .Some(k) && s.plugins.links[k].installation == of {
         if what.str_or("t", "")? == "view" && what.str_or("place", "")? == "page" { s.plugins.links[k].watch(id) } else { s.plugins.links[k].text(id, what.raw()?) }
