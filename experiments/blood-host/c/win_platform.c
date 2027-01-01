@@ -251,8 +251,16 @@ int32_t peek_win_cursor_id(void) {
 
 // ---- Input injection (SendInput) ----
 
+// An input desktop switch can land between the previous check and SendInput.
+// Retry only the unaccepted suffix, and only if we followed a desktop change.
+static void send_all(INPUT *in, UINT count) {
+    UINT sent = SendInput(count, in, (int)sizeof(INPUT));
+    if (sent < count && peek_win_desktop_follow())
+        SendInput(count - sent, in + sent, (int)sizeof(INPUT));
+}
+
 static void send_one(INPUT *in) {
-    SendInput(1, in, (int)sizeof(INPUT));
+    send_all(in, 1);
 }
 
 void peek_win_mouse_move(int32_t norm_x, int32_t norm_y) {
@@ -331,7 +339,7 @@ void peek_win_type_utf16(const uint16_t *units, size_t count) {
             down[1] = *down;
             down[1].ki.dwFlags |= KEYEVENTF_KEYUP;
         }
-        SendInput((UINT)(2*n), ins, (int)sizeof(INPUT));
+        send_all(ins, (UINT)(2*n));
         count -= n;
         units += n;
     }
