@@ -18,6 +18,8 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood restart                    restart the running peek-blood
   peek-blood plugin init NAME [--dir FOLDER] [--lang js|ts|py]
                                         create a sample plugin with local SDKs
+  peek-blood plugin check [FOLDER] [--about FILE] [--json]
+                                        check a local plugin without running it
   peek-blood plugin list                what runs beside the screen, on and off
   peek-blood plugin on|off NAME         start or stop one
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
@@ -74,6 +76,8 @@ struct Flags {
     /// The words of `plugin` and `provider`, and a program after `--`.
     words: Vec<str>
     init_dir: str = ""
+    about_file: str = ""
+    json: bool = false
     lang: str = "js"
     program: Vec<str>
     /// `pair --serve-port PORT`.
@@ -183,6 +187,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             }
             continue
         }
+        if f.command == "plugin" && !name.starts_with("-") {
+            f.words.push(name)
+            continue
+        }
         if f.command == "" && (name == "pair" || name == "clients" || name == "unpair" || name == "uninstall" || name == "update" || name == "restart") {
             f.command = name.clone()
             if name == "unpair" {
@@ -238,9 +246,11 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
+        let checking = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "check"
+        if checking && name == "--json" { f.json = true; continue }
         let init_opt = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" && (opt == "--dir" || opt == "--lang")
         let line_count = f.command == "logs" && (opt == "-n" || opt == "--lines")
-        if !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
+        if !(checking && opt == "--about") && !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
             return wrong("unknown flag $name")?
         }
         let value = match inline {
@@ -252,7 +262,8 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 v
             },
         }
-        if init_opt {
+        if opt == "--about" { f.about_file = value }
+        else if init_opt {
             if opt == "--dir" { f.init_dir = value }
             else { f.lang = value }
         } else if line_count {
@@ -749,6 +760,13 @@ pub fn main() -> u8 {
         try {
             let raw_args = std.os.args()
             let f = flags(raw_args)?
+            if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "check" {
+                if f.words.len() > 2 { std.sys.Stdio.eprintln("plugin check takes one directory"); return 2 }
+                let dir = if f.words.len() == 2 { f.words[1] } else { "." }
+                let report = peek.plugins.check_plugin(dir, f.about_file)
+                if f.json { print(std.json.encode(report)) } else { report.show_report() }
+                return if report.errors.is_empty() { 0 } else { 1 }
+            }
             if f.command == "--provider" {
                 // Ends when the host does.
                 return (try provide_one(if f.words.len() > 0 { f.words[0] } else { "" })).ok() ?? 0

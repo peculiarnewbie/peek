@@ -19,7 +19,8 @@ nice blood build peek.main -o ./peek-blood --lto=thin
 blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win-ir
 ```
 
-Run the embed step before compiling or testing a fresh checkout. It writes
+Run the embed step before compiling or testing a fresh checkout. It bundles
+the plugin templates and SDKs for `plugin init` and writes
 the ignored `c/embedded_data.inc` with the machine page, its six modules,
 PWA files, page SDK, plugin manager, Files and Processes pages. Rebuild
 the client, regenerate the include and relink after changes. Brotli and
@@ -59,6 +60,9 @@ to its port. `update [--channel stable|next] [--check] [--no-restart]
 `SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
 a running installed host to update and `execve`-restart in place; `restart`
 restarts a running host in place.
+Use `plugin init NAME [--dir FOLDER] [--lang js|ts|py]` to create a sample
+plugin. `plugin check [FOLDER] [--about FILE] [--json]` checks its manifest
+and optional saved provider announcement without running it.
 `plugin list|on|off|add|update|link|remove|remote-install` and
 `provider add NAME -- COMMAND…|remove` manage the programs beside it, as
 `peek`'s own commands do.
