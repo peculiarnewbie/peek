@@ -1183,6 +1183,10 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                     // pass would wait for ever.
                     if s.asked_at[i] <= s.captured_at[i] { s.asked_at[i] = now }
                 } else {
+                    // lose clears win_still and the monitor list. wait_for
+                    // must not index them using the old screens on retry.
+                    s.screens.clear()
+                    film.bufs = []
                     s.lose("Windows display capture reset")
                     return
                 }
