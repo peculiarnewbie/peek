@@ -108,8 +108,11 @@ fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -
     }
     let browser = s.asker(i, r, token) ?? return true
     if what == "plugins" {
-        let answer = (try s.plugins.answer(mut s.poll, std.json.Cursor.new(ask), now)).ok() ?? refusal("request")
-        s.answer(i, r, "200 OK", JSON, answer)
+        let answer = (try s.plugins.answer(mut s.poll, mut s.clients[i].plugin_job, std.json.Cursor.new(ask), now)).ok() ?? refusal("request")
+        if answer == "" {
+            s.clients[i].plugin_head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
+            s.clients[i].plugin_close = r.close
+        } else { s.answer(i, r, "200 OK", JSON, answer) }
     } else if what == "frame" {
         let ticket = s.pairing.ticket(s.scope(name), browser, unix_seconds())
         let has_remote = if s.plugins.at(name) is .Some(at) { s.plugins.links[at].remote is .Some(_) } else { false }
@@ -620,8 +623,8 @@ fn Server.from_page(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) 
     let id = s.clients[i].id
     let .Some(at) = s.plugins.at(s.clients[i].page) else {
         if s.clients[i].page == peek.plugins.PLUGINS && opcode == peek.ws.TEXT {
-            let answer = (try s.plugins.answer(mut s.poll, std.json.Cursor.new(payload), now)).ok()
-            if answer is .Some(a) { s.clients[i].text(a) }
+            let answer = (try s.plugins.answer(mut s.poll, mut s.clients[i].plugin_job, std.json.Cursor.new(payload), now)).ok()
+            if answer is .Some(a) && a != "" { s.clients[i].text(a) }
         }
         return
     }

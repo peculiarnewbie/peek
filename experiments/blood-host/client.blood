@@ -27,6 +27,9 @@ pub struct Client {
     /// Providers a viewer has a channel on, and their installations.
     opened: Vec<(str, str)>
     /// A request waiting for a provider's answer.
+    plugin_job: Option<peek.plugins.Job> = .None
+    plugin_head: str = ""
+    plugin_close: bool = false
     asking: Option<Asking> = .None
     /// A file being streamed directly to disk for a cross-machine write operation.
     upload: Option<Upload> = .None

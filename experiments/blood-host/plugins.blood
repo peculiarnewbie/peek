@@ -44,6 +44,7 @@ struct State {
 }
 
 /// A plugin fetched into `.staging/<id>` to be inspected before install/update.
+@derive(std.Json)
 struct Staged {
     id: str
     dir: str
@@ -548,6 +549,11 @@ fn Plugins.fetch(p: Plugins, source_raw: str, now: u64) -> Result<Staged, str>
     let source = source_raw.trim().clone()
     if source.len() == 0 { return .Err("give a folder on this machine, an https address of a git repository, or an npm package") }
     let id = std.enc.hex_str(std.sys.Random.bytes(8) ?? return .Err("no random numbers"))
+    p.fetch_into(source, id, now)
+}
+
+fn Plugins.fetch_into(p: Plugins, source: str, id: str, now: u64) -> Result<Staged, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, peek.sys.C } {
     let staging = "${p.dir}/plugins/$STAGING_DIR/$id"
     if (try std.sys.Fs.make_dir_all(staging)) is .Err(_) { return .Err("cannot make $staging") }
     let is_dir = (try std.sys.Fs.stat(source)) is .Ok(st) && st.kind == .Dir
@@ -620,7 +626,7 @@ fn Plugins.fetch(p: Plugins, source_raw: str, now: u64) -> Result<Staged, str>
         let run = strings(c, "run")?
         if run.len() == 0 || run[0].trim().len() == 0 { return .Err("$MANIFEST says nothing to run") }
         Staged {
-            id,
+            id: id.clone(),
             dir: staging.clone(),
             root: root.clone(),
             name,
@@ -655,7 +661,7 @@ fn prepare_staged(st: Staged) -> Result<(), str> needs { std.sys.Env, std.sys.Fs
     .Ok(())
 }
 
-fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, str>
+fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let err = ""
     if st.until <= now {
@@ -664,7 +670,7 @@ fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, 
         let s = p.state()
         if find(s.links, st.name) is .Some(_) || p.specs(s).any({ o => o.name == st.name }) {
             err = "${st.name} is installed already: remove it first"
-        } else if prepare_staged(st) is .Err(why) {
+        } else if !prepared && prepare_staged(st) is .Err(why) {
             err = why
         } else {
             let _ = try std.sys.Fs.make_dir_all("${p.dir}/plugins")
@@ -680,11 +686,11 @@ fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, 
             }
         }
     }
-    let _ = try std.sys.Fs.remove_tree(st.dir)
+    if !prepared { let _ = try std.sys.Fs.remove_tree(st.dir) }
     if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
 }
 
-fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, str>
+fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let err = ""
     let s = p.state()
@@ -694,7 +700,7 @@ fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, s
         err = "look at it again first: the staged plugin expired"
     } else if !p.specs(s).any({ o => o.name == st.name && o.plugin }) {
         err = "${st.name} is not installed: install it instead"
-    } else if prepare_staged(st) is .Err(why) {
+    } else if !prepared && prepare_staged(st) is .Err(why) {
         err = why
     } else {
         let dest = "${p.dir}/plugins/${st.name}"
@@ -710,7 +716,7 @@ fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64) -> Result<str, s
             err = p.save(s)
         }
     }
-    let _ = try std.sys.Fs.remove_tree(st.dir)
+    if !prepared { let _ = try std.sys.Fs.remove_tree(st.dir) }
     if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
 }
 
@@ -719,7 +725,7 @@ pub fn Plugins.add(p: Plugins, source: str, now: u64) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
     match p.fetch(source, now) {
         .Err(why) => .Err(why),
-        .Ok(st) => p.install_from_staged(st, now),
+        .Ok(st) => p.install_from_staged(st, now, false),
     }
 }
 
@@ -746,21 +752,21 @@ pub fn Plugins.update_plugin(p: Plugins, name: str, requested: Option<str>, now:
                 let _ = try std.sys.Fs.remove_tree(st.dir)
                 return .Err("that source now says it is ${st.name}, not $name")
             }
-            p.update_from_staged(st, now)
+            p.update_from_staged(st, now, false)
         },
     }
 }
 
-fn Plugins.take_staged(mut p: Plugins, id: str, now: u64) -> Option<Staged> needs { std.sys.Fs } {
+fn Plugins.take_staged(mut p: Plugins, id: str, now: u64) -> Option<Staged> needs { std.sys.Fs, peek.win.Win } {
     let found: Option<Staged> = .None
     let keep: Vec<Staged> = []
     for st in p.staged {
-        if st.id == id {
+        if st.id == id && st.until > now {
             found = .Some(st.clone())
         } else if st.until > now {
             keep.push(st.clone())
         } else {
-            let _ = try std.sys.Fs.remove_tree(st.dir)
+            discard_stage(st.id, st.dir)
         }
     }
     p.staged = move keep
@@ -982,7 +988,115 @@ test "browser plugin permissions for every action" {
     }
 }
 
-pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cursor, now: u64) -> str
+/// Windows does blocking fetch and dependency setup in a supervised copy
+/// of this executable. Only the loop owns the catalog, links and staged ids.
+pub struct Job {
+    priv id: str
+    priv handle: u64
+    priv dir: str
+    priv action: str
+    priv mark: str
+    priv until: u64
+    priv staged: Option<Staged>
+}
+
+pub fn worker(config: str, id: str, cleanup: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, peek.sys.C } {
+    if id.len() != 16 || !std.bytes.of_str(id).all({ c => (c >= 48 && c <= 57) || (c >= 97 && c <= 102) }) { return 1 }
+    let dir = "$config/plugins/$STAGING_DIR/$id"
+    if cleanup { let _ = try std.sys.Fs.remove_tree(dir); return 0 }
+    let input = std.sys.Fs.read_text("$dir/request") ?? return 1
+    let output = ""
+    if input.starts_with("{") {
+        let st = std.json.decode<Staged>(input) ?? return 1
+        if prepare_staged(st) is .Err(e) { output = e }
+    } else {
+        let source = std.json.decode<str>(input) ?? return 1
+        let p = Plugins.new(config, false, "")
+        match p.fetch_into(source, id, 0) {
+            .Ok(st) => { output = std.json.encode(st) },
+            .Err(e) => { output = std.json.encode(e) },
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return 1 }
+    if (try std.sys.Fs.write_atomic("$dir/result", output)) is .Err(_) { return 1 }
+    0
+}
+
+fn Plugins.launch(p: Plugins, mut job: Option<Job>, action: str, mark: str, source: str, staged: Option<Staged>, now: u64) -> str
+    needs { std.sys.Fs, std.sys.Random, peek.win.Win } {
+    let id = if staged is .Some(st) { st.id.clone() } else { std.enc.hex_str(std.sys.Random.bytes(8) ?? return reply(mark, "no random numbers")) }
+    let dir = "${p.dir}/plugins/$STAGING_DIR/$id"
+    let input = if staged is .Some(st) { std.json.encode(st) } else { std.json.encode(source.trim().clone()) }
+    let handle = 0u64
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) && (try std.sys.Fs.write_atomic("$dir/request", input)) is .Ok(_) {
+        let cmd = peek.win.format_cmdline([p.self_exe.clone(), "--plugin-worker", id.clone()])
+        if std.os.target() is .Windows { handle = peek.win.Win.proc_spawn(cmd, "", "") }
+    }
+    if handle == 0 {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return reply(mark, "cannot start plugin worker")
+    }
+    job = .Some(Job { handle, id, action: action.clone(), mark: mark.clone(), dir, staged: staged.clone(), until: now + 130_000_000_000 })
+    ""
+}
+
+// Old node_modules trees and partial copies can take seconds to delete.
+fn discard_stage(id: str, dir: str) needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows && peek.win.self_exe_path() is .Some(exe) {
+        if peek.win.Win.spawn_detached(peek.win.format_cmdline([exe, "--plugin-cleanup", id.clone()])) != 0 { return }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub fn Job.cancel(j: Job) needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows { peek.win.Win.proc_close(j.handle, 1) }
+    discard_stage(j.id, j.dir)
+}
+
+pub fn Plugins.finish(mut p: Plugins, mut poll: std.sys.Poller, j: Job, now: u64) -> Option<str>
+    needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    if now >= j.until { j.cancel(); return .Some(reply(j.mark, "plugin request timed out")) }
+    if std.os.target() is .Windows {
+        let code = peek.win.Win.proc_poll_exit(j.handle)
+        if code < 0 { return .None }
+        peek.win.Win.proc_close(j.handle, 0)
+        if code != 0 { discard_stage(j.id, j.dir); return .Some(reply(j.mark, "plugin worker failed")) }
+    }
+    let why = p.denial(j.action)
+    if why == "" {
+        let read: Option<str> = try std.sys.Fs.read_text("${j.dir}/result")
+        if read is .Some(output) {
+            if j.staged is .Some(st) {
+                if output == "" { return .Some(p.commit_stage(mut poll, st, j.action, j.mark, now, true)) }
+                why = output
+            } else if (try std.json.decode<Staged>(output)) is .Ok(st) {
+                let _ = p.take_staged("", now)
+                st.until = now + STAGED_FOR_NS
+                let answer = p.describe_staged(st, j.mark)
+                p.staged.push(move st)
+                return .Some(answer)
+            } else { why = std.json.decode<str>(output) ?? "invalid plugin response" }
+        } else { why = "plugin worker failed" }
+    }
+    discard_stage(j.id, j.dir)
+    .Some(reply(j.mark, why))
+}
+
+fn Plugins.commit_stage(mut p: Plugins, mut poll: std.sys.Poller, st: Staged, action: str, mark: str, now: u64, prepared: bool) -> str
+    needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    let target = st.name.clone()
+    let updating = action == "update"
+    if updating && p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
+    let result = if updating { p.update_from_staged(st, now, prepared) } else { p.install_from_staged(st, now, prepared) }
+    if prepared { discard_stage(st.id, st.dir) }
+    if updating || result is .Ok(_) { p.apply(mut poll, if updating { target } else { "" }) }
+    match result {
+        .Err(e) => reply(mark, e),
+        .Ok(n) => "{\"t\":\"ok\",\"name\":${std.json.encode(n)},\"ref\":$mark}",
+    }
+}
+
+pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, mut job: Option<Job>, ask: std.json.Cursor, now: u64) -> str
     needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.json.Bad } {
     let t = ask.str_or("t", "")?
     if t == "list" { return p.list(ask.bool_or("summary", false)?) }
@@ -990,6 +1104,7 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
     let name = ask.str_or("name", "")?
     let why = p.denial(t)
     if why != "" { return reply(mark, why) }
+    if (t == "inspect" || t == "install" || t == "update") && job is .Some(_) { return reply(mark, "plugin request already in progress") }
     if t == "on" {
         why = p.set_on(name, ask.bool_or("on", true)?)
         if why.len() == 0 { p.apply(mut poll, "") }
@@ -1005,6 +1120,7 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
         p.apply(mut poll, "")
     } else if t == "inspect" {
         let from = ask.str_or("source", "")?
+        if std.os.target() is .Windows { return p.launch(mut job, t, mark, from, .None, now) }
         match p.fetch(from, now) {
             .Err(e) => { why = e },
             .Ok(st) => {
@@ -1018,15 +1134,8 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
         match p.take_staged(id, now) {
             .None => { why = "look at it again first: that was a while ago" },
             .Some(st) => {
-                let target = st.name.clone()
-                let updating = t == "update"
-                if updating && p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
-                let result = if updating { p.update_from_staged(st, now) } else { p.install_from_staged(st, now) }
-                if updating || result is .Ok(_) { p.apply(mut poll, if updating { target } else { "" }) }
-                match result {
-                    .Err(e) => { why = e },
-                    .Ok(n) => return "{\"t\":\"ok\",\"name\":${std.json.encode(n)},\"ref\":$mark}",
-                }
+                if std.os.target() is .Windows { return p.launch(mut job, t, mark, "", .Some(st), now) }
+                return p.commit_stage(mut poll, st, t, mark, now, false)
             },
         }
     } else {

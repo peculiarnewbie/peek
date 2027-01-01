@@ -235,7 +235,7 @@ fn Server.take(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C,
     if s.clients[i].upload is .Some(_) {
         s.feed_upload(i, now)
     }
-    while !s.clients[i].dead && !s.clients[i].closing && s.clients[i].out.len() < MAX_OUT && s.clients[i].asking is .None && s.clients[i].upload is .None && s.clients[i].file < 0 {
+    while !s.clients[i].dead && !s.clients[i].closing && s.clients[i].out.len() < MAX_OUT && s.clients[i].plugin_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None && s.clients[i].file < 0 {
         let more = if s.clients[i].open() { s.take_message(i, now) } else { s.take_request(i, now) }
         if !more { return }
     }
@@ -270,7 +270,7 @@ fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.L
             else if request.method == "GET" && page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
             else {
                 s.respond(i, request, now)
-                if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].asking is .None && s.clients[i].upload is .None {
+                if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].plugin_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None {
                     s.clients[i].closing = true
                 }
             }
@@ -1356,7 +1356,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
 /// Close the connections that ended or went quiet, letting go of what they held.
 fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     for i in 0..s.clients.len() {
-        if now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
+        if s.clients[i].plugin_head == "" && now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
         if s.clients[i].open() && now >= s.clients[i].pinged_at + PING_EVERY {
             s.clients[i].pinged_at = now
             peek.ws.push_message(mut s.clients[i].out, peek.ws.PING, "")
@@ -1365,6 +1365,7 @@ fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.w
             s.release_held(i, now)
             if s.clients[i].live { s.log.note("viewer ${s.clients[i].id} disconnected") }
             s.clients[i].close_video()
+            if s.clients[i].plugin_job.take() is .Some(job) { job.cancel() }
             s.plugins.close(s.clients[i].id)
             s.abort_upload(i)
             if s.clients[i].asking is .Some(a) {
@@ -1424,6 +1425,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
         s.release_held(i, now)
         s.abort_upload(i)
         s.clients[i].close_video()
+        if s.clients[i].plugin_job.take() is .Some(job) { job.cancel() }
         if s.clients[i].asking is .Some(a) && a.temp_file.len() > 0 {
             let _ = try std.sys.Fs.remove(a.temp_file)
         }
@@ -1479,6 +1481,19 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         }
         for i in 0..s.clients.len() {
             s.take(i, now)
+            if s.clients[i].plugin_job.take() is .Some(job) {
+                if s.clients[i].dead || s.clients[i].closing { job.cancel() }
+                else if s.plugins.finish(mut s.poll, job, now) is .Some(answer) {
+                    let head = s.clients[i].plugin_head.clone()
+                    if head == "" { s.clients[i].text(answer) }
+                    else {
+                        peek.http.push_response(mut s.clients[i].out, "200 OK", JSON, head, answer)
+                        s.clients[i].plugin_head = ""
+                        s.clients[i].closing = s.clients[i].plugin_close
+                        s.clients[i].heard_at = now
+                    }
+                } else { s.clients[i].plugin_job = .Some(move job) }
+            }
             s.flush(i, now)
         }
         if std.os.target() is .Windows {
