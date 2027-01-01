@@ -197,6 +197,12 @@ pub fn utf16_units(text: str) -> Vec<u16> {
     out
 }
 
+/// A viewer sends a fraction of the entire monitor, including the last pixel.
+pub fn pixel(value: f64, size: i32) -> i32 {
+    let last = std.num.max(0, size - 1)
+    std.num.min((std.num.clamp(value, 0.0, 1.0) * size.to_f64()).to_i32(), last)
+}
+
 /// Normalize virtual-desktop pixel `(x, y)` into `SendInput`'s `0..=65535` range.
 pub fn normalize_virtual_desktop(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
     let dw = std.num.max(vw - 1, 1).to_f64()
@@ -369,6 +375,8 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
 
     // Dual-monitor virtual desktop spanning [-1920, 0] to [1920, 1080] (3840x1080)
     assert normalize_virtual_desktop(-1920, 0, -1920, 0, 3840, 1080) == (0, 0)
+    assert pixel(0.09, 10) == 0 && pixel(0.9, 10) == 9
+    assert pixel(-0.2, 1920) == 0 && pixel(1.0, 1920) == 1919 && pixel(1.0, 1) == 0
     assert normalize_virtual_desktop(1919, 1079, -1920, 0, 3840, 1080) == (65535, 65535)
     assert normalize_virtual_desktop(0, 540, -1920, 0, 3840, 1080) == (32776, 32798)
 

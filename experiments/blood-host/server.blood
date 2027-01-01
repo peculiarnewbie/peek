@@ -935,8 +935,8 @@ fn Server.point(mut s: Server, mon: u64, what: Pointer, ms: u32) needs { std.os.
         let mb = s.win_mons[mon]
         match what {
             .Move { x, y } => {
-                let px = mb[0] + (std.num.clamp(x, 0.0, 1.0) * std.num.max(mb[2] - 1, 1).to_f64() + 0.5).to_i32()
-                let py = mb[1] + (std.num.clamp(y, 0.0, 1.0) * std.num.max(mb[3] - 1, 1).to_f64() + 0.5).to_i32()
+                let px = mb[0] + peek.win.pixel(x, mb[2])
+                let py = mb[1] + peek.win.pixel(y, mb[3])
                 peek.win.move_pointer(px, py)
             },
             .Button { button, down } => peek.win.Win.mouse_button(button.to_u32(), if down { 1u32 } else { 0u32 }),
