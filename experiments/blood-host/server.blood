@@ -1036,7 +1036,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             say("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
             s.screens.push(peek.screen.Screen.new())
         }
-        s.win_clip_seq = peek.win.Win.clip_seq()
+        if s.clipboard.on { s.win_clip_seq = peek.win.Win.clip_seq() }
         s.lost = ""
         for i in 0..s.clients.len() {
             if s.clients[i].live {
