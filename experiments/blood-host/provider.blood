@@ -195,9 +195,13 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
     l.started_at = now
     if std.os.target() is .Windows {
         let cmdline = peek.win.format_cmdline(l.program.words)
-        let extra = ""
-        for e in l.program.env { extra.push("${e.0}=${e.1}\n") }
-        if l.view_only { extra.push("PEEK_VIEW_ONLY=1\n") }
+        let extra = std.bytes.Bytes.new()
+        for e in l.program.env {
+            if e.0.contains("\x00") || e.1.contains("\x00") { continue }
+            extra.push_str("${e.0}=${e.1}")
+            extra.push_byte(0)
+        }
+        if l.view_only { extra.push_bytes(b"PEEK_VIEW_ONLY=1\x00") }
         let h = peek.win.Win.proc_spawn(cmdline, l.program.dir, extra)
         if h == 0 {
             l.ended = "cannot start: ${l.program.words[0]}"
@@ -662,6 +666,8 @@ test "a program is started, answers, and is started again when it ends" {
         let program = Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }
         if std.os.target() is .Windows {
             program.dir = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            // Case-insensitive overrides apply to a provider's own settings too.
+            program.env.push(("peek_view_only", "0"))
             let shell = "${program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
             let echo = "[Console]::Error.WriteLine([Environment]::CurrentDirectory); [Console]::Error.WriteLine($$env:PEEK_VIEW_ONLY + $$env:X); $$r = [IO.BinaryReader]::new([Console]::OpenStandardInput()); [Console]::OpenStandardOutput().Write($$r.ReadBytes(30), 0, 30)"
             program.words = [shell, "-NoProfile", "-NonInteractive", "-Command", echo]

@@ -467,6 +467,50 @@ static void close_h(HANDLE *h) {
     }
 }
 
+// Merge each UTF-8 NAME=value into the sorted Windows environment block.
+// Windows looks up names case-insensitively and uses the first duplicate.
+// NUL delimiters let settings contain newlines without creating new entries.
+static wchar_t *provider_env(const uint8_t *extra, size_t len) {
+    if (!len || len > INT_MAX || extra[len-1] != 0) return NULL;
+    LPWCH inherited = GetEnvironmentStringsW();
+    if (!inherited) return NULL;
+    const wchar_t *end = inherited;
+    while (*end) end += wcslen(end) + 1;
+    size_t used = end - inherited;
+    wchar_t *block = calloc(used + len + 2, sizeof(wchar_t));
+    if (block) memcpy(block, inherited, used * sizeof(wchar_t));
+    FreeEnvironmentStringsW(inherited);
+    if (!block) return NULL;
+    wchar_t *entries = calloc(len + 1, sizeof(wchar_t));
+    if (!entries || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)extra,
+                                         (int)len, entries, (int)len)) {
+        free(entries);
+        free(block);
+        return NULL;
+    }
+    for (const wchar_t *e = entries; *e; e += wcslen(e) + 1) {
+        const wchar_t *eq = wcschr(e, L'=');
+        if (!eq || eq == e) { free(entries); free(block); return NULL; }
+        size_t at = 0, replace = 0;
+        while (at < used) {
+            wchar_t *old = block + at;
+            const wchar_t *sep = wcschr(old, L'=');
+            if (sep && sep != old) {
+                int cmp = CompareStringOrdinal(old, (int)(sep-old), e, (int)(eq-e), TRUE);
+                if (cmp == CSTR_EQUAL) replace = wcslen(old) + 1;
+                if (cmp != CSTR_LESS_THAN) break;
+            }
+            at += wcslen(old) + 1;
+        }
+        size_t n = wcslen(e) + 1;
+        memmove(block + at + n, block + at + replace, (used - at - replace + 1) * sizeof(wchar_t));
+        memcpy(block + at, e, n * sizeof(wchar_t));
+        used = used - replace + n;
+    }
+    free(entries);
+    return block;
+}
+
 uint64_t peek_win_proc_spawn(
     const uint8_t *cmdline, size_t clen,
     const uint8_t *cwd, size_t dlen,
@@ -482,35 +526,8 @@ uint64_t peek_win_proc_spawn(
         if (wcwd) utf8_to_wide(cwd, dlen, wcwd, (int)(dlen + 2));
     }
 
-    // Build merged UTF-16 environment block when extra_env (`K=V\nK2=V2`) is given.
-    wchar_t *wenv = NULL;
-    if (extra_env && elen > 0) {
-        LPWCH cur = GetEnvironmentStringsW();
-        size_t cur_chars = 0;
-        if (cur) {
-            const wchar_t *p = cur;
-            while (*p) { p += wcslen(p) + 1; }
-            cur_chars = (size_t)(p - cur);
-        }
-        size_t cap = cur_chars + elen + 64;
-        wenv = (wchar_t *)calloc(cap, sizeof(wchar_t));
-        if (wenv) {
-            if (cur && cur_chars > 0) memcpy(wenv, cur, cur_chars * sizeof(wchar_t));
-            size_t pos = cur_chars;
-            size_t i = 0;
-            while (i < elen) {
-                size_t j = i;
-                while (j < elen && extra_env[j] != '\n') j++;
-                if (j > i && pos + (j - i) + 2 < cap) {
-                    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)(extra_env + i), (int)(j - i), wenv + pos, (int)(cap - pos - 2));
-                    if (n > 0) { pos += (size_t)n; wenv[pos++] = 0; }
-                }
-                i = j + 1;
-            }
-            wenv[pos] = 0;
-        }
-        if (cur) FreeEnvironmentStringsW(cur);
-    }
+    wchar_t *wenv = elen ? provider_env(extra_env, elen) : NULL;
+    if (elen && !wenv) { free(wcmd); free(wcwd); return 0; }
 
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
