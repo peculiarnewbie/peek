@@ -95,7 +95,7 @@ restarts a running host in place.
   folders / HTTPS git / npm (`plugin add`, `plugin update`,
   `plugin remote-install on|off`, browser `inspect`/`install`/`update`), and
   cross-machine browser-mediated operations (`POST /api/operations/{name}` and
-  streamed disk-backed `POST /api/operations/{name}/file` up to 1 GiB with
+  streamed disk-backed `POST /api/operations/{name}/file` up to 64 MiB with
   one-use grants, concurrency cap, and temp-file cleanup). Four built-in apps
   come with it: `vitals` (on by default), `power`, `files`, and `processes`
   (off until turned on, with embedded HTML pages at `/p/files/` and

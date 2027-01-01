@@ -5,7 +5,6 @@ namespace peek.http
 /// Longest request head read.
 pub const MAX_HEAD: u64 = 16384
 const MAX_BODY: u64 = 65536
-const MAX_STREAM_BODY: u64 = 1u64 << 30
 
 pub struct Request {
     method: str
@@ -81,7 +80,7 @@ pub fn parse(buf: [u8]) -> Parsed {
         } else if name == "content-length" {
             body = std.num.parse_u64(value) ?? return .Bad
             let is_stream = r.method == "POST" && r.path.starts_with("/api/operations/") && r.path.ends_with("/file")
-            let limit = if is_stream { MAX_STREAM_BODY } else { MAX_BODY }
+            let limit = if is_stream { peek.operations.MAX_FILE_SIZE } else { MAX_BODY }
             if body > limit { return .Bad }
         } else if name == "content-type" {
             r.content_type = value.clone()
