@@ -199,7 +199,15 @@ fn check_setting(key: str, about: std.json.Cursor, value: std.json.Cursor) -> Re
         return if is == .Bool { .Ok("${value.as_bool()?}") } else { .Err("$label: on or off") }
     }
     if kind == "text" {
-        return if is == .Str { .Ok(std.json.encode(value.as_str()?)) } else { .Err("$label: text") }
+        if is != .Str { return .Err("$label: text") }
+        let text = ""
+        let n = 0u64
+        for ch: u32 in value.as_str()?.chars() {
+            if n == 1000 { break }
+            text.push_scalar(ch)
+            n += 1
+        }
+        return .Ok(std.json.encode(text))
     }
     if kind != "folders" { return .Err("$label: peek does not know settings of the kind $kind") }
     if is != .Array { return .Err("$label: a list of folders") }
@@ -262,9 +270,10 @@ fn read_manifest(text: str, dir: str, data: str, s: State, required: bool) -> Re
             let given = f.value.field("default")?
             // The default has to be right. A folder saved earlier may be gone since.
             if check_setting(key, f.value, given)? is .Err(why) { return .Err("settings.$key.default: $why") }
-            if saved.opt_field(key)? is .Some(v) { given = v }
+            let clean = std.text.from_utf8_lossy(given.raw()?)
+            if saved.opt_field(key)? is .Some(v) && (try check_setting(key, f.value, v)) is .Ok(.Ok(valid)) { clean = valid }
             if values.len() > 0 { values.push(",") }
-            values.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(given.raw()?)}")
+            values.push("${std.json.encode(key)}:$clean")
         }
     }
     values = "{$values}"
@@ -299,7 +308,7 @@ fn Plugins.add_folder(p: Plugins, mut all: Vec<Spec>, s: State, folder: str, dir
     }
 }
 
-fn own_values(settings_json: str, saved_json: str) -> str {
+fn own_values(settings_json: str, saved_json: str) -> str needs { std.sys.Fs } {
     let out = ""
     let res = try {
         let cur = std.json.Cursor.new(settings_json)
@@ -307,9 +316,10 @@ fn own_values(settings_json: str, saved_json: str) -> str {
         while cur.next_field()? is .Some(f) {
             let key = f.key_str()?
             let given = f.value.field("default")?
-            if saved.opt_field(key)? is .Some(v) { given = v }
+            let clean = std.text.from_utf8_lossy(given.raw()?)
+            if saved.opt_field(key)? is .Some(v) && (try check_setting(key, f.value, v)) is .Ok(.Ok(valid)) { clean = valid }
             if out.len() > 0 { out.push(",") }
-            out.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(given.raw()?)}")
+            out.push("${std.json.encode(key)}:$clean")
         }
     }
     let _ = res
@@ -1337,5 +1347,15 @@ test "inspection validates manifest defaults and link checks required programs" 
         std.sys.write_text("/source/$MANIFEST", r#"{"name":"demo","run":["./run"],"needs":["absent"]}"#)?
         assert p.fetch("/source", 1) is .Ok(_)
         assert p.link("/source").contains("absent")
+    }
+}
+
+test "text settings count Unicode scalars and invalid saved values fall back" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for _ in 0..1000u64 { text.push("界") }
+        let value = std.json.Cursor.new(std.json.encode("${text}x"))
+        assert check_setting("message", std.json.Cursor.new("{}"), value)? == .Ok(std.json.encode(text))
+        assert own_values(r#"{"x":{"kind":"switch","default":false}}"#, r#"{"x":"yes"}"#) == r#"{"x":false}"#
     }
 }
