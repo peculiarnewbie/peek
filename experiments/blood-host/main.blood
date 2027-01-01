@@ -16,6 +16,8 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood update [--channel stable|next] [--check] [--no-restart] [--rollback]
                                         update the installed peek-blood
   peek-blood restart                    restart the running peek-blood
+  peek-blood plugin init NAME [--dir FOLDER] [--lang js|ts|py]
+                                        create a sample plugin with local SDKs
   peek-blood plugin list                what runs beside the screen, on and off
   peek-blood plugin on|off NAME         start or stop one
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
@@ -71,6 +73,8 @@ struct Flags {
     id: str = ""
     /// The words of `plugin` and `provider`, and a program after `--`.
     words: Vec<str>
+    init_dir: str = ""
+    lang: str = "js"
     program: Vec<str>
     /// `pair --serve-port PORT`.
     serve_port: Option<u16> = .None
@@ -234,8 +238,9 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
+        let init_opt = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" && (opt == "--dir" || opt == "--lang")
         let line_count = f.command == "logs" && (opt == "-n" || opt == "--lines")
-        if !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
+        if !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
             return wrong("unknown flag $name")?
         }
         let value = match inline {
@@ -247,7 +252,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 v
             },
         }
-        if line_count {
+        if init_opt {
+            if opt == "--dir" { f.init_dir = value }
+            else { f.lang = value }
+        } else if line_count {
             f.lines = std.num.parse_u64(value) ?? return wrong("--lines needs a number")?
         } else if opt == "--log" {
             if value.is_empty() { return wrong("--log needs a file name")? }
@@ -540,6 +548,14 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
 
 /// `plugin` and `provider`: they change the files, and have a running host look again.
 fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError } {
+    if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" {
+        if f.words.len() != 2 { return wrong("plugin init needs a name")? }
+        let name = f.words[1]
+        let dest = if f.init_dir.is_empty() { name } else { f.init_dir }
+        if peek.plugins.scaffold(name, dest, f.lang) is .Err(why) { return wrong(why)? }
+        print("Created $name in $dest.")
+        return
+    }
     let dir = config_dir()
     std.sys.Fs.make_dir_all(dir)?
     let p = peek.plugins.Plugins.new(dir, false, "")
