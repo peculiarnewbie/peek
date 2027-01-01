@@ -10,6 +10,8 @@
 // Compiled only on Windows via Ffi.windows in package.blood.
 #ifdef _WIN32
 
+// IDC_*, SE_SHUTDOWN_NAME and the like are wide only with this.
+#define UNICODE
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
