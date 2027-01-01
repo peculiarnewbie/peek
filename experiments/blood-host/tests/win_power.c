@@ -8,6 +8,9 @@
 #include <powrprof.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+#undef assert
+#define assert(x) do { if (!(x)) { fprintf(stderr, "failed at %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 static int critical, session, service, ended, denied, times_ok = 1;
 static HANDLE fake_open(DWORD access, BOOL inherit, DWORD pid) {
     assert(pid != 0 && pid != 4 && !inherit);
@@ -42,10 +45,21 @@ static int fake_send(const struct sockaddr_in *a, int len) {
 }
 #define socket(a,b,c) 7
 #define bind(s,a,n) fake_bind((const struct sockaddr_in *)(a))
-#define setsockopt(s,l,o,v,n) (assert(l == SOL_SOCKET && o == SO_BROADCAST && *(v)), 0)
+#define setsockopt(s,l,o,v,n) (!(l == SOL_SOCKET && o == SO_BROADCAST && *(v)))
 #define sendto(s,p,n,f,a,z) fake_send((const struct sockaddr_in *)(a),n)
 #define closesocket(s) (++closed)
-#define Sleep(ms) (assert((ms) == 50), ++pauses)
+static int delayed, suspended, refuse;
+static SYSTEM_POWER_CAPABILITIES fake_caps;
+static int fake_suspend(int hibernate, int force, int disable_wake) {
+    assert(!hibernate && !force && !disable_wake && delayed == 1);
+    suspended++;
+    return !refuse;
+}
+#define CallNtPowerInformation(k,i,n,o,z) (*(SYSTEM_POWER_CAPABILITIES *)(o) = fake_caps, 0)
+#define LookupPrivilegeValueW(a,b,c) FALSE
+#define AdjustTokenPrivileges(a,b,c,d,e,f) FALSE
+#define SetSuspendState fake_suspend
+#define Sleep(ms) ((ms) == 50 ? ++pauses : ((ms) == 1000 ? ++delayed : -1))
 #include "../c/win_platform.c"
 
 static void broadcasts(void) {
@@ -86,5 +100,14 @@ static void processes(void) {
 int main(void) {
     processes();
     broadcasts();
+    assert(peek_win_power_caps() == 0);
+    fake_caps.SystemS3 = TRUE;
+    assert(peek_win_power_caps() == 1);
+    fake_caps.AoAc = TRUE;
+    assert(peek_win_power_caps() == 2);
+    assert(sleep_after_reply(NULL) == 1 && suspended == 1);
+    delayed = 0;
+    refuse = 1;
+    assert(!sleep_after_reply(NULL) && suspended == 2);
     puts("Windows provider fakes passed");
 }

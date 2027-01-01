@@ -774,7 +774,7 @@ int32_t peek_win_power_caps(void) {
     return 0;
 }
 
-int32_t peek_win_power_sleep(void) {
+static DWORD WINAPI suspend_pc(void *unused) {
     HANDLE tok = NULL;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
         LUID luid;
@@ -786,8 +786,27 @@ int32_t peek_win_power_sleep(void) {
             AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
         }
         CloseHandle(tok);
-    }
+    } else return 0;
     return SetSuspendState(FALSE, FALSE, FALSE) ? 1 : 0;
+}
+
+static DWORD WINAPI sleep_after_reply(void *unused) {
+    Sleep(1000);
+    return suspend_pc(NULL);
+}
+
+uint64_t peek_win_power_sleep(void) {
+    return (uintptr_t)CreateThread(NULL, 0, sleep_after_reply, NULL, 0, NULL);
+}
+
+// -1 pending, 0 refused, 1 ordinary resume. Consume a finished handle once.
+int32_t peek_win_sleep_result(uint64_t handle) {
+    HANDLE thread = (HANDLE)(uintptr_t)handle;
+    if (WaitForSingleObject(thread, 0) == WAIT_TIMEOUT) return -1;
+    DWORD result = 0;
+    GetExitCodeThread(thread, &result);
+    CloseHandle(thread);
+    return (int32_t)result;
 }
 
 int32_t peek_win_wake_timers_allowed(void) {

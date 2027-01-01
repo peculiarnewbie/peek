@@ -47,6 +47,10 @@ struct State {
     /// Wakes that woke nothing: the card they were for, and when.
     unwoken: Vec<(str, u64)>
     armed: Vec<Armed>
+    caps: i32 = 0
+    sleeping: Option<u64> = .None
+    pending: bool = false
+    worker: u64 = 0
 }
 
 fn mask(prefix: u64) -> u32 { if prefix == 0 { 0 } else { 0xffff_ffffu32 << (32 - prefix).to_u32() } }
@@ -206,12 +210,11 @@ fn State.act(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> Res
     if t != "sleep" && t != "wake" { return .Err("no request is called $t") }
     if s.view_only { return .Err("this machine is view-only") }
     if t == "sleep" {
-        if std.os.target() is .Windows {
-            if peek.win.Win.power_caps() == 0 { return .Err("this machine cannot sleep") }
-            if peek.win.Win.power_sleep() == 0 { return .Err("Windows refused to sleep") }
-            return .Ok("{\"t\":\"sleeping\"}")
-        }
-        return .Err("this machine cannot sleep")
+        if s.caps == 0 { return .Err("this machine cannot sleep") }
+        if s.worker != 0 || s.pending { return .Err("already going to sleep") }
+        s.pending = true
+        s.sleeping = .Some(now)
+        return .Ok("{\"t\":\"sleeping\"}")
     }
     s.wake(ask, lan, now)?
 }
@@ -258,7 +261,7 @@ fn State.info(s: State, lan: Vec<Net>) -> str needs { peek.win.Win } {
     w.field_str("t", "power")
     w.field_str("name", s.name)
     if std.os.target() is .Windows {
-        let caps = peek.win.Win.power_caps()
+        let caps = s.caps
         w.field_bool("sleep", caps != 0)
         if caps == 2 { w.field_str("standby", "modern") }
         else if caps == 1 { w.field_str("standby", "s3") }
@@ -321,6 +324,14 @@ fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> st
     w.key("items")
     w.begin_array()
     let busy = false
+    if s.sleeping is .Some(at) && now >= at && now - at < 30 {
+        w.begin_object()
+        w.field_str("kind", "text")
+        w.field_str("text", "Going to sleep…")
+        w.field_bool("busy", true)
+        w.end_object()
+        busy = true
+    }
     if !s.view_only && ask.opt_field("peers")? is .Some(peers) {
         let cur = peers
         while cur.next_elem()? is .Some(peer) {
@@ -405,8 +416,16 @@ pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.o
     let host = peek.pipe.Host.new()
     let s = State { name: name.clone(), view_only, wakes: [], unwoken: [], armed: [] }
     while true {
-        let m = host.hear(if s.armed.len() > 0 { 500 } else { -1 })?
+        let m = host.hear(if s.worker != 0 || s.armed.len() > 0 { 500 } else { -1 })?
         let now = unix_seconds()
+        if std.os.target() is .Windows && s.worker != 0 {
+            let result = peek.win.Win.sleep_result(s.worker)
+            if result >= 0 {
+                s.worker = 0
+                s.sleeping = .None
+                if result == 0 { peek.pipe.say(peek.pipe.LOG, 0, "power: Windows refused to sleep")? }
+            }
+        }
         for i in 0..s.armed.len() {
             if now < s.armed[i].at || s.armed[i].left == 0 { continue }
             let sent = send_wake(s.armed[i].mac, s.armed[i].local, s.armed[i].broadcast)
@@ -416,8 +435,23 @@ pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.o
         }
         s.armed.retain({ a => a.left > 0 })
         if m is .Some(m) && m.kind == peek.pipe.TEXT {
-            let answer = (try s.answer(std.json.Cursor.new(m.payload), networks(), now)).ok() ?? refused("not a request")
+            if std.os.target() is .Windows { s.caps = peek.win.Win.power_caps() }
+            let reply = try s.answer(std.json.Cursor.new(m.payload), networks(), now)
+            if reply is .Err(_) && s.pending {
+                s.pending = false
+                s.sleeping = .None
+            }
+            let answer = reply.ok() ?? refused("not a request")
             peek.pipe.say(peek.pipe.TEXT, m.channel, answer)?
+            // Only a successfully written reply may start the one-second delay.
+            if std.os.target() is .Windows && s.pending {
+                s.pending = false
+                s.worker = peek.win.Win.power_sleep()
+                if s.worker == 0 {
+                    s.sleeping = .None
+                    peek.pipe.say(peek.pipe.LOG, 0, "power: could not start sleep worker")?
+                }
+            }
         }
     }
 }
@@ -490,5 +524,18 @@ test "a view-only machine wakes nobody, and none leaves its network or sleeps" {
         assert s.answer(std.json.Cursor.new("{\"t\":\"wake\",\"mac\":\"$CARD\",\"addr\":\"192.168.1.9/24\",\"after\":301}"), lan, 5)?.contains("at most")
         assert s.answer(std.json.Cursor.new("{\"t\":\"peer\",\"do\":{\"t\":\"wake\",\"mac\":\"$CARD\",\"addr\":\"192.168.1.9/24\",\"after\":15}}"), lan, 5)? == "{\"t\":\"ok\"}"
         assert s.armed.len() == 1 && s.armed[0].at == 20 && s.wakes[0].at == 20
+    }
+}
+
+test "sleep is pending until the reply and the busy card expires after 30 seconds" {
+    provide { std.sys.Net.Live, std.os.Libc, peek.win.Win } {
+        let s = test_state(false)
+        let sleep = std.json.Cursor.new("{\"t\":\"do\",\"do\":{\"t\":\"sleep\"}}")
+        assert s.answer(sleep, [], 10)?.contains("cannot sleep") && !s.pending
+        s.caps = 2
+        assert s.answer(sleep, [], 10)?.contains("Going to sleep…") && s.pending && s.worker == 0
+        assert s.card(sleep, [], 39)?.contains("\"again\":2")
+        assert !s.card(sleep, [], 40)?.contains("Going to sleep")
+        assert s.answer(sleep, [], 41)?.contains("already going")
     }
 }
