@@ -1123,16 +1123,6 @@ static int64_t gdi_grab(WinOutput *o, uint8_t *out, size_t out_cap) {
     HDC screen = GetDC(NULL);
     if (!screen) return -1;
     HDC mem = CreateCompatibleDC(screen);
-    HBITMAP bmp = CreateCompatibleBitmap(screen, (int)o->w, (int)o->h);
-    if (!mem || !bmp) {
-        if (bmp) DeleteObject(bmp);
-        if (mem) DeleteDC(mem);
-        ReleaseDC(NULL, screen);
-        return -1;
-    }
-    HGDIOBJ prev = SelectObject(mem, bmp);
-    BOOL copied = prev && BitBlt(mem, 0, 0, (int)o->w, (int)o->h, screen, o->x, o->y, SRCCOPY | CAPTUREBLT);
-    if (prev) SelectObject(mem, prev);
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1141,11 +1131,23 @@ static int64_t gdi_grab(WinOutput *o, uint8_t *out, size_t out_cap) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    int rows = copied ? GetDIBits(mem, bmp, 0, o->h, out, &bi, DIB_RGB_COLORS) : 0;
+    void *pixels = NULL;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return -1;
+    }
+    HGDIOBJ prev = SelectObject(mem, bmp);
+    BOOL copied = prev && BitBlt(mem, 0, 0, (int)o->w, (int)o->h, screen, o->x, o->y, SRCCOPY | CAPTUREBLT)
+                       && GdiFlush();
+    if (copied) memcpy(out, pixels, need);
+    if (prev) SelectObject(mem, prev);
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
-    return rows == (int)o->h ? (int64_t)need : -1;
+    return copied ? (int64_t)need : -1;
 }
 
 // Duplication returns the unrotated surface. GDI already gives upright pixels.
