@@ -8,6 +8,7 @@ pub struct Client {
     heard_at: u64
     pinged_at: u64 = 0
     inbox: std.bytes.Bytes
+    pending: Option<peek.http.Pending> = .None
     out: std.bytes.Bytes
     out_at: u64 = 0
     /// The socket is open, and its token was right.
@@ -138,6 +139,7 @@ pub struct Asking {
 
 pub struct Upload {
     started_at: u64
+    chunks: Option<peek.http.Chunks>
     fd: i32
     path: str
     left: u64

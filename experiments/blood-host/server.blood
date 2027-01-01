@@ -242,9 +242,17 @@ fn Server.take(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C,
 
 fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env } {
     if s.clients[i].inbox.len() == 0 { return false }
-    match peek.http.parse(s.clients[i].inbox) {
+    let pending = s.clients[i].pending.take()
+    let parsed = peek.http.receive(mut s.clients[i].inbox, mut pending)
+    s.clients[i].pending = move pending
+    match move parsed {
         .Partial => false,
-        .Bad => {
+        .TooLarge => {
+            peek.http.push_response(mut s.clients[i].out, "413 Payload Too Large", "text/plain", "Connection: close\r\n", "")
+            s.clients[i].closing = true
+            false
+        },
+        .Bad | .Chunked { .. } => {
             peek.http.push_response(mut s.clients[i].out, "400 Bad Request", "text/plain", "Connection: close\r\n", "")
             s.clients[i].closing = true
             false

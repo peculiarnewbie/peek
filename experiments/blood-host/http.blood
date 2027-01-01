@@ -4,7 +4,7 @@ namespace peek.http
 
 /// Longest request head read.
 pub const MAX_HEAD: u64 = 16384
-const MAX_BODY: u64 = 65536
+const MAX_BODY: u64 = 2 << 20
 
 pub struct Request {
     method: str
@@ -17,6 +17,7 @@ pub struct Request {
     upgrade: bool = false
     gzip: bool = false
     br: bool = false
+    chunked: bool = false
     close: bool = false
     /// The token of an `Authorization: Bearer` header.
     bearer: str = ""
@@ -34,7 +35,9 @@ pub struct Request {
 pub enum Parsed {
     Request { request: Request, size: u64 }
     StreamUpload { request: Request, head_size: u64, content_length: u64 }
+    Chunked { request: Request, head_size: u64 }
     Partial
+    TooLarge
     Bad
 }
 
@@ -47,6 +50,7 @@ pub fn parse(buf: [u8]) -> Parsed {
     let first = lines[0].split(" ")
     if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad }
     let body: u64 = 0
+    let has_length = false
     let r = Request { method: first[0].clone(), path: first[1].clone(), query: "", body: [] }
     if (try r.path.split_once("?")).ok() is .Some(p) {
         r.query = p.after.clone()
@@ -54,6 +58,7 @@ pub fn parse(buf: [u8]) -> Parsed {
     }
     for i in 1..lines.len() {
         let .Ok(p) = (try lines[i].split_once(":")) else { return .Bad }
+        if p.before.is_empty() || p.before.trim() != p.before { return .Bad }
         let name = std.text.ascii_lower_str(p.before)
         let value = p.after.trim()
         if name == "host" {
@@ -78,10 +83,10 @@ pub fn parse(buf: [u8]) -> Parsed {
                 if std.text.ascii_lower_str(tok.trim()) == "close" { r.close = true }
             }
         } else if name == "content-length" {
+            if has_length || r.chunked || value.is_empty() { return .Bad }
+            for j in 0..value.len() { if value.byte(j) < 48 || value.byte(j) > 57 { return .Bad } }
+            has_length = true
             body = std.num.parse_u64(value) ?? return .Bad
-            let is_stream = r.method == "POST" && r.path.starts_with("/api/operations/") && r.path.ends_with("/file")
-            let limit = if is_stream { peek.operations.MAX_FILE_SIZE } else { MAX_BODY }
-            if body > limit { return .Bad }
         } else if name == "content-type" {
             r.content_type = value.clone()
         } else if name == "x-peek-grant" {
@@ -95,12 +100,16 @@ pub fn parse(buf: [u8]) -> Parsed {
         } else if name == "access-control-request-private-network" {
             r.private_network = true
         } else if name == "transfer-encoding" {
-            return .Bad
+            if has_length || r.chunked || first[2] != "HTTP/1.1" || std.text.ascii_lower_str(value) != "chunked" { return .Bad }
+            r.chunked = true
         }
     }
     if r.method == "POST" && r.path.starts_with("/api/operations/") && r.path.ends_with("/file") {
+        if body > peek.operations.MAX_FILE_SIZE { return .TooLarge }
         return .StreamUpload { request: move r, head_size: end + 4, content_length: body }
     }
+    if r.chunked { return .Chunked { request: move r, head_size: end + 4 } }
+    if body > MAX_BODY { return .TooLarge }
     if buf.len() - end - 4 < body { return .Partial }
     r.body = buf[end + 4..end + 4 + body].to_vec()
     .Request { request: move r, size: end + 4 + body }
@@ -285,7 +294,8 @@ test "a request's line and headers are read" {
     assert parse("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcd") is .Partial
     assert parse("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcdef") is .Request { size, .. } && size == 43
     assert parse("POST / HTTP/1.1\r\nAuthorization: bearer  a1 \r\nContent-Length: 2\r\n\r\nhi") is .Request { request, .. } && request.bearer == "a1" && request.body == b"hi"
-    assert parse("POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n") is .Bad
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n") is .Partial
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 2097153\r\n\r\n") is .TooLarge
     assert parse("nonsense\r\n\r\n") is .Bad
 }
 

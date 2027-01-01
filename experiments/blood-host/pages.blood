@@ -343,7 +343,7 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
         s.clients[i].closing = true
         return
     }
-    if content_length != file.size {
+    if !r.chunked && content_length != file.size {
         s.answer(i, r, "400 Bad Request", JSON, refusal("file size"))
         s.clients[i].closing = true
         return
@@ -377,6 +377,7 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
         fd,
         path: temp_path,
         started_at: now,
+        chunks: if r.chunked { .Some(peek.http.Chunks {}) } else { .None },
         left: file.size,
         provider: name,
         client_id,
@@ -415,29 +416,36 @@ test "receiving more bytes cannot extend an upload beyond two minutes" {
 /// recheck pairing/provider and dispatch the operation.
 fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(u) = s.clients[i].upload.take() else { return }
-    if upload_expired(u.started_at, now) {
+    let decoded = std.bytes.Bytes.new()
+    let chunked = u.chunks is .Some(_)
+    let complete = false
+    let invalid = upload_expired(u.started_at, now)
+    if !invalid && u.chunks.take() is .Some(chunks) {
+        match chunks.upload(mut s.clients[i].inbox, mut decoded, u.left) {
+            .Err(_) => invalid = true,
+            .Ok(done) => complete = done,
+        }
+        u.chunks = .Some(move chunks)
+    }
+    if invalid {
         close(u.fd)
         let _ = try std.sys.Fs.remove(u.path)
         peek.http.push_response(mut s.clients[i].out, "400 Bad Request", JSON, u.head, refusal("incomplete or oversized file"))
         s.clients[i].closing = true
         return
     }
+    let take = if chunked { decoded.len() } else { std.num.min(u.left, s.clients[i].inbox.len()) }
     let failed = false
-    while u.left > 0 && s.clients[i].inbox.len() > 0 {
-        let take = std.num.min(u.left, s.clients[i].inbox.len())
-        let at: u64 = 0
-        while at < take {
-            let wrote = try std.os.Libc.write(u.fd, s.clients[i].inbox.view_range(at, take))
-            match wrote {
-                .Ok(n) if n > 0 => { at += n.to_u64() },
-                _ => { failed = true; break },
-            }
+    let at = 0u64
+    while at < take {
+        let data = if chunked { decoded.view_range(at, take) } else { s.clients[i].inbox.view_range(at, take) }
+        match try std.os.Libc.write(u.fd, data) {
+            .Ok(n) if n > 0 => { at += n.to_u64() },
+            _ => { failed = true; break },
         }
-        s.clients[i].inbox.consume(at)
-        u.left -= at
-        s.clients[i].heard_at = now
-        if failed { break }
     }
+    if !chunked { s.clients[i].inbox.consume(at) }
+    u.left -= at
     if failed {
         close(u.fd)
         let _ = try std.sys.Fs.remove(u.path)
@@ -445,7 +453,7 @@ fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.
         s.clients[i].closing = true
         return
     }
-    if u.left > 0 {
+    if u.left > 0 || (chunked && !complete) {
         s.clients[i].upload = .Some(move u)
         return
     }
