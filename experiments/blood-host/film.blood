@@ -72,6 +72,20 @@ pub fn Film.close(move f: Film) needs { std.os.Libc } {
 
 test "a buffer is mapped once, shows what is written later, and can be replaced" {
     provide { std.os.Libc, peek.sys.C } {
+        if std.os.target() is .Windows {
+            // DXGI writes to owned buffers instead of a compositor's memfd.
+            let f = Film.new()
+            f.ensure_buf(1, 3)
+            f.bufs[1][0] = 7
+            f.ensure_buf(1, 3)
+            assert f.view(0).len() == 0 && f.view(1)[0] == 7 && f.view(9).len() == 0
+            f.ensure_buf(1, 6)
+            assert f.view(1).len() == 6 && f.view(1)[0] == 0
+            f.clear()
+            assert f.view(1).len() == 0
+            f.close()
+            return
+        }
         let a = peek.sys.memfd_with(b"one")?
         let b = peek.sys.memfd_with(b"second")?
         let f = Film.new()

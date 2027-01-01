@@ -240,6 +240,8 @@ test "descriptors are found in a control block" {
 }
 
 test "a message arrives with its descriptor" {
+    // SCM_RIGHTS is only used to share Wayland buffers on Linux.
+    if !(std.os.target() is .Linux) { return }
     provide { C, std.os.Libc } {
         let (r, w) = pipe()?
         let scratch = Scratch.new()?
