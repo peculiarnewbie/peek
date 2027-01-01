@@ -955,16 +955,42 @@ fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.F
 }
 
 /// The plugins page's requests: a view-only machine only shows.
+fn Plugins.denial(p: Plugins, t: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if t == "list" { return "" }
+    if p.view_only { return "this machine is view-only" }
+    let changes = t == "settings" || t == "remove" || t == "inspect" || t == "install" || t == "update"
+    if changes && !p.remote_install() {
+        return "Installing and changing plugins from a browser is turned off on this machine. On it, `peek plugin remote-install on` turns it on."
+    }
+    ""
+}
+
+test "browser plugin permissions for every action" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for view in [false, true] {
+            let p = Plugins.new("/c", view, "")
+            std.sys.Fs.make_dir_all("/c")?
+            for remote in [false, true] {
+                assert p.set_remote_install(remote) == ""
+                assert p.denial("list") == ""
+                for t in ["on", "restart"] { assert (p.denial(t) != "") == view }
+                for t in ["settings", "remove", "inspect", "install", "update"] {
+                    assert (p.denial(t) != "") == (view || !remote)
+                }
+            }
+        }
+    }
+}
+
 pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cursor, now: u64) -> str
     needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.json.Bad } {
     let t = ask.str_or("t", "")?
     if t == "list" { return p.list(ask.bool_or("summary", false)?) }
     let mark = if ask.opt_field("ref")? is .Some(r) { std.text.from_utf8_lossy(r.raw()?) } else { "null" }
     let name = ask.str_or("name", "")?
-    let why = ""
-    if p.view_only {
-        why = "this machine is view-only"
-    } else if t == "on" {
+    let why = p.denial(t)
+    if why != "" { return reply(mark, why) }
+    if t == "on" {
         why = p.set_on(name, ask.bool_or("on", true)?)
         if why.len() == 0 { p.apply(mut poll, "") }
     } else if t == "restart" {
@@ -978,60 +1004,52 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
         why = p.remove(name, ask.bool_or("purge", false)?)
         p.apply(mut poll, "")
     } else if t == "inspect" {
-        if !p.remote_install() {
-            why = "installing plugins from a browser is turned off on this machine (peek-blood plugin remote-install on)"
-        } else {
-            let from = ask.str_or("from", "")?
-            match p.fetch(from, now) {
-                .Err(e) => { why = e },
-                .Ok(st) => {
-                    let reply = p.describe_staged(st, mark)
-                    p.staged.push(move st)
-                    return reply
-                },
-            }
+        let from = ask.str_or("from", "")?
+        match p.fetch(from, now) {
+            .Err(e) => { why = e },
+            .Ok(st) => {
+                let reply = p.describe_staged(st, mark)
+                p.staged.push(move st)
+                return reply
+            },
         }
     } else if t == "install" {
-        if !p.remote_install() {
-            why = "installing plugins from a browser is turned off on this machine (peek-blood plugin remote-install on)"
-        } else {
-            let id = ask.str_or("id", "")?
-            match p.take_staged(id, now) {
-                .None => { why = "look at it again first: the staged plugin expired" },
-                .Some(st) => match p.install_from_staged(st, now) {
-                    .Err(e) => { why = e },
-                    .Ok(_) => p.apply(mut poll, ""),
-                },
-            }
+        let id = ask.str_or("id", "")?
+        match p.take_staged(id, now) {
+            .None => { why = "look at it again first: the staged plugin expired" },
+            .Some(st) => match p.install_from_staged(st, now) {
+                .Err(e) => { why = e },
+                .Ok(_) => p.apply(mut poll, ""),
+            },
         }
     } else if t == "update" {
-        if !p.remote_install() {
-            why = "installing plugins from a browser is turned off on this machine (peek-blood plugin remote-install on)"
+        let id = ask.str_or("id", "")?
+        if id.len() > 0 {
+            match p.take_staged(id, now) {
+                .None => { why = "look at it again first: the staged plugin expired" },
+                .Some(st) => {
+                    let target = st.name.clone()
+                    if p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
+                    match p.update_from_staged(st, now) {
+                        .Err(e) => { why = e },
+                        .Ok(_) => p.apply(mut poll, target),
+                    }
+                },
+            }
         } else {
-            let id = ask.str_or("id", "")?
-            if id.len() > 0 {
-                match p.take_staged(id, now) {
-                    .None => { why = "look at it again first: the staged plugin expired" },
-                    .Some(st) => {
-                        let target = st.name.clone()
-                        if p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
-                        match p.update_from_staged(st, now) {
-                            .Err(e) => { why = e },
-                            .Ok(_) => p.apply(mut poll, target),
-                        }
-                    },
-                }
-            } else {
-                if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
-                match p.update_plugin(name, .None, now) {
-                    .Err(e) => { why = e },
-                    .Ok(_) => p.apply(mut poll, name),
-                }
+            if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
+            match p.update_plugin(name, .None, now) {
+                .Err(e) => { why = e },
+                .Ok(_) => p.apply(mut poll, name),
             }
         }
     } else {
         why = "the plugins page does not know that"
     }
+    reply(mark, why)
+}
+
+fn reply(mark: str, why: str) -> str {
     if why.len() == 0 { "{\"t\":\"ok\",\"ref\":$mark}" } else { "{\"t\":\"error\",\"ref\":$mark,\"why\":${std.json.encode(why)}}" }
 }
 
