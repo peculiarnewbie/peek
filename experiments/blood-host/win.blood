@@ -402,3 +402,19 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
     let fw = firewall_rule_args(9320)
     assert fw.contains("localport=9320") && fw.contains("profile=private")
 }
+
+test "Windows extended function, international, browser and keypad codes match Rust" {
+    for i in 13u64..24u64 {
+        assert lookup_key("F$i") == .Some(.Scan { code: (0x64 + i - 13).to_u16(), extended: false })
+    }
+    let scans: Vec<(str,u16)> = [
+        ("NumLock",0x45), ("NumpadEqual",0x59), ("KanaMode",0x70), ("Lang2",0x71), ("Lang1",0x72),
+        ("IntlRo",0x73), ("F24",0x76), ("Convert",0x79), ("NonConvert",0x7b), ("IntlYen",0x7d), ("NumpadComma",0x7e),
+    ]
+    for entry in scans { assert lookup_key(entry.0) == .Some(.Scan { code: entry.1, extended: false }) }
+    let browser: Vec<(str,u16)> = [
+        ("BrowserBack",0xa6), ("BrowserForward",0xa7), ("BrowserRefresh",0xa8), ("BrowserSearch",0xaa), ("BrowserHome",0xac),
+    ]
+    for entry in browser { assert lookup_key(entry.0) == .Some(.Virtual { vk: entry.1 }) }
+    assert lookup_key("F25") is .None
+}

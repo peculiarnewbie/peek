@@ -13,7 +13,7 @@ const KEEP_LOG: u64 = 40
 /// Lines of each run's stderr that go to the host's log too.
 const TO_LOG: u64 = 20
 const MAX_LINE: u64 = 1000
-const MAX_ABOUT: u64 = 4096
+pub const MAX_ABOUT: u64 = 4096
 /// Read from it at a time, before others have their turn.
 const TURN: u64 = 1 << 20
 /// Waiting for it to read: more, and it never will.

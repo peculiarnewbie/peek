@@ -33,6 +33,12 @@ asset('page_sdk.js',readFileSync(resolve(root,'src/page_sdk.js')));
 for (const [key,path] of [['plugins.html','src/plugins.html'],['files.html','apps/files/page/index.html'],['processes.html','apps/processes/page/index.html']])
   data.set(key,readFileSync(resolve(root,path)));
 
+// Shared with the Rust host so plugin init always gets matching SDKs.
+for (const name of ['provider.mjs','provider.py','index.html','tsconfig.json'])
+  data.set('template/'+name,readFileSync(resolve(root,'src/plugin_template',name)));
+for (const name of ['page.d.ts','peek.mjs','peek.d.mts','peek.py'])
+  data.set('template/'+name,readFileSync(resolve(root,'sdk',name)));
+
 const lines:string[]=[], entries:string[]=[];
 for (const [key,bytes] of data) {
   const id='asset_'+entries.length;

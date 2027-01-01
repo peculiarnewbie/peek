@@ -1,0 +1,167 @@
+/// Static plugin checks share the host manifest reader. No catalog, writes
+/// or child processes, even for an invalid plugin.
+namespace peek.plugins
+
+@derive(std.Json)
+pub struct Report {
+    name: Option<str> = .None
+    program: Option<str> = .None
+    errors: Vec<str>
+    warnings: Vec<str>
+}
+
+fn printable(value: str) -> str {
+    let out = ""
+    for c: u32 in value.chars() { out.push_scalar(if c < 32 || (c >= 127 && c <= 159) { 0xfffd } else { c }) }
+    out
+}
+
+pub fn Report.show_report(r: Report) needs { std.sys.Stdio } {
+    for e in r.errors { std.sys.Stdio.eprintln("error: ${printable(e)}") }
+    for w in r.warnings { std.sys.Stdio.eprintln("warning: ${printable(w)}") }
+    if !r.errors.is_empty() { std.sys.Stdio.eprintln("Plugin check failed."); return }
+    let path = if r.program is .Some(p) { " (program: ${printable(p)})" } else { "" }
+    std.sys.Stdio.write_out("${r.name ?? ""} passed static checks$path\n") ?? ()
+}
+
+fn regular(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File
+}
+
+fn has_index(dir: str) -> bool needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(dir) ?? return false
+    let index = std.sys.Fs.resolve("$dir/index.html") ?? return false
+    (index.starts_with("$root/") || index.starts_with("$root\\")) && regular(index)
+}
+
+fn direct_script(words: Vec<str>) -> bool {
+    if words.len() < 2 || words[1].starts_with("-") { return false }
+    let base = words[0].clone()
+    for sep in ["/", "\\"] {
+        let parts = base.split(sep)
+        base = parts[parts.len() - 1].clone()
+    }
+    if base.ends_with(".exe") { base = base[..base.len()-4].clone() }
+    if base == "python" || base == "python3" || base == "py" { return words[1].ends_with(".py") || words[1].ends_with(".pyw") }
+    if base == "node" || base == "bun" {
+        for ext in [".js",".mjs",".cjs",".ts",".mts",".cts",".jsx",".tsx"] {
+            if words[1].ends_with(ext) { return true }
+        }
+    }
+    false
+}
+
+fn Report.executable(mut r: Report, field: str, path: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? { r.errors.push("$field: cannot read $path"); return }
+    if st.kind != .File || (std.os.target() is .Linux && st.mode != 0 && st.mode & 0o111 == 0) {
+        r.errors.push("$field: $path is not an executable file")
+    }
+}
+
+fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let fields = c
+    let known: Vec<str> = ["manifest_version","provider_protocol","name","version","description","run","needs","settings","on_by_default"]
+    let seen: Vec<str> = []
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !known.contains(key) { r.warnings.push("$MANIFEST: unknown field $key is ignored") }
+        else if seen.contains(key) { r.errors.push("$MANIFEST: duplicate field $key") }
+        seen.push(key)
+    }
+    if !fields.at_end() { r.errors.push("$MANIFEST: trailing data"); return }
+    r.name = .Some(c.field("name")?.as_str()?)
+    let empty = State { off: [], on: [], settings: [], sources: [], links: [], installations: [] }
+    match read_manifest(text, dir, "", empty)? {
+        .Err(why) => r.errors.push(why),
+        .Ok(spec) => {
+            let path = spec.program.words[0]
+            r.executable("run[0]", path)
+            r.program = .Some(path.clone())
+        },
+    }
+    let count = 0u64
+    for _: u32 in c.str_or("version", "")?.chars() { count += 1 }
+    if count > 64 { r.errors.push("version is longer than 64 characters") }
+    let words = strings(c, "run")?
+    if direct_script(words) {
+        let script = words[1]
+        if !regular(if is_abs(script) { script } else { "$dir/$script" }) { r.errors.push("run[1]: provider script not found: $script") }
+    }
+    for need in strings(c, "needs")? {
+        if need.trim().is_empty() { r.errors.push("needs: expected a program name"); continue }
+        if words.len() > 0 && words[0] == need && !need.contains("/") && !need.contains("\\") { continue }
+        if program(need, ".") is .Some(path) { r.executable("needs", path) }
+        else { r.errors.push("needs: program not found: $need") }
+    }
+    if has_dependencies(dir) && !((try std.sys.Fs.stat("$dir/node_modules")) is .Ok(st) && st.kind == .Dir) {
+        r.warnings.push("package.json declares dependencies but node_modules is missing")
+    }
+}
+
+fn Report.about(mut r: Report, dir: str, text: str) needs { std.sys.Fs } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let fields = c
+    while fields.next_field()? is .Some(_) {}
+    if !fields.at_end() { r.errors.push("ABOUT: trailing data"); return }
+    for key in ["places", "events"] {
+        let known: Vec<str> = if key == "places" { ["card","page","toolbar"] } else { ["screen"] }
+        for item in strings(c, key)? {
+            if !known.contains(item) { r.warnings.push("ABOUT.$key: unknown value $item") }
+        }
+    }
+    if c.opt_field("peers")? is .Some(p) && p.kind()? != .Bool { r.errors.push("ABOUT.peers: expected true or false") }
+    if c.opt_field("page")? is .Some(p) {
+        let path = p.as_str()?
+        if path.is_empty() || !has_index(if is_abs(path) { path } else { "$dir/$path" }) {
+            r.errors.push("ABOUT.page: expected index.html inside $path")
+        }
+    }
+    if c.opt_field("remote")? is .Some(remote) && peek.operations.RemoteSpec.parse("", remote) is .None {
+        r.errors.push("ABOUT.remote: invalid operation declaration")
+    }
+}
+
+fn text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+pub fn check_plugin(dir: str, about: str) -> Report needs { std.sys.Env, std.sys.Fs } {
+    let r = Report { errors: [], warnings: [] }
+    let manifest = "$dir/$MANIFEST"
+    if !regular(manifest) { r.errors.push("$manifest: expected a regular file") }
+    else if text_file(manifest) is .Some(text) {
+        if (try r.source(dir, text)) is .Err(_) { r.errors.push("$MANIFEST: malformed JSON or invalid field type") }
+    } else { r.errors.push("cannot read $manifest") }
+    if about.is_empty() {
+        if (try std.sys.Fs.stat("$dir/page")) is .Ok(st) && st.kind == .Dir && !has_index("$dir/page") {
+            r.warnings.push("page/index.html is missing or outside the page folder")
+        }
+    } else if (try std.sys.Fs.stat(about)) is .Ok(st) && st.kind == .File && st.len <= peek.provider.MAX_ABOUT {
+        if text_file(about) is .Some(text) {
+            if (try r.about(dir, text)) is .Err(_) { r.errors.push("ABOUT: malformed JSON or invalid field type") }
+        } else { r.errors.push("cannot read $about") }
+    } else { r.errors.push("ABOUT: expected a regular file of at most ${peek.provider.MAX_ABOUT} bytes") }
+    r
+}
+
+test "plugin check reads manifests and saved announcements without executing code" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/p/page")?
+        std.sys.write_text("/p/run", "not a real program")?
+        std.sys.write_text("/p/$MANIFEST", r#"{"name":"jobs","run":["./run"],"typo":1}"#)?
+        let r = check_plugin("/p", "")
+        assert r.errors.is_empty() && r.warnings.len() == 2 && r.name == .Some("jobs")
+        std.sys.write_text("/about", r#"{"places":["card","unknown"],"page":"page","peers":0,"remote":{}}"#)?
+        let bad = check_plugin("/p", "/about")
+        assert bad.errors.len() == 3 && bad.warnings.len() == 2
+        std.sys.write_text("/p/page/index.html", "ok")?
+        std.sys.write_text("/about", r#"{"page":"page","events":["screen"],"peers":false}"#)?
+        assert check_plugin("/p", "/about").errors.is_empty()
+        std.sys.write_text("/p/$MANIFEST", r#"{"name":"files","run":["node","missing.js"]}"#)?
+        assert check_plugin("/p", "").errors.len() >= 2
+        assert !check_plugin("/missing", "").errors.is_empty()
+        assert printable("a\nb") == "a�b"
+    }
+}

@@ -1,0 +1,92 @@
+/// Numbered host logs for local CLI readers. Keep console URLs with
+/// credentials out of this stream. Batch file writes between poll turns.
+namespace peek.server
+
+pub const RECENT_LINES: u64 = 1000
+
+pub struct Log {
+    path: str
+    last: u64 = 0
+    lines: Vec<str>
+    pending: Vec<str>
+}
+
+fn append_log(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+}
+
+pub fn Log.new(file: str) -> Log needs { std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    if !file.is_empty() {
+        if (try append_log(file, "")) is .Ok(_) {
+            path = std.sys.Fs.resolve(file) ?? file.clone()
+        } else { std.sys.Stdio.eprintln("cannot write log file $file") }
+    }
+    Log { path, lines: [], pending: [] }
+}
+
+pub fn Log.note(mut l: Log, text: str) {
+    if text.is_empty() { return }
+    // Bound queued diagnostics even if a peer sends many events in one read.
+    if l.pending.len() == RECENT_LINES { l.pending.push("further messages in this batch omitted"); return }
+    if l.pending.len() > RECENT_LINES { return }
+    let line = ""
+    for c: u32 in text.chars() {
+        if line.len() >= 2048 { line.push("…"); break }
+        line.push_scalar(if c < 32 || (c >= 127 && c <= 159) { 32 } else { c })
+    }
+    l.pending.push(line)
+}
+
+fn Log.flush(mut l: Log) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if l.pending.len() == 0 { return }
+    let wall = std.sys.Clock.wall()
+    let stamp = std.time.format_civil(std.time.local(wall) ?? std.time.utc(wall), "%T")
+    let block = ""
+    for msg in l.pending {
+        let line = "$stamp $msg"
+        std.sys.Stdio.eprintln(line)
+        if !l.path.is_empty() { block.push("$line\n") }
+        if l.last < RECENT_LINES { l.lines.push(line) } else { l.lines[l.last % RECENT_LINES] = line }
+        l.last += 1
+    }
+    l.pending.clear()
+    if !l.path.is_empty() && (try append_log(l.path, block)) is .Err(_) {
+        std.sys.Stdio.eprintln("cannot append to ${l.path}")
+        l.path = ""
+    }
+}
+
+fn Log.recent(l: Log, after: u64, limit: u64) -> str {
+    let count = if after >= l.last { 0u64 } else { std.num.min(l.last - after, std.num.min(limit, l.lines.len())) }
+    let lines: Vec<str> = []
+    for n in l.last - count..l.last { lines.push(l.lines[n % RECENT_LINES].clone()) }
+    let file = if l.path.is_empty() { "null" } else { std.json.encode(l.path) }
+    "{\"last\":${l.last},\"lines\":${std.json.encode(lines)},\"file\":$file}"
+}
+
+test "log queries keep the last thousand in order, apply after and limit and append to the file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.write_text("/file", "earlier\n")?
+        let l = Log.new("/file")
+        for i in 1..1004u64 {
+            l.note("event $i")
+            if i == 500 { l.flush() }
+        }
+        l.flush()
+        assert std.sys.Fs.read_text("/file")?.starts_with("earlier\n00:00:00 event 1\n")
+        let all = std.json.Cursor.new(l.recent(0, 5000))
+        let lines = all.field("lines")?.decode<Vec<str>>()?
+        assert lines.len() == 1000 && lines[0] == "00:00:00 event 4"
+        assert lines[999] == "00:00:00 event 1003"
+        assert l.recent(1002, 50) == l.recent(0, 1)
+        assert l.recent(1004, 50) == l.recent(0, 0)
+        assert all.field("last")?.as_u64()? == 1003
+        l.note("a\nb")
+        l.flush()
+        assert l.recent(1003, 1).contains("a b")
+    }
+}

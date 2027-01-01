@@ -11,6 +11,7 @@ const MAX_PAGE_OUT: u64 = 16 << 20
 const DOWNLOAD_WAITS: u64 = 600_000 * MS
 /// Maximum concurrent cross-machine file uploads.
 const MAX_UPLOADS: u64 = 4
+const UPLOAD_WITHIN: u64 = 120_000 * MS
 const VIEW_ONLY: str = "this machine is view-only"
 const JSON: str = "application/json"
 
@@ -71,7 +72,7 @@ fn without_token(body: [u8]) -> (str, str) fails { std.json.Bad } {
 /// and pages under /p. False when it is none of them.
 fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -> bool
     needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if r.path.starts_with("/p/") && r.path != "/p/_sdk.js" && r.method == "GET" {
+    if r.path.starts_with("/p/") && r.path != "/p/_sdk.js" && (r.method == "GET" || r.method == "HEAD") {
         s.serve_page(i, r)
         return true
     }
@@ -156,6 +157,15 @@ fn format_operation_answer(payload: [u8]) -> (str, str) {
     parsed.ok() ?? ("502 Bad Gateway", refusal("invalid provider response"))
 }
 
+test "oversized operation replies are refused before forwarding" {
+    let response = r#"{"t":"result","value":1}"#
+    while response.len() < 16384 { response.push(" ") }
+    let (ok, _) = format_operation_answer(response)
+    response.push(" ")
+    let (bad, _) = format_operation_answer(response)
+    assert ok == "200 OK" && bad == "502 Bad Gateway"
+}
+
 /// POST /api/operations/{name}: describe, grant, or invoke a browser-mediated
 /// cross-machine operation (matching src/server.rs::operation).
 fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: str, now: u64)
@@ -168,6 +178,10 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
         s.answer(i, r, "403 Forbidden", JSON, refusal("paired browser required"))
         return
     }
+    let request = peek.operations.Request.parse(r.body) ?? {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
+        return
+    }
     let .Some(at) = s.plugins.at(name) else {
         s.answer(i, r, "404 Not Found", JSON, refusal("no such provider"))
         return
@@ -176,12 +190,9 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
         s.answer(i, r, "404 Not Found", JSON, refusal("provider has no operations"))
         return
     }
-    let c = std.json.Cursor.new(r.body)
-    let t = (try c.str_or("t", "")).ok() ?? ""
-    if t == "describe" {
-        let ticket = (try c.str_or("ticket", "")).ok() ?? ""
-        if ticket.len() > 0 {
-            let holder = s.pairing.holder(s.scope(name), ticket, unix_seconds()) ?? ""
+    if request is .Describe { ticket } {
+        if ticket is .Some(ticket_value) {
+            let holder = s.pairing.holder(s.scope(name), ticket_value, unix_seconds()) ?? ""
             if holder != client_id {
                 s.answer(i, r, "403 Forbidden", JSON, refusal("ticket"))
                 return
@@ -191,41 +202,14 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
         s.answer(i, r, "200 OK", JSON, body)
         return
     }
-    if t == "grant" {
-        let source = (try c.str_or("source", "")).ok() ?? ""
-        let inst = (try c.str_or("installation", "")).ok() ?? ""
-        let contract = (try c.str_or("contract", "")).ok() ?? ""
-        let op_name = (try c.str_or("operation", "")).ok() ?? ""
-        let eff_s = (try c.str_or("effect", "")).ok() ?? ""
-        let effect = peek.operations.Effect.parse(eff_s) ?? {
-            s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
-            return
-        }
+    if request is .Grant { source, inst, contract, op_name, effect, args_json, file } {
         if !peek.operations.source_ok(source, s.pairing.host_id) {
             s.answer(i, r, "400 Bad Request", JSON, refusal("source"))
             return
         }
-        let args_json = "{}"
-        if (try c.opt_field("args")).ok() is .Some(.Some(av)) {
-            args_json = std.text.from_utf8_lossy((try av.raw()).ok() ?? b"{}")
-        }
-        if args_json.len() > peek.operations.MAX_ARGS {
-            s.answer(i, r, "400 Bad Request", JSON, refusal("arguments too large"))
+        if file is .Some(meta) && meta.validate() is .Err(why) {
+            s.answer(i, r, "400 Bad Request", JSON, refusal(why))
             return
-        }
-        let file: Option<peek.operations.FileMeta> = .None
-        if (try c.opt_field("file")).ok() is .Some(.Some(fv)) {
-            let is_null = (try fv.kind()).ok() is .Some(.Null)
-            if !is_null {
-                let fname = (try fv.str_or("name", "")).ok() ?? ""
-                let fsize = (try fv.u64_or("size", 0)).ok() ?? 0
-                let meta = peek.operations.FileMeta { name: fname, size: fsize }
-                if meta.validate() is .Err(why) {
-                    s.answer(i, r, "400 Bad Request", JSON, refusal(why))
-                    return
-                }
-                file = .Some(move meta)
-            }
         }
         let .Some(declared) = spec.find(op_name) else {
             s.answer(i, r, "409 Conflict", JSON, refusal("operation changed or unavailable"))
@@ -241,7 +225,8 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
             return
         }
         let grant = peek.operations.Grant {
-            spec: spec.clone(), client: client_id, source, operation: op_name, args_json, file: move file,
+            spec: spec.clone(), client: client_id, source: source.clone(), operation: op_name.clone(),
+            args_json: args_json.clone(), file: file.clone(),
         }
         match s.operations.issue(move grant, now) {
             .Some(tok) => s.answer(i, r, "200 OK", JSON, "{\"t\":\"grant\",\"grant\":${std.json.encode(tok)}}"),
@@ -249,9 +234,7 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
         }
         return
     }
-    if t == "invoke" {
-        let grant_tok = (try c.str_or("grant", "")).ok() ?? ""
-        let source = (try c.str_or("source", "")).ok() ?? ""
+    if request is .Invoke { grant_tok, source } {
         let .Some(approved) = s.operations.take(grant_tok, client_id, source, spec, false, now) else {
             s.answer(i, r, "403 Forbidden", JSON, refusal("grant invalid, expired or already used"))
             return
@@ -360,7 +343,7 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
         s.clients[i].closing = true
         return
     }
-    if content_length != file.size {
+    if !r.chunked && content_length != file.size {
         s.answer(i, r, "400 Bad Request", JSON, refusal("file size"))
         s.clients[i].closing = true
         return
@@ -393,6 +376,8 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
     s.clients[i].upload = .Some(peek.client.Upload {
         fd,
         path: temp_path,
+        started_at: now,
+        chunks: if r.chunked { .Some(peek.http.Chunks {}) } else { .None },
         left: file.size,
         provider: name,
         client_id,
@@ -417,26 +402,50 @@ fn Server.abort_upload(mut s: Server, i: u64) needs { std.os.Libc, std.sys.Fs } 
     }
 }
 
+fn upload_expired(started_at: u64, now: u64) -> bool {
+    now >= started_at + UPLOAD_WITHIN
+}
+
+test "receiving more bytes cannot extend an upload beyond two minutes" {
+    let start = 1234u64
+    assert !upload_expired(start, start + 119_999 * MS)
+    assert upload_expired(start, start + 120_000 * MS)
+}
+
 /// Drain received upload bytes straight from `inbox` to disk; once complete,
 /// recheck pairing/provider and dispatch the operation.
 fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(u) = s.clients[i].upload.take() else { return }
-    let failed = false
-    while u.left > 0 && s.clients[i].inbox.len() > 0 {
-        let take = std.num.min(u.left, s.clients[i].inbox.len())
-        let at: u64 = 0
-        while at < take {
-            let wrote = try std.os.Libc.write(u.fd, s.clients[i].inbox.view_range(at, take))
-            match wrote {
-                .Ok(n) if n > 0 => { at += n.to_u64() },
-                _ => { failed = true; break },
-            }
+    let decoded = std.bytes.Bytes.new()
+    let chunked = u.chunks is .Some(_)
+    let complete = false
+    let invalid = upload_expired(u.started_at, now)
+    if !invalid && u.chunks.take() is .Some(chunks) {
+        match chunks.upload(mut s.clients[i].inbox, mut decoded, u.left) {
+            .Err(_) => invalid = true,
+            .Ok(done) => complete = done,
         }
-        s.clients[i].inbox.consume(at)
-        u.left -= at
-        s.clients[i].heard_at = now
-        if failed { break }
+        u.chunks = .Some(move chunks)
     }
+    if invalid {
+        close(u.fd)
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "400 Bad Request", JSON, u.head, refusal("incomplete or oversized file"))
+        s.clients[i].closing = true
+        return
+    }
+    let take = if chunked { decoded.len() } else { std.num.min(u.left, s.clients[i].inbox.len()) }
+    let failed = false
+    let at = 0u64
+    while at < take {
+        let data = if chunked { decoded.view_range(at, take) } else { s.clients[i].inbox.view_range(at, take) }
+        match try std.os.Libc.write(u.fd, data) {
+            .Ok(n) if n > 0 => { at += n.to_u64() },
+            _ => { failed = true; break },
+        }
+    }
+    if !chunked { s.clients[i].inbox.consume(at) }
+    u.left -= at
     if failed {
         close(u.fd)
         let _ = try std.sys.Fs.remove(u.path)
@@ -444,7 +453,7 @@ fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.
         s.clients[i].closing = true
         return
     }
-    if u.left > 0 {
+    if u.left > 0 || (chunked && !complete) {
         s.clients[i].upload = .Some(move u)
         return
     }
@@ -562,7 +571,7 @@ fn Server.serve_page(mut s: Server, i: u64, r: peek.http.Request) needs { std.sy
     }
     let who = "'self'"
     for w in s.config.web { who.push(" $w") }
-    peek.http.push_response(mut s.clients[i].out, "200 OK", content_type(path),
+    peek.http.reply(mut s.clients[i].out, r, "200 OK", content_type(path),
         "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors $who\r\n", found)
 }
 
@@ -589,8 +598,9 @@ fn Server.open_page(mut s: Server, i: u64, r: peek.http.Request, name: str) need
         return
     }
     if !s.shake_hands(i, r) { return }
-    let holder = s.pairing.holder(s.scope(name), param(r.query, "ticket"), unix_seconds())
-    let browser = if peek.http.origin_ok(r.host, r.origin) { holder } else { Option<str>.None }
+    let browser = if peek.http.origin_ok_trusted(r.host, r.origin, s.config.token.is_empty()) {
+        s.pairing.holder(s.scope(name), param(r.query, "ticket"), unix_seconds())
+    } else { Option<str>.None }
     let who = browser ?? {
         s.clients[i].refuse(4403, "bad ticket")
         return
@@ -646,7 +656,7 @@ fn Server.download(mut s: Server, i: u64, r: peek.http.Request, name: str, id: s
         peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "The file cannot be read.")
         return
     }
-    say("$name: sending $called ($size bytes)")
+    s.log.note("$name: sending $called ($size bytes)")
     s.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: ${attachment(called)}\r\n\r\n")
     s.clients[i].file = fd
     s.clients[i].file_left = size

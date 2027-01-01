@@ -19,7 +19,8 @@ nice blood build peek.main -o ./peek-blood --lto=thin
 blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win-ir
 ```
 
-Run the embed step before compiling or testing a fresh checkout. It writes
+Run the embed step before compiling or testing a fresh checkout. It bundles
+the plugin templates and SDKs for `plugin init` and writes
 the ignored `c/embedded_data.inc` with the machine page, its six modules,
 PWA files, page SDK, plugin manager, Files and Processes pages. Rebuild
 the client, regenerate the include and relink after changes. Brotli and
@@ -39,8 +40,14 @@ handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
 all providers), and stores its token in `~/.config/peek-blood` or
 `PEEK_CONFIG_DIR`.
 
+`--fps N` caps capture at 1–240 frames per second (default 60). `--verbose`
+logs input events and throughput. `--log FILE` appends host diagnostics to a
+file. Use `peek-blood logs [-n LINES] [-f]` for the latest messages on the
+running host (50 by default, up to 1,000) and to follow new ones.
+
 `--web ORIGIN` lets a page from elsewhere pair and connect (`--web none`
-refuses them all), `--no-clipboard` leaves the clipboard alone, `--version`
+refuses them all). By default stable and next are allowed, with the build’s
+channel first. Next builds also allow the dev site. `--no-clipboard` leaves the clipboard alone, `--version`
 prints the version. `./peek-blood pair [--serve-port 443|8443|10000]` sets up
 Tailscale Serve when Tailscale is up and prints a code and link for a new
 browser (starting the host in place if none is running yet), `clients` lists
@@ -54,6 +61,9 @@ to its port. `update [--channel stable|next] [--check] [--no-restart]
 `SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
 a running installed host to update and `execve`-restart in place; `restart`
 restarts a running host in place.
+Use `plugin init NAME [--dir FOLDER] [--lang js|ts|py]` to create a sample
+plugin. `plugin check [FOLDER] [--about FILE] [--json]` checks its manifest
+and optional saved provider announcement without running it.
 `plugin list|on|off|add|update|link|remove|remote-install` and
 `provider add NAME -- COMMAND…|remove` manage the programs beside it, as
 `peek`'s own commands do.
@@ -77,8 +87,8 @@ restarts a running host in place.
   UI stays lossless/cached.
 - Return visits: a browser set to keep tiles on disk gets back what it has of
   the first picture, sharp, for four bytes a tile, and only the rest is sent.
-  Unlike the Rust host this includes photos, once sharpened, and a picture
-  only partly known.
+  Only exact pixels go into the file. A refined JPEG can still be reused
+  at matching quality in the in-memory cache.
 - Slow links: paces frames by what the viewer has received, measures the link
   and lowers the quality of motion (and video bitrate ceiling) until it fits,
   as `src/engine.rs` does.
@@ -95,7 +105,7 @@ restarts a running host in place.
   folders / HTTPS git / npm (`plugin add`, `plugin update`,
   `plugin remote-install on|off`, browser `inspect`/`install`/`update`), and
   cross-machine browser-mediated operations (`POST /api/operations/{name}` and
-  streamed disk-backed `POST /api/operations/{name}/file` up to 1 GiB with
+  streamed disk-backed `POST /api/operations/{name}/file` up to 64 MiB with
   one-use grants, concurrency cap, and temp-file cleanup). Four built-in apps
   come with it: `vitals` (on by default), `power`, `files`, and `processes`
   (off until turned on, with embedded HTML pages at `/p/files/` and
@@ -211,7 +221,7 @@ On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
 - **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
 - **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors
 
-A return visit in Chromium with tiles kept on disk, a page of text with a photo
+Before the exact-only file cache change, a return visit in Chromium with tiles kept on disk, a page of text with a photo
 on it. The times are from opening the page, over loopback, where bytes are free:
 
 | | Rust | Blood |

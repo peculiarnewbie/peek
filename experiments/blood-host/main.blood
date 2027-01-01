@@ -1,13 +1,20 @@
 /// `peek-blood`: peek's host, as an experiment in Blood. See README.md.
 namespace peek
 
-const DEFAULT_WEB: str = "https://peek.peculiarnewbie.com"
+const STABLE_WEB: str = "https://peek.peculiarnewbie.com"
+const NEXT_WEB: str = "https://next.peek.peculiarnewbie.com"
+const DEV_WEB: str = "https://dev.peek.peculiarnewbie.com"
+
+fn default_web(channel: str) -> Vec<str> {
+    if channel == "next" { [NEXT_WEB, STABLE_WEB, DEV_WEB] } else { [STABLE_WEB, NEXT_WEB] }
+}
 
 const HELP: str = "peek-blood: serve this machine's screen to a browser
 
   peek-blood                            serve
   peek-blood pair [--serve-port PORT]   make a one-time code for another browser
   peek-blood clients                    list the paired browsers
+  peek-blood logs [-f] [-n LINES]       show recent log lines, optionally following
   peek-blood unpair ID                  disconnect one for good
   peek-blood install [--defaults] [FLAGS...]
                                         start peek-blood in the background at logon
@@ -15,22 +22,30 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood update [--channel stable|next] [--check] [--no-restart] [--rollback]
                                         update the installed peek-blood
   peek-blood restart                    restart the running peek-blood
+  peek-blood plugin init NAME [--dir FOLDER] [--lang js|ts|py]
+                                        create a sample plugin with local SDKs
+  peek-blood plugin check [FOLDER] [--about FILE] [--json]
+                                        check a local plugin without running it
   peek-blood plugin list                what runs beside the screen, on and off
   peek-blood plugin on|off NAME         start or stop one
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
-  peek-blood plugin update NAME         update an installed plugin from its source
+  peek-blood plugin update NAME [SOURCE]  use the saved source or a new one
   peek-blood plugin link FOLDER         run a plugin from its folder
-  peek-blood plugin remove NAME         its data stays
+  peek-blood plugin remove NAME [--purge]  keep data unless --purge is given
   peek-blood plugin remote-install on|off
                                         allow or forbid browser plugin installs
   peek-blood provider add NAME -- COMMAND...
                                         run a program as a provider
   peek-blood provider remove NAME
+  peek-blood provider list              list added commands
 
   --bind ADDRESS   where to listen (127.0.0.1)
   --port PORT      (9320)
+  --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
-  --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
+  --web ORIGIN     hosted client origin (repeatable; \"none\" for none)
+  --log FILE       append host log lines to this file
+  --verbose, -v    log input events and throughput
   --view-only      show the screen, take no input
   --no-token       accept Tailscale/loopback connections without a token
   --no-clipboard   leave the clipboard alone
@@ -46,6 +61,11 @@ enum Error {
 struct Flags {
     ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
     port: u16 = 9320
+    fps: u64 = 60
+    verbose: bool = false
+    log: str = ""
+    lines: u64 = 50
+    follow: bool = false
     bind_set: bool = false
     port_set: bool = false
     client: str = ""
@@ -61,6 +81,11 @@ struct Flags {
     id: str = ""
     /// The words of `plugin` and `provider`, and a program after `--`.
     words: Vec<str>
+    purge: bool = false
+    init_dir: str = ""
+    about_file: str = ""
+    json: bool = false
+    lang: str = "js"
     program: Vec<str>
     /// `pair --serve-port PORT`.
     serve_port: Option<u16> = .None
@@ -105,10 +130,23 @@ fn flag_given(list: Vec<str>, name: str) -> bool {
 fn flags(args: Vec<str>) -> Flags fails { Error } {
     let f = Flags { web: [], words: [], program: [], install_args: [] }
     let web_set = false
+    let web_disabled = false
     let i: u64 = 0
     while i < args.len() {
         let name = args[i].clone()
         i += 1
+        if f.command == "" && name == "logs" {
+            f.command = name.clone()
+            continue
+        }
+        if f.command == "logs" && (name == "--follow" || name == "-f") {
+            f.follow = true
+            continue
+        }
+        if name == "-v" || name == "--verbose" {
+            f.verbose = true
+            continue
+        }
         if name == "--view-only" {
             f.view_only = true
             continue
@@ -155,6 +193,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 f.words.push(args[i].clone())
                 i += 1
             }
+            continue
+        }
+        if f.command == "plugin" && !name.starts_with("-") {
+            f.words.push(name)
             continue
         }
         if f.command == "" && (name == "pair" || name == "clients" || name == "unpair" || name == "uninstall" || name == "update" || name == "restart") {
@@ -208,11 +250,21 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         }
         let opt = name.clone()
         let inline: Option<str> = .None
-        if (try name.split_once("=")).ok() is .Some(p) && (p.before == "--web" || p.before == "--bind" || p.before == "--port" || p.before == "--client") {
+        if (try name.split_once("=")).ok() is .Some(p) {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
-        if opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" { return wrong("unknown flag $name")? }
+        if name == "--purge" && f.command == "plugin" && f.words.len() > 0 && f.words[0] == "remove" {
+            f.purge = true
+            continue
+        }
+        let checking = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "check"
+        if checking && name == "--json" { f.json = true; continue }
+        let init_opt = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" && (opt == "--dir" || opt == "--lang")
+        let line_count = f.command == "logs" && (opt == "-n" || opt == "--lines")
+        if !(checking && opt == "--about") && !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
+            return wrong("unknown flag $name")?
+        }
         let value = match inline {
             .Some(v) => v,
             .None => {
@@ -222,15 +274,29 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 v
             },
         }
-        if opt == "--bind" {
+        if opt == "--about" { f.about_file = value }
+        else if init_opt {
+            if opt == "--dir" { f.init_dir = value }
+            else { f.lang = value }
+        } else if line_count {
+            f.lines = std.num.parse_u64(value) ?? return wrong("--lines needs a number")?
+        } else if opt == "--log" {
+            if value.is_empty() { return wrong("--log needs a file name")? }
+            f.log = value
+        } else if opt == "--bind" {
             f.ip = std.sys.IpAddr.parse(value) ?? return wrong("$value is not an IP address")?
             f.bind_set = true
         } else if opt == "--web" {
             web_set = true
+            if web_disabled { continue }
             match web_origin(value)? {
-                .None => f.web.clear(),
+                .None => { web_disabled = true; f.web.clear() },
                 .Some(o) => if !f.web.contains(o) { f.web.push(o) },
             }
+        } else if opt == "--fps" {
+            let n = std.num.parse_u64(value) ?? 0
+            if n < 1 || n > 240 { return wrong("--fps must be between 1 and 240")? }
+            f.fps = n
         } else if opt == "--port" {
             let n = std.num.parse_u64(value) ?? 0
             if n == 0 || n > 65535 { return wrong("$value is not a port")? }
@@ -241,7 +307,11 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             f.client_set = true
         }
     }
-    if !web_set { f.web.push(DEFAULT_WEB.clone()) }
+    if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "update" && f.words.len() > 3 {
+        return wrong("plugin update takes a name and an optional source")?
+    }
+    if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
+    if !web_set { f.web = default_web(peek.update.CHANNEL) }
     if f.command == "update" && f.rollback && (f.channel is .Some(_) || f.check) {
         return wrong("--rollback cannot be combined with --channel or --check")?
     }
@@ -345,6 +415,9 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
         return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
     }
+    if !f.no_token && std.os.target() is .Linux && (try peek.pairing.protect_token("$dir/token")) is .Err(_) {
+        std.sys.Stdio.eprintln("warning: cannot restrict access to $dir/token to its owner")
+    }
     let secret = if f.no_token { "" } else { peek.pairing.kept("$dir/token", 24)? }
     let pairing = peek.pairing.Pairing.load(dir)?
     let instance = std.enc.hex_str(std.sys.Random.bytes(16)?)
@@ -364,9 +437,11 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     }
     let s = peek.server.Server {
         config: peek.server.Config {
+            capture_every: 1_000_000_000 / f.fps, verbose: f.verbose,
             ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
             about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
         },
+        log: peek.server.Log.new(f.log),
         poll: std.sys.Poll.open()?,
         clients: [],
         screens: [],
@@ -394,6 +469,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let raw_listener = std.os.into_raw(move listener)
     errdefer { std.os.close(std.os.from_raw(raw_listener)) ?? () }
+    s.log.note("listening on ${peek.http.host_url(f.ip)}:${f.port}")
     s.find_screens(std.sys.Clock.now())
     s.plugins.apply(mut s.poll, "")
     if f.no_token {
@@ -481,7 +557,10 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
     }
     if primary.len() > 0 {
         print("Pair a browser with $name:\n\n  $primary\n")
-        print("The code is $code. Open the link on that device. It works once, within 5 minutes.")
+        let art = if std.sys.Stdio.is_tty(1) { peek.qr.drawing(primary) } else { "" }
+        if !art.is_empty() { print(art) }
+        let scan = if art.is_empty() { "" } else { ", or scan it" }
+        print("The code is $code. Open the link on that device$scan. It works once, within 5 minutes.")
         if own.len() == 0 && lan.len() > 1 {
             print("If it does not open, try another of $name's addresses:")
             for idx in 1..lan.len() { print("  ${lan[idx]}") }
@@ -500,18 +579,27 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
 
 /// `plugin` and `provider`: they change the files, and have a running host look again.
 fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError } {
+    if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" {
+        if f.words.len() != 2 { return wrong("plugin init needs a name")? }
+        let name = f.words[1]
+        let dest = if f.init_dir.is_empty() { name } else { f.init_dir }
+        if peek.plugins.scaffold(name, dest, f.lang) is .Err(why) { return wrong(why)? }
+        print("Created $name in $dest.")
+        return
+    }
     let dir = config_dir()
     std.sys.Fs.make_dir_all(dir)?
     let p = peek.plugins.Plugins.new(dir, false, "")
     let what = if f.words.len() > 0 { f.words[0].clone() } else { "" }
     if what == "list" || what == "" {
-        for line in p.lines() { print(line) }
+        let lines = if f.command == "provider" { p.commands() } else { p.lines() }
+        for line in lines { print(line) }
         return
     }
     let name = if f.words.len() > 1 { f.words[1].clone() } else { return wrong("${f.command} $what needs a ${if what == "link" { "folder" } else if what == "add" { "source" } else { "name" }}")? }
     let now = std.sys.Clock.now()
     let why = if f.command == "provider" && what == "add" { p.add_command(name, f.program) }
-        else if what == "remove" { p.remove(name, false) }
+        else if what == "remove" { p.remove(name, f.purge) }
         else if f.command == "plugin" && what == "link" { p.link(name) }
         else if f.command == "plugin" && what == "add" {
             match p.add(name, now) {
@@ -520,7 +608,8 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
             }
         }
         else if f.command == "plugin" && what == "update" {
-            match p.update_plugin(name, now) {
+            let source: Option<str> = if f.words.len() == 3 { .Some(f.words[2].clone()) } else { Option<str>.None }
+            match p.update_plugin(name, source, now) {
                 .Ok(updated) => { print("Updated $updated."); "" },
                 .Err(e) => e,
             }
@@ -612,6 +701,20 @@ fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sy
     }
 }
 
+fn client_time(seconds: u64) -> str needs { std.sys.Clock } {
+    if seconds > 9_223_372_036 { return "" }
+    let wall = std.time.Timestamp { ns: (seconds * 1_000_000_000).to_i64() }
+    std.time.format_civil(std.time.local(wall) ?? std.time.utc(wall), "%F %H:%M")
+}
+
+test "client dates show local time to the minute and reject overflowing timestamps" {
+    provide { std.sys.Clock.Fixed } {
+        assert client_time(0) == "1970-01-01 00:00"
+        assert client_time(1_700_000_000) == "2023-11-14 22:13"
+        assert client_time(std.u64.MAX) == ""
+    }
+}
+
 /// `pair`, `clients`, `unpair`, `install`, `uninstall`, `update`, `restart`.
 fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     if f.command == "pair" {
@@ -628,13 +731,38 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
         }
         let (_, body) = ask(f, "POST", "/api/pair-code", "")?
         print_offer(body, f.ip, f.port)?
+    } else if f.command == "logs" {
+        let after = 0u64
+        let limit = f.lines
+        loop {
+            let (status, body) = ask(f, "GET", "/api/logs?after=$after&limit=$limit", "")?
+            if status == "404" { return wrong("the running peek-blood is too old for logs")? }
+            if status != "200" { return wrong("cannot read logs: the running peek-blood answered $status")? }
+            let reply = std.json.Cursor.new(body)
+            let lines = reply.field("lines")?
+            while lines.next_elem()? is .Some(line) { print(line.as_str()?) }
+            if !f.follow {
+                if reply.field("file")?.decode<Option<str>>()? is .Some(path) {
+                    std.sys.Stdio.eprintln("(the full log is in $path)")
+                }
+                break
+            }
+            let last = reply.field("last")?.as_u64()?
+            after = if last < after { 0u64 } else { last }
+            limit = peek.server.RECENT_LINES
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        }
     } else if f.command == "clients" {
         let (_, body) = ask(f, "GET", "/api/clients", "")?
         let all = std.json.Cursor.new(body)
         let any = false
         while all.next_elem()? is .Some(c) {
             any = true
-            print("${c.str_or("id", "")?}  ${c.str_or("label", "")?}")
+            let label = c.str_or("label", "")?
+            while label.len() < 24 { label.push(" ") }
+            let paired = client_time(c.u64_or("created", 0)?)
+            let seen = client_time(c.u64_or("last_seen", 0)?)
+            print("${c.str_or("id", "")?}  $label  paired $paired  last seen $seen")
         }
         if !any { print("No browsers are paired. `peek-blood pair` pairs one.") }
     } else if f.command == "unpair" {
@@ -671,6 +799,13 @@ pub fn main() -> u8 {
         try {
             let raw_args = std.os.args()
             let f = flags(raw_args)?
+            if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "check" {
+                if f.words.len() > 2 { std.sys.Stdio.eprintln("plugin check takes one directory"); return 2 }
+                let dir = if f.words.len() == 2 { f.words[1] } else { "." }
+                let report = peek.plugins.check_plugin(dir, f.about_file)
+                if f.json { print(std.json.encode(report)) } else { report.show_report() }
+                return if report.errors.is_empty() { 0 } else { 1 }
+            }
             if f.command == "--provider" {
                 // Ends when the host does.
                 return (try provide_one(if f.words.len() > 0 { f.words[0] } else { "" })).ok() ?? 0
@@ -693,7 +828,7 @@ pub fn main() -> u8 {
 
 test "flags are read, and wrong ones refused" {
     let f = flags(["--view-only", "--port", "9321", "--bind", "10.0.0.2"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
-    assert f.port == 9321 && f.ip == .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0002)) && f.port_set && f.bind_set && f.web == [DEFAULT_WEB]
+    assert f.port == 9321 && f.ip == .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0002)) && f.port_set && f.bind_set && f.web == default_web(peek.update.CHANNEL)
     let fnone = flags(["--web", "none"]) ?? Flags { web: ["x"], words: [], program: [], install_args: [] }
     assert fnone.web.len() == 0
     let f6 = flags(["--bind", "::1", "--port", "9322"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
@@ -720,4 +855,40 @@ test "flags are read, and wrong ones refused" {
     assert (try flags(["update", "--channel", "beta"])) is .Err(_)
     assert (try flags(["update", "--rollback", "--channel", "next"])) is .Err(_)
     assert (try flags(["--web", "http://evil.example"])) is .Err(_)
+}
+
+test "host capture rate defaults to 60 and accepts only 1 through 240" {
+    assert (try flags(["-v"])) is .Ok(f) && f.verbose
+    assert (try flags(["--verbose"])) is .Ok(f) && f.verbose
+    assert (try flags([])) is .Ok(f) && f.fps == 60 && !f.verbose
+    assert (try flags(["--fps", "1"])) is .Ok(f) && f.fps == 1
+    assert (try flags(["--fps=240"])) is .Ok(f) && f.fps == 240
+    for bad in ["0", "-1", "241", "a", "1.2", ""] {
+        assert (try flags(["--fps", bad.clone()])) is .Err(_)
+    }
+}
+
+test "log flags distinguish the host file from the requested line count" {
+    assert (try flags(["--log=a b.log"])) is .Ok(f) && f.log == "a b.log"
+    assert (try flags(["logs", "-n", "0", "-f"])) is .Ok(f) && f.follow && f.lines == 0
+    assert (try flags(["logs", "--lines=20", "--follow"])) is .Ok(f) && f.follow && f.lines == 20
+    assert (try flags(["logs", "-n", "-1"])) is .Err(_)
+    assert (try flags(["--lines", "3"])) is .Err(_)
+}
+
+test "purge applies only to a single plugin remove" {
+    assert (try flags(["plugin", "remove", "jobs", "--purge"])) is .Ok(f) && f.purge
+    assert (try flags(["plugin", "remove", "--purge", "jobs"])) is .Ok(f) && f.purge
+    assert (try flags(["plugin", "remove", "jobs"])) is .Ok(f) && !f.purge
+    assert (try flags(["uninstall", "--purge"])) is .Err(_)
+    assert (try flags(["plugin", "remove", "--purge"])) is .Err(_)
+    assert (try flags(["plugin", "remove", "a", "b", "--purge"])) is .Err(_)
+}
+
+test "hosted sites prefer the build channel and web none wins in either order" {
+    assert default_web("next") == [NEXT_WEB, STABLE_WEB, DEV_WEB]
+    assert default_web("stable") == [STABLE_WEB, NEXT_WEB]
+    assert (try flags(["--web", "none", "--web=https://a.example"])) is .Ok(f) && f.web.is_empty()
+    assert (try flags(["--web=https://a.example", "--web", "NONE"])) is .Ok(f) && f.web.is_empty()
+    assert (try flags(["--web=https://A.example/", "--web", "https://a.example"])) is .Ok(f) && f.web == ["https://a.example"]
 }

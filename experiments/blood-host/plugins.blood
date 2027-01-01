@@ -394,14 +394,30 @@ pub fn Plugins.remove(p: Plugins, name: str, purge: bool) -> str needs { std.sys
     let kind = ""
     for o in p.specs(s) { if o.name == name { kind = o.kind.clone() } }
     // A plugin that no longer works has no kind, and has to be removable too.
-    let linked = find(s.links, name) is .Some(_)
-    if !name_ok(name) || (kind == "" && !linked && !(std.sys.Fs.exists("${p.dir}/plugins/$name") ?? false)) { return "$name cannot be removed" }
+    if !name_ok(name) { return "$name cannot be removed" }
+    let link = find(s.links, name)
+    let linked = link is .Some(_)
+    let installed = std.sys.Fs.exists("${p.dir}/plugins/$name") ?? false
+    let data = "${p.dir}/plugin-data/$name"
+    let delete_data = purge && kind != "a command" && (std.sys.Fs.exists(data) ?? false)
+    if kind == "" && !linked && !installed && !delete_data { return "$name cannot be removed" }
+    if delete_data {
+        // A linked source may itself live in the retained data folder.
+        if !((try std.sys.Fs.lstat(data)) is .Ok(st) && st.kind == .Dir) { return "cannot purge $data" }
+        if link is .Some(source) {
+            let root = std.sys.Fs.resolve(data) ?? return "cannot resolve $data"
+            let path = std.sys.Fs.resolve(source) ?? return "cannot resolve $source"
+            if path == root || path.starts_with("$root/") || path.starts_with("$root\\") {
+                return "cannot purge data for $name: it contains the linked source folder"
+            }
+        }
+    }
     if kind == "a command" {
         let all = read_commands(p.dir)
         all.retain({ c => c.0 != name })
         let why = write_commands(p.dir, all)
         if why.len() > 0 { return why }
-    } else if !linked && (try std.sys.Fs.remove_tree("${p.dir}/plugins/$name")) is .Err(_) {
+    } else if !linked && installed && (try std.sys.Fs.remove_tree("${p.dir}/plugins/$name")) is .Err(_) {
         return "cannot remove ${p.dir}/plugins/$name"
     }
     s.links.retain({ l => l.0 != name })
@@ -409,7 +425,7 @@ pub fn Plugins.remove(p: Plugins, name: str, purge: bool) -> str needs { std.sys
     s.installations.retain({ i => i.0 != name })
     if purge {
         s.settings.retain({ v => v.0 != name })
-        let _ = try std.sys.Fs.remove_tree("${p.dir}/plugin-data/$name")
+        if delete_data && (try std.sys.Fs.remove_tree(data)) is .Err(_) { return "cannot remove $data" }
     }
     for list in [true, false] { if list { s.on.retain({ n => n != name }) } else { s.off.retain({ n => n != name }) } }
     p.save(s)
@@ -707,12 +723,22 @@ pub fn Plugins.add(p: Plugins, source: str, now: u64) -> Result<str, str>
     }
 }
 
-/// CLI `peek-blood plugin update NAME`: re-fetch from its recorded source and replace.
-pub fn Plugins.update_plugin(p: Plugins, name: str, now: u64) -> Result<str, str>
+fn update_source(name: str, requested: Option<str>, s: State) -> Result<str, str> {
+    if !name_ok(name) { return .Err("invalid or reserved plugin name") }
+    if find(s.links, name) is .Some(_) { return .Err("$name is linked from its folder: update it there") }
+    let from = requested ?? find(s.sources, name) ?? return .Err("give a source for $name")
+    if from.trim().is_empty() { return .Err("give a source for $name") }
+    .Ok(from.clone())
+}
+
+/// Re-fetch from the recorded source unless the CLI supplies a new one.
+pub fn Plugins.update_plugin(p: Plugins, name: str, requested: Option<str>, now: u64) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
     let s = p.state()
-    if find(s.links, name) is .Some(_) { return .Err("$name is linked from its folder: update it there") }
-    let from = find(s.sources, name) ?? return .Err("peek does not know where $name came from")
+    let from = match update_source(name, requested, s) {
+        .Err(why) => return .Err(why),
+        .Ok(source) => source,
+    }
     match p.fetch(from, now) {
         .Err(why) => .Err(why),
         .Ok(st) => {
@@ -775,6 +801,27 @@ fn Plugins.describe_staged(p: Plugins, st: Staged, mark: str) -> str needs { std
     w.field_bool("dependencies", has_dependencies(st.root))
     w.end_object()
     w.finish()
+}
+
+pub fn Plugins.commands(p: Plugins) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for entry in read_commands(p.dir) {
+        let name = entry.0.clone()
+        while name.len() < 16 { name.push(" ") }
+        lines.push("$name  ${spaced(entry.1)}")
+    }
+    if lines.is_empty() { lines.push("No providers are added. `peek-blood provider add <name> -- <command>` adds one.") }
+    lines
+}
+
+test "provider list shows only explicitly added commands" {
+    provide { std.sys.MemFs } {
+        let p = Plugins.new("/c", false, "")
+        std.sys.Fs.make_dir_all("/c")?
+        assert p.commands()[0].starts_with("No providers")
+        assert write_commands("/c", [("jobs", ["node", "a b.js"])]) == ""
+        assert p.commands() == ["jobs              node a b.js"]
+    }
 }
 
 /// What there is, a line each, for a command: name, kind, what it runs, and whether it is on.
@@ -976,7 +1023,7 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
                 }
             } else {
                 if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
-                match p.update_plugin(name, now) {
+                match p.update_plugin(name, .None, now) {
                     .Err(e) => { why = e },
                     .Ok(_) => p.apply(mut poll, name),
                 }
@@ -1054,9 +1101,37 @@ test "plugins can be fetched, installed, updated and remote-install toggled" {
         assert on_now(p).contains("hello")
         // Update picks up version 1.1.0 from the recorded source folder.
         std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.1.0\",\"description\":\"hi2\",\"run\":[\"./run.sh\"]}")?
-        assert p.update_plugin("hello", 2000) == .Ok("hello")
+        assert p.update_plugin("hello", .None, 2000) == .Ok("hello")
         let ver = ""
         for o in p.specs(p.state()) { if o.name == "hello" { ver = o.version.clone() } }
         assert ver == "1.1.0"
     }
+}
+
+test "purge removes retained data but refuses to delete a linked source" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let p = Plugins.new("/c", false, "DESK")
+        let source = "/c/plugin-data/jobs/source"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text("$source/run", "fixture")?
+        std.sys.write_text("$source/$MANIFEST", r#"{"name":"jobs","run":["./run"]}"#)?
+        assert p.link(source) == ""
+        assert p.remove("jobs", true).contains("linked source")
+        assert std.sys.Fs.exists("$source/run")?
+        assert p.remove("jobs", false) == "" && std.sys.Fs.exists("$source/run")?
+        std.sys.Fs.make_dir_all("/c/plugin-data/other")?
+        std.sys.write_text("/c/plugin-data/other/test", "fixture")?
+        assert p.remove("other", true) == "" && !std.sys.Fs.exists("/c/plugin-data/other")?
+        assert p.remove("../jobs", true) != ""
+    }
+}
+
+test "plugin update prefers a supplied source but never replaces linked or built-in plugins" {
+    let state = State { off: [], on: [], settings: [], sources: [("jobs", "old")], links: [("linked", "/src")], installations: [] }
+    assert update_source("jobs", .None, state) == .Ok("old")
+    assert update_source("jobs", .Some("new"), state) == .Ok("new")
+    assert update_source("other", .None, state) is .Err(_)
+    assert update_source("other", .Some("new"), state) == .Ok("new")
+    assert update_source("linked", .Some("new"), state) is .Err(_)
+    assert update_source("files", .Some("new"), state) is .Err(_)
 }

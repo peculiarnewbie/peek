@@ -16,7 +16,6 @@ const PROVIDER: u64 = 1u64 << 60
 /// Marks the signalfd for graceful SIGINT/SIGTERM shutdown.
 const SIGNAL: u64 = 1u64 << 59
 const MS: u64 = 1_000_000
-const CAPTURE_EVERY: u64 = 16_600_000
 const IDLE_RELEASE: u64 = 5000 * MS
 const RECENT: u64 = 20 * MS
 /// How often Windows is asked whether a still monitor changed.
@@ -52,6 +51,8 @@ pub struct Asset {
 }
 
 pub struct Config {
+    capture_every: u64
+    verbose: bool
     ip: std.sys.IpAddr
     port: u16
     view_only: bool
@@ -69,6 +70,8 @@ pub struct Config {
 }
 
 pub struct Server {
+    log: Log
+    throughput: Throughput = Throughput {}
     config: Config
     poll: std.sys.Poller
     clients: Vec<peek.client.Client>
@@ -134,8 +137,6 @@ pub fn brotli(body: [u8]) -> std.bytes.Bytes needs { Brotli } {
 priv fn close(fd: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(fd)) ?? () }
 
 priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
-
-priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("peek: $what") }
 
 priv fn param(query: str, name: str) -> str { peek.http.param(query, name) ?? "" }
 
@@ -242,9 +243,17 @@ fn Server.take(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C,
 
 fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env } {
     if s.clients[i].inbox.len() == 0 { return false }
-    match peek.http.parse(s.clients[i].inbox) {
+    let pending = s.clients[i].pending.take()
+    let parsed = peek.http.receive(mut s.clients[i].inbox, mut pending)
+    s.clients[i].pending = move pending
+    match move parsed {
         .Partial => false,
-        .Bad => {
+        .TooLarge => {
+            peek.http.push_response(mut s.clients[i].out, "413 Payload Too Large", "text/plain", "Connection: close\r\n", "")
+            s.clients[i].closing = true
+            false
+        },
+        .Bad | .Chunked { .. } => {
             peek.http.push_response(mut s.clients[i].out, "400 Bad Request", "text/plain", "Connection: close\r\n", "")
             s.clients[i].closing = true
             false
@@ -257,8 +266,8 @@ fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.L
         .Request { request, size } => {
             let close_after = request.close
             s.clients[i].inbox.consume(size)
-            if request.path == "/ws" { s.upgrade(i, request, now) }
-            else if page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
+            if request.method == "GET" && request.path == "/ws" { s.upgrade(i, request, now) }
+            else if request.method == "GET" && page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
             else {
                 s.respond(i, request, now)
                 if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].asking is .None && s.clients[i].upload is .None {
@@ -288,12 +297,12 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.handle_restart(i, r, now)
         return
     }
-    if r.path == "/api/pair-code" || r.path == "/api/clients" || r.path == "/api/clients/revoke" {
+    if r.path == "/api/logs" || r.path == "/api/pair-code" || r.path == "/api/clients" || r.path == "/api/clients/revoke" {
         s.command(i, r, now)
         return
     }
     if s.for_providers(i, r, now) { return }
-    if r.method != "GET" {
+    if r.method != "GET" && r.method != "HEAD" {
         peek.http.push_response(mut s.clients[i].out, "405 Method Not Allowed", "text/plain", "", "")
         return
     }
@@ -304,11 +313,11 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 .None => "null",
             }
         }
-        let about = "{${s.config.about},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        let about = "{${s.config.about}${sas_field()},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
-    if r.path.starts_with("/api/clip/") {
+    if r.method == "GET" && r.path.starts_with("/api/clip/") {
         match s.clipboard.fetch(r.path[10..], now) {
             .Some(png) => s.answer(i, r, "200 OK", "image/png", png),
             .None => s.answer(i, r, "404 Not Found", "text/plain", "This image is fetched or expired."),
@@ -319,6 +328,12 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         if a.path == r.path {
             let cache = if a.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
             let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
+            if r.path == "/p/_sdk.js" { head.push("X-Content-Type-Options: nosniff\r\n") }
+            let encoding = r.encodings.choose(a.br.len() > 0, a.gzip.len() > 0)
+            if encoding == .None {
+                peek.http.reply(mut s.clients[i].out, r, "406 Not Acceptable", "text/plain", head, "")
+                return
+            }
             if a.etag != "" {
                 head.push("ETag: ${a.etag}\r\n")
                 if peek.http.unchanged(r.if_none_match,a.etag) {
@@ -326,36 +341,36 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                     return
                 }
             }
-            if r.br && a.br.len() > 0 {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
-            } else if r.gzip && a.gzip.len() > 0 {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
+            if encoding == .Brotli {
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
+            } else if encoding == .Gzip {
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
             } else if a.body.len() == 0 && a.gzip.len() > 18 {
                 // scripts/embed.ts emits gzip with no optional header fields.
                 if (try std.compress.deflate.inflate_raw(a.gzip.view_of()[10..a.gzip.len()-8], 8388608)) is .Ok(raw) {
-                    peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, raw)
+                    peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, raw)
                 } else {
                     s.answer(i, r, "500 Internal Server Error", "text/plain", "Bad embedded asset")
                 }
             } else {
-                peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, head, a.body)
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, a.body)
             }
             return
         }
     }
-    peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "Not found")
+    peek.http.reply(mut s.clients[i].out, r, "404 Not Found", "text/plain", "", "Not found")
 }
 
 /// Answer a request that a hosted client may read too.
 fn Server.answer(mut s: Server, i: u64, r: peek.http.Request, status: str, content_type: str, body: [u8]) {
     let head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
-    peek.http.push_response(mut s.clients[i].out, status, content_type, head, body)
+    peek.http.reply(mut s.clients[i].out, r, status, content_type, head, body)
 }
 
 /// Trade a one-time code for a token of this browser's own.
 fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     // Other pages must not even try. Outside a browser there is no origin.
-    if r.origin.len() > 0 && !s.config.web.contains(r.origin) && !peek.http.origin_ok(r.host, r.origin) {
+    if r.origin.len() > 0 && !s.config.web.contains(r.origin) && !peek.http.origin_ok_trusted(r.host, r.origin, s.config.token.is_empty()) {
         s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"origin\"}")
         return
     }
@@ -369,7 +384,7 @@ fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { st
     let from = peek.http.client_ip(s.clients[i].ip, r)
     match s.pairing.redeem(code, label, now, wall) ?? .Busy {
         .Paired { browser, label, token } => {
-            say("paired a browser: $label ($browser) from $from")
+            s.log.note("paired a browser: $label ($browser) from $from")
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("token", token)
@@ -380,7 +395,7 @@ fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { st
             s.answer(i, r, "200 OK", "application/json", w.finish())
         },
         .Invalid => {
-            say("wrong pairing code from $from")
+            s.log.note("wrong pairing code from $from")
             s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"code\"}")
         },
         .Busy => s.answer(i, r, "429 Too Many Requests", "application/json", "{\"error\":\"busy\"}"),
@@ -454,7 +469,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
     }
     let back = local && ((try c.bool_or("rollback", false)).ok() ?? false)
     let who = if local { "peek-blood update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
-    say("update: asked by $who")
+    s.log.note("update: asked by $who")
     let done = if back { s.updater.rollback_self(now) } else { s.updater.update_self(channel, now) }
     match done {
         .Ok(.Current { version }) => {
@@ -466,7 +481,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
             s.answer(i, r, "200 OK", JSON, w.finish())
         },
         .Ok(.Changed { from, to }) => {
-            say("update: $from to $to; restarting")
+            s.log.note("update: $from to $to; restarting")
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("t", "updated")
@@ -477,7 +492,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
             s.answer(i, r, "200 OK", JSON, w.finish())
         },
         .Err(why) => {
-            say("update: $why")
+            s.log.note("update: $why")
             s.answer(i, r, "409 Conflict", JSON, refusal(why))
         },
     }
@@ -503,18 +518,22 @@ fn Server.handle_restart(mut s: Server, i: u64, r: peek.http.Request, now: u64) 
 fn Server.command(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Fs, peek.win.Win } {
     if r.origin.len() > 0 || !peek.http.token_ok(r.bearer, s.pairing.local_secret) {
         peek.http.push_response(mut s.clients[i].out, "403 Forbidden", "text/plain", "", "")
+    } else if r.path == "/api/logs" && (r.method == "GET" || r.method == "HEAD") {
+        let after = std.num.parse_u64(param(r.query, "after")) ?? 0
+        let limit = std.num.parse_u64(param(r.query, "limit")) ?? 50
+        peek.http.reply(mut s.clients[i].out, r, "200 OK", "application/json", "Cache-Control: no-store\r\n", s.log.recent(after, limit))
     } else if r.path == "/api/pair-code" && r.method == "POST" {
         let offer = s.offer(now, "")
         peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", offer)
-    } else if r.path == "/api/clients" && r.method == "GET" {
-        peek.http.push_response(mut s.clients[i].out, "200 OK", "application/json", "", s.pairing.list())
+    } else if r.path == "/api/clients" && (r.method == "GET" || r.method == "HEAD") {
+        peek.http.reply(mut s.clients[i].out, r, "200 OK", "application/json", "", s.pairing.list())
     } else if r.path == "/api/clients/revoke" && r.method == "POST" {
         let id = std.text.from_utf8_lossy(r.body).trim().clone()
         if !s.pairing.revoke(id) {
             peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "")
             return
         }
-        say("unpaired browser $id")
+        s.log.note("unpaired browser $id")
         for c in mut s.clients { if c.open() && c.browser == id { c.refuse(4403, "unpaired") } }
         peek.http.push_response(mut s.clients[i].out, "204 No Content", "text/plain", "", "")
     } else {
@@ -596,6 +615,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     let no_token = s.config.token.len() == 0
     let web = s.config.web.contains(r.origin)
     if !peek.http.origin_ok_trusted(r.host, r.origin, no_token) && !web {
+        s.log.note("viewer refused: bad origin")
         s.clients[i].refuse(4401, "bad origin")
         return
     }
@@ -604,10 +624,12 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.clients[i].browser = browser
     } else if no_token {
         if web {
+            s.log.note("viewer refused: bad token")
             s.clients[i].refuse(4403, "bad token")
             return
         }
     } else if !peek.http.token_ok(token, s.config.token) {
+        s.log.note("viewer refused: bad token")
         s.clients[i].refuse(4403, "bad token")
         return
     }
@@ -618,6 +640,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     if std.os.target() is .Windows && s.clipboard.on && !s.wants_clipboard().0 {
         s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64())
     }
+    s.log.note("viewer ${s.clients[i].id} connected")
     s.clients[i].live = true
     s.clients[i].asked_at = now
     if std.os.target() is .Linux && !peek.http.is_loopback(s.clients[i].ip) {
@@ -645,6 +668,25 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     s.clients[i].back = mon < s.watched_at.len() && s.watched_at[mon] > 0 && now < s.watched_at[mon] + BACK
 }
 
+fn sas_field() -> str needs { peek.win.Win } {
+    if std.os.target() is .Windows {
+        let code = peek.win.Win.sas_state(peek.win.Win.is_system())
+        return sas_json(code)
+    }
+    ""
+}
+
+fn sas_json(code: i32) -> str {
+    let sas = if code == 0 { "ready" } else if code == 1 { "service" } else { "policy" }
+    ",\"sas\":\"$sas\""
+}
+
+test "discovery and hello name the same Windows Ctrl+Alt+Del states" {
+    assert sas_json(0) == ",\"sas\":\"ready\""
+    assert sas_json(1) == ",\"sas\":\"service\""
+    assert sas_json(2) == ",\"sas\":\"policy\""
+}
+
 /// Describe the monitors. The first one goes out as soon as they are known.
 fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
     let list = ""
@@ -659,9 +701,7 @@ fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
         }
         count = s.win_mons.len()
         clipboard = s.clipboard.on
-        let sas_code = peek.win.Win.sas_state(peek.win.Win.is_system())
-        let sas = if sas_code == 0 { "ready" } else if sas_code == 1 { "service" } else { "policy" }
-        extra = ",\"sas\":\"$sas\""
+        extra = sas_field()
     } else {
         let .Some(w) = s.wayland else { return }
         for m in w.monitors {
@@ -738,7 +778,7 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
     }
     try { s.message(i, std.json.Cursor.new(payload), now)? } catch {
         // Ignore a message we do not know, e.g. one from a newer client.
-        std.json.Bad { .. } => { return },
+        std.json.Bad { .. } => if s.config.verbose { s.log.note("bad viewer message") },
     }
 }
 
@@ -765,12 +805,12 @@ fn Server.type_text(mut s: Server, text: str, now: u64) needs { std.os.Libc, pee
     }
     let .Some(w) = s.wayland.take() else { return }
     let failed = try {
-        if !peek.seat.write(mut w, text, (now / MS & 0xffff_ffff).to_u32())? { say("cannot type text: the compositor offers no virtual keyboard, or no layout") }
+        if !peek.seat.write(mut w, text, (now / MS & 0xffff_ffff).to_u32())? { s.log.note("cannot type text: the compositor offers no virtual keyboard, or no layout") }
         ""
     } catch {
         peek.wayland.Error.Lost { why } => why,
         std.os.Errno { code } => {
-            say("cannot type text (errno $code)")
+            s.log.note("cannot type text (errno $code)")
             ""
         },
     }
@@ -864,8 +904,9 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
     } else if t == "paircode" {
         let offer = s.offer(now, "paircode")
         s.clients[i].text(offer)
-    } else if !s.config.view_only {
-        s.input(i, t, m, now)?
+    } else {
+        if s.config.verbose { s.log.note(input_summary(t, m)?) }
+        if !s.config.view_only { s.input(i, t, m, now)? }
     }
 }
 
@@ -983,7 +1024,7 @@ fn Server.release_held(mut s: Server, i: u64, now: u64) needs { std.os.Libc, pee
 
 /// Drop the compositor's connection, to try again soon.
 fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
-    if why != s.lost { say(why) }
+    if why != s.lost { s.log.note(why) }
     s.lost = why.clone()
     if std.os.target() is .Windows {
         if s.win_timer {
@@ -1037,7 +1078,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             let b: [i32; 4] = [0; 4]
             let _ = peek.win.Win.monitor_bounds(h, i.to_u32(), mut b)
             s.win_mons.push(b)
-            say("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
+            s.log.note("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
             s.screens.push(peek.screen.Screen.new())
         }
         s.lost = ""
@@ -1059,7 +1100,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             s.watched_at = Vec.filled(w.monitors.len(), 0u64)
             s.asked_at = Vec.filled(w.monitors.len(), 0u64)
             for m in w.monitors {
-                say("${m.name} is ${m.width()}x${m.height()}")
+                s.log.note("${m.name} is ${m.width()}x${m.height()}")
                 s.screens.push(peek.screen.Screen.new())
             }
             s.clipboard.start_over(mut s.poll, w.seat.changes)
@@ -1129,12 +1170,12 @@ fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.fil
             }
             w.done(i)?
             // Kept in step, so that images arriving a little late don't slow the rate.
-            let due = s.captured_at[i] + CAPTURE_EVERY
-            s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
+            let due = s.captured_at[i] + s.config.capture_every
+            s.captured_at[i] = if now < due + s.config.capture_every { due } else { now }
         }
         let (watched, room) = s.demand(i, now)
         if watched { s.watched_at[i] = now }
-        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY {
+        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + s.config.capture_every {
             if w.monitors[i].frame == 0 { s.asked_at[i] = now }
             w.request(i)?
         } else if !watched && w.monitors[i].manager != 0 && now >= s.watched_at[i] + IDLE_RELEASE {
@@ -1151,6 +1192,7 @@ fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.fil
 /// Windows DXGI capture + cursor/clipboard/elevated-window polling.
 fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Random, peek.win.Win } {
     if !(std.os.target() is .Windows) || s.win_cap == 0 { return }
+    let CAPTURE_EVERY = s.config.capture_every
     let _ = peek.win.Win.desktop_follow()
     let any_watched = false
     for i in 0..s.screens.len() {
@@ -1266,7 +1308,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
         for i in 0..s.screens.len() {
             let (watched, room) = s.demand(i, now)
-            if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + CAPTURE_EVERY), s.win_still[i] + WIN_LOOK_EVERY)) }
+            if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + s.config.capture_every), s.win_still[i] + WIN_LOOK_EVERY)) }
             if watched { at = std.num.min(at, now + WIN_LOOK_EVERY) }
         }
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
@@ -1278,7 +1320,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
             .Some(w) => {
                 for i in 0..s.screens.len() {
                     let (watched, room) = s.demand(i, now)
-                    if room is .Some(from) && w.monitors[i].frame == 0 { at = std.num.min(at, std.num.max(from, s.captured_at[i] + CAPTURE_EVERY)) }
+                    if room is .Some(from) && w.monitors[i].frame == 0 { at = std.num.min(at, std.num.max(from, s.captured_at[i] + s.config.capture_every)) }
                     if !watched && w.monitors[i].manager != 0 { at = std.num.min(at, s.watched_at[i] + IDLE_RELEASE) }
                 }
             },
@@ -1305,6 +1347,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         } else { std.u64.MAX }
         if mon < s.screens.len() && (s.wayland is .Some(_) || s.win_cap != 0) && c.due_at(s.screens[mon], known, now) is .Some(due) { at = std.num.min(at, due) }
         if c.asking is .Some(a) { at = std.num.min(at, a.until) }
+        if c.upload is .Some(u) { at = std.num.min(at, u.started_at + UPLOAD_WITHIN) }
         if c.watching() && c.link.stat_at(now) is .Some(due) { at = std.num.min(at, due) }
     }
     .Some(if at > now { at - now } else { 0 })
@@ -1320,6 +1363,7 @@ fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.w
         }
         if s.clients[i].dead {
             s.release_held(i, now)
+            if s.clients[i].live { s.log.note("viewer ${s.clients[i].id} disconnected") }
             s.clients[i].close_video()
             s.plugins.close(s.clients[i].id)
             s.abort_upload(i)
@@ -1394,11 +1438,13 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
         s.keyboard = -1
     }
     close(listener)
+    s.log.flush()
     let restart = ended?
     if restart {
-        say("restarting peek-blood")
+        s.log.note("restarting peek-blood")
+        s.log.flush()
         let why = s.updater.exec_restart()
-        if why.len() > 0 { say("cannot restart peek-blood: $why") }
+        if why.len() > 0 { s.log.note("cannot restart peek-blood: $why"); s.log.flush() }
     }
 }
 
@@ -1410,6 +1456,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
     let ready: Vec<std.sys.PollEvent> = []
     while true {
         if std.os.target() is .Windows && peek.win.Win.stop_requested() != 0 { return false }
+        s.log.flush()
         let _ = std.sys.Poll.wait(mut s.poll, mut ready, s.wait_for(std.sys.Clock.now()))?
         let now = std.sys.Clock.now()
         let from_compositor = false
@@ -1467,13 +1514,16 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
                     if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
                 } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
             } else { std.u64.MAX }
-            if mon < s.screens.len() { let _ = s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) }
+            if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
+                s.throughput.frame(now, s.clients[i].out.len())
+            }
             if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
                 let stat = s.clients[i].link.stat(now)
                 s.clients[i].text(stat)
             }
             s.flush(i, now)
         }
+        if s.config.verbose && s.throughput.report(now) is .Some(line) { s.log.note(line) }
         s.sweep(now)
         s.warm_previews(film, now)
         s.tend_providers(now)
@@ -1483,8 +1533,8 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at {
             s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
             match s.updater.check_self() {
-                .Ok(checked) => if checked.update is .Some(v) { say("update: peek-blood $v is available") },
-                .Err(e) => say("update: cannot check for a new version: $e"),
+                .Ok(checked) => if checked.update is .Some(v) { s.log.note("update: peek-blood $v is available") },
+                .Err(e) => s.log.note("update: cannot check for a new version: $e"),
             }
         }
     }
