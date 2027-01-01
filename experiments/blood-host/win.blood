@@ -88,7 +88,7 @@ pub fn lookup_key(code: str) -> Option<WinKey> {
         "F8" => .Some(.Scan { code: 0x42, extended: false }),
         "F9" => .Some(.Scan { code: 0x43, extended: false }),
         "F10" => .Some(.Scan { code: 0x44, extended: false }),
-        "NumLock" => .Some(.Scan { code: 0x45, extended: true }),
+        "NumLock" => .Some(.Scan { code: 0x45, extended: false }),
         "ScrollLock" => .Some(.Scan { code: 0x46, extended: false }),
         "Numpad7" => .Some(.Scan { code: 0x47, extended: false }),
         "Numpad8" => .Some(.Scan { code: 0x48, extended: false }),
@@ -106,6 +106,27 @@ pub fn lookup_key(code: str) -> Option<WinKey> {
         "IntlBackslash" => .Some(.Scan { code: 0x56, extended: false }),
         "F11" => .Some(.Scan { code: 0x57, extended: false }),
         "F12" => .Some(.Scan { code: 0x58, extended: false }),
+        "NumpadEqual" => .Some(.Scan { code: 0x59, extended: false }),
+        "F13" => .Some(.Scan { code: 0x64, extended: false }),
+        "F14" => .Some(.Scan { code: 0x65, extended: false }),
+        "F15" => .Some(.Scan { code: 0x66, extended: false }),
+        "F16" => .Some(.Scan { code: 0x67, extended: false }),
+        "F17" => .Some(.Scan { code: 0x68, extended: false }),
+        "F18" => .Some(.Scan { code: 0x69, extended: false }),
+        "F19" => .Some(.Scan { code: 0x6a, extended: false }),
+        "F20" => .Some(.Scan { code: 0x6b, extended: false }),
+        "F21" => .Some(.Scan { code: 0x6c, extended: false }),
+        "F22" => .Some(.Scan { code: 0x6d, extended: false }),
+        "F23" => .Some(.Scan { code: 0x6e, extended: false }),
+        "KanaMode" => .Some(.Scan { code: 0x70, extended: false }),
+        "Lang2" => .Some(.Scan { code: 0x71, extended: false }),
+        "Lang1" => .Some(.Scan { code: 0x72, extended: false }),
+        "IntlRo" => .Some(.Scan { code: 0x73, extended: false }),
+        "F24" => .Some(.Scan { code: 0x76, extended: false }),
+        "Convert" => .Some(.Scan { code: 0x79, extended: false }),
+        "NonConvert" => .Some(.Scan { code: 0x7b, extended: false }),
+        "IntlYen" => .Some(.Scan { code: 0x7d, extended: false }),
+        "NumpadComma" => .Some(.Scan { code: 0x7e, extended: false }),
         "NumpadEnter" => .Some(.Scan { code: 0x1c, extended: true }),
         "ControlRight" => .Some(.Scan { code: 0x1d, extended: true }),
         "NumpadDivide" => .Some(.Scan { code: 0x35, extended: true }),
@@ -131,6 +152,11 @@ pub fn lookup_key(code: str) -> Option<WinKey> {
         "MediaTrackNext" => .Some(.Virtual { vk: 0xb0 }),
         "MediaTrackPrevious" => .Some(.Virtual { vk: 0xb1 }),
         "MediaStop" => .Some(.Virtual { vk: 0xb2 }),
+        "BrowserBack" => .Some(.Virtual { vk: 0xa6 }),
+        "BrowserForward" => .Some(.Virtual { vk: 0xa7 }),
+        "BrowserRefresh" => .Some(.Virtual { vk: 0xa8 }),
+        "BrowserSearch" => .Some(.Virtual { vk: 0xaa }),
+        "BrowserHome" => .Some(.Virtual { vk: 0xac }),
         "MediaPlayPause" => .Some(.Virtual { vk: 0xb3 }),
         _ => .None,
     }
@@ -345,4 +371,20 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
     assert task[0] == "/Create" && task[9] == "\"C:\\peek-blood.exe\" --port 9320"
     let fw = firewall_rule_args(9320)
     assert fw.contains("localport=9320") && fw.contains("profile=private")
+}
+
+test "Windows extended function, international, browser and keypad codes match Rust" {
+    for i in 13u64..24u64 {
+        assert lookup_key("F$i") == .Some(.Scan { code: (0x64 + i - 13).to_u16(), extended: false })
+    }
+    let scans: Vec<(str,u16)> = [
+        ("NumLock",0x45), ("NumpadEqual",0x59), ("KanaMode",0x70), ("Lang2",0x71), ("Lang1",0x72),
+        ("IntlRo",0x73), ("F24",0x76), ("Convert",0x79), ("NonConvert",0x7b), ("IntlYen",0x7d), ("NumpadComma",0x7e),
+    ]
+    for entry in scans { assert lookup_key(entry.0) == .Some(.Scan { code: entry.1, extended: false }) }
+    let browser: Vec<(str,u16)> = [
+        ("BrowserBack",0xa6), ("BrowserForward",0xa7), ("BrowserRefresh",0xa8), ("BrowserSearch",0xaa), ("BrowserHome",0xac),
+    ]
+    for entry in browser { assert lookup_key(entry.0) == .Some(.Virtual { vk: entry.1 }) }
+    assert lookup_key("F25") is .None
 }
