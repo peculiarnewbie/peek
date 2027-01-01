@@ -3,7 +3,7 @@
 //   - Input desktop following (lock screen / Winlogon / UAC) & elevation / SAS
 //   - DXGI Desktop Duplication screen capture with GDI still-frame fallback
 //   - SendInput mouse, keyboard (Set-1 scancode / VK), and Unicode typing
-//   - Win32 clipboard sequence + UTF-8 <-> CF_UNICODETEXT
+//   - Win32 clipboard sequence, Unicode text, PNG and CF_DIB
 //   - Provider child-process pipes + JobObject supervision & binary stdio pipe I/O
 //   - Native vitals, power (S3/Modern, wake timers, adapters, WoL), processes (NtQuerySystemInformation)
 //
@@ -251,8 +251,16 @@ int32_t peek_win_cursor_id(void) {
 
 // ---- Input injection (SendInput) ----
 
+// An input desktop switch can land between the previous check and SendInput.
+// Retry only the unaccepted suffix, and only if we followed a desktop change.
+static void send_all(INPUT *in, UINT count) {
+    UINT sent = SendInput(count, in, (int)sizeof(INPUT));
+    if (sent < count && peek_win_desktop_follow())
+        SendInput(count - sent, in + sent, (int)sizeof(INPUT));
+}
+
 static void send_one(INPUT *in) {
-    SendInput(1, in, (int)sizeof(INPUT));
+    send_all(in, 1);
 }
 
 void peek_win_mouse_move(int32_t norm_x, int32_t norm_y) {
@@ -317,16 +325,24 @@ void peek_win_key_vk(uint16_t vk, uint32_t down) {
     send_one(&in);
 }
 
-void peek_win_type_utf16(uint16_t unit) {
-    INPUT ins[2];
-    memset(ins, 0, sizeof(ins));
-    ins[0].type = INPUT_KEYBOARD;
-    ins[0].ki.wScan = unit;
-    ins[0].ki.dwFlags = KEYEVENTF_UNICODE;
-    ins[1].type = INPUT_KEYBOARD;
-    ins[1].ki.wScan = unit;
-    ins[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-    SendInput(2, ins, (int)sizeof(INPUT));
+void peek_win_type_utf16(const uint16_t *units, size_t count) {
+    INPUT ins[256] = {0};
+    while (count) {
+        size_t n = count < 128 ? count : 128;
+        // Keep both halves of a surrogate pair in the same SendInput call.
+        if (n < count && (units[n-1] & 0xfc00) == 0xd800) n--;
+        for (size_t i = 0; i < n; i++) {
+            INPUT *down = &ins[i*2];
+            down->type = INPUT_KEYBOARD;
+            down->ki.wScan = units[i];
+            down->ki.dwFlags = KEYEVENTF_UNICODE;
+            down[1] = *down;
+            down[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        }
+        send_all(ins, (UINT)(2*n));
+        count -= n;
+        units += n;
+    }
 }
 
 void peek_win_virtual_desktop(int32_t *out4) {
@@ -337,7 +353,7 @@ void peek_win_virtual_desktop(int32_t *out4) {
     out4[3] = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 }
 
-// ---- Win32 Clipboard (UTF-8 <-> CF_UNICODETEXT) ----
+// ---- Win32 Clipboard ----
 
 uint32_t peek_win_clip_seq(void) {
     return (uint32_t)GetClipboardSequenceNumber();
@@ -346,15 +362,20 @@ uint32_t peek_win_clip_seq(void) {
 int64_t peek_win_clip_read_utf8(uint8_t *out, size_t out_cap) {
     if (!out || out_cap == 0) return -1;
     if (!OpenClipboard(NULL)) return -1;
-    int64_t result = -1;
+    int64_t result = 0;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (h) {
         const wchar_t *w = (const wchar_t *)GlobalLock(h);
         if (w) {
-            int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)out, (int)out_cap, NULL, NULL);
-            if (n > 0) result = (int64_t)(n - 1);
+            size_t cap = GlobalSize(h) / sizeof(*w);
+            size_t len = wcsnlen(w, cap);
+            if (len == cap || len > out_cap) result = -2;
+            else if (len) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)len, (char *)out, (int)out_cap, NULL, NULL);
+                result = n ? n : -2;
+            }
             GlobalUnlock(h);
-        }
+        } else result = -1;
     }
     CloseClipboard();
     return result;
@@ -372,14 +393,61 @@ int32_t peek_win_clip_write_utf8(const uint8_t *src, size_t src_len) {
     dst[wlen] = 0;
     GlobalUnlock(mem);
     if (!OpenClipboard(NULL)) { GlobalFree(mem); return 0; }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, mem)) {
         CloseClipboard();
         GlobalFree(mem);
         return 0;
     }
     CloseClipboard();
     return 1;
+}
+
+// Return the buffer size required, then copy on the caller's second pass.
+// Prefer the original PNG. Windows also synthesizes CF_DIB from CF_BITMAP.
+int64_t peek_win_clip_image(uint8_t *out, size_t cap, uint32_t *dib, size_t count) {
+    if (!dib || !count || !OpenClipboard(NULL)) return -1;
+    UINT png = RegisterClipboardFormatW(L"PNG");
+    *dib = !png || !IsClipboardFormatAvailable(png);
+    HANDLE h = GetClipboardData(*dib ? CF_DIB : png);
+    size_t size = h ? GlobalSize(h) : 0;
+    if (size && size <= cap) {
+        const void *data = GlobalLock(h);
+        if (data) {
+            memcpy(out, data, size);
+            GlobalUnlock(h);
+        } else size = 0;
+    }
+    CloseClipboard();
+    return (int64_t)size;
+}
+
+static HGLOBAL clip_copy(const uint8_t *bytes, size_t len) {
+    if (!len) return NULL;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!mem) return NULL;
+    void *dst = GlobalLock(mem);
+    if (!dst) { GlobalFree(mem); return NULL; }
+    memcpy(dst, bytes, len);
+    GlobalUnlock(mem);
+    return mem;
+}
+
+int32_t peek_win_clip_write_png(const uint8_t *png, size_t len, const uint8_t *dib, size_t size) {
+    UINT format = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL image = format ? clip_copy(png, len) : NULL;
+    HGLOBAL bitmap = clip_copy(dib, size);
+    int set = 0;
+    if ((image || bitmap) && OpenClipboard(NULL)) {
+        if (EmptyClipboard()) {
+            if (image && SetClipboardData(format, image)) { image = NULL; set = 1; }
+            if (bitmap && SetClipboardData(CF_DIB, bitmap)) { bitmap = NULL; set = 1; }
+        }
+        CloseClipboard();
+    }
+    // Windows owns each successful transfer.
+    if (image) GlobalFree(image);
+    if (bitmap) GlobalFree(bitmap);
+    return set;
 }
 
 // ---- Provider child processes & binary stdio pipe I/O ----
@@ -399,6 +467,50 @@ static void close_h(HANDLE *h) {
     }
 }
 
+// Merge each UTF-8 NAME=value into the sorted Windows environment block.
+// Windows looks up names case-insensitively and uses the first duplicate.
+// NUL delimiters let settings contain newlines without creating new entries.
+static wchar_t *provider_env(const uint8_t *extra, size_t len) {
+    if (!len || len > INT_MAX || extra[len-1] != 0) return NULL;
+    LPWCH inherited = GetEnvironmentStringsW();
+    if (!inherited) return NULL;
+    const wchar_t *end = inherited;
+    while (*end) end += wcslen(end) + 1;
+    size_t used = end - inherited;
+    wchar_t *block = calloc(used + len + 2, sizeof(wchar_t));
+    if (block) memcpy(block, inherited, used * sizeof(wchar_t));
+    FreeEnvironmentStringsW(inherited);
+    if (!block) return NULL;
+    wchar_t *entries = calloc(len + 1, sizeof(wchar_t));
+    if (!entries || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)extra,
+                                         (int)len, entries, (int)len)) {
+        free(entries);
+        free(block);
+        return NULL;
+    }
+    for (const wchar_t *e = entries; *e; e += wcslen(e) + 1) {
+        const wchar_t *eq = wcschr(e, L'=');
+        if (!eq || eq == e) { free(entries); free(block); return NULL; }
+        size_t at = 0, replace = 0;
+        while (at < used) {
+            wchar_t *old = block + at;
+            const wchar_t *sep = wcschr(old, L'=');
+            if (sep && sep != old) {
+                int cmp = CompareStringOrdinal(old, (int)(sep-old), e, (int)(eq-e), TRUE);
+                if (cmp == CSTR_EQUAL) replace = wcslen(old) + 1;
+                if (cmp != CSTR_LESS_THAN) break;
+            }
+            at += wcslen(old) + 1;
+        }
+        size_t n = wcslen(e) + 1;
+        memmove(block + at + n, block + at + replace, (used - at - replace + 1) * sizeof(wchar_t));
+        memcpy(block + at, e, n * sizeof(wchar_t));
+        used = used - replace + n;
+    }
+    free(entries);
+    return block;
+}
+
 uint64_t peek_win_proc_spawn(
     const uint8_t *cmdline, size_t clen,
     const uint8_t *cwd, size_t dlen,
@@ -414,35 +526,8 @@ uint64_t peek_win_proc_spawn(
         if (wcwd) utf8_to_wide(cwd, dlen, wcwd, (int)(dlen + 2));
     }
 
-    // Build merged UTF-16 environment block when extra_env (`K=V\nK2=V2`) is given.
-    wchar_t *wenv = NULL;
-    if (extra_env && elen > 0) {
-        LPWCH cur = GetEnvironmentStringsW();
-        size_t cur_chars = 0;
-        if (cur) {
-            const wchar_t *p = cur;
-            while (*p) { p += wcslen(p) + 1; }
-            cur_chars = (size_t)(p - cur);
-        }
-        size_t cap = cur_chars + elen + 64;
-        wenv = (wchar_t *)calloc(cap, sizeof(wchar_t));
-        if (wenv) {
-            if (cur && cur_chars > 0) memcpy(wenv, cur, cur_chars * sizeof(wchar_t));
-            size_t pos = cur_chars;
-            size_t i = 0;
-            while (i < elen) {
-                size_t j = i;
-                while (j < elen && extra_env[j] != '\n') j++;
-                if (j > i && pos + (j - i) + 2 < cap) {
-                    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)(extra_env + i), (int)(j - i), wenv + pos, (int)(cap - pos - 2));
-                    if (n > 0) { pos += (size_t)n; wenv[pos++] = 0; }
-                }
-                i = j + 1;
-            }
-            wenv[pos] = 0;
-        }
-        if (cur) FreeEnvironmentStringsW(cur);
-    }
+    wchar_t *wenv = elen ? provider_env(extra_env, elen) : NULL;
+    if (elen && !wenv) { free(wcmd); free(wcwd); return 0; }
 
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
@@ -450,7 +535,11 @@ uint64_t peek_win_proc_spawn(
     sa.bInheritHandle = TRUE;
 
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    // A provider busy writing its own reply may not read our input yet.
+    // Never let a full pipe block the host's event loop.
+    DWORD mode = PIPE_NOWAIT;
     if (!CreatePipe(&in_r, &in_w, &sa, 256 * 1024) ||
+        !SetNamedPipeHandleState(in_w, &mode, NULL, NULL) ||
         !CreatePipe(&out_r, &out_w, &sa, 256 * 1024) ||
         !CreatePipe(&err_r, &err_w, &sa, 64 * 1024)) {
         close_h(&in_r); close_h(&in_w); close_h(&out_r); close_h(&out_w); close_h(&err_r); close_h(&err_w);
@@ -510,8 +599,12 @@ int64_t peek_win_proc_write(uint64_t h, const uint8_t *data, size_t len) {
     if (!h) return -1;
     WinChild *ch = (WinChild *)(uintptr_t)h;
     if (!ch->in_w) return -1;
+    // A nonblocking write larger than the pipe quota can make no progress
+    // even on an empty pipe. Keep each request below the quota.
+    if (len > 65536) len = 65536;
     DWORD written = 0;
-    if (!WriteFile(ch->in_w, data, (DWORD)len, &written, NULL)) return -1;
+    if (!WriteFile(ch->in_w, data, (DWORD)len, &written, NULL))
+        return GetLastError() == ERROR_NO_DATA ? 0 : -1;
     return (int64_t)written;
 }
 
@@ -632,10 +725,11 @@ static inline uint64_t ft_u64(FILETIME ft) {
     return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
 }
 
-// out[0..7] = { cpu_busy, cpu_total, mem_used, mem_total, disk_used, disk_total, uptime_sec }
+// The short form is used by CPU and process samples. A full reading adds
+// (used, total) for each fixed drive A through Z at out[7..59].
 int32_t peek_win_vitals(uint64_t *out, size_t len) {
     if (!out || len < 7) return 0;
-    memset(out, 0, 7 * sizeof(uint64_t));
+    memset(out, 0, len * sizeof(uint64_t));
     FILETIME idle, kernel, user;
     if (GetSystemTimes(&idle, &kernel, &user)) {
         uint64_t tot = ft_u64(kernel) + ft_u64(user);
@@ -650,21 +744,22 @@ int32_t peek_win_vitals(uint64_t *out, size_t len) {
         out[2] = ms.ullTotalPhys >= ms.ullAvailPhys ? (ms.ullTotalPhys - ms.ullAvailPhys) : 0;
         out[3] = ms.ullTotalPhys;
     }
+    out[6] = GetTickCount64() / 1000u;
+    if (len < 59) return 1;
     DWORD mask = GetLogicalDrives();
-    uint64_t d_used = 0, d_tot = 0;
     for (int i = 0; i < 26; i++) {
         if (!(mask & (1u << i))) continue;
         wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
         if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
         ULARGE_INTEGER avail, total, free_b;
         if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
-            d_tot += total.QuadPart;
-            if (total.QuadPart >= free_b.QuadPart) d_used += (total.QuadPart - free_b.QuadPart);
+            if (total.QuadPart < free_b.QuadPart) continue;
+            out[7 + 2*i] = total.QuadPart - free_b.QuadPart;
+            out[8 + 2*i] = total.QuadPart;
+            out[4] += out[7 + 2*i];
+            out[5] += out[8 + 2*i];
         }
     }
-    out[4] = d_used;
-    out[5] = d_tot;
-    out[6] = GetTickCount64() / 1000u;
     return 1;
 }
 

@@ -210,9 +210,9 @@ pub fn Client.hold_key(mut c: Client, key: u16, down: bool) -> bool {
     true
 }
 
-/// Note a Windows key code pressed or let go. False when it already was.
+/// Forward browser repeats on Windows, but owe only one release per key.
 pub fn Client.hold_win_key(mut c: Client, code: str, down: bool) -> bool {
-    if down == c.win_keys.contains(code) { return false }
+    if down == c.win_keys.contains(code) { return down }
     if down { c.win_keys.push(code.clone()) } else { c.win_keys.retain({ k => k != code }) }
     true
 }
@@ -818,6 +818,16 @@ priv fn test_client() -> Client {
 priv fn photo(mut s: peek.screen.Screen, t: u64, seed: u64) {
     let (x, y, w, h) = s.tile(t)
     for row in y..y + h { for col in x..x + w { s.own[(row * s.w + col) * 4] = ((row * 31 + col * 17 + seed) * (col + 3) % 251).to_u8() } }
+}
+
+test "Windows forwards every key down and releases a held key once" {
+    let c = Client.new(3, .V4(std.sys.Ipv4Addr.UNSPECIFIED), 0)
+    assert c.hold_win_key("ShiftLeft", true)
+    for _ in 0..5 { assert c.hold_win_key("KeyA", true) }
+    assert c.win_keys == ["ShiftLeft", "KeyA"]
+    assert c.hold_win_key("ShiftLeft", false) && !c.hold_win_key("ShiftLeft", false)
+    // The disconnect path sends one key-up for each remaining entry.
+    assert c.win_keys == ["KeyA"]
 }
 
 test "what moved goes at once, then sharp when still" {

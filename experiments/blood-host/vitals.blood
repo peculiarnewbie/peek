@@ -11,6 +11,7 @@ struct Reading {
     /// Bytes used, and bytes there are.
     memory: (u64, u64)
     storage: (u64, u64)
+    drives: Vec<(str, (u64, u64))> = []
     up: u64
 }
 
@@ -74,6 +75,17 @@ fn Sampler.take(mut s: Sampler, now: u64) needs { std.sys.Fs, peek.win.Win } {
     s.total = total
 }
 
+fn windows_reading(cpu: Option<f64>, v: [u64; 59]) -> Reading {
+    let r = Reading { cpu, memory: (v[2], v[3]), storage: (v[4], v[5]), up: v[6] }
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..26u64 {
+        if v[8 + 2*i] > 0 {
+            r.drives.push(("${letters[i..i+1]}:", (v[7 + 2*i], v[8 + 2*i])))
+        }
+    }
+    r
+}
+
 fn Sampler.reading(mut s: Sampler) -> Reading needs { std.sys.Fs, std.sys.Clock, std.os.Libc, peek.sys.C, peek.win.Win } {
     let now = std.sys.Clock.now()
     if s.at == 0 || now > s.at + 5 * SECOND {
@@ -85,9 +97,9 @@ fn Sampler.reading(mut s: Sampler) -> Reading needs { std.sys.Fs, std.sys.Clock,
     // Readings closer together than this are too coarse to compare.
     if now >= s.at + 50 * MS { s.take(now) }
     if std.os.target() is .Windows {
-        let v: [u64; 7] = [0; 7]
+        let v: [u64; 59] = [0; 59]
         let _ = peek.win.Win.vitals(mut v)
-        return Reading { cpu: s.cpu, memory: (v[2], v[3]), storage: (v[4], v[5]), up: v[6] }
+        return windows_reading(s.cpu, v)
     }
     let up = std.sys.Fs.read_text("/proc/uptime") ?? "0"
     Reading { cpu: s.cpu, memory: memory(std.sys.Fs.read_text("/proc/meminfo") ?? ""), storage: storage(), up: std.num.parse_u64(up.split(".")[0]) ?? 0 }
@@ -118,7 +130,10 @@ fn view(r: Reading, page: bool) -> str {
     let disk = percent(r.storage)
     let items = if page {
         let meters = ""
-        for m in [("Memory", r.memory), ("/", r.storage)] {
+        let rows = [("Memory", r.memory)].to_vec()
+        if r.drives.len() == 0 { rows.push(("/", r.storage)) }
+        for d in r.drives { rows.push(d.clone()) }
+        for m in rows {
             if m.1.1 == 0 { continue }
             if meters.len() > 0 { meters.push(",") }
             meters.push("{\"label\":\"${m.0}\",\"fraction\":${m.1.0.to_f64() / m.1.1.to_f64()},\"text\":\"${gb(m.1.0)} of ${gb(m.1.1)} GB\"}")
@@ -183,6 +198,21 @@ test "a reading is described for the card and for the page" {
     assert view(none, false).contains("Processor – % · Memory – % · Storage – %")
     let _ = std.json.Cursor.new(view(none, true)).raw()?
     assert duration(59) == "59s" && duration(2 * 86400 + 5 * 3600) == "2d 5h"
+}
+
+test "Vitals lists fixed drives separately and reports total storage on the card" {
+    let v: [u64; 59] = [0; 59]
+    v[11] = 10
+    v[12] = 40
+    v[57] = 40
+    v[58] = 60
+    v[4] = 50
+    v[5] = 100
+    let r = windows_reading(.None, v)
+    assert view(r, false).contains("Storage 50 %")
+    let meters = std.json.Cursor.new(view(r, true)).field("view")?.field("items")?.index(1)?.field("meters")?
+    assert meters.index(0)?.str_or("label", "")? == "C:" && meters.index(0)?.f64_or("fraction", 0.0)? == 0.25
+    assert meters.index(1)?.str_or("label", "")? == "Z:"
 }
 
 test "the kernel's figures are read" {

@@ -303,11 +303,11 @@ test "only private IPv4/IPv6 addresses, our own origin and the right token" {
     for no in [0x08080808u32, 0xac200001, 0xac0fffff, 0x64800001, 0x643fffff, 0xc0a90101] {
         assert !allowed(no) && !allowed_ip(.V4(std.sys.Ipv4Addr.from_bits(no)))
     }
-    for v6ok in ["::1", "fd7a:115c:a1e0::1", "fc00::42", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.5"] {
+    for v6ok in ["::1", "fd7a:115c:a1e0::1", "fc00::42", "fe80::1", "febf::1", "::ffff:127.0.0.1", "::ffff:10.0.0.5", "::ffff:169.254.2.1", "::ffff:100.64.0.1"] {
         let ip = std.sys.IpAddr.parse(v6ok) ?? { assert false; return }
         assert allowed_ip(ip)
     }
-    for v6no in ["2001:4860:4860::8888", "2606:4700::1111", "::ffff:8.8.8.8"] {
+    for v6no in ["::", "::2", "fe7f::1", "fec0::1", "ff02::1", "2001:4860:4860::8888", "2606:4700::1111", "::ffff:8.8.8.8", "::ffff:100.128.0.1", "::ffff:172.32.0.1"] {
         let ip = std.sys.IpAddr.parse(v6no) ?? { assert false; return }
         assert !allowed_ip(ip)
     }
@@ -318,6 +318,28 @@ test "only private IPv4/IPv6 addresses, our own origin and the right token" {
     assert token_ok("abc", "abc") && !token_ok("abd", "abc") && !token_ok("", "") && !token_ok("ab", "abc")
 }
 
+
+test "without a token both endpoints must be loopback or both on Tailscale" {
+    let lan = std.sys.IpAddr.parse("192.168.1.10")?
+    let here = std.sys.IpAddr.parse("100.97.2.26")?
+    let local = std.sys.IpAddr.parse("127.0.0.1")?
+    for raw in ["100.64.0.0", "100.127.255.255", "::ffff:100.64.38.83", "fd7a:115c:a1e0::5"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(here)) && tailnet_connection(here, .Some(remote))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(here))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["192.168.1.20", "100.63.255.255", "100.128.0.0", "::ffff:10.0.0.1", "fd7a:115c:a1e1::1", "fe80::1", "::"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert !tailnet_connection(remote, .Some(here)) && !tailnet_connection(remote, .Some(local))
+    }
+}
 
 test "conditional client requests retain a weak entity tag" {
     let r = parse("GET /app.wasm HTTP/1.1\r\nIf-None-Match: W/\"abc\"\r\n\r\n")

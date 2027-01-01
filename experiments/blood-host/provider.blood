@@ -195,9 +195,13 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
     l.started_at = now
     if std.os.target() is .Windows {
         let cmdline = peek.win.format_cmdline(l.program.words)
-        let extra = ""
-        for e in l.program.env { extra.push("${e.0}=${e.1}\n") }
-        if l.view_only { extra.push("PEEK_VIEW_ONLY=1\n") }
+        let extra = std.bytes.Bytes.new()
+        for e in l.program.env {
+            if e.0.contains("\x00") || e.1.contains("\x00") { continue }
+            extra.push_str("${e.0}=${e.1}")
+            extra.push_byte(0)
+        }
+        if l.view_only { extra.push_bytes(b"PEEK_VIEW_ONLY=1\x00") }
         let h = peek.win.Win.proc_spawn(cmdline, l.program.dir, extra)
         if h == 0 {
             l.ended = "cannot start: ${l.program.words[0]}"
@@ -296,6 +300,9 @@ fn how(status: i32) -> str { if status & 0x7f == 0 { "exited (exit status: ${sta
 pub fn Link.poll_win(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: u64, mut said: Vec<Said>)
     needs { std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
     if !(std.os.target() is .Windows) || l.win_proc == 0 { return }
+    // A provider can write its last reply and exit between checking the
+    // pipe and checking its handle. Observe exit before draining the pipes.
+    let code = peek.win.Win.proc_poll_exit(l.win_proc)
     let ebuf: Vec<u8> = Vec.zeroed_u8(8192)
     for _ in 0..8u64 {
         let n = peek.win.Win.proc_read_err(l.win_proc, mut ebuf)
@@ -336,8 +343,7 @@ pub fn Link.poll_win(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: 
         l.note("its output is not peek messages, so peek stopped reading it. It began ${std.json.encode(began)}.", true)
     }
     l.inbox.consume(at)
-    let code = peek.win.Win.proc_poll_exit(l.win_proc)
-    if code >= 0 || bad {
+    if (code >= 0 && taken < TURN) || bad {
         l.end_line()
         l.detach(mut poll)
         l.ended = "exited (exit status: $code)"
@@ -497,7 +503,11 @@ fn Link.describe(mut l: Link, mut m: std.json.Cursor) needs { std.sys.Stdio, std
         page = "builtin:${l.name}"
     } else if page.len() > 0 {
         // Named relative to the folder it runs in, which is not ours.
-        if !page.starts_with("/") && l.program.dir.len() > 0 { page = "${l.program.dir}/$page" }
+        if !page.starts_with("/") && l.program.dir.len() > 0 {
+            if std.os.target() is .Windows {
+                if !std.path.is_abs_in(.Windows, page) { page = std.path.join_in(.Windows, l.program.dir, page) }
+            } else { page = "${l.program.dir}/$page" }
+        }
         let st = try std.sys.Fs.stat(page)
         if !(st is .Ok(s) && s.kind == .Dir) {
             l.note("its page, $page, is not a folder, so it has none", true)
@@ -530,9 +540,15 @@ fn Link.offer(mut l: Link, payload: [u8], now: u64) -> str needs { std.sys.Rando
     let id = std.enc.hex_str(std.sys.Random.bytes(24) ?? [])
     if why.len() == 0 && id.len() == 0 { why = "no link" }
     if why.len() > 0 { return "{\"t\":\"file\",\"ref\":$mark,\"error\":\"$why\"}" }
-    let parts = path.split("/")
     let name = (try ask.str_or("name", "")).ok() ?? ""
-    if name.len() == 0 { name = parts[parts.len() - 1].clone() }
+    if name.len() == 0 {
+        if std.os.target() is .Windows {
+            name = std.path.file_name_in(.Windows, path) ?? "download"
+        } else {
+            let parts = path.split("/")
+            name = parts[parts.len() - 1].clone()
+        }
+    }
     l.offers.retain({ o => o.until > now })
     l.offers.push(Offer { id: id.clone(), path, name: name.clone(), until: now + OFFER_FOR })
     "{\"t\":\"file\",\"ref\":$mark,\"url\":\"/api/frame/${l.name}/file/$id\",\"name\":${std.json.encode(name)},\"size\":$size}"
@@ -592,14 +608,20 @@ pub fn Link.watches(l: Link) -> Vec<u64> {
 pub fn Link.flush(mut l: Link, mut poll: std.sys.Poller, token: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.os.Libc, peek.win.Win } {
     if std.os.target() is .Windows {
         if l.win_proc == 0 || l.out.len() == 0 { return }
-        let n = peek.win.Win.proc_write(l.win_proc, l.out)
-        if n > 0 { l.out.consume(n.to_u64()) }
-        else if n < 0 { l.out.clear() }
+        let at = 0u64
+        while at < l.out.len() && at < TURN {
+            let n = peek.win.Win.proc_write(l.win_proc, l.out.view_range(at, l.out.len()))
+            if n < 0 { l.out.clear(); return }
+            if n == 0 { break }
+            at += n.to_u64()
+        }
+        l.out.consume(at)
         if l.out.len() > MAX_WAITING {
             l.note("it does not read what it is sent; ending it", true)
             l.out.clear()
             peek.win.Win.proc_close(l.win_proc, 1)
             l.win_proc = 0
+            l.detach(mut poll)
         }
         return
     }
@@ -649,7 +671,16 @@ test "a program is started, answers, and is started again when it ends" {
         let poll = std.sys.Poll.open()?
         // Sends back what it is sent, up to the end of the first text; stderr has its folder.
         let script = "pwd >&2; echo $$PEEK_VIEW_ONLY$$X >&2; exec head -c 30"
-        let l = Link.new("echo", "one", Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }, true)
+        let program = Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }
+        if std.os.target() is .Windows {
+            program.dir = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            // Case-insensitive overrides apply to a provider's own settings too.
+            program.env.push(("peek_view_only", "0"))
+            let shell = "${program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            let echo = "[Console]::Error.WriteLine([Environment]::CurrentDirectory); [Console]::Error.WriteLine($$env:PEEK_VIEW_ONLY + $$env:X); $$r = [IO.BinaryReader]::new([Console]::OpenStandardInput()); [Console]::OpenStandardOutput().Write($$r.ReadBytes(30), 0, 30)"
+            program.words = [shell, "-NoProfile", "-NonInteractive", "-Command", echo]
+        }
+        let l = Link.new("echo", "one", move program, true)
         l.open(7, "{}")
         l.start(mut poll, 0, std.sys.Clock.now())
         l.text(7, b"\"\"")
@@ -658,18 +689,36 @@ test "a program is started, answers, and is started again when it ends" {
         let until = std.sys.Clock.now() + 5 * SECOND
         while l.running() && std.sys.Clock.now() < until {
             l.flush(mut poll, 0)
+            if std.os.target() is .Windows {
+                peek.win.Win.sleep_ms(10)
+                l.poll_win(mut poll, false, std.sys.Clock.now(), mut said)
+                continue
+            }
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100 * MS))?
             for ev in ready { if l.has(ev.token.raw.to_i32()) { l.moved(mut poll, ev.token.raw.to_i32(), false, std.sys.Clock.now(), mut said) } }
         }
         assert said.len() == 1 && said[0] is .Text { channel, payload } && channel == 7 && payload == b"\"\""
-        assert l.log.contains("/usr") && l.log.contains("1y") && l.ended == "exited (exit status: 0)"
+        assert l.log.contains(l.program.dir) && l.log.contains("1y") && l.ended == "exited (exit status: 0)"
         assert l.is_open(7) && (l.due_at() ?? 0) > std.sys.Clock.now()
         l.program.words = ["/no/such/program"]
         l.start(mut poll, 0, std.sys.Clock.now())
-        assert !l.running() && l.ended == "cannot start: there is no /no/such/program"
-        l.program.words = ["sleep", "100"]
+        let message = if std.os.target() is .Windows { "cannot start: /no/such/program" } else { "cannot start: there is no /no/such/program" }
+        assert !l.running() && l.ended == message
+        l.program.words = if std.os.target() is .Windows {
+            ["${l.program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 2"]
+        } else { ["sleep", "100"] }
         l.start(mut poll, 0, std.sys.Clock.now())
         assert l.running()
+        if std.os.target() is .Windows {
+            // More than the pipe can hold. The sleeping child never reads.
+            let message: Vec<u8> = Vec.zeroed_u8(1 << 20)
+            l.text(7, message)
+            l.flush(mut poll, 0)
+            let left = l.out.len()
+            assert left > 0 && left < message.len()
+            l.flush(mut poll, 0)
+            assert l.out.len() == left
+        }
         l.stop(mut poll)
         assert !l.running()
     }
@@ -677,10 +726,19 @@ test "a program is started, answers, and is started again when it ends" {
 
 test "what it says of itself is split into ours and the clients'" {
     provide { std.sys.Host } {
-        let l = Link.new("a", "one", Program { words: ["a"], dir: "/", env: [] }, false)
-        let one = std.json.Cursor.new("{\"places\":[\"card\"],\"page\":\"usr\",\"events\":[\"screen\"],\"remote\":{\"a\":1},\"name\":\"b\",\"peers\":true}")
+        let win = std.os.target() is .Windows
+        let dir = if win { std.sys.Env.var("SystemRoot") ?? "C:\\Windows" } else { "/" }
+        let page = if win { "System32" } else { "usr" }
+        let l = Link.new("a", "one", Program { words: ["a"], dir: dir.clone(), env: [] }, false)
+        let one = std.json.Cursor.new("{\"places\":[\"card\"],\"page\":\"$page\",\"events\":[\"screen\"],\"remote\":{\"a\":1},\"name\":\"b\",\"peers\":true}")
         l.describe(mut one)?
-        assert (l.about ?? "") == "\"places\":[\"card\"],\"peers\":true" && l.page == "//usr" && l.wants_screen
+        let expected = if win { "$dir\\System32" } else { "//usr" }
+        assert (l.about ?? "") == "\"places\":[\"card\"],\"peers\":true" && l.page == expected && l.wants_screen
+        if win {
+            let absolute = std.json.Cursor.new("{\"page\":${std.json.encode(dir)}}")
+            l.describe(mut absolute)?
+            assert l.page == dir
+        }
         let two = std.json.Cursor.new("{\"page\":\"/no/such\"}")
         l.describe(mut two)?
         assert (l.about ?? "x") == "" && l.page == "" && l.log.len() == 1
@@ -698,5 +756,12 @@ test "an offered file can be fetched once, and only for a while" {
         let _ = l.offer("{\"path\":\"/a b.txt\"}", 0)
         assert l.take_offer(l.offers[0].id.clone(), OFFER_FOR) is .None
         assert l.offer("{\"path\":\"/none\"}", 0).contains("not a file") && l.offer("nonsense", 0).contains("no path")
+        if std.os.target() is .Windows {
+            let path = "C:\\reports\\a b.txt"
+            std.sys.Fs.make_dir_all("C:\\reports")?
+            std.sys.Fs.write(path, [1])?
+            let reply = std.json.Cursor.new(l.offer("{\"path\":${std.json.encode(path)}}", 0))
+            assert reply.str_or("name", "")? == "a b.txt"
+        }
     }
 }

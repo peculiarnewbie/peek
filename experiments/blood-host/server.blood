@@ -104,7 +104,6 @@ pub struct Server {
     win_timer: bool = false
     /// Whether capture may hold a device and a duplication.
     win_held: bool = false
-    win_clip_seq: u32 = 0
     win_cursor: i32 = -1
     win_blocked: bool = false
     win_poll_at: u64 = 0
@@ -616,6 +615,9 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         s.clients[i].refuse(4426, "outdated")
         return
     }
+    if std.os.target() is .Windows && s.clipboard.on && !s.wants_clipboard().0 {
+        s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64())
+    }
     s.clients[i].live = true
     s.clients[i].asked_at = now
     if std.os.target() is .Linux && !peek.http.is_loopback(s.clients[i].ip) {
@@ -729,7 +731,7 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
             return
         }
         // Or an image pasted there, as PNG.
-        if payload.len() > 1 && payload[0] == 1 && !s.config.view_only && s.clipboard.take_image(payload[1..]) {
+        if payload.len() > 1 && payload[0] == 1 && !s.config.view_only {
             s.put_on_clipboard(.Image, payload[1..])
         }
         return
@@ -742,12 +744,12 @@ fn Server.whole(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) need
 
 fn Server.put_on_clipboard(mut s: Server, kind: peek.seat.Kind, bytes: [u8]) needs { std.os.Libc, std.sys.Stdio, peek.win.Win } {
     if std.os.target() is .Windows {
-        if kind is .Text {
-            let _ = peek.win.Win.clip_write_utf8(bytes)
-            s.win_clip_seq = peek.win.Win.clip_seq()
-        }
+        s.clipboard.put_win(kind, bytes)
         return
     }
+    if kind == .Text {
+        if !s.clipboard.take_text(std.bytes.to_str(bytes) ?? return) { return }
+    } else if !s.clipboard.take_image(bytes) { return }
     let .Some(w) = s.wayland.take() else { return }
     let done = try peek.seat.offer(mut w, kind, bytes.to_vec())
     s.wayland = .Some(move w)
@@ -905,7 +907,7 @@ fn Server.input(mut s: Server, i: u64, t: str, m: std.json.Cursor, now: u64) nee
         if text.len() > 0 && text.len() <= peek.clipboard.MAX_TEXT { s.type_text(text, now) }
     } else if t == "clip" {
         let text = m.str_or("s", "")?
-        if s.clipboard.take_text(text) { s.put_on_clipboard(.Text, text) }
+        s.put_on_clipboard(.Text, text)
     } else if t == "m" || t == "b" || t == "w" {
         if (s.wayland is .None && s.win_cap == 0) || mon >= s.screens.len() { return }
         let x = m.f64_or("x", 0.0)?
@@ -933,12 +935,13 @@ fn Server.point(mut s: Server, mon: u64, what: Pointer, ms: u32) needs { std.os.
         let mb = s.win_mons[mon]
         match what {
             .Move { x, y } => {
-                let px = mb[0] + (std.num.clamp(x, 0.0, 1.0) * std.num.max(mb[2] - 1, 1).to_f64() + 0.5).to_i32()
-                let py = mb[1] + (std.num.clamp(y, 0.0, 1.0) * std.num.max(mb[3] - 1, 1).to_f64() + 0.5).to_i32()
+                let px = mb[0] + peek.win.pixel(x, mb[2])
+                let py = mb[1] + peek.win.pixel(y, mb[3])
                 peek.win.move_pointer(px, py)
             },
             .Button { button, down } => peek.win.Win.mouse_button(button.to_u32(), if down { 1u32 } else { 0u32 }),
-            .Wheel { dx, dy } => peek.win.Win.mouse_wheel(dx, -dy),
+            // Protocol 4 already uses Windows units, with positive dy up.
+            .Wheel { dx, dy } => peek.win.Win.mouse_wheel(dx, dy),
         }
         return
     }
@@ -1037,7 +1040,6 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
             say("DISPLAY${i + 1} is ${b[2]}x${b[3]}")
             s.screens.push(peek.screen.Screen.new())
         }
-        s.win_clip_seq = peek.win.Win.clip_seq()
         s.lost = ""
         for i in 0..s.clients.len() {
             if s.clients[i].live {
@@ -1201,7 +1203,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
         peek.win.Win.capture_release(s.win_cap)
         s.win_held = false
     }
-    let (anyone, _) = s.wants_clipboard()
+    let (anyone, images) = s.wants_clipboard()
     if anyone && now >= s.win_poll_at {
         s.win_poll_at = now + 50 * MS
         let cur = peek.win.Win.cursor_id()
@@ -1216,18 +1218,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
             let msg = "{\"t\":\"blocked\",\"v\":$blk}"
             for c in mut s.clients { if c.live && !c.closing { c.text(msg) } }
         }
-        if s.clipboard.on {
-            let seq = peek.win.Win.clip_seq()
-            if seq != s.win_clip_seq {
-                s.win_clip_seq = seq
-                let buf: Vec<u8> = Vec.zeroed_u8(peek.clipboard.MAX_TEXT)
-                let n = peek.win.Win.clip_read_utf8(mut buf)
-                if n > 0 {
-                    let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
-                    s.spread(.Text(text), now)
-                }
-            }
-        }
+        if s.clipboard.poll_win(images) is .Some(news) { s.spread(news, now) }
     }
 }
 

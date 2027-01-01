@@ -154,7 +154,7 @@ int32_t peek_signal_process(int32_t pidfd, uint32_t pid, uint32_t force) {
 
 // ---- Peer IPv4 / IPv6 address lookup ----
 
-int32_t peek_peer_ip(int32_t fd, uint8_t *out, size_t out_cap) {
+int32_t peek_peer_ip(uint64_t fd, uint8_t *out, size_t out_cap) {
     if (!out || out_cap < 16) return 0;
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
@@ -172,7 +172,7 @@ int32_t peek_peer_ip(int32_t fd, uint8_t *out, size_t out_cap) {
     return 0;
 }
 
-int32_t peek_local_ip(int32_t fd, uint8_t *out, size_t out_cap) {
+int32_t peek_local_ip(uint64_t fd, uint8_t *out, size_t out_cap) {
     if (!out || out_cap < 16) return 0;
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
