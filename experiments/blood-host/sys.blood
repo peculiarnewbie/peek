@@ -15,7 +15,7 @@ pub shareable extern service C {
     @target(os: "linux") fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
     @target(os: "linux") fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn peer_ip(fd: i32, mut out: [u8]) -> i32 = "peek_peer_ip";
-    fn local_ip(fd: i32, mut out: [u8]) -> i32 = "peek_local_ip";
+    fn local_ip(socket: u64, mut out: [u8]) -> i32 = "peek_local_ip";
     fn signal_fd() -> i32 = "peek_signal_fd";
     fn proc_info(mut out: [u32]) = "peek_proc_info";
     fn path_uid(path: [u8]) -> i64 = "peek_path_uid";
@@ -90,7 +90,12 @@ pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } {
 /// The local IPv4 or IPv6 address on a connected socket.
 pub fn local_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C } {
     let buf: [u8; 16] = [0; 16]
-    let fam = C.local_ip(fd, mut buf)
+    let fam = if std.os.target() is .Windows {
+        let f = std.os.from_raw(fd)
+        let result = std.os.with_win32_socket(f.borrow(), { socket => C.local_ip(socket, mut buf) })
+        let _ = std.os.into_raw(move f)
+        result ?? 0
+    } else { C.local_ip(fd.to_u64(), mut buf) }
     if fam == 4 {
         .Some(.V4(std.sys.Ipv4Addr.from_octets([buf[0], buf[1], buf[2], buf[3]])))
     } else if fam == 6 {

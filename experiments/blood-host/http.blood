@@ -319,6 +319,28 @@ test "only private IPv4/IPv6 addresses, our own origin and the right token" {
 }
 
 
+test "without a token both endpoints must be loopback or both on Tailscale" {
+    let lan = std.sys.IpAddr.parse("192.168.1.10")?
+    let here = std.sys.IpAddr.parse("100.97.2.26")?
+    let local = std.sys.IpAddr.parse("127.0.0.1")?
+    for raw in ["100.64.0.0", "100.127.255.255", "::ffff:100.64.38.83", "fd7a:115c:a1e0::5"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(here)) && tailnet_connection(here, .Some(remote))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(here))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["192.168.1.20", "100.63.255.255", "100.128.0.0", "::ffff:10.0.0.1", "fd7a:115c:a1e1::1", "fe80::1", "::"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert !tailnet_connection(remote, .Some(here)) && !tailnet_connection(remote, .Some(local))
+    }
+}
+
 test "conditional client requests retain a weak entity tag" {
     let r = parse("GET /app.wasm HTTP/1.1\r\nIf-None-Match: W/\"abc\"\r\n\r\n")
     assert r is .Request { request,.. } && request.if_none_match == "W/\"abc\""

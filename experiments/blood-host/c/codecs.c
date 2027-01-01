@@ -166,7 +166,7 @@ int32_t peek_peer_ip(int32_t fd, uint8_t *out, size_t out_cap) {
     return 0;
 }
 
-int32_t peek_local_ip(int32_t fd, uint8_t *out, size_t out_cap) {
+int32_t peek_local_ip(uint64_t fd, uint8_t *out, size_t out_cap) {
     if (!out || out_cap < 16) return 0;
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
