@@ -27,6 +27,10 @@ const BACK: u64 = 1500 * MS
 const RETRY: u64 = 300 * MS
 const PING_EVERY: u64 = 5000 * MS
 const DEAD_AFTER: u64 = 15000 * MS
+/// How long one request may take to arrive, however often a byte of it does.
+const REQUEST_WITHIN: u64 = 30_000 * MS
+/// How long a refused or revoked socket gets to read why.
+const CLOSE_WITHIN: u64 = 1000 * MS
 const MAX_CLIENTS: u64 = 64
 /// The first byte of a list of the tiles a browser has on disk.
 const OFFER: u8 = 3
@@ -159,7 +163,7 @@ fn Server.accept(mut s: Server, listener: i32, now: u64) needs { std.sys.Net, st
                     peek.http.allowed_ip(peer)
                 }
                 let token = std.sys.Token { raw: fd.to_u64() }
-                if !ok_ip || s.clients.len() >= MAX_CLIENTS
+                if !ok_ip || !peek.client.make_room(mut s.clients, MAX_CLIENTS)
                     || (try std.sys.Poll.register(mut s.poll, fd, token, std.sys.Interest.of(.Readable))) is .Err(_) {
                     close(fd)
                 } else {
@@ -176,6 +180,7 @@ fn Server.accept(mut s: Server, listener: i32, now: u64) needs { std.sys.Net, st
 
 /// Take in what a connection sent.
 fn Server.read(mut s: Server, i: u64, now: u64) needs { std.sys.Net } {
+    if s.clients[i].inbox.len() == 0 && s.clients[i].pending is .None { s.clients[i].waiting_since = now }
     let f = std.os.from_raw(s.clients[i].fd)
     let got = try std.sys.Net.recv_upto(f, mut s.clients[i].inbox, 65536)
     let _ = std.os.into_raw(move f)
@@ -1357,6 +1362,14 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
 fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     for i in 0..s.clients.len() {
         if s.clients[i].plugin_head == "" && now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
+        let arriving = s.clients[i].inbox.len() > 0 || s.clients[i].pending is .Some(_)
+        if arriving && s.clients[i].waiting() && s.clients[i].out.len() == 0 && now > s.clients[i].waiting_since + REQUEST_WITHIN { s.clients[i].dead = true }
+        if s.clients[i].closing && s.clients[i].open() {
+            // It may never read that it is over: what it held goes up now.
+            s.release_held(i, now)
+            if s.clients[i].closed_at == 0 { s.clients[i].closed_at = now }
+            if now > s.clients[i].closed_at + CLOSE_WITHIN { s.clients[i].dead = true }
+        }
         if s.clients[i].open() && now >= s.clients[i].pinged_at + PING_EVERY {
             s.clients[i].pinged_at = now
             peek.ws.push_message(mut s.clients[i].out, peek.ws.PING, "")
