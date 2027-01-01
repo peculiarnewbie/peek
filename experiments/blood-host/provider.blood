@@ -534,9 +534,15 @@ fn Link.offer(mut l: Link, payload: [u8], now: u64) -> str needs { std.sys.Rando
     let id = std.enc.hex_str(std.sys.Random.bytes(24) ?? [])
     if why.len() == 0 && id.len() == 0 { why = "no link" }
     if why.len() > 0 { return "{\"t\":\"file\",\"ref\":$mark,\"error\":\"$why\"}" }
-    let parts = path.split("/")
     let name = (try ask.str_or("name", "")).ok() ?? ""
-    if name.len() == 0 { name = parts[parts.len() - 1].clone() }
+    if name.len() == 0 {
+        if std.os.target() is .Windows {
+            name = std.path.file_name_in(.Windows, path) ?? "download"
+        } else {
+            let parts = path.split("/")
+            name = parts[parts.len() - 1].clone()
+        }
+    }
     l.offers.retain({ o => o.until > now })
     l.offers.push(Offer { id: id.clone(), path, name: name.clone(), until: now + OFFER_FOR })
     "{\"t\":\"file\",\"ref\":$mark,\"url\":\"/api/frame/${l.name}/file/$id\",\"name\":${std.json.encode(name)},\"size\":$size}"
@@ -711,5 +717,12 @@ test "an offered file can be fetched once, and only for a while" {
         let _ = l.offer("{\"path\":\"/a b.txt\"}", 0)
         assert l.take_offer(l.offers[0].id.clone(), OFFER_FOR) is .None
         assert l.offer("{\"path\":\"/none\"}", 0).contains("not a file") && l.offer("nonsense", 0).contains("no path")
+        if std.os.target() is .Windows {
+            let path = "C:\\reports\\a b.txt"
+            std.sys.Fs.make_dir_all("C:\\reports")?
+            std.sys.Fs.write(path, [1])?
+            let reply = std.json.Cursor.new(l.offer("{\"path\":${std.json.encode(path)}}", 0))
+            assert reply.str_or("name", "")? == "a b.txt"
+        }
     }
 }
