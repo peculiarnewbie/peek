@@ -1424,10 +1424,13 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
     return written;
 }
 
-void peek_win_capture_release(uint64_t handle) {
+void peek_win_capture_release(uint64_t handle, int32_t keep) {
     if (!handle) return;
     WinCapture *c = (WinCapture *)(uintptr_t)handle;
-    for (uint32_t i = 0; i < c->count; i++) release_output_dup(&c->outs[i]);
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (keep) end_duplication(&c->outs[i]);
+        else release_output_dup(&c->outs[i]);
+    }
 }
 
 void peek_win_capture_close(uint64_t handle) {

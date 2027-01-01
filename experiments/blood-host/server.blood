@@ -57,6 +57,7 @@ pub struct Asset {
 pub struct Config {
     capture_every: u64
     verbose: bool
+    keep_gpu: bool = false
     ip: std.sys.IpAddr
     port: u16
     view_only: bool
@@ -1253,7 +1254,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
         s.win_held = true
     } else if s.win_held && s.win_release_at() <= now {
         // Kept for a while, so that a reload need not open it again.
-        peek.win.Win.capture_release(s.win_cap)
+        peek.win.Win.capture_release(s.win_cap, if s.config.keep_gpu { 1 } else { 0 })
         // A new duplication always starts with a full picture. Retire the
         // screen with its two buffers so nobody can use the stale pixels.
         film.bufs = []
@@ -1536,19 +1537,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             }
         }
         for i in 0..s.clients.len() {
-            let mon = s.clients[i].link.view.mon
-            let known = if mon < s.screens.len() {
-                if std.os.target() is .Windows {
-                    if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
-                } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
-            } else { std.u64.MAX }
-            if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
-                s.throughput.frame(now, s.clients[i].out.len())
-            }
-            if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
-                let stat = s.clients[i].link.stat(now)
-                s.clients[i].text(stat)
-            }
+            s.queue_frame(i, film, now)
             s.flush(i, now)
         }
         if s.config.verbose && s.throughput.report(now) is .Some(line) { s.log.note(line) }
@@ -1567,4 +1556,113 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         }
     }
     false
+}
+
+fn Server.queue_frame(mut s: Server, i: u64, film: peek.film.Film, now: u64) needs { std.tasks.Tasks, std.sys.Clock, peek.webp.Codec, peek.video.Codec } {
+    let mon = s.clients[i].link.view.mon
+    let known = if mon < s.screens.len() {
+        if std.os.target() is .Windows {
+            if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
+        } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
+    } else { std.u64.MAX }
+    if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
+        s.throughput.frame(now, s.clients[i].out.len())
+    }
+    if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
+        let stat = s.clients[i].link.stat(now)
+        s.clients[i].text(stat)
+    }
+}
+
+// Client.out contains complete, unmasked server messages. Translate their
+// headers at the provider boundary, leaving the normal socket path alone.
+fn pipe_frames(channel: u64, buf: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at + 2 <= buf.len() {
+        let kind = if buf[at] == 0x81 { peek.pipe.TEXT } else { peek.pipe.BINARY }
+        let n = buf[at + 1].to_u64()
+        at += 2
+        if n == 126 { n = std.bytes.load_u16_be(buf, at).to_u64(); at += 2 }
+        else if n == 127 { n = std.bytes.load_u64_be(buf, at); at += 8 }
+        peek.pipe.push(mut out, kind, channel, buf[at..at + n])
+        at += n
+    }
+    move out
+}
+
+fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id != m.channel { continue }
+        if m.kind == peek.pipe.CLOSE || m.kind == peek.pipe.OPEN {
+            s.release_held(i, now)
+            s.clients[i].close_video()
+            let _ = try s.clients.remove(i)
+            break
+        }
+        if m.kind == peek.pipe.TEXT {
+            let t = (try std.json.Cursor.new(m.payload).str_or("t", "")).ok() ?? ""
+            if t != "open" && t != "to" && t != "close" && t != "paircode" { s.whole(i, peek.ws.TEXT, m.payload, now) }
+        } else if m.kind == peek.pipe.BINARY { s.whole(i, peek.ws.BINARY, m.payload, now) }
+        return
+    }
+    if m.kind != peek.pipe.OPEN { return }
+    let q = std.json.Cursor.new(m.payload)
+    let c = peek.client.Client.new(-1, s.config.ip, now)
+    c.live = true
+    c.id = m.channel
+    for key in SETTINGS { c.set(key, (try q.str_or(key, "")).ok() ?? "") }
+    let page = (try q.str_or("from", "")).ok() == .Some("page")
+    c.visible = ((try q.str_or("vis", if page { "0" } else { "1" })).ok() ?? "0") != "0"
+    if s.clipboard.on && !s.wants_clipboard().0 { s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64()) }
+    s.clients.push(move c)
+    s.hello(s.clients.len() - 1)
+}
+
+/// Windows screen plugin. No listener, token, pairing store or nested providers.
+pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.webp.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let s = Server {
+        config: Config { capture_every: 1_000_000_000 / fps, keep_gpu: keep, verbose, view_only: view,
+            ip: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 0, token: "", display: "", about: "", name: "",
+            web: [], assets: [], manager: std.bytes.Bytes.new() },
+        log: Log.new(""), poll: std.sys.Poll.open()?, clients: [], screens: [], captured_at: [], watched_at: [], asked_at: [],
+        pairing: peek.pairing.Pairing.offline(), clipboard: peek.clipboard.Clipboard.new(clipboard),
+        plugins: peek.plugins.Plugins.new("", view, ""), operations: peek.operations.Grants.new(),
+        updater: peek.update.Updater { args: [], instance: "" }, preview_tables: [], win_mons: [], win_back: [], win_still: [],
+    }
+    let host = peek.pipe.Host.new()
+    let film = peek.film.Film.new()
+    loop {
+        let wait = if s.clients.len() == 0 && !s.win_held { -1 } else { (((s.wait_for(std.sys.Clock.now()) ?? MS) + MS - 1) / MS).to_i32() }
+        let .Ok(msg) = try host.hear(wait) else { break }
+        let now = std.sys.Clock.now()
+        if msg is .Some(m) { s.provider_message(m, now) }
+        if s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
+            s.find_screens(now)
+            if s.win_cap != 0 { film.clear() }
+        }
+        s.capture_win(mut film, now)
+        let closed = false
+        for i in 0..s.clients.len() {
+            s.queue_frame(i, film, now)
+            if s.clients[i].out.len() == 0 { continue }
+            let bytes = pipe_frames(s.clients[i].id, s.clients[i].out)
+            if peek.win.Win.stdio_write(bytes) < 0 { closed = true; break }
+            s.clients[i].out.clear()
+        }
+        if closed { break }
+    }
+    for i in 0..s.clients.len() { s.release_held(i, std.sys.Clock.now()); s.clients[i].close_video() }
+    s.lose("")
+    film.close()
+}
+
+test "provider transport keeps text and long binary payloads on the same channel" {
+    let buf = std.bytes.Bytes.new()
+    peek.ws.push_message(mut buf, peek.ws.TEXT, "hello")
+    peek.ws.push_message(mut buf, peek.ws.BINARY, Vec.zeroed_u8(66000))
+    let frames = pipe_frames(17, buf)
+    let at = 0u64
+    assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.TEXT && m.channel == 17
+    assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.BINARY && m.payload.len() == 66000
 }

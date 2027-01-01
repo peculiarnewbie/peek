@@ -321,3 +321,8 @@ test "a page's ticket is good for its scope, until it lapses or its browser is u
         assert p.revoke(browser) && p.holder(files, phone, 101) is .None && p.ticket(files, browser, 100) is .None
     }
 }
+
+/// A screen provider has no identity of its own and never pairs browsers.
+pub fn Pairing.offline() -> Pairing {
+    Pairing { dir: "", host_id: "", local_secret: "", browsers: [], codes: [], failures: [] }
+}
