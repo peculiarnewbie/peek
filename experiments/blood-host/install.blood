@@ -222,6 +222,60 @@ fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     ra == rb
 }
 
+// -EncodedCommand takes UTF-16LE. Only base64 JSON is interpolated,
+// never user-supplied PowerShell source or a writable .ps1.
+fn base64(data: [u8]) -> str {
+    let out = Vec.zeroed_u8(((data.len() + 2) / 3) * 4)
+    let _ = std.enc.base64_encode_into(data, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+fn ps_params(script: str, json: str) -> str {
+    let prefix = r#"$c = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"#
+    let suffix = r#"')) | ConvertFrom-Json"#
+    let bytes = std.bytes.Bytes.new()
+    for unit in peek.win.utf16_units("$prefix${base64(json)}$suffix\n$script") { bytes.push_u16_le(unit) }
+    "-NoProfile -NonInteractive -EncodedCommand ${base64(bytes)}"
+}
+
+fn ps_result(code: i32, detail: str) -> Result<(), str> {
+    if code == -1223 { return .Err("administrator rights were declined; nothing was changed") }
+    if code < 0 { return .Err("cannot start or wait for PowerShell (Windows error ${0 - code})") }
+    if code != 0 { return .Err("PowerShell installer failed (exit code $code): $detail") }
+    .Ok(())
+}
+
+fn run_ps(script: str, config: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, peek.win.Win } {
+    let dir = match peek.update.temp_dir() {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let output = "$dir\\error.txt"
+    let json = "{\"output\":${std.json.encode(output)},\"plan\":$config}"
+    let params = ps_params(script, json)
+    if params.len() > 32000 {
+        let _ = try std.sys.Fs.remove(dir)
+        return .Err("installer arguments are too long for Windows")
+    }
+    if peek.win.Win.is_elevated() == 0 {
+        println("Windows will ask for administrator rights for the peek-blood firewall rule and logon task.")
+    }
+    let code = peek.win.Win.elevate_ps(params)
+    let detail = (try std.sys.Fs.read_text(output)).ok() ?? ""
+    let _ = try std.sys.Fs.remove(output)
+    let _ = try std.sys.Fs.remove(dir)
+    ps_result(code, detail)
+}
+
+test "elevation distinguishes cancellation, launch errors and installer errors" {
+    assert base64("abc") == "YWJj" && base64("a") == "YQ=="
+    assert !ps_params("exit 0", "O'Brien & café").contains("O'Brien")
+    assert ps_result(-1223, "") is .Err(e) && e.contains("declined")
+    assert ps_result(-2, "") is .Err(e) && e.contains("error 2")
+    assert ps_result(1, "bad task") is .Err(e) && e.contains("bad task")
+    assert ps_result(0, "") is .Ok(())
+}
+
 fn flag_port(flags: Vec<str>) -> u16 {
     let i: u64 = 0
     while i < flags.len() {

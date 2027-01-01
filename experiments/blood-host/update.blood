@@ -98,7 +98,7 @@ pub fn hash_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(std.enc.hex_str(std.crypto.sha256(bytes)))
 }
 
-fn temp_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn temp_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let pid = std.sys.Process.pid()
     if std.os.target() is .Windows {
         let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."

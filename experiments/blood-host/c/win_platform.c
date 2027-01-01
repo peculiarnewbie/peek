@@ -207,21 +207,24 @@ int32_t peek_win_send_sas(void) {
 
 // Run PowerShell elevated via UAC (`runas`), waiting for exit code.
 int32_t peek_win_elevate_ps(const uint8_t *params, size_t len) {
-    if (!params || len == 0 || len >= 2048) return 1;
-    wchar_t wparams[4096];
-    if (utf8_to_wide(params, len, wparams, 4096) <= 0) return 1;
-    SHELLEXECUTEINFOW info;
-    memset(&info, 0, sizeof(info));
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = L"runas";
-    info.lpFile = L"powershell.exe";
+    // Negative results are Win32 errors. Never search PATH or the current directory.
+    wchar_t exe[MAX_PATH], wparams[32768];
+    UINT n = GetSystemDirectoryW(exe, MAX_PATH);
+    if (!n || n >= MAX_PATH || wcscat_s(exe, MAX_PATH, L"\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        return -ERROR_PATH_NOT_FOUND;
+    if (!params || !len || len >= 32768 || utf8_to_wide(params, len, wparams, 32768) <= 0)
+        return -ERROR_BAD_LENGTH;
+    SHELLEXECUTEINFOW info = { sizeof(info) };
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = peek_win_is_elevated() ? L"open" : L"runas";
+    info.lpFile = exe;
     info.lpParameters = wparams;
     info.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&info) || !info.hProcess) return -1;
-    WaitForSingleObject(info.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(info.hProcess, &code);
+    if (!ShellExecuteExW(&info)) return -(int32_t)GetLastError();
+    if (!info.hProcess) return -ERROR_INVALID_HANDLE;
+    DWORD code;
+    if (WaitForSingleObject(info.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(info.hProcess, &code)) code = (DWORD)-(int32_t)GetLastError();
     CloseHandle(info.hProcess);
     return (int32_t)code;
 }
