@@ -53,6 +53,7 @@ struct Staged {
     version: str
     description: str
     runs: str
+    first: str
     needs: Vec<str>
     from: str
     until: u64
@@ -478,15 +479,26 @@ fn Plugins.set_values(p: Plugins, name: str, values: std.json.Cursor) -> str nee
 
 // ------------------------------------------------------------ plugin fetching
 
-fn npm_spec_ok(s: str) -> bool {
-    if s.len() == 0 || s.len() > 214 || s.starts_with("-") || s.starts_with(".") || s.contains("..") { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-            || b == 64 || b == 47 || b == 45 || b == 95 || b == 46 || b == 126 || b == 94 || b == 43
-        if !ok { return false }
+fn npm_part(s: str, version: bool) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45 || c == 46 { continue }
+        if version && ((c >= 65 && c <= 90) || c == 43) { continue }
+        if !version && c == 95 { continue }
+        return false
     }
     true
+}
+
+fn npm_spec_ok(s: str) -> bool {
+    let parts = s.split("/")
+    if s.starts_with("@") {
+        if parts.len() != 2 || !npm_part(parts[0][1..], false) { return false }
+    } else if parts.len() != 1 { return false }
+    let pair = parts[parts.len()-1].split("@")
+    let name = pair[0]
+    npm_part(name, false) && !name.starts_with("-") && !name.starts_with(".")
+        && (pair.len() == 1 || (pair.len() == 2 && npm_part(pair[1], true)))
 }
 
 fn git_url_ok(s: str) -> bool {
@@ -514,7 +526,7 @@ fn copy_dir(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, peek.sys.
     if (try std.sys.Fs.make_dir_all(dst)) is .Err(_) { return .Err("cannot make $dst") }
     let entries = std.sys.Fs.list(src) ?? return .Err("cannot list $src")
     for e in entries {
-        if e.name == ".git" { continue }
+        if e.name == ".git" || e.name == "target" { continue }
         let from = "$src/${e.name}"
         let to = "$dst/${e.name}"
         if e.kind == .Dir {
@@ -644,7 +656,7 @@ fn Plugins.fetch_into(p: Plugins, source: str, id: str, now: u64) -> Result<Stag
             name,
             version: c.str_or("version", "")?,
             description: c.str_or("description", "")?,
-            runs: spaced(run),
+            runs: spaced(run), first: run[0].clone(),
             needs: strings(c, "needs")?,
             from,
             until: now + STAGED_FOR_NS,
@@ -668,7 +680,7 @@ fn prepare_staged(st: Staged) -> Result<(), str> needs { std.sys.Env, std.sys.Fs
         let npm = program("npm", "") ?? return .Err("it has npm dependencies, and npm is not installed here")
         if run_tool(npm, ["install", "--omit=dev", "--ignore-scripts"], st.root, "npm install") is .Err(why) { return .Err(why) }
     }
-    let first = st.runs.split(" ")[0].clone()
+    let first = st.first
     if program(first, st.root) is .None { return .Err("plugin program not found: $first") }
     .Ok(())
 }
@@ -1246,12 +1258,20 @@ test "plugins can be fetched, installed, updated and remote-install toggled" {
         assert p.set_remote_install(false) == "" && !p.remote_install()
         assert p.set_remote_install(true) == "" && p.remote_install()
         assert npm_spec_ok("@peek/files@1.0.0") && !npm_spec_ok("-bad") && !npm_spec_ok("../x")
+        for bad in ["@bad","@/bad","a/b","A","a@","a@^1","a@1@2"] { assert !npm_spec_ok(bad) }
         assert git_url_ok("https://github.com/user/repo.git") && !git_url_ok("http://evil/repo") && !git_url_ok("https://a b")
         std.sys.Fs.make_dir_all("/src/hello")?
+        for skip in [".git", "target"] {
+            std.sys.Fs.make_dir_all("/src/hello/nested/$skip")?
+            std.sys.write_text("/src/hello/nested/$skip/file", "ignored")?
+        }
         std.sys.Fs.write("/src/hello/run.sh", b"#!/bin/sh\n")?
         std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.0.0\",\"description\":\"hi\",\"run\":[\"./run.sh\"]}")?
+        std.sys.write_text("/src/hello/run me", "ok")?
+        std.sys.write_text("/src/hello/$MANIFEST", r#"{"name":"hello","run":["./run me","two words"]}"#)?
         assert p.add("/src/hello", 1000) == .Ok("hello")
         assert std.sys.Fs.exists("/c/plugins/hello/$MANIFEST")?
+        for skip in [".git", "target"] { assert !std.sys.Fs.exists("/c/plugins/hello/nested/$skip")? }
         assert on_now(p).contains("hello")
         // Update picks up version 1.1.0 from the recorded source folder.
         std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.1.0\",\"description\":\"hi2\",\"run\":[\"./run.sh\"]}")?
