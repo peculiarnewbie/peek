@@ -134,7 +134,7 @@ int32_t peek_win_desktop_follow(void) {
 int32_t peek_win_is_system(void) {
     HANDLE tok = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
-    uint64_t buf[32];
+    uint64_t buf[64];
     DWORD len = 0;
     int res = 0;
     if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
@@ -992,7 +992,7 @@ int64_t peek_win_proc_snapshot(uint8_t *out, size_t out_cap) {
 static int is_service_account(HANDLE proc) {
     HANDLE tok = NULL;
     if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return 1;
-    uint64_t buf[32];
+    uint64_t buf[64];
     DWORD len = 0;
     int res = 1;
     if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
@@ -1007,7 +1007,7 @@ static int is_service_account(HANDLE proc) {
 
 // Returns 0=ok, 1=already ended, 2=critical/system, 3=system/service policy, 4=access denied
 int32_t peek_win_proc_end(uint32_t pid, uint64_t start, uint32_t end_any) {
-    if (pid <= 4) return 2;
+    if (pid == 0 || pid == 4) return 2;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
     if (!proc) {
         DWORD err = GetLastError();
@@ -1015,12 +1015,17 @@ int32_t peek_win_proc_end(uint32_t pid, uint64_t start, uint32_t end_any) {
         return 4;
     }
     FILETIME cr, ex, kn, us;
-    if (!GetProcessTimes(proc, &cr, &ex, &kn, &us) || ft_u64(cr) != start) {
+    if (!GetProcessTimes(proc, &cr, &ex, &kn, &us)) {
+        DWORD err = GetLastError();
+        CloseHandle(proc);
+        return err == ERROR_INVALID_PARAMETER ? 1 : 4;
+    }
+    if (ft_u64(cr) != start) {
         CloseHandle(proc);
         return 1;
     }
     BOOL crit = FALSE;
-    if (IsProcessCritical(proc, &crit) && crit) {
+    if (!IsProcessCritical(proc, &crit) || crit) {
         CloseHandle(proc);
         return 2;
     }
@@ -1032,8 +1037,9 @@ int32_t peek_win_proc_end(uint32_t pid, uint64_t start, uint32_t end_any) {
         }
     }
     BOOL ok = TerminateProcess(proc, 1);
+    DWORD err = ok ? 0 : GetLastError();
     CloseHandle(proc);
-    return ok ? 0 : 4;
+    return ok ? 0 : (err == ERROR_INVALID_PARAMETER ? 1 : 4);
 }
 
 // ---- DXGI Desktop Duplication capture (with GDI first-frame fallback) ----

@@ -567,18 +567,18 @@ fn card_json(s: Sample) -> str {
 fn end_process(what: std.json.Cursor, info: SysInfo, end_any: bool) -> Result<u32, str> needs { std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
     let t = (try what.str_or("t", "")).ok() ?? ""
     if t != "end" { return .Err("processes does not know that") }
-    let pid_u = (try what.u64_or("pid", 0)).ok() ?? 0
-    if pid_u == 0 || pid_u > 0xffff_ffff { return .Err("which process?") }
+    let pid_u = (try what.u64_or("pid", 0x1_0000_0000)).ok() ?? 0x1_0000_0000
+    if (pid_u == 0 && std.os.target() is .Linux) || pid_u > 0xffff_ffff { return .Err("which process?") }
     let pid = pid_u.to_u32()
     let start_s = (try what.str_or("start", "")).ok() ?? ""
     let start = std.num.parse_u64(start_s) ?? return .Err("which process?")
     let force = (try what.bool_or("force", false)).ok() ?? false
-    if pid == info.my_pid || pid == info.parent_pid { return .Err("that is peek itself") }
+    if pid == info.my_pid || (pid != 0 && pid == info.parent_pid) { return .Err("that is peek itself") }
     if std.os.target() is .Windows {
         let rc = peek.win.Win.proc_end(pid, start, if end_any { 1u32 } else { 0u32 })
         if rc == 0 { return .Ok(pid) }
         if rc == 1 { return .Err("it has already ended") }
-        if rc == 2 { return .Err("the machine cannot run without it") }
+        if rc == 2 { return .Err("Windows cannot run without it") }
         if rc == 3 { return .Err("it is the system's or a service's: allow that in the settings of processes") }
         return .Err("not allowed to end it")
     }

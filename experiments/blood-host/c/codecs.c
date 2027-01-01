@@ -19,6 +19,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <webp/encode.h>
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
@@ -76,6 +77,20 @@ void peek_proc_info(uint32_t *out, size_t len) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     out[0] = (uint32_t)GetCurrentProcessId();
+    // Protect the host as well as the provider, even with end_any.
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry = { .dwSize = sizeof(entry) };
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (entry.th32ProcessID == out[0]) {
+                    out[1] = entry.th32ParentProcessID;
+                    break;
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
     out[3] = si.dwNumberOfProcessors > 0 ? (uint32_t)si.dwNumberOfProcessors : 1u;
     out[4] = 100u;
     out[5] = si.dwPageSize > 0 ? (uint32_t)si.dwPageSize : 4096u;
