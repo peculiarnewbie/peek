@@ -646,7 +646,7 @@ fn provide_one(name: str) -> u8 needs { std.sys.Host, std.os.Libc, peek.sys.C, p
     if std.os.target() is .Linux { std.sys.Process.ignore_sigpipe() }
     let view_only = (std.sys.Env.var("PEEK_VIEW_ONLY") ?? "") == "1"
     if name == "vitals" { peek.vitals.run()? }
-    else if name == "power" { peek.power.run(std.sys.Env.hostname() ?? "peek", view_only)? }
+    else if name == "power" { peek.power.run(std.sys.Env.hostname() ?? "peek", view_only, config_dir())? }
     else if name == "files" { peek.files.run()? }
     else if name == "processes" { peek.processes.run(view_only)? }
     else {

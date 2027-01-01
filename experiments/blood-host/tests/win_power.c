@@ -97,7 +97,35 @@ static void processes(void) {
     assert(!peek_win_proc_end(2,42,0) && ended == 2);
 }
 
+static void targets(void) {
+    uint8_t out[512];
+    struct sockaddr_in ip = { .sin_family = AF_INET };
+    ip.sin_addr.s_addr = htonl(0xc0a80103);
+    IP_ADAPTER_UNICAST_ADDRESS u = {0};
+    u.Address.lpSockaddr = (SOCKADDR *)&ip;
+    u.OnLinkPrefixLength = 24;
+    IP_ADAPTER_ADDRESSES a = {0};
+    a.OperStatus = IfOperStatusUp;
+    a.PhysicalAddressLength = 6;
+    a.PhysicalAddress[5] = 0xff;
+    a.FirstUnicastAddress = &u;
+    a.Description = L"LAN";
+    a.IfType = IF_TYPE_ETHERNET_CSMACD;
+    assert(!wake_target(&a,out,sizeof(out)));
+    IP_ADAPTER_GATEWAY_ADDRESS_LH gateway = {0};
+    a.FirstGatewayAddress = &gateway;
+    IP_ADAPTER_ADDRESSES wifi = a;
+    wifi.IfType = IF_TYPE_IEEE80211;
+    wifi.Next = &a;
+    a.Description = L"Hyper-V test";
+    assert(wake_target(&wifi,out,sizeof(out)) == -1);
+    a.Description = L"LAN";
+    assert(wake_target(&wifi,out,sizeof(out)) > 0);
+    assert(!strcmp((char *)out,"00:00:00:00:00:ff\t192.168.1.3/24\tLAN"));
+}
+
 int main(void) {
+    targets();
     processes();
     broadcasts();
     assert(peek_win_power_caps() == 0);

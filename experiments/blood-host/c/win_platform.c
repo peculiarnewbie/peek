@@ -857,20 +857,83 @@ void peek_win_stay_awake(uint32_t ms) {
     if (t) CloseHandle(t);
 }
 
+static IP_ADAPTER_ADDRESSES *ipv4_adapters(void) {
+    ULONG size = 65536;
+    ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
+                  GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    for (;;) {
+        IP_ADAPTER_ADDRESSES *list = malloc(size);
+        if (!list) return NULL;
+        DWORD rc = GetAdaptersAddresses(AF_INET, flags, NULL, list, &size);
+        if (rc == NO_ERROR) return list;
+        free(list);
+        if (rc != ERROR_BUFFER_OVERFLOW) return NULL;
+    }
+}
+
+static int virtual_adapter(const wchar_t *description) {
+    static const wchar_t *names[] = {L"hyper-v", L"virtual", L"vmware", L"virtualbox",
+        L"tap-", L"wintun", L"tailscale", L"wireguard", L"vpn", L"loopback"};
+    for (size_t i = 0; i < _countof(names); i++)
+        for (const wchar_t *p = description; *p; ++p)
+            if (!_wcsnicmp(p, names[i], wcslen(names[i]))) return 1;
+    return 0;
+}
+
+// Only the receiving card needs a gateway and a physical Ethernet link.
+// Return mac, CIDR and the full description, or -1 for Wi-Fi only.
+static int64_t wake_target(IP_ADAPTER_ADDRESSES *list, uint8_t *out, size_t cap) {
+    int wifi = 0;
+    for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->PhysicalAddressLength != 6 ||
+            !a->FirstGatewayAddress || !a->Description || virtual_adapter(a->Description)) continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr_in *addr = (struct sockaddr_in *)u->Address.lpSockaddr;
+            if (!addr || addr->sin_family != AF_INET) continue;
+            if (a->IfType == IF_TYPE_IEEE80211) wifi = 1;
+            if (a->IfType != IF_TYPE_ETHERNET_CSMACD) break;
+            char ip[INET_ADDRSTRLEN];
+            if (!InetNtopA(AF_INET, &addr->sin_addr, ip, sizeof(ip))) continue;
+            BYTE *m = a->PhysicalAddress;
+            int n = snprintf((char *)out, cap, "%02x:%02x:%02x:%02x:%02x:%02x\t%s/%u\t",
+                m[0], m[1], m[2], m[3], m[4], m[5], ip, u->OnLinkPrefixLength);
+            if (n < 0 || (size_t)n >= cap) return 0;
+            int64_t desc = wide_to_utf8(a->Description, -1, out+n, cap-n);
+            return desc < 0 ? 0 : n + desc;
+        }
+    }
+    return wifi ? -1 : 0;
+}
+
+int64_t peek_win_wake_target(uint8_t *out, size_t cap) {
+    IP_ADAPTER_ADDRESSES *list = ipv4_adapters();
+    int64_t n = wake_target(list, out, cap);
+    free(list);
+    return n;
+}
+
+// Run the read-only system utility without a shell or console window.
+int64_t peek_win_wake_armed(uint8_t *out, size_t cap) {
+    wchar_t dir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 0;
+    char command[1024];
+    int len = snprintf(command, sizeof(command), "\"%ls\\powercfg.exe\" /devicequery wake_armed", dir);
+    if (len <= 0 || len >= sizeof(command)) return 0;
+    uint64_t h = peek_win_proc_spawn((uint8_t *)command, len, NULL, 0, NULL, 0);
+    if (!h) return 0;
+    WinChild *child = (WinChild *)(uintptr_t)h;
+    int64_t size = 0;
+    if (WaitForSingleObject(child->proc, 3000) == WAIT_OBJECT_0 && peek_win_proc_poll_exit(h) == 0)
+        size = peek_win_proc_read_out(h, out, cap);
+    peek_win_proc_close(h, 0);
+    return size;
+}
+
 // Writes tab-separated `mac\tip/prefix\n` lines for active IPv4 adapters with 6-byte MACs.
 int64_t peek_win_adapters(uint8_t *out, size_t out_cap) {
     if (!out || out_cap == 0) return 0;
-    ULONG sz = 65536;
-    IP_ADAPTER_ADDRESSES *list = (IP_ADAPTER_ADDRESSES *)malloc(sz);
-    if (!list) return 0;
-    DWORD rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, list, &sz);
-    if (rc == ERROR_BUFFER_OVERFLOW) {
-        free(list);
-        list = (IP_ADAPTER_ADDRESSES *)malloc(sz);
-        if (!list) return 0;
-        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, list, &sz);
-    }
-    if (rc != NO_ERROR) { free(list); return 0; }
+    IP_ADAPTER_ADDRESSES *list = ipv4_adapters();
     size_t pos = 0;
     for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->PhysicalAddressLength != 6) continue;

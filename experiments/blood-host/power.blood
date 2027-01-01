@@ -40,7 +40,17 @@ struct Armed {
     left: u64
 }
 
+struct Target { mac: str, addr: str, adapter: str, armed: bool }
+
+@derive(Copy)
+struct Tested { ok: bool, at: u64 }
+
 struct State {
+    path: str = ""
+    target: Option<Target> = .None
+    why: str = "It has no wired network connection to wake it through."
+    timer: bool = false
+    tested: Option<Tested> = .None
     name: str
     view_only: bool
     wakes: Vec<Wake>
@@ -255,43 +265,86 @@ fn push_lan(mut w: std.json.Writer, lan: Vec<Net>) {
     w.end_array()
 }
 
-fn State.info(s: State, lan: Vec<Net>) -> str needs { peek.win.Win } {
+fn read_test(path: str, card: str) -> Option<Tested> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let c = std.json.Cursor.new(raw)
+    if ((try c.str_or("mac", "")).ok() ?? "") != card { return .None }
+    let value = (try c.field("ok")).ok() ?? return .None
+    let ok = (try value.as_bool()).ok() ?? return .None
+    let at = (try c.opt_u64("at")).ok() ?? return .None
+    .Some(Tested { ok, at: at ?? return .None })
+}
+
+fn parse_target(line: str, armed: str) -> Option<Target> {
+    let m = (try line.split_once("\t")).ok() ?? return .None
+    let a = (try m.after.split_once("\t")).ok() ?? return .None
+    let name = std.text.ascii_lower_str(a.after)
+    let found = false
+    for device in armed.split("\n") {
+        if std.text.ascii_lower_str(device.trim()) == name { found = true }
+    }
+    .Some(Target { mac: m.before.clone(), addr: a.before.clone(), adapter: a.after.clone(), armed: found })
+}
+
+fn State.refresh(mut s: State) needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        s.caps = peek.win.Win.power_caps()
+        s.timer = peek.win.Win.wake_timers_allowed() != 0
+        let buf: Vec<u8> = Vec.zeroed_u8(16384)
+        let n = peek.win.Win.wake_target(mut buf)
+        s.target = .None
+        s.tested = .None
+        s.why = if n < 0 { "It is on Wi-Fi, which can rarely wake a machine. A network cable can." } else { "It has no wired network connection to wake it through." }
+        if n <= 0 { return }
+        let line = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        let count = peek.win.Win.wake_armed(mut buf)
+        let devices = if count > 0 { std.text.from_utf8_lossy(buf.view_of()[..count.to_u64()]) } else { "" }
+        s.target = parse_target(line, devices)
+        if s.target is .Some(t) { s.tested = read_test(s.path, t.mac) }
+    }
+}
+
+fn standby(mut w: std.json.Writer, caps: i32) {
+    if caps == 2 { w.field_str("standby", "modern") }
+    else if caps == 1 { w.field_str("standby", "s3") }
+    else { w.field_null("standby") }
+}
+
+fn fields(mut w: std.json.Writer, t: Target) {
+    w.field_str("mac", t.mac)
+    w.field_str("addr", t.addr)
+    w.field_str("adapter", t.adapter)
+}
+
+fn State.info(s: State, lan: Vec<Net>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("t", "power")
     w.field_str("name", s.name)
     if std.os.target() is .Windows {
-        let caps = s.caps
-        w.field_bool("sleep", caps != 0)
-        if caps == 2 { w.field_str("standby", "modern") }
-        else if caps == 1 { w.field_str("standby", "s3") }
-        else { w.field_null("standby") }
-        let buf: Vec<u8> = Vec.zeroed_u8(16384)
-        let n = peek.win.Win.adapters(mut buf)
-        let wake_target: Option<(str, str)> = .None
-        if n > 0 {
-            let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
-            for line in text.split("\n") {
-                if (try line.split_once("\t")).ok() is .Some(p) && p.before.len() == 17 && p.after.len() > 0 {
-                    wake_target = .Some((p.before.clone(), p.after.clone()))
-                    break
-                }
-            }
+        w.field_bool("sleep", s.caps != 0)
+        standby(mut w, s.caps)
+        if s.target is .Some(t) {
+            w.key("wake")
+            w.begin_object()
+            fields(mut w, t)
+            w.field_bool("armed", t.armed)
+            w.end_object()
+            if t.armed { w.field_null("why") }
+            else { w.field_str("why", "Windows does not let ${t.adapter} wake this machine") }
+        } else {
+            w.field_null("wake")
+            w.field_str("why", s.why)
         }
-        match wake_target {
-            .Some((m, a)) => {
-                w.key("wake")
-                w.begin_object()
-                w.field_str("mac", m)
-                w.field_str("addr", a)
-                w.end_object()
-            },
-            .None => w.field_null("wake"),
-        }
-        w.field_null("tested")
-        w.field_null("why")
+        if s.tested is .Some(result) {
+            w.key("tested")
+            w.begin_object()
+            w.field_bool("ok", result.ok)
+            w.field_u64("at", result.at)
+            w.end_object()
+        } else { w.field_null("tested") }
         push_lan(mut w, lan)
-        w.field_bool("timer", peek.win.Win.wake_timers_allowed() != 0)
+        w.field_bool("timer", s.timer)
     } else {
         w.field_bool("sleep", false)
         for none in ["standby", "wake", "tested"] { w.field_null(none) }
@@ -411,10 +464,10 @@ fn State.other(mut s: State, mut w: std.json.Writer, peer: std.json.Cursor, lan:
 priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
 
 /// Answer until the host goes away.
-pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.os.Libc, peek.win.Win } fails { std.os.Errno } {
+pub fn run(name: str, view_only: bool, dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, peek.win.Win } fails { std.os.Errno } {
     peek.pipe.say(peek.pipe.ABOUT, 0, "{\"places\":[\"card\"],\"peers\":true}")?
     let host = peek.pipe.Host.new()
-    let s = State { name: name.clone(), view_only, wakes: [], unwoken: [], armed: [] }
+    let s = State { path: "$dir/wake-tested.json", name: name.clone(), view_only, wakes: [], unwoken: [], armed: [] }
     while true {
         let m = host.hear(if s.worker != 0 || s.armed.len() > 0 { 500 } else { -1 })?
         let now = unix_seconds()
@@ -435,7 +488,7 @@ pub fn run(name: str, view_only: bool) needs { std.sys.Net, std.sys.Clock, std.o
         }
         s.armed.retain({ a => a.left > 0 })
         if m is .Some(m) && m.kind == peek.pipe.TEXT {
-            if std.os.target() is .Windows { s.caps = peek.win.Win.power_caps() }
+            if std.os.target() is .Windows { s.refresh() }
             let reply = try s.answer(std.json.Cursor.new(m.payload), networks(), now)
             if reply is .Err(_) && s.pending {
                 s.pending = false
@@ -537,5 +590,30 @@ test "sleep is pending until the reply and the busy card expires after 30 second
         assert s.card(sleep, [], 39)?.contains("\"again\":2")
         assert !s.card(sleep, [], 40)?.contains("Going to sleep")
         assert s.answer(sleep, [], 41)?.contains("already going")
+    }
+}
+
+test "power info matches armed devices by whole name and test results by MAC" {
+    if std.os.target() is .Windows {
+        provide { std.sys.MemFs } {
+            let s = test_state(false)
+            s.path = "/wake-tested.json"
+            s.caps = 1
+            s.timer = true
+            let line = "$CARD\t192.168.1.3/24\tWired"
+            s.target = parse_target(line, "Wired #2\n")
+            assert s.info([]).contains("Windows does not let Wired wake this machine")
+            s.target = parse_target(line, "Mouse\r\n  WIRED\r\n")
+            std.sys.Fs.write_atomic(s.path, "{\"mac\":\"$CARD\",\"ok\":true,\"at\":60}")?
+            assert read_test(s.path, "different") is .None
+            s.tested = read_test(s.path, CARD)
+            let raw = s.info([known("192.168.1.3/24")])
+            let info = std.json.Cursor.new(raw)
+            assert info.field("wake")?.bool_or("armed", false)?
+            assert info.field("wake")?.str_or("adapter", "")? == "Wired"
+            assert info.field("tested")?.u64_or("at", 0)? == 60 && info.bool_or("timer", false)?
+            assert info.str_or("standby", "")? == "s3" && info.bool_or("sleep", false)?
+            assert raw.contains("\"why\":null")
+        }
     }
 }
