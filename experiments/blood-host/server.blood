@@ -304,7 +304,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 .None => "null",
             }
         }
-        let about = "{${s.config.about},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        let about = "{${s.config.about}${sas_field()},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
@@ -642,6 +642,25 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
     s.clients[i].back = mon < s.watched_at.len() && s.watched_at[mon] > 0 && now < s.watched_at[mon] + BACK
 }
 
+fn sas_field() -> str needs { peek.win.Win } {
+    if std.os.target() is .Windows {
+        let code = peek.win.Win.sas_state(peek.win.Win.is_system())
+        return sas_json(code)
+    }
+    ""
+}
+
+fn sas_json(code: i32) -> str {
+    let sas = if code == 0 { "ready" } else if code == 1 { "service" } else { "policy" }
+    ",\"sas\":\"$sas\""
+}
+
+test "discovery and hello name the same Windows Ctrl+Alt+Del states" {
+    assert sas_json(0) == ",\"sas\":\"ready\""
+    assert sas_json(1) == ",\"sas\":\"service\""
+    assert sas_json(2) == ",\"sas\":\"policy\""
+}
+
 /// Describe the monitors. The first one goes out as soon as they are known.
 fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
     let list = ""
@@ -656,9 +675,7 @@ fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
         }
         count = s.win_mons.len()
         clipboard = s.clipboard.on
-        let sas_code = peek.win.Win.sas_state(peek.win.Win.is_system())
-        let sas = if sas_code == 0 { "ready" } else if sas_code == 1 { "service" } else { "policy" }
-        extra = ",\"sas\":\"$sas\""
+        extra = sas_field()
     } else {
         let .Some(w) = s.wayland else { return }
         for m in w.monitors {
