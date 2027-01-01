@@ -659,6 +659,25 @@ void peek_win_proc_close(uint64_t h, uint32_t kill_it) {
     free(ch);
 }
 
+// curl and --version have bounded output. Reuse the hidden provider
+// process, including its kill-on-close job and non-inheritable parent pipes.
+int32_t peek_win_tool(const uint8_t *cmd, size_t len, uint32_t timeout,
+                      uint8_t *out, size_t cap) {
+    uint64_t h = peek_win_proc_spawn(cmd, len, NULL, 0, NULL, 0);
+    if (!h) return -1;
+    WinChild *ch = (WinChild *)(uintptr_t)h;
+    close_h(&ch->in_w);
+    if (WaitForSingleObject(ch->proc, timeout) != WAIT_OBJECT_0) {
+        peek_win_proc_close(h, 1);
+        return -2;
+    }
+    int32_t code = peek_win_proc_poll_exit(h);
+    int64_t n = read_pipe_nb(code ? ch->err_r : ch->out_r, out, cap);
+    if (n == (int64_t)cap) code = -3;
+    peek_win_proc_close(h, 0);
+    return code;
+}
+
 int32_t peek_win_spawn_detached(const uint8_t *cmdline, size_t cmd_len) {
     if (!cmdline || cmd_len == 0 || cmd_len >= 16384) return 0;
     wchar_t *wcmd = (wchar_t *)calloc(cmd_len + 2, sizeof(wchar_t));

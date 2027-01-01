@@ -220,6 +220,9 @@ pub fn install_binary_path(local_app_data: str) -> str {
 }
 
 pub shareable extern service Win {
+    @target(os: "windows") fn tool(cmd: [u8], timeout: u32, mut out: [u8]) -> i32 = "peek_win_tool";
+    @target(os: "windows") fn hash_file(path: [u8], mut digest: [u8]) -> i32 = "peek_win_hash_file";
+    @target(os: "windows") fn stage(src: [u8], dst: [u8], copy: i32) -> i32 = "peek_win_stage";
     @target(os: "windows") fn init() = "peek_win_init";
     @target(os: "windows") fn stop_requested() -> i32 = "peek_win_stop_requested";
     @target(os: "windows") fn timer_begin() -> i32 = "peek_win_timer_begin";

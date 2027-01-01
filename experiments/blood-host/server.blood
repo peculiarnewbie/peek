@@ -439,7 +439,7 @@ fn Server.host_request(mut s: Server, i: u64, r: peek.http.Request) -> Option<(b
     .Some((local, obj))
 }
 
-fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, peek.sys.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { peek.win.Win, std.os.Libc, peek.sys.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let (local, obj) = s.host_request(i, r) ?? return
     let c = std.json.Cursor.new(obj)
     let do_check = (try c.bool_or("check", false)).ok() ?? false

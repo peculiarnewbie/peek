@@ -90,7 +90,12 @@ pub fn sum_for(sums: str, name: str) -> Option<str> {
 }
 
 /// SHA-256 of the file at `path`, as lowercase hex.
-pub fn hash_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn hash_file(path: str) -> Result<str, str> needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let digest = Vec.zeroed_u8(32)
+        if peek.win.Win.hash_file(path, mut digest) == 0 { return .Err("cannot read $path") }
+        return .Ok(std.enc.hex_str(digest))
+    }
     let bytes = match try std.sys.Fs.read(path) {
         .Ok(b) => b,
         .Err(_) => return .Err("cannot read $path"),
@@ -125,7 +130,25 @@ pub fn temp_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.P
     .Err("cannot create a temporary folder")
 }
 
-fn download(url: str, dest: str) -> Result<(), str> needs { std.sys.Process } {
+fn tool(words: Vec<str>, timeout: u32) -> Result<str, str> needs { peek.win.Win } {
+    let buf = Vec.zeroed_u8(8192)
+    let code = peek.win.Win.tool(peek.win.format_cmdline(words), timeout, mut buf)
+    let n = 0u64
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    let output = std.text.from_utf8_lossy(buf.view_of()[..n]).trim().clone()
+    if code == 0 { return .Ok(output) }
+    if code == -1 { return .Err("cannot start ${words[0]}") }
+    if code == -2 { return .Err("${words[0]} timed out") }
+    .Err("${words[0]} exit code $code: $output")
+}
+
+fn download(url: str, dest: str) -> Result<(), str> needs { peek.win.Win, std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? return .Err("SystemRoot is not set")
+        let args: Vec<str> = ["$root\\System32\\curl.exe", "-q", "-gfsSL", "--max-time", "60", "-o", dest.clone(), "--", url.clone()]
+        if tool(args, 61000) is .Err(e) { return .Err("cannot download $url: $e") }
+        return .Ok(())
+    }
     let cmd = std.sys.Command {
         program: "curl",
         args: ["-fsSL", "--max-time", "60", "-o", dest.clone(), url.clone()],
@@ -146,7 +169,8 @@ fn download(url: str, dest: str) -> Result<(), str> needs { std.sys.Process } {
 }
 
 /// Ask an executable at `path` for its `--version` line, with a 10s timeout.
-pub fn binary_version(path: str) -> Option<str> needs { std.sys.Process } {
+pub fn binary_version(path: str) -> Option<str> needs { peek.win.Win, std.sys.Process } {
+    if std.os.target() is .Windows { return tool([path.clone(), "--version"], 10000).ok() }
     let cmd = std.sys.Command {
         program: path.clone(),
         args: ["--version"],
@@ -190,11 +214,44 @@ pub fn sibling(target: str, suffix: str) -> str {
     if has_dot { "$dir${file[..dot]}.$suffix${file[dot..]}" } else { "$dir$file.$suffix" }
 }
 
+fn replace_error(target: str, code: i32) -> str {
+    if code == 5 { return "replacing $target needs administrator rights: run this from an administrator terminal" }
+    "cannot replace $target (Windows error $code)"
+}
+
+// In either direction, first move the old image aside. If placement fails,
+// restore it. A rollback also has to keep the displaced image for redo.
+fn win_swap(target: str, next: str, backup: str, redo: bool) -> Result<(), str> needs { peek.win.Win } {
+    let code = peek.win.Win.stage(target, backup, 0)
+    if code != 0 { return .Err(replace_error(target, code)) }
+    code = peek.win.Win.stage(next, target, 0)
+    if code == 0 {
+        if !redo { return .Ok(()) }
+        code = peek.win.Win.stage(backup, next, 0)
+        if code == 0 { return .Ok(()) }
+        if peek.win.Win.stage(target, next, 0) != 0 { return .Err("cannot finish rollback; previous image remains at $backup") }
+    }
+    let why = replace_error(target, code)
+    if peek.win.Win.stage(backup, target, 0) != 0 { return .Err("$why; restore $backup manually") }
+    .Err(why)
+}
+
 /// Atomically replace `target` with `downloaded`, keeping the old file as
 /// `sibling(target, "prev")`.
-pub fn replace(target: str, downloaded: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, peek.sys.C } {
+pub fn replace(target: str, downloaded: str) -> Result<(), str> needs { peek.win.Win, std.sys.Fs, std.os.Libc, peek.sys.C } {
     let staged = sibling(target, "new")
     let prev = sibling(target, "prev")
+    if std.os.target() is .Windows {
+        let code = peek.win.Win.stage(downloaded, staged, 1)
+        if code != 0 { return .Err(replace_error(target, code)) }
+        if ((try std.sys.Fs.exists(prev)).ok() ?? false) && (try std.sys.Fs.remove(prev)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(staged)
+            return .Err("cannot remove $prev; check administrator rights or restart the running host")
+        }
+        let result = win_swap(target, staged, prev, false)
+        if result is .Err(_) { let _ = try std.sys.Fs.remove(staged) }
+        return result
+    }
     if peek.install.copy_executable(downloaded, staged) is .Err(e) {
         let _ = try std.sys.Fs.remove(staged)
         return .Err("cannot replace $target: $e")
@@ -219,7 +276,7 @@ pub fn replace(target: str, downloaded: str) -> Result<(), str> needs { std.sys.
 }
 
 /// Swap `target` and `sibling(target, "prev")` via a temporary sibling.
-pub fn rollback(target: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn rollback(target: str) -> Result<(), str> needs { peek.win.Win, std.sys.Fs } {
     let prev = sibling(target, "prev")
     let swap = sibling(target, "swap")
     if !((try std.sys.Fs.exists(prev)).ok() ?? false) {
@@ -228,6 +285,7 @@ pub fn rollback(target: str) -> Result<(), str> needs { std.sys.Fs } {
     if (try std.sys.Fs.exists(swap)).ok() ?? false {
         return .Err("cannot swap versions: $swap already exists")
     }
+    if std.os.target() is .Windows { return win_swap(target, prev, swap, true) }
     if (try std.sys.Fs.rename(target, swap)) is .Err(_) {
         return .Err("cannot replace $target")
     }
@@ -246,6 +304,9 @@ pub fn rollback(target: str) -> Result<(), str> needs { std.sys.Fs } {
 /// The installed executable, or `PEEK_UPDATE_TARGET` in tests.
 pub fn target() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("PEEK_UPDATE_TARGET") is .Some(p) && p.len() > 0 {
+        if std.os.target() is .Windows && !std.text.ascii_lower_str(p).ends_with("peek-blood.exe") {
+            return .Err("Windows update targets must be named peek-blood.exe")
+        }
         return .Ok(p)
     }
     let path = match peek.install.installed_exe() {
@@ -268,7 +329,7 @@ pub struct Published {
     dir: str
 }
 
-pub fn fetch_published(channel: str) -> Result<Published, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn fetch_published(channel: str) -> Result<Published, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let name = match current_asset() {
         .Ok(n) => n,
         .Err(e) => return .Err(e),
@@ -338,7 +399,7 @@ pub fn Published.cleanup(p: Published) needs { std.sys.Fs } {
 }
 
 /// Whether `target_path` already matches this release's SHA-256.
-pub fn Published.installed_at(p: Published, target_path: str) -> bool needs { std.sys.Fs } {
+pub fn Published.installed_at(p: Published, target_path: str) -> bool needs { peek.win.Win, std.sys.Fs } {
     let want = p.sum ?? return false
     match hash_file(target_path) {
         .Ok(h) => h == want,
@@ -347,7 +408,7 @@ pub fn Published.installed_at(p: Published, target_path: str) -> bool needs { st
 }
 
 /// Download, verify SHA-256 and `--version`, and atomically replace `target_path`.
-pub fn Published.install(p: Published, target_path: str, say: (str) -> ()) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, peek.sys.C } {
+pub fn Published.install(p: Published, target_path: str, say: (str) -> ()) -> Result<(), str> needs { std.sys.Env, peek.win.Win, std.sys.Fs, std.sys.Process, std.os.Libc, peek.sys.C } {
     say("downloading ${p.name}")
     let file = "${p.dir}/${p.name}"
     if download("${p.url}${p.name}", file) is .Err(e) { return .Err(e) }
@@ -367,9 +428,10 @@ pub fn Published.install(p: Published, target_path: str, say: (str) -> ()) -> Re
         let _ = try std.sys.Fs.remove(file)
         return .Err(MISMATCH)
     }
-    let _ = try peek.sys.chmod(file, 0o755)
+    if std.os.target() is .Linux { let _ = try peek.sys.chmod(file, 0o755) }
     let output = binary_version(file) ?? "unknown"
-    if output != "peek-blood ${p.version}" && output != "peek ${p.version}" {
+    // A Rust release would switch the task to Rust config and port 9182.
+    if output != "peek-blood ${p.version}" && (std.os.target() is .Windows || output != "peek ${p.version}") {
         return .Err("the downloaded peek says \"$output\", not ${p.version}; nothing was changed")
     }
     say("replacing $target_path")
@@ -477,7 +539,7 @@ pub fn Updater.restart_exe(u: Updater) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if u.own is .None { return .Err(NOT_SELF) }
     let p = match fetch_published(CHANNEL) {
         .Ok(pub_rel) => pub_rel,
@@ -496,7 +558,7 @@ pub fn Updater.restart_soon(mut u: Updater, now: u64) -> Result<(), str> needs {
     .Ok(())
 }
 
-pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Result<Outcome, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
+pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Result<Outcome, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
     if u.restarting { return .Err("peek-blood is already restarting") }
     let t = u.own ?? return .Err(NOT_SELF)
     let ch = channel ?? CHANNEL
@@ -524,7 +586,7 @@ pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Re
     .Ok(.Changed { from: VERSION, to })
 }
 
-pub fn Updater.rollback_self(mut u: Updater, now: u64) -> Result<Outcome, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn Updater.rollback_self(mut u: Updater, now: u64) -> Result<Outcome, str> needs { peek.win.Win, std.sys.Fs, std.sys.Process } {
     if u.restarting { return .Err("peek-blood is already restarting") }
     let t = u.own ?? return .Err(NOT_SELF)
     if rollback(t) is .Err(e) { return .Err(e) }
@@ -559,7 +621,7 @@ pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcS
 // ---- CLI helpers (`peek-blood update`) ----
 
 /// `peek-blood update --check`.
-pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -580,7 +642,7 @@ pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { std.sys.Env, s
 }
 
 /// `peek-blood update` with no peek-blood running (or `--no-restart`).
-pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
+pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -637,7 +699,7 @@ test "SHA256SUMS, assets, URLs and sibling names match Rust rules" {
 }
 
 test "replace and rollback swap files atomically" {
-    provide { std.sys.Host, std.os.Libc, peek.sys.C } {
+    provide { std.sys.Host, std.os.Libc, peek.sys.C, peek.win.Win } {
         let dir = std.r#test.TempDir.with_prefix("peek-upd-test-")?
         let base = dir.path()
         let ok: Option<bool> = try {
@@ -645,6 +707,18 @@ test "replace and rollback swap files atomically" {
             let d = "$base/download"
             std.sys.write_text(p, "old")?
             std.sys.write_text(d, "new")?
+            if std.os.target() is .Windows {
+                let other = "$base/O'Brien 東京 & x.exe"
+                std.sys.write_text(other, "abc")?
+                assert hash_file(other) == .Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                assert win_swap(p, "$base/missing", sibling(p, "prev"), false) is .Err(_)
+                assert std.sys.Fs.read_text(p)? == "old"
+                assert replace_error(p, 5).contains("administrator")
+                std.sys.write_text(sibling(p, "new"), "busy")?
+                assert replace(p, d) is .Err(_)
+                assert std.sys.Fs.read_text(sibling(p, "new"))? == "busy"
+                std.sys.Fs.remove(sibling(p, "new"))?
+            }
             assert replace(p, d) is .Ok(())
             assert std.sys.Fs.read_text(p)? == "new"
             assert rollback(p) is .Ok(())

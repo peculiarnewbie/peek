@@ -22,7 +22,7 @@ Package {
             libs: []
         }
         windows: Link {
-            c_sources: ["c/codecs.c", "c/embedded_assets.c", "c/win_platform.c"]
+            c_sources: ["c/codecs.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
             c_flags: ["-O3"]
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]
