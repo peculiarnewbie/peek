@@ -702,25 +702,51 @@ fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool)
     if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
 }
 
+fn retained_settings(manifest: str, saved: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let defs = std.json.Cursor.new(manifest).opt_field("settings")? ?? return "{}"
+    let old = std.json.Cursor.new(saved)
+    let out = ""
+    while defs.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let .Some(value) = old.opt_field(key)? else { continue }
+        if (try check_setting(key, f.value, value)) is .Ok(.Ok(clean)) {
+            if out.len() > 0 { out.push(",") }
+            out.push("${std.json.encode(key)}:$clean")
+        }
+    }
+    "{$out}"
+}
+
 fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let err = ""
     let s = p.state()
+    let previous = p.specs(s)
     if find(s.links, st.name) is .Some(_) {
         err = "${st.name} is linked from its folder: update it there"
     } else if st.until <= now {
         err = "look at it again first: the staged plugin expired"
-    } else if !p.specs(s).any({ o => o.name == st.name && o.plugin }) {
+    } else if !previous.any({ o => o.name == st.name && o.plugin }) {
         err = "${st.name} is not installed: install it instead"
     } else if !prepared && prepare_staged(st) is .Err(why) {
         err = why
     } else {
         let dest = "${p.dir}/plugins/${st.name}"
         let old = "${st.dir}/old"
+        let enabled = previous.any({ o => o.name == st.name && o.on })
+        s.on.retain({ n => n != st.name })
+        s.off.retain({ n => n != st.name })
+        if enabled { s.on.push(st.name.clone()) } else { s.off.push(st.name.clone()) }
+        if find(s.settings, st.name) is .Some(saved) {
+            let manifest = std.sys.Fs.read_text("${st.root}/$MANIFEST") ?? "{}"
+            put(mut s.settings, st.name, retained_settings(manifest, saved) ?? "{}")
+        }
         if (try std.sys.Fs.rename(dest, old)) is .Err(_) {
             err = "cannot move $dest"
         } else if (try std.sys.Fs.rename(st.root, dest)) is .Err(_) {
-            let _ = try std.sys.Fs.rename(old, dest)
+            if (try std.sys.Fs.rename(old, dest)) is .Err(_) {
+                return .Err("cannot restore $dest: the previous plugin is in $old")
+            }
             err = "cannot move it into $dest"
         } else {
             if find(s.sources, st.name) != .Some(st.from.clone()) { new_installation(mut s, st.name) }
@@ -1100,7 +1126,9 @@ fn Plugins.commit_stage(mut p: Plugins, mut poll: std.sys.Poller, st: Staged, ac
     let updating = action == "update"
     if updating && p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
     let result = if updating { p.update_from_staged(st, now, prepared) } else { p.install_from_staged(st, now, prepared) }
-    if prepared { discard_stage(st.id, st.dir) }
+    if prepared && !((std.sys.Fs.exists("${st.dir}/old") ?? false) && !(std.sys.Fs.exists("${p.dir}/plugins/$target") ?? false)) {
+        discard_stage(st.id, st.dir)
+    }
     if updating || result is .Ok(_) { p.apply(mut poll, if updating { target } else { "" }) }
     match result {
         .Err(e) => reply(mark, e),
@@ -1231,6 +1259,13 @@ test "plugins can be fetched, installed, updated and remote-install toggled" {
         let ver = ""
         for o in p.specs(p.state()) { if o.name == "hello" { ver = o.version.clone() } }
         assert ver == "1.1.0"
+        let s = p.state()
+        put(mut s.settings, "hello", r#"{"gone":42,"changed":true,"keep":"hello"}"#)
+        assert p.save(s) == ""
+        std.sys.write_text("/src/hello/$MANIFEST", r#"{"name":"hello","run":["./run.sh"],"on_by_default":false,"settings":{"changed":{"default":""},"keep":{"default":""}}}"#)?
+        assert p.update_plugin("hello", .None, 3000) == .Ok("hello")
+        assert p.enabled("hello")
+        assert find(p.state().settings, "hello") == .Some(r#"{"keep":"hello"}"#)
     }
 }
 
