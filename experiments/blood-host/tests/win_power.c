@@ -8,6 +8,7 @@
 #include <powrprof.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #undef assert
 #define assert(x) do { if (!(x)) { fprintf(stderr, "failed at %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -31,7 +32,12 @@ static BOOL fake_end(HANDLE h, UINT code) {
 #define GetTokenInformation(h,c,b,n,l) (((TOKEN_USER *)(b))->User.Sid = NULL, service != 2)
 #define IsWellKnownSid(s,k) (service == 1)
 #define TerminateProcess fake_end
-#define CloseHandle(h) TRUE
+static int timer_closed;
+static BOOL fake_close(HANDLE h) {
+    if (h == (HANDLE)222) timer_closed++;
+    return TRUE;
+}
+#define CloseHandle fake_close
 static int sends, bind_error, send_error, closed, pauses;
 static int fake_bind(const struct sockaddr_in *a) {
     assert(a->sin_family == AF_INET && !a->sin_port && ntohl(a->sin_addr.s_addr) == 0xc0a80103);
@@ -59,7 +65,47 @@ static int fake_suspend(int hibernate, int force, int disable_wake) {
 #define LookupPrivilegeValueW(a,b,c) FALSE
 #define AdjustTokenPrivileges(a,b,c,d,e,f) FALSE
 #define SetSuspendState fake_suspend
-#define Sleep(ms) ((ms) == 50 ? ++pauses : ((ms) == 1000 ? ++delayed : -1))
+static int allow_timer, fail_set, armed, cancelled, held, hold_done, early_return, gap;
+static uint64_t ticks;
+static void fake_pause(DWORD ms) {
+    if (ms == 50) { pauses++; return; }
+    if (ms == 600000) { assert(held == 1); hold_done++; return; }
+    assert(ms == 1000);
+    delayed++;
+    ticks += (delayed == 2 && gap ? gap : 1) * 10000000ULL;
+}
+static int fake_timer(HANDLE h, LARGE_INTEGER *due, LONG period, BOOL resume) {
+    assert(!delayed && h == (HANDLE)222 && !period && resume);
+    assert(due->QuadPart == ticks + 1200000000ULL);
+    armed++;
+    return !fail_set;
+}
+static EXECUTION_STATE fake_hold(EXECUTION_STATE state) {
+    assert(!armed || timer_closed);
+    if (!held) assert(state == (ES_CONTINUOUS | ES_SYSTEM_REQUIRED));
+    else assert(state == ES_CONTINUOUS && hold_done == 1);
+    held++;
+    return 1;
+}
+static DWORD result_code;
+static HANDLE fake_thread(LPTHREAD_START_ROUTINE fn, void *arg) {
+    result_code = fn(arg);
+    return (HANDLE)333;
+}
+#define CreateThread(a,b,fn,arg,d,e) fake_thread(fn,arg)
+#define WaitForSingleObject(h,t) (early_return ? WAIT_OBJECT_0 : WAIT_TIMEOUT)
+#define GetExitCodeThread(h,r) (*(r) = result_code, TRUE)
+#define Sleep fake_pause
+#define GetSystemTimeAsFileTime(p) memcpy(p,&ticks,sizeof(ticks))
+#define PowerGetActiveScheme(a,p) (*(p) = (GUID *)1, 0)
+#define LocalFree(p) NULL
+#define GetSystemPowerStatus(s) FALSE
+#define PowerReadACValueIndex(a,b,c,d,v) (*(v) = allow_timer, 0)
+#define PowerReadDCValueIndex(a,b,c,d,v) (*(v) = allow_timer, 0)
+#define CreateWaitableTimerW(a,b,c) ((HANDLE)222)
+#define SetWaitableTimer(h,d,p,a,b,r) fake_timer(h,d,p,r)
+#define CancelWaitableTimer(h) (++cancelled)
+#define SetThreadExecutionState fake_hold
 #include "../c/win_platform.c"
 
 static void broadcasts(void) {
@@ -124,7 +170,33 @@ static void targets(void) {
     assert(!strcmp((char *)out,"00:00:00:00:00:ff\t192.168.1.3/24\tLAN"));
 }
 
+static void sleep_test(int seconds, int allowed, int failure, int refusal, int early) {
+    delayed = suspended = armed = cancelled = held = hold_done = timer_closed = 0;
+    ticks = 133000000000000000ULL;
+    allow_timer = allowed;
+    fail_set = failure;
+    refuse = refusal;
+    early_return = early;
+    gap = seconds;
+    uint64_t handle = peek_win_power_sleep(1);
+    early_return = 1;
+    DWORD took = peek_win_sleep_result(handle);
+    assert(suspended == 1 && armed == (allowed == 1));
+    assert(cancelled == (armed && !failure) && timer_closed == armed);
+    assert(took == (seconds ? seconds + 1 : 0));
+    assert(held == (seconds ? 2 : 0));
+    if (!seconds) assert(delayed == (refusal ? 2 : 121));
+}
+
 int main(void) {
+    sleep_test(15,1,0,0,1);  // early successful suspend return
+    sleep_test(120,1,0,0,0); // timer resume
+    sleep_test(20,2,0,0,0);  // important timers only
+    sleep_test(20,0,0,0,0);
+    sleep_test(20,1,1,0,0);  // timer creation succeeded, arming failed
+    sleep_test(0,1,0,1,1);   // suspend refused
+    sleep_test(0,1,0,0,1);   // stayed awake
+    delayed = suspended = 0;
     targets();
     processes();
     broadcasts();

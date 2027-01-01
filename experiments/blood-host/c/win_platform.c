@@ -795,11 +795,8 @@ static DWORD WINAPI sleep_after_reply(void *unused) {
     return suspend_pc(NULL);
 }
 
-uint64_t peek_win_power_sleep(void) {
-    return (uintptr_t)CreateThread(NULL, 0, sleep_after_reply, NULL, 0, NULL);
-}
-
-// -1 pending, 0 refused, 1 ordinary resume. Consume a finished handle once.
+// -1 pending, 0 refused/inconclusive, 1 ordinary resume, otherwise seconds
+// to resume in a test. Consume a finished handle once.
 int32_t peek_win_sleep_result(uint64_t handle) {
     HANDLE thread = (HANDLE)(uintptr_t)handle;
     if (WaitForSingleObject(thread, 0) == WAIT_TIMEOUT) return -1;
@@ -824,12 +821,12 @@ int32_t peek_win_wake_timers_allowed(void) {
     return (err == ERROR_SUCCESS && val == 1) ? 1 : 0;
 }
 
-uint64_t peek_win_wake_timer_set(uint64_t unix_sec) {
+static uint64_t wake_timer_set(uint64_t due_ticks) {
     if (!peek_win_wake_timers_allowed()) return 0;
     HANDLE h = CreateWaitableTimerW(NULL, TRUE, NULL);
     if (!h) return 0;
     LARGE_INTEGER due;
-    due.QuadPart = (LONGLONG)(unix_sec + 11644473600ULL) * 10000000LL;
+    due.QuadPart = (LONGLONG)due_ticks;
     if (!SetWaitableTimer(h, &due, 0, NULL, NULL, TRUE)) {
         CloseHandle(h);
         return 0;
@@ -837,7 +834,7 @@ uint64_t peek_win_wake_timer_set(uint64_t unix_sec) {
     return (uint64_t)(uintptr_t)h;
 }
 
-void peek_win_wake_timer_close(uint64_t h) {
+static void wake_timer_close(uint64_t h) {
     if (!h) return;
     HANDLE hh = (HANDLE)(uintptr_t)h;
     CancelWaitableTimer(hh);
@@ -852,9 +849,61 @@ static DWORD WINAPI stay_awake_thread(LPVOID param) {
     return 0;
 }
 
-void peek_win_stay_awake(uint32_t ms) {
+static void stay_awake(uint32_t ms) {
     HANDLE t = CreateThread(NULL, 0, stay_awake_thread, (LPVOID)(uintptr_t)ms, 0, NULL);
     if (t) CloseHandle(t);
+}
+
+static uint64_t wall_ticks(void) {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return ft_u64(now);
+}
+
+// SetSuspendState can return before the machine actually sleeps. Watch
+// wall time independently, even after a successful return, as in power.rs.
+static DWORD WINAPI test_sleep(void *unused) {
+    const uint64_t second = 10000000;
+    uint64_t start = wall_ticks();
+    uint64_t timer = wake_timer_set(start + 120 * second);
+    Sleep(1000);
+    uint64_t last = wall_ticks();
+    HANDLE thread = CreateThread(NULL, 0, suspend_pc, NULL, 0, NULL);
+    DWORD took = 0;
+    while (thread) {
+        Sleep(1000);
+        uint64_t now = wall_ticks();
+        if (now > last + 5 * second && now >= start) {
+            uint64_t secs = (now - start) / second;
+            took = (DWORD)min(secs, INT32_MAX);
+            break;
+        }
+        DWORD result;
+        if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 &&
+            (!GetExitCodeThread(thread, &result) || !result)) break;
+        if (now > start + 120 * second || now < last) break;
+        last = now;
+    }
+    if (thread) CloseHandle(thread);
+    wake_timer_close(timer);
+    if (took) stay_awake(600000);
+    return took;
+}
+
+uint64_t peek_win_power_sleep(int32_t test) {
+    return (uintptr_t)CreateThread(NULL, 0, test ? test_sleep : sleep_after_reply, NULL, 0, NULL);
+}
+
+int64_t peek_win_test_date(uint64_t seconds, uint8_t *out, size_t cap) {
+    if (seconds > 253402300799ULL) return 0;
+    ULARGE_INTEGER ticks;
+    ticks.QuadPart = (seconds + 11644473600ULL) * 10000000ULL;
+    FILETIME utc = { ticks.LowPart, ticks.HighPart };
+    SYSTEMTIME time, local;
+    if (!FileTimeToSystemTime(&utc, &time) || !SystemTimeToTzSpecificLocalTime(NULL, &time, &local)) return 0;
+    wchar_t date[64];
+    if (!GetDateFormatEx(L"en-US", 0, &local, L"d MMMM", date, 64, NULL)) return 0;
+    return wide_to_utf8(date, -1, out, cap);
 }
 
 static IP_ADAPTER_ADDRESSES *ipv4_adapters(void) {

@@ -1,7 +1,5 @@
-/// The power provider (`peek-blood --provider power`), as src/power.rs is on
-/// Linux: this machine is not put to sleep, but it wakes others on its
-/// network, with a Wake-on-LAN packet a browser cannot send. What the others
-/// may know of it, and it of them, the browser carries between them.
+/// Power provider. Windows can sleep and test its own wake capability.
+/// Either platform can wake another machine on a shared network.
 namespace peek.power
 
 /// Seconds a machine has to be back in, from the first packet; longer for one
@@ -60,6 +58,10 @@ struct State {
     caps: i32 = 0
     sleeping: Option<u64> = .None
     pending: bool = false
+    testing: bool = false
+    test_mac: str = ""
+    last: Option<(bool, u64, u64)> = .None
+    date: str = ""
     worker: u64 = 0
 }
 
@@ -222,6 +224,9 @@ fn State.act(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> Res
     if t == "sleep" {
         if s.caps == 0 { return .Err("this machine cannot sleep") }
         if s.worker != 0 || s.pending { return .Err("already going to sleep") }
+        s.testing = ask.bool_or("test", false)?
+        s.test_mac = if s.target is .Some(t) { t.mac.clone() } else { "" }
+        s.last = .None
         s.pending = true
         s.sleeping = .Some(now)
         return .Ok("{\"t\":\"sleeping\"}")
@@ -238,7 +243,7 @@ fn State.note(mut s: State, ask: std.json.Cursor, at: u64, timer: bool) fails { 
 }
 
 /// The answer to one request.
-fn State.answer(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str needs { std.sys.Net, std.os.Libc, peek.win.Win } fails { std.json.Bad } {
+fn State.answer(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, peek.win.Win } fails { std.json.Bad } {
     let t = ask.str_or("t", "")?
     if t == "view" {
         return if ask.str_or("place", "")? == "card" { s.card(ask, lan, now)? } else { refused("power shows nothing there") }
@@ -292,6 +297,14 @@ fn State.refresh(mut s: State) needs { peek.win.Win, std.sys.Fs } {
         s.timer = peek.win.Win.wake_timers_allowed() != 0
         let buf: Vec<u8> = Vec.zeroed_u8(16384)
         let n = peek.win.Win.wake_target(mut buf)
+        if n <= 0 && s.target is .Some(_) {
+            // Give the link a chance to come back just after resume.
+            for _ in 0..8u64 {
+                peek.win.Win.sleep_ms(500)
+                n = peek.win.Win.wake_target(mut buf)
+                if n > 0 { break }
+            }
+        }
         s.target = .None
         s.tested = .None
         s.why = if n < 0 { "It is on Wi-Fi, which can rarely wake a machine. A network cable can." } else { "It has no wired network connection to wake it through." }
@@ -301,6 +314,11 @@ fn State.refresh(mut s: State) needs { peek.win.Win, std.sys.Fs } {
         let devices = if count > 0 { std.text.from_utf8_lossy(buf.view_of()[..count.to_u64()]) } else { "" }
         s.target = parse_target(line, devices)
         if s.target is .Some(t) { s.tested = read_test(s.path, t.mac) }
+        s.date = ""
+        if s.tested is .Some(saved) && !saved.ok {
+            let len = peek.win.Win.test_date(saved.at, mut buf)
+            if len > 0 { s.date = std.text.from_utf8_lossy(buf.view_of()[..len.to_u64()]) }
+        }
     }
 }
 
@@ -365,9 +383,108 @@ fn text(mut w: std.json.Writer, about: str, text: str, tone: str) {
     w.end_object()
 }
 
+/// Find a willing sender on this subnet and learn of later failed wakes.
+fn State.peers(mut s: State, ask: std.json.Cursor, now: u64) -> Option<(str, str)> needs { std.sys.Fs } fails { std.json.Bad } {
+    let t = s.target ?? return .None
+    let peers = ask.opt_field("peers")? ?? return .None
+    let sender: Option<(str, str)> = .None
+    let failed = false
+    while peers.next_elem()? is .Some(peer) {
+        let r = peer.opt_field("record")? ?? continue
+        if r.opt_field("unwoken")? is .Some(u) && u.opt_u64(t.mac)? is .Some(at) {
+            if s.tested is .None || (s.tested is .Some(saved) && at > saved.at) { failed = true }
+        }
+        if sender is .Some(_) || !peer.bool_or("up", false)? || !r.bool_or("wakes", false)? { continue }
+        let addr = net(t.addr) ?? continue
+        let lan = r.opt_field("lan")? ?? continue
+        while lan.next_elem()? is .Some(n) {
+            let other = net(n.as_str()?) ?? continue
+            if same_network(addr, [other]) is .Some(_) {
+                sender = .Some((peer.str_or("id", "")?, peer.str_or("name", "")?))
+                break
+            }
+        }
+    }
+    if failed && !s.view_only && keep_test(s.path, t.mac, false, now) {
+        s.tested = .Some(Tested { ok: false, at: now })
+        s.date = ""
+    }
+    sender
+}
+
+fn line(mut w: std.json.Writer, message: str, tone: str) {
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("text", message)
+    if tone.len() > 0 { w.field_str("tone", tone) }
+    w.end_object()
+}
+
+fn State.own(s: State, mut w: std.json.Writer, sender: Option<(str, str)>, now: u64) {
+    if s.view_only { line(mut w, "Sleep is off: this machine is view-only.", "hint"); return }
+    let .Some(t) = s.target else { line(mut w, "Sleep is off: ${s.why}", "hint"); return }
+    if !t.armed {
+        line(mut w, "Sleep is off: Windows does not let ${t.adapter} wake this machine. To allow it, run in an administrator terminal there: powercfg /deviceenablewake \"${t.adapter}\"", "hint")
+        return
+    }
+    let .Some((id, name)) = sender else {
+        line(mut w, "Sleep is off: no other paired machine on its network is online to wake it.", "hint")
+        return
+    }
+    let ready = s.tested is .Some(saved) && saved.ok
+    let recent = s.last is .Some(last) && now >= last.2 && now - last.2 < 600
+    if ready {
+        if recent && s.last is .Some(last) && last.0 {
+            line(mut w, "Waking works: it was back after ${last.1} s. Sleep is ready.", "")
+        }
+    } else {
+        let check = what_to_check(t.adapter, s.caps == 2)
+        if recent && s.last is .Some(last) && !last.0 {
+            line(mut w, "No packet woke ${s.name}: it was back only after ${last.1} s. $check Then test again.", "error")
+        } else if s.tested is .Some(_) {
+            let date = if s.date.len() > 0 { ", on ${s.date}," } else { "" }
+            line(mut w, "The last test$date did not wake it. $check", "error")
+        }
+    }
+    w.begin_object()
+    w.field_str("kind", "button")
+    if ready {
+        w.field_str("label", "Sleep")
+        w.field_str("confirm", "Put ${s.name} to sleep? $name can wake it from here.")
+    } else {
+        let fallback = if s.timer { "If that does not wake it, it wakes itself after about two minutes and says so." }
+            else { "If that does not wake it, someone will have to press its power button: wake timers are off in its power settings, so it cannot wake itself." }
+        w.field_str("label", "Test sleep and wake")
+        w.field_str("confirm", "${s.name} will go to sleep, and $name will try to wake it about 15 seconds later.\n\n$fallback Go ahead?")
+        w.key("first")
+        w.begin_object()
+        w.field_str("peer", id)
+        w.key("do")
+        w.begin_object()
+        w.field_str("t", "wake")
+        w.field_str("mac", t.mac)
+        w.field_str("addr", t.addr)
+        w.field_u64("after", 15)
+        w.field_bool("timer", s.timer)
+        w.end_object()
+        w.end_object()
+    }
+    w.key("do")
+    w.begin_object()
+    w.field_str("t", "sleep")
+    if !ready { w.field_bool("test", true) }
+    w.end_object()
+    w.end_object()
+}
+
+fn what_to_check(adapter: str, modern: bool) -> str {
+    let extra = if modern { " It also uses Modern Standby, which can turn the network card off while asleep." } else { "" }
+    "Most often Wake-on-LAN is off in its BIOS or UEFI settings (\"Wake on LAN\", \"Power on by PCI-E\"), or \"Wake on Magic Packet\" is off for $adapter in Windows' Device Manager.$extra"
+}
+
 /// The cards of the machines this one can wake, and what the others may know
 /// of this one.
-fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str fails { std.json.Bad } {
+fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> str needs { std.sys.Fs } fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("t", "view")
@@ -377,6 +494,7 @@ fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> st
     w.key("items")
     w.begin_array()
     let busy = false
+    let waker = s.peers(ask, now)?
     if s.sleeping is .Some(at) && now >= at && now - at < 30 {
         w.begin_object()
         w.field_str("kind", "text")
@@ -384,7 +502,7 @@ fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> st
         w.field_bool("busy", true)
         w.end_object()
         busy = true
-    }
+    } else if s.caps != 0 { s.own(mut w, waker, now) }
     if !s.view_only && ask.opt_field("peers")? is .Some(peers) {
         let cur = peers
         while cur.next_elem()? is .Some(peer) {
@@ -397,7 +515,10 @@ fn State.card(mut s: State, ask: std.json.Cursor, lan: Vec<Net>, now: u64) -> st
     w.key("record")
     w.begin_object()
     w.field_str("name", s.name)
-    for none in ["mac", "addr", "adapter", "standby", "tested_at"] { w.field_null(none) }
+    if s.target is .Some(t) { fields(mut w, t) }
+    else { for none in ["mac", "addr", "adapter"] { w.field_null(none) } }
+    standby(mut w, s.caps)
+    if s.tested is .Some(saved) { w.field_u64("tested_at", saved.at) } else { w.field_null("tested_at") }
     push_lan(mut w, lan)
     w.field_bool("wakes", !s.view_only)
     w.key("unwoken")
@@ -442,8 +563,8 @@ fn State.other(mut s: State, mut w: std.json.Writer, peer: std.json.Cursor, lan:
     if up { return false }
     if s.unwoken.any({ u => u.0 == card }) {
         let adapter = r.opt_str("adapter")? ?? "its network card"
-        let modern = if (r.opt_str("standby")? ?? "") == "modern" { " It also uses Modern Standby, which can turn the network card off while asleep." } else { "" }
-        text(mut w, id, "$name did not wake. Most often Wake-on-LAN is off in its BIOS or UEFI settings (\"Wake on LAN\", \"Power on by PCI-E\"), or \"Wake on Magic Packet\" is off for $adapter in Windows' Device Manager.$modern Press its power button, then test again. (${s.name} sent the packet.)", "error")
+        let check = what_to_check(adapter, (r.opt_str("standby")? ?? "") == "modern")
+        text(mut w, id, "$name did not wake. $check Press its power button, then test again. (${s.name} sent the packet.)", "error")
     }
     w.begin_object()
     w.field_str("kind", "button")
@@ -463,6 +584,17 @@ fn State.other(mut s: State, mut w: std.json.Writer, peer: std.json.Cursor, lan:
 
 priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
 
+fn keep_test(path: str, card: str, ok: bool, at: u64) -> bool needs { std.sys.Fs } {
+    if card.len() == 0 { return false }
+    (try std.sys.Fs.write_atomic(path, "{\"mac\":\"$card\",\"ok\":$ok,\"at\":$at}")) is .Ok(_)
+}
+
+fn State.finish_test(mut s: State, took: u64, now: u64) -> bool needs { std.sys.Fs } {
+    let ok = took < 75
+    s.last = .Some((ok, took, now))
+    keep_test(s.path, s.test_mac, ok, now)
+}
+
 /// Answer until the host goes away.
 pub fn run(name: str, view_only: bool, dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, peek.win.Win } fails { std.os.Errno } {
     peek.pipe.say(peek.pipe.ABOUT, 0, "{\"places\":[\"card\"],\"peers\":true}")?
@@ -476,7 +608,10 @@ pub fn run(name: str, view_only: bool, dir: str) needs { std.sys.Fs, std.sys.Net
             if result >= 0 {
                 s.worker = 0
                 s.sleeping = .None
-                if result == 0 { peek.pipe.say(peek.pipe.LOG, 0, "power: Windows refused to sleep")? }
+                if result == 0 { peek.pipe.say(peek.pipe.LOG, 0, "power: sleep refused or no sleep detected")? }
+                if result > 1 && !s.finish_test(result.to_u64(), now) {
+                    peek.pipe.say(peek.pipe.LOG, 0, "power: could not save wake test for this adapter")?
+                }
             }
         }
         for i in 0..s.armed.len() {
@@ -488,8 +623,12 @@ pub fn run(name: str, view_only: bool, dir: str) needs { std.sys.Fs, std.sys.Net
         }
         s.armed.retain({ a => a.left > 0 })
         if m is .Some(m) && m.kind == peek.pipe.TEXT {
-            if std.os.target() is .Windows { s.refresh() }
-            let reply = try s.answer(std.json.Cursor.new(m.payload), networks(), now)
+            let ask = std.json.Cursor.new(m.payload)
+            let kind = (try ask.str_or("t", "")).ok() ?? ""
+            // A peer arming a wake needs LAN addresses only. Avoid running
+            // powercfg or waiting for a link before its countdown begins.
+            if std.os.target() is .Windows && kind != "wake" && kind != "peer" { s.refresh() }
+            let reply = try s.answer(ask, networks(), now)
             if reply is .Err(_) && s.pending {
                 s.pending = false
                 s.sleeping = .None
@@ -499,7 +638,7 @@ pub fn run(name: str, view_only: bool, dir: str) needs { std.sys.Fs, std.sys.Net
             // Only a successfully written reply may start the one-second delay.
             if std.os.target() is .Windows && s.pending {
                 s.pending = false
-                s.worker = peek.win.Win.power_sleep()
+                s.worker = peek.win.Win.power_sleep(if s.testing { 1 } else { 0 })
                 if s.worker == 0 {
                     s.sleeping = .None
                     peek.pipe.say(peek.pipe.LOG, 0, "power: could not start sleep worker")?
@@ -554,19 +693,21 @@ test "a machine away can be woken from here, and its card says how that goes" {
     let s = test_state(false)
     let peers = "\"peers\":[{\"id\":\"x\",\"name\":\"LAPTOP\",\"up\":false,\"record\":{\"mac\":\"$CARD\",\"addr\":\"192.168.1.30/24\",\"lan\":[]}},{\"id\":\"y\",\"name\":\"FAR\",\"up\":false,\"record\":{\"mac\":\"$CARD\",\"addr\":\"192.168.7.30/24\"}},{\"id\":\"z\",\"up\":true,\"record\":null}]"
     let ask = std.json.Cursor.new("{\"t\":\"view\",\"place\":\"card\",$peers}")
-    let v = std.json.Cursor.new(s.card(ask, lan, 1000)?)
-    let items = v.field("view")?.field("items")?
-    assert items.index(0)?.str_or("label", "")? == "Wake" && items.index(0)?.str_or("about", "")? == "x" && (try items.index(1)) is .Err(_)
-    assert v.field("record")?.field("lan")?.index(0)?.as_str()? == "192.168.1.20/24"
-    s.note(std.json.Cursor.new("{\"mac\":\"$CARD\"}"), 1000, false)?
-    assert s.card(ask, lan, 1010)?.contains("Waking, sent from DESK") && s.card(ask, lan, 1010)?.contains("\"again\":2")
-    let failed = s.card(ask, lan, 1200)?
-    assert failed.contains("LAPTOP did not wake.") && failed.contains("\"unwoken\":{\"$CARD\":1000}") && failed.contains("\"again\":null")
+    provide { std.sys.MemFs } {
+        let v = std.json.Cursor.new(s.card(ask, lan, 1000)?)
+        let items = v.field("view")?.field("items")?
+        assert items.index(0)?.str_or("label", "")? == "Wake" && items.index(0)?.str_or("about", "")? == "x" && (try items.index(1)) is .Err(_)
+        assert v.field("record")?.field("lan")?.index(0)?.as_str()? == "192.168.1.20/24"
+        s.note(std.json.Cursor.new("{\"mac\":\"$CARD\"}"), 1000, false)?
+        assert s.card(ask, lan, 1010)?.contains("Waking, sent from DESK") && s.card(ask, lan, 1010)?.contains("\"again\":2")
+        let failed = s.card(ask, lan, 1200)?
+        assert failed.contains("LAPTOP did not wake.") && failed.contains("\"unwoken\":{\"$CARD\":1000}") && failed.contains("\"again\":null")
+    }
 }
 
 test "a view-only machine wakes nobody, and none leaves its network or sleeps" {
     let lan: Vec<Net> = [known("192.168.1.20/24")]
-    provide { std.sys.Net.Live, std.os.Libc, peek.win.Win } {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, peek.win.Win } {
         let s = test_state(true)
         for ask in ["{\"t\":\"wake\"}", "{\"t\":\"do\",\"do\":{\"t\":\"sleep\"}}", "{\"t\":\"peer\",\"do\":{\"t\":\"wake\"}}"] {
             assert s.answer(std.json.Cursor.new(ask), lan, 5)?.contains("this machine is view-only")
@@ -581,7 +722,7 @@ test "a view-only machine wakes nobody, and none leaves its network or sleeps" {
 }
 
 test "sleep is pending until the reply and the busy card expires after 30 seconds" {
-    provide { std.sys.Net.Live, std.os.Libc, peek.win.Win } {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, peek.win.Win } {
         let s = test_state(false)
         let sleep = std.json.Cursor.new("{\"t\":\"do\",\"do\":{\"t\":\"sleep\"}}")
         assert s.answer(sleep, [], 10)?.contains("cannot sleep") && !s.pending
@@ -615,5 +756,55 @@ test "power info matches armed devices by whole name and test results by MAC" {
             assert info.str_or("standby", "")? == "s3" && info.bool_or("sleep", false)?
             assert raw.contains("\"why\":null")
         }
+    }
+}
+
+test "our card requires an armed adapter and a willing peer, persists tests and learns failures" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.os.Libc, peek.win.Win } {
+        let s = test_state(false)
+        s.path = "/wake-tested.json"
+        s.caps = 2
+        let req = "{\"t\":\"view\",\"place\":\"card\",\"peers\":[{\"id\":\"p\",\"name\":\"PC\",\"up\":true,\"record\":{\"wakes\":true,\"lan\":[\"192.168.1.4/24\"]}}]}"
+        let ask = std.json.Cursor.new(req)
+        let line = "$CARD\t192.168.1.3/24\tWired"
+        assert s.card(ask, [], 1)?.contains("no wired network")
+        s.target = parse_target(line, "")
+        assert s.card(ask, [], 1)?.contains("deviceenablewake")
+        s.target = parse_target(line, "Wired")
+        s.view_only = true
+        let off = s.card(ask, [], 1)?
+        assert off.contains("view-only") && off.contains("\"wakes\":false") && !off.contains("button")
+        s.view_only = false
+        for no in [std.text.replace(req, "1.4/24", "2.4/24"), std.text.replace(req, "up\":true", "up\":false"), std.text.replace(req, "wakes\":true", "wakes\":false")] {
+            assert s.card(std.json.Cursor.new(no), [], 1)?.contains("no other paired")
+        }
+        assert s.card(ask, [], 1)?.contains("press its power button")
+        s.timer = true
+        let raw = s.card(ask, [], 1)?
+        let card = std.json.Cursor.new(raw)
+        let r = card.field("record")?
+        assert r.str_or("mac", "")? == CARD && r.str_or("addr", "")? == "192.168.1.3/24"
+        assert r.str_or("standby", "")? == "modern" && r.str_or("adapter", "")? == "Wired"
+        let btn = card.field("view")?.field("items")?.index(0)?
+        assert btn.str_or("label", "")? == "Test sleep and wake" && btn.str_or("confirm", "")?.contains("two minutes")
+        assert btn.field("first")?.str_or("peer", "")? == "p"
+        let wake = btn.field("first")?.field("do")?
+        assert wake.u64_or("after", 0)? == 15 && wake.bool_or("timer", false)? && wake.str_or("mac", "")? == CARD
+        assert s.answer(std.json.Cursor.new("{\"t\":\"do\",\"do\":{\"t\":\"sleep\",\"test\":true}}"), [], 1)?.contains("Going to sleep")
+        assert s.testing && s.pending && s.test_mac == CARD && s.worker == 0
+        s.pending = false
+        s.sleeping = .None
+        assert s.finish_test(74, 100)
+        s.tested = read_test(s.path, CARD)
+        let done = s.card(ask, [], 101)?
+        assert done.contains("back after 74 s") && done.contains("\"label\":\"Sleep\"") && !done.contains("\"first\"")
+        assert !s.card(ask, [], 700)?.contains("back after")
+        let failed = std.text.replace(req, "\"wakes\":true", "\"wakes\":true,\"unwoken\":{\"$CARD\":110}")
+        assert s.card(std.json.Cursor.new(failed), [], 120)?.contains("\"tested_at\":120")
+        assert read_test(s.path, CARD) is .Some(saved) && !saved.ok
+        assert s.finish_test(75, 200)
+        s.tested = read_test(s.path, CARD)
+        let late = s.card(ask, [], 201)?
+        assert late.contains("back only after 75 s") && late.contains("Modern Standby")
     }
 }

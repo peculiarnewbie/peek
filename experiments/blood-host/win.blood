@@ -277,12 +277,10 @@ pub shareable extern service Win {
     @target(os: "windows") fn stdio_read_wait(timeout_ms: i32, mut out: [u8]) -> i64 = "peek_win_stdio_read_wait";
     @target(os: "windows") fn vitals(mut out7: [u64]) -> i32 = "peek_win_vitals";
     @target(os: "windows") fn power_caps() -> i32 = "peek_win_power_caps";
-    @target(os: "windows") fn power_sleep() -> u64 = "peek_win_power_sleep";
+    @target(os: "windows") fn power_sleep(testing: i32) -> u64 = "peek_win_power_sleep";
     @target(os: "windows") fn sleep_result(handle: u64) -> i32 = "peek_win_sleep_result";
     @target(os: "windows") fn wake_timers_allowed() -> i32 = "peek_win_wake_timers_allowed";
-    @target(os: "windows") fn wake_timer_set(unix_sec: u64) -> u64 = "peek_win_wake_timer_set";
-    @target(os: "windows") fn wake_timer_close(h: u64) = "peek_win_wake_timer_close";
-    @target(os: "windows") fn stay_awake(ms: u32) = "peek_win_stay_awake";
+    @target(os: "windows") fn test_date(seconds: u64, mut out: [u8]) -> i64 = "peek_win_test_date";
     @target(os: "windows") fn wake_target(mut out: [u8]) -> i64 = "peek_win_wake_target";
     @target(os: "windows") fn wake_armed(mut out: [u8]) -> i64 = "peek_win_wake_armed";
     @target(os: "windows") fn adapters(mut out: [u8]) -> i64 = "peek_win_adapters";
