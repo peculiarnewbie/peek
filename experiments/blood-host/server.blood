@@ -1166,7 +1166,10 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                     let due = s.captured_at[i] + CAPTURE_EVERY
                     s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
                 } else if got == 0 {
-                    s.asked_at[i] = now
+                    // Nothing new since the last picture. Only the first such
+                    // answer counts: were it moved on with each, the sharp
+                    // pass would wait for ever.
+                    if s.asked_at[i] <= s.captured_at[i] { s.asked_at[i] = now }
                 } else {
                     s.lose("Windows display capture reset")
                     return
