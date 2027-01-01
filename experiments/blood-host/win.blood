@@ -232,6 +232,8 @@ pub shareable extern service Win {
     @target(os: "windows") fn clip_seq() -> u32 = "peek_win_clip_seq";
     @target(os: "windows") fn clip_read_utf8(mut out: [u8]) -> i64 = "peek_win_clip_read_utf8";
     @target(os: "windows") fn clip_write_utf8(src: [u8]) -> i32 = "peek_win_clip_write_utf8";
+    @target(os: "windows") fn clip_image(mut out: [u8], mut dib: [u32]) -> i64 = "peek_win_clip_image";
+    @target(os: "windows") fn clip_write_png(png: [u8], dib: [u8]) -> i32 = "peek_win_clip_write_png";
     @target(os: "windows") fn proc_spawn(cmdline: [u8], cwd: [u8], extra_env: [u8]) -> u64 = "peek_win_proc_spawn";
     @target(os: "windows") fn proc_write(h: u64, data: [u8]) -> i64 = "peek_win_proc_write";
     @target(os: "windows") fn proc_read_out(h: u64, mut out: [u8]) -> i64 = "peek_win_proc_read_out";

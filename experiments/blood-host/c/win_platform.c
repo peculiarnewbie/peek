@@ -3,7 +3,7 @@
 //   - Input desktop following (lock screen / Winlogon / UAC) & elevation / SAS
 //   - DXGI Desktop Duplication screen capture with GDI still-frame fallback
 //   - SendInput mouse, keyboard (Set-1 scancode / VK), and Unicode typing
-//   - Win32 clipboard sequence + UTF-8 <-> CF_UNICODETEXT
+//   - Win32 clipboard sequence, Unicode text, PNG and CF_DIB
 //   - Provider child-process pipes + JobObject supervision & binary stdio pipe I/O
 //   - Native vitals, power (S3/Modern, wake timers, adapters, WoL), processes (NtQuerySystemInformation)
 //
@@ -337,7 +337,7 @@ void peek_win_virtual_desktop(int32_t *out4) {
     out4[3] = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 }
 
-// ---- Win32 Clipboard (UTF-8 <-> CF_UNICODETEXT) ----
+// ---- Win32 Clipboard ----
 
 uint32_t peek_win_clip_seq(void) {
     return (uint32_t)GetClipboardSequenceNumber();
@@ -346,15 +346,20 @@ uint32_t peek_win_clip_seq(void) {
 int64_t peek_win_clip_read_utf8(uint8_t *out, size_t out_cap) {
     if (!out || out_cap == 0) return -1;
     if (!OpenClipboard(NULL)) return -1;
-    int64_t result = -1;
+    int64_t result = 0;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (h) {
         const wchar_t *w = (const wchar_t *)GlobalLock(h);
         if (w) {
-            int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)out, (int)out_cap, NULL, NULL);
-            if (n > 0) result = (int64_t)(n - 1);
+            size_t cap = GlobalSize(h) / sizeof(*w);
+            size_t len = wcsnlen(w, cap);
+            if (len == cap || len > out_cap) result = -2;
+            else if (len) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)len, (char *)out, (int)out_cap, NULL, NULL);
+                result = n ? n : -2;
+            }
             GlobalUnlock(h);
-        }
+        } else result = -1;
     }
     CloseClipboard();
     return result;
@@ -372,14 +377,61 @@ int32_t peek_win_clip_write_utf8(const uint8_t *src, size_t src_len) {
     dst[wlen] = 0;
     GlobalUnlock(mem);
     if (!OpenClipboard(NULL)) { GlobalFree(mem); return 0; }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, mem)) {
         CloseClipboard();
         GlobalFree(mem);
         return 0;
     }
     CloseClipboard();
     return 1;
+}
+
+// Return the buffer size required, then copy on the caller's second pass.
+// Prefer the original PNG. Windows also synthesizes CF_DIB from CF_BITMAP.
+int64_t peek_win_clip_image(uint8_t *out, size_t cap, uint32_t *dib, size_t count) {
+    if (!dib || !count || !OpenClipboard(NULL)) return -1;
+    UINT png = RegisterClipboardFormatW(L"PNG");
+    *dib = !png || !IsClipboardFormatAvailable(png);
+    HANDLE h = GetClipboardData(*dib ? CF_DIB : png);
+    size_t size = h ? GlobalSize(h) : 0;
+    if (size && size <= cap) {
+        const void *data = GlobalLock(h);
+        if (data) {
+            memcpy(out, data, size);
+            GlobalUnlock(h);
+        } else size = 0;
+    }
+    CloseClipboard();
+    return (int64_t)size;
+}
+
+static HGLOBAL clip_copy(const uint8_t *bytes, size_t len) {
+    if (!len) return NULL;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!mem) return NULL;
+    void *dst = GlobalLock(mem);
+    if (!dst) { GlobalFree(mem); return NULL; }
+    memcpy(dst, bytes, len);
+    GlobalUnlock(mem);
+    return mem;
+}
+
+int32_t peek_win_clip_write_png(const uint8_t *png, size_t len, const uint8_t *dib, size_t size) {
+    UINT format = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL image = format ? clip_copy(png, len) : NULL;
+    HGLOBAL bitmap = clip_copy(dib, size);
+    int set = 0;
+    if ((image || bitmap) && OpenClipboard(NULL)) {
+        if (EmptyClipboard()) {
+            if (image && SetClipboardData(format, image)) { image = NULL; set = 1; }
+            if (bitmap && SetClipboardData(CF_DIB, bitmap)) { bitmap = NULL; set = 1; }
+        }
+        CloseClipboard();
+    }
+    // Windows owns each successful transfer.
+    if (image) GlobalFree(image);
+    if (bitmap) GlobalFree(bitmap);
+    return set;
 }
 
 // ---- Provider child processes & binary stdio pipe I/O ----
