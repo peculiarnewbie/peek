@@ -497,7 +497,11 @@ fn Link.describe(mut l: Link, mut m: std.json.Cursor) needs { std.sys.Stdio, std
         page = "builtin:${l.name}"
     } else if page.len() > 0 {
         // Named relative to the folder it runs in, which is not ours.
-        if !page.starts_with("/") && l.program.dir.len() > 0 { page = "${l.program.dir}/$page" }
+        if !page.starts_with("/") && l.program.dir.len() > 0 {
+            if std.os.target() is .Windows {
+                if !std.path.is_abs_in(.Windows, page) { page = std.path.join_in(.Windows, l.program.dir, page) }
+            } else { page = "${l.program.dir}/$page" }
+        }
         let st = try std.sys.Fs.stat(page)
         if !(st is .Ok(s) && s.kind == .Dir) {
             l.note("its page, $page, is not a folder, so it has none", true)
@@ -677,10 +681,19 @@ test "a program is started, answers, and is started again when it ends" {
 
 test "what it says of itself is split into ours and the clients'" {
     provide { std.sys.Host } {
-        let l = Link.new("a", "one", Program { words: ["a"], dir: "/", env: [] }, false)
-        let one = std.json.Cursor.new("{\"places\":[\"card\"],\"page\":\"usr\",\"events\":[\"screen\"],\"remote\":{\"a\":1},\"name\":\"b\",\"peers\":true}")
+        let win = std.os.target() is .Windows
+        let dir = if win { std.sys.Env.var("SystemRoot") ?? "C:\\Windows" } else { "/" }
+        let page = if win { "System32" } else { "usr" }
+        let l = Link.new("a", "one", Program { words: ["a"], dir: dir.clone(), env: [] }, false)
+        let one = std.json.Cursor.new("{\"places\":[\"card\"],\"page\":\"$page\",\"events\":[\"screen\"],\"remote\":{\"a\":1},\"name\":\"b\",\"peers\":true}")
         l.describe(mut one)?
-        assert (l.about ?? "") == "\"places\":[\"card\"],\"peers\":true" && l.page == "//usr" && l.wants_screen
+        let expected = if win { "$dir\\System32" } else { "//usr" }
+        assert (l.about ?? "") == "\"places\":[\"card\"],\"peers\":true" && l.page == expected && l.wants_screen
+        if win {
+            let absolute = std.json.Cursor.new("{\"page\":${std.json.encode(dir)}}")
+            l.describe(mut absolute)?
+            assert l.page == dir
+        }
         let two = std.json.Cursor.new("{\"page\":\"/no/such\"}")
         l.describe(mut two)?
         assert (l.about ?? "x") == "" && l.page == "" && l.log.len() == 1
