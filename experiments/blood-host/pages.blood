@@ -136,8 +136,8 @@ fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -
     if what == "plugins" {
         let answer = (try s.plugins.answer(mut s.poll, mut s.clients[i].plugin_job, std.json.Cursor.new(ask), now)).ok() ?? refusal("request")
         if answer == "" {
-            s.clients[i].plugin_head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
-            s.clients[i].plugin_close = r.close
+            s.clients[i].deferred_head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
+            s.clients[i].deferred_close = r.close
         } else { s.answer(i, r, "200 OK", JSON, answer) }
     } else if what == "frame" {
         let ticket = s.pairing.ticket(s.scope(name), browser, unix_seconds())

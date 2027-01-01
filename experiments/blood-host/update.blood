@@ -488,6 +488,11 @@ pub struct Updater {
     restarting: bool = false
     restart_at: Option<u64> = .None
     next_check_at: u64 = 0
+    worker: u64 = 0
+    deadline: u64 = 0
+    poll_at: u64 = 0
+    requester: u64 = 0
+    action: str = ""
 }
 
 pub fn Updater.init(args: Vec<str>, pair_here: bool, instance: str, now: u64) -> Updater needs { std.sys.Env, std.sys.Fs, std.sys.Process, peek.win.Win } {
@@ -551,6 +556,7 @@ pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { peek.w
 }
 
 pub fn Updater.restart_soon(mut u: Updater, now: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if u.worker != 0 && u.action != "check" { return .Err("an update is under way") }
     if u.restarting { return .Err("peek-blood is already restarting") }
     if u.restart_exe() is .None { return .Err("cannot find the running peek-blood executable") }
     u.restarting = true
@@ -598,6 +604,81 @@ pub fn Updater.rollback_self(mut u: Updater, now: u64) -> Result<Outcome, str> n
     .Ok(.Changed { from: VERSION, to })
 }
 
+pub fn Updater.handoff_succeeded(mut u: Updater, error: str) -> bool {
+    if error == "" { return true }
+    u.restarting = false
+    u.restart_at = .None
+    false
+}
+
+// This short-lived subprocess handles all blocking network and disk work.
+// Only the parent can schedule a real handoff, after queueing the HTTP reply.
+pub fn worker(action: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let u = Updater.init([], false, "", 0)
+    if action == "check" {
+        match u.check_self() {
+            .Ok(c) => { let _ = peek.win.Win.stdio_write(c.latest); return 0 },
+            .Err(e) => { let _ = peek.win.Win.stdio_write(e); return 1 },
+        }
+    }
+    if action != "stable" && action != "next" && action != "rollback" { return 1 }
+    let result = if action == "rollback" { u.rollback_self(0) } else { u.update_self(.Some(action.clone()), 0) }
+    match result {
+        .Ok(.Current { version }) => { let _ = peek.win.Win.stdio_write(version); 0 },
+        .Ok(.Changed { to, .. }) => { let _ = peek.win.Win.stdio_write(to); 2 },
+        .Err(e) => { let _ = peek.win.Win.stdio_write(e); 1 },
+    }
+}
+
+pub fn Updater.stop_worker(mut u: Updater) needs { peek.win.Win } {
+    if u.worker != 0 {
+        peek.win.Win.proc_close(u.worker, 1)
+        u.worker = 0
+    }
+}
+
+pub fn Updater.begin(mut u: Updater, action: str, requester: u64, now: u64) -> Result<(), str> needs { peek.win.Win } {
+    if u.own is .None { return .Err(NOT_SELF) }
+    if u.restarting { return .Err("peek-blood is already restarting") }
+    if u.worker != 0 {
+        if u.requester != 0 || action != "check" { return .Err("an update or check is under way") }
+        u.requester = requester
+        return .Ok(())
+    }
+    let cmd = peek.win.format_cmdline([u.exe.clone(), "--blood-update-worker", action.clone()])
+    u.worker = peek.win.Win.proc_spawn(cmd, "", "")
+    if u.worker == 0 { return .Err("cannot start update worker") }
+    u.deadline = now + 210 * SECOND
+    u.poll_at = now + SECOND / 10
+    u.action = action.clone()
+    u.requester = requester
+    .Ok(())
+}
+
+pub fn Updater.poll_worker(mut u: Updater, now: u64) -> Option<(i32, str)> needs { peek.win.Win } {
+    let code = peek.win.Win.proc_poll_exit(u.worker)
+    if code < 0 {
+        u.poll_at = now + SECOND / 10
+        if now < u.deadline { return .None }
+        u.stop_worker()
+        return .Some((1, "update worker timed out"))
+    }
+    let buf = Vec.zeroed_u8(8192)
+    let n = peek.win.Win.proc_read_out(u.worker, mut buf)
+    peek.win.Win.proc_close(u.worker, 0)
+    u.worker = 0
+    if n <= 0 || n >= 8192 { return .Some((1, "invalid update worker response")) }
+    .Some((code, std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])))
+}
+
+test "failed Windows handoff clears both restart guards without losing update state" {
+    let u = Updater { args: [], instance: "abc", restarting: true, restart_at: .Some(12), latest: .Some("42") }
+    assert !u.handoff_succeeded("fake CreateProcessW failure")
+    assert !u.restarting && u.restart_at is .None && u.available() == .Some("42")
+    u.restarting = true
+    assert u.handoff_succeeded("") && u.restarting
+}
+
 /// Replace this process in-place with the updated/restarted executable.
 /// Returns `""` on Windows when the detached replacement was spawned cleanly
 /// (the caller then exits), or an error message if restarting failed.
@@ -606,8 +687,8 @@ pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcS
     let argv: Vec<str> = [exe.clone()]
     for a in u.args { argv.push(a.clone()) }
     if std.os.target() is .Windows {
-        let cmd_bytes = std.bytes.of_str(peek.win.format_cmdline(argv))
-        return if peek.win.Win.spawn_detached(cmd_bytes.view_of()) != 0 { "" } else { "CreateProcessW failed" }
+        let code = peek.win.Win.replace_process(peek.win.format_cmdline(argv))
+        return if code == 0 { "" } else { "CreateProcessW failed (Windows error $code)" }
     }
     if std.os.target() is .Linux {
         return match try std.sys.ProcSys.execve(exe, argv, std.sys.inherited_env()) {

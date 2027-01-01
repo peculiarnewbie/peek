@@ -842,6 +842,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
+            if std.os.target() is .Windows {
+                if raw_args.len() == 2 && raw_args[0] == "--blood-update-worker" { return peek.update.worker(raw_args[1]) }
+                peek.win.Win.wait_previous()
+            }
             if std.os.target() is .Windows && raw_args.len() == 2 && (raw_args[0] == "--plugin-worker" || raw_args[0] == "--plugin-cleanup") {
                 return peek.plugins.worker(config_dir(), raw_args[1], raw_args[0] == "--plugin-cleanup")
             }

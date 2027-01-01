@@ -678,29 +678,53 @@ int32_t peek_win_tool(const uint8_t *cmd, size_t len, uint32_t timeout,
     return code;
 }
 
-int32_t peek_win_spawn_detached(const uint8_t *cmdline, size_t cmd_len) {
-    if (!cmdline || cmd_len == 0 || cmd_len >= 16384) return 0;
-    wchar_t *wcmd = (wchar_t *)calloc(cmd_len + 2, sizeof(wchar_t));
-    if (!wcmd) return 0;
-    if (utf8_to_wide(cmdline, cmd_len, wcmd, (int)(cmd_len + 2)) <= 0) {
+static int32_t spawn_hidden(const uint8_t *cmdline, size_t cmd_len, int replace) {
+    if (!cmdline || !cmd_len || cmd_len >= 32768) return ERROR_BAD_LENGTH;
+    wchar_t *wcmd = calloc(cmd_len + 1, sizeof(wchar_t));
+    if (!wcmd) return ERROR_OUTOFMEMORY;
+    if (!utf8_to_wide(cmdline, cmd_len, wcmd, (int)cmd_len + 1)) {
         free(wcmd);
-        return 0;
+        return ERROR_INVALID_PARAMETER;
     }
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(
-        NULL, wcmd, NULL, NULL, FALSE,
-        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
-        NULL, NULL, &si, &pi
-    );
+    wchar_t *env = NULL;
+    if (replace) {
+        char marker[64];
+        int n = snprintf(marker, sizeof(marker), "PEEK_BLOOD_REPLACES=%lu", GetCurrentProcessId());
+        env = provider_env((const uint8_t *)marker, n + 1);
+        if (!env) { free(wcmd); return ERROR_OUTOFMEMORY; }
+    }
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {0};
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
+        CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        env, NULL, &si, &pi);
+    DWORD error = ok ? 0 : GetLastError();
+    free(env);
     free(wcmd);
-    if (!ok) return 0;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return 1;
+    if (ok) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    return (int32_t)error;
+}
+
+int32_t peek_win_spawn_detached(const uint8_t *cmdline, size_t cmd_len) {
+    return spawn_hidden(cmdline, cmd_len, 0) == 0;
+}
+
+int32_t peek_win_replace_process(const uint8_t *cmdline, size_t cmd_len) {
+    return spawn_hidden(cmdline, cmd_len, 1);
+}
+
+void peek_win_wait_previous(void) {
+    wchar_t value[32];
+    DWORD size = GetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", value, 32);
+    if (!size || size >= 32) return;
+    SetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", NULL);
+    DWORD pid = wcstoul(value, NULL, 10);
+    if (!pid || pid == GetCurrentProcessId()) return;
+    HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (previous) {
+        WaitForSingleObject(previous, 30000);
+        CloseHandle(previous);
+    }
 }
 
 int64_t peek_win_stdio_write(const uint8_t *data, size_t len) {
