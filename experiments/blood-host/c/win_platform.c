@@ -207,21 +207,24 @@ int32_t peek_win_send_sas(void) {
 
 // Run PowerShell elevated via UAC (`runas`), waiting for exit code.
 int32_t peek_win_elevate_ps(const uint8_t *params, size_t len) {
-    if (!params || len == 0 || len >= 2048) return 1;
-    wchar_t wparams[4096];
-    if (utf8_to_wide(params, len, wparams, 4096) <= 0) return 1;
-    SHELLEXECUTEINFOW info;
-    memset(&info, 0, sizeof(info));
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = L"runas";
-    info.lpFile = L"powershell.exe";
+    // Negative results are Win32 errors. Never search PATH or the current directory.
+    wchar_t exe[MAX_PATH], wparams[32768];
+    UINT n = GetSystemDirectoryW(exe, MAX_PATH);
+    if (!n || n >= MAX_PATH || wcscat_s(exe, MAX_PATH, L"\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        return -ERROR_PATH_NOT_FOUND;
+    if (!params || !len || len >= 32768 || utf8_to_wide(params, len, wparams, 32768) <= 0)
+        return -ERROR_BAD_LENGTH;
+    SHELLEXECUTEINFOW info = { sizeof(info) };
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = peek_win_is_elevated() ? L"open" : L"runas";
+    info.lpFile = exe;
     info.lpParameters = wparams;
     info.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&info) || !info.hProcess) return -1;
-    WaitForSingleObject(info.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(info.hProcess, &code);
+    if (!ShellExecuteExW(&info)) return -(int32_t)GetLastError();
+    if (!info.hProcess) return -ERROR_INVALID_HANDLE;
+    DWORD code;
+    if (WaitForSingleObject(info.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(info.hProcess, &code)) code = (DWORD)-(int32_t)GetLastError();
     CloseHandle(info.hProcess);
     return (int32_t)code;
 }
@@ -656,29 +659,72 @@ void peek_win_proc_close(uint64_t h, uint32_t kill_it) {
     free(ch);
 }
 
-int32_t peek_win_spawn_detached(const uint8_t *cmdline, size_t cmd_len) {
-    if (!cmdline || cmd_len == 0 || cmd_len >= 16384) return 0;
-    wchar_t *wcmd = (wchar_t *)calloc(cmd_len + 2, sizeof(wchar_t));
-    if (!wcmd) return 0;
-    if (utf8_to_wide(cmdline, cmd_len, wcmd, (int)(cmd_len + 2)) <= 0) {
-        free(wcmd);
-        return 0;
+// curl and --version have bounded output. Reuse the hidden provider
+// process, including its kill-on-close job and non-inheritable parent pipes.
+int32_t peek_win_tool(const uint8_t *cmd, size_t len, uint32_t timeout,
+                      uint8_t *out, size_t cap) {
+    uint64_t h = peek_win_proc_spawn(cmd, len, NULL, 0, NULL, 0);
+    if (!h) return -1;
+    WinChild *ch = (WinChild *)(uintptr_t)h;
+    close_h(&ch->in_w);
+    if (WaitForSingleObject(ch->proc, timeout) != WAIT_OBJECT_0) {
+        peek_win_proc_close(h, 1);
+        return -2;
     }
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(
-        NULL, wcmd, NULL, NULL, FALSE,
-        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
-        NULL, NULL, &si, &pi
-    );
+    int32_t code = peek_win_proc_poll_exit(h);
+    int64_t n = read_pipe_nb(code ? ch->err_r : ch->out_r, out, cap);
+    if (n == (int64_t)cap) code = -3;
+    peek_win_proc_close(h, 0);
+    return code;
+}
+
+static int32_t spawn_hidden(const uint8_t *cmdline, size_t cmd_len, int replace) {
+    if (!cmdline || !cmd_len || cmd_len >= 32768) return ERROR_BAD_LENGTH;
+    wchar_t *wcmd = calloc(cmd_len + 1, sizeof(wchar_t));
+    if (!wcmd) return ERROR_OUTOFMEMORY;
+    if (!utf8_to_wide(cmdline, cmd_len, wcmd, (int)cmd_len + 1)) {
+        free(wcmd);
+        return ERROR_INVALID_PARAMETER;
+    }
+    wchar_t *env = NULL;
+    if (replace) {
+        char marker[64];
+        int n = snprintf(marker, sizeof(marker), "PEEK_BLOOD_REPLACES=%lu", GetCurrentProcessId());
+        env = provider_env((const uint8_t *)marker, n + 1);
+        if (!env) { free(wcmd); return ERROR_OUTOFMEMORY; }
+    }
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {0};
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
+        CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        env, NULL, &si, &pi);
+    DWORD error = ok ? 0 : GetLastError();
+    free(env);
     free(wcmd);
-    if (!ok) return 0;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return 1;
+    if (ok) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    return (int32_t)error;
+}
+
+int32_t peek_win_spawn_detached(const uint8_t *cmdline, size_t cmd_len) {
+    return spawn_hidden(cmdline, cmd_len, 0) == 0;
+}
+
+int32_t peek_win_replace_process(const uint8_t *cmdline, size_t cmd_len) {
+    return spawn_hidden(cmdline, cmd_len, 1);
+}
+
+void peek_win_wait_previous(void) {
+    wchar_t value[32];
+    DWORD size = GetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", value, 32);
+    if (!size || size >= 32) return;
+    SetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", NULL);
+    DWORD pid = wcstoul(value, NULL, 10);
+    if (!pid || pid == GetCurrentProcessId()) return;
+    HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (previous) {
+        WaitForSingleObject(previous, 30000);
+        CloseHandle(previous);
+    }
 }
 
 int64_t peek_win_stdio_write(const uint8_t *data, size_t len) {
@@ -1580,10 +1626,13 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
     return written;
 }
 
-void peek_win_capture_release(uint64_t handle) {
+void peek_win_capture_release(uint64_t handle, int32_t keep) {
     if (!handle) return;
     WinCapture *c = (WinCapture *)(uintptr_t)handle;
-    for (uint32_t i = 0; i < c->count; i++) release_output_dup(&c->outs[i]);
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (keep) end_duplication(&c->outs[i]);
+        else release_output_dup(&c->outs[i]);
+    }
 }
 
 void peek_win_capture_close(uint64_t handle) {

@@ -63,6 +63,10 @@ struct Flags {
     port: u16 = 9320
     fps: u64 = 60
     verbose: bool = false
+    detach: bool = false
+    detach_at: u64 = 0
+    keep_gpu: bool = false
+    provider_page: str = ""
     log: str = ""
     lines: u64 = 50
     follow: bool = false
@@ -142,6 +146,20 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         if f.command == "logs" && (name == "--follow" || name == "-f") {
             f.follow = true
             continue
+        }
+        if std.os.target() is .Windows {
+            if name == "--detach" {
+                if f.detach { return wrong("duplicate --detach")? }
+                f.detach = true
+                f.detach_at = i - 1
+                continue
+            }
+            if name == "--keep-gpu" { f.keep_gpu = true; continue }
+            if name.starts_with("--provider=") && f.command == "" {
+                f.command = "--provider"
+                f.words.push(name[11..].clone())
+                continue
+            }
         }
         if name == "-v" || name == "--verbose" {
             f.verbose = true
@@ -262,7 +280,8 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         if checking && name == "--json" { f.json = true; continue }
         let init_opt = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" && (opt == "--dir" || opt == "--lang")
         let line_count = f.command == "logs" && (opt == "-n" || opt == "--lines")
-        if !(checking && opt == "--about") && !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
+        let page_opt = std.os.target() is .Windows && opt == "--provider-page"
+        if !page_opt && !(checking && opt == "--about") && !init_opt && !line_count && opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" && opt != "--log" {
             return wrong("unknown flag $name")?
         }
         let value = match inline {
@@ -274,7 +293,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 v
             },
         }
-        if opt == "--about" { f.about_file = value }
+        if page_opt {
+            if value.is_empty() { return wrong("--provider-page needs a folder")? }
+            f.provider_page = value
+        } else if opt == "--about" { f.about_file = value }
         else if init_opt {
             if opt == "--dir" { f.init_dir = value }
             else { f.lang = value }
@@ -311,6 +333,9 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         return wrong("plugin update takes a name and an optional source")?
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
+    if std.os.target() is .Windows && f.port == 9182 { return wrong("port 9182 is reserved for the Rust host")? }
+    if f.provider_page != "" && f.command != "--provider" { return wrong("--provider-page requires --provider")? }
+    if f.detach && f.command != "" { return wrong("--detach accepts host flags only")? }
     if !web_set { f.web = default_web(peek.update.CHANNEL) }
     if f.command == "update" && f.rollback && (f.channel is .Some(_) || f.check) {
         return wrong("--rollback cannot be combined with --channel or --check")?
@@ -319,13 +344,16 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
 }
 
 /// Validate flags meant for a background installed peek-blood.
-fn check_service_args(args: Vec<str>) -> Result<(), str> {
+fn check_service_args(args: Vec<str>) -> Result<(u16, bool), str> {
     match try flags(args) {
         .Err(Error.Usage { why }) => .Err("not a valid flag for peek-blood: $why"),
         .Ok(parsed) => {
             if parsed.command != "" { return .Err("`peek-blood install` takes flags for peek-blood, not another command") }
             if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
-            .Ok(())
+            if std.os.target() is .Windows {
+                if parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek-blood install") }
+            }
+            .Ok((parsed.port, parsed.no_token))
         },
     }
 }
@@ -351,6 +379,29 @@ fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
         return "$ad\\peek-blood"
     }
     "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
+}
+
+// Do not change the ACL of an existing caller-supplied parent directory.
+// Protect the default folder before creating any files and repair old secrets.
+fn prepare_private(dir: str) needs { std.sys.Env, std.sys.Fs, peek.win.Win } fails { Error, std.sys.IoError } {
+    let custom = (std.sys.Env.var("PEEK_CONFIG_DIR") ?? "") != ""
+    let existed = std.sys.Fs.exists(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    let stage = "$dir/.peek-blood-private"
+    if !custom || !existed {
+        let code = peek.win.Win.restrict_path(dir, 1)
+        if code != 0 { return wrong("cannot protect $dir (Windows error $code)")? }
+    }
+    std.sys.Fs.make_dir_all(stage)?
+    let protected = peek.win.Win.restrict_path(stage, 1)
+    if protected != 0 { return wrong("cannot protect $stage (Windows error $protected)")? }
+    for name in ["token", "host-id", "local-secret", "clients.json"] {
+        let path = "$dir/$name"
+        if std.sys.Fs.exists(path)? {
+            let code = peek.win.Win.restrict_path(path, 0)
+            if code != 0 { return wrong("cannot protect $path (Windows error $code)")? }
+        }
+    }
 }
 
 fn disk_asset(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
@@ -411,7 +462,8 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         std.sys.Process.ignore_sigpipe()
     }
     let dir = config_dir()
-    std.sys.Fs.make_dir_all(dir)?
+    if std.os.target() is .Windows { prepare_private(dir)? }
+    else { std.sys.Fs.make_dir_all(dir)? }
     if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
         return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
     }
@@ -437,7 +489,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     }
     let s = peek.server.Server {
         config: peek.server.Config {
-            capture_every: 1_000_000_000 / f.fps, verbose: f.verbose,
+            capture_every: 1_000_000_000 / f.fps, verbose: f.verbose, keep_gpu: f.keep_gpu,
             ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
             about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
         },
@@ -814,6 +866,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
+            if std.os.target() is .Windows && std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(dir) && dir != "" {
+                if peek.win.Win.config_safe(dir) == 0 { return wrong("choose a separate Blood config directory")? }
+            }
+            if std.os.target() is .Windows {
+                if raw_args.len() == 2 && raw_args[0] == "--blood-update-worker" { return peek.update.worker(raw_args[1]) }
+                peek.win.Win.wait_previous()
+            }
             if std.os.target() is .Windows && raw_args.len() == 2 && (raw_args[0] == "--plugin-worker" || raw_args[0] == "--plugin-cleanup") {
                 return peek.plugins.worker(config_dir(), raw_args[1], raw_args[0] == "--plugin-cleanup")
             }
@@ -825,12 +884,36 @@ pub fn main() -> u8 {
                 if f.json { print(std.json.encode(report)) } else { report.show_report() }
                 return if report.errors.is_empty() { 0 } else { 1 }
             }
+            if std.os.target() is .Windows && f.detach && !f.version && !f.help {
+                let exe = peek.win.self_exe_path() ?? return wrong("cannot find the running executable")?
+                let words: Vec<str> = [exe]
+                for i in 0..raw_args.len() { if i != f.detach_at { words.push(raw_args[i].clone()) } }
+                if peek.win.Win.spawn_detached(peek.win.format_cmdline(words)) == 0 { return wrong("cannot start hidden peek-blood")? }
+                return 0
+            }
             if f.command == "--provider" {
+                if std.os.target() is .Windows && f.words == ["screen"] {
+                    if f.provider_page != "" {
+                        let path = (try std.sys.Fs.resolve(f.provider_page)).ok() ?? return wrong("provider page is not a directory")?
+                        if !((try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir) { return wrong("provider page is not a directory")? }
+                        peek.pipe.say(peek.pipe.ABOUT, 0, "{\"page\":${std.json.encode(path)}}")?
+                    }
+                    peek.win.Win.init()
+                    let view = f.view_only || (std.sys.Env.var("PEEK_VIEW_ONLY") ?? "") == "1"
+                    peek.server.screen_provider(f.fps, f.keep_gpu, view, f.clipboard, f.verbose)?
+                    return 0
+                }
                 // Ends when the host does.
                 return (try provide_one(if f.words.len() > 0 { f.words[0] } else { "" })).ok() ?? 0
             }
             if f.version { print("peek-blood ${peek.update.VERSION}") }
-            else if f.help { print(HELP) }
+            else if f.help {
+                print(HELP)
+                if std.os.target() is .Windows {
+                    print("  --detach         start in the background without a console window")
+                    print("  --keep-gpu       keep the GPU device open while idle")
+                }
+            }
             else if f.command == "plugin" || f.command == "provider" { plugin_command(f)? }
             else if f.command != "" { command(f, raw_args)? }
             else { start(f, raw_args, false)? }
@@ -866,7 +949,9 @@ test "flags are read, and wrong ones refused" {
     assert pr.command == "pair" && pr.serve_port == .Some(8443u16)
     let up = flags(["update", "--channel", "stable", "--check", "--no-restart"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
     assert up.command == "update" && up.channel == .Some("stable") && up.check && up.no_restart && !up.rollback
-    assert check_service_args(["--view-only", "--port", "9321"]) is .Ok(())
+    assert check_service_args(["--view-only", "--port", "9321"]) == .Ok((9321, false))
+    assert check_service_args([]) == .Ok((9320, false))
+    assert check_service_args(["--port=9888", "--no-token"]) == .Ok((9888, true))
     assert check_service_args(["--no-tokn"]) is .Err(_) && check_service_args(["pair"]) is .Err(_)
     assert (try flags(["unpair"])) is .Err(_)
     assert (try flags(["--port"])) is .Err(_) && (try flags(["--port", "70000"])) is .Err(_) && (try flags(["--veiw-only"])) is .Err(_)
@@ -910,4 +995,35 @@ test "hosted sites prefer the build channel and web none wins in either order" {
     assert (try flags(["--web", "none", "--web=https://a.example"])) is .Ok(f) && f.web.is_empty()
     assert (try flags(["--web=https://a.example", "--web", "NONE"])) is .Ok(f) && f.web.is_empty()
     assert (try flags(["--web=https://A.example/", "--web", "https://a.example"])) is .Ok(f) && f.web == ["https://a.example"]
+}
+
+test "Windows launch options and install-owned arguments" {
+    if std.os.target() is .Windows {
+        assert (try flags(["--detach", "--keep-gpu"])) is .Ok(f) && f.detach && f.keep_gpu
+        assert (try flags(["--provider-page", "a b"])) is .Err(_)
+        assert (try flags(["--provider", "screen", "--provider-page=a b"])) is .Ok(f) && f.provider_page == "a b"
+        assert (try flags(["pair", "--detach"])) is .Err(_)
+        assert check_service_args(["--detach"]) is .Err(_) && check_service_args(["--log=x"]) is .Err(_)
+        assert check_service_args(["--port=9182"]) is .Err(_)
+    }
+}
+
+test "Windows restricts a scratch directory and existing ordinary files" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, peek.win.Win } {
+            let dir = std.r#test.TempDir.with_prefix("peek-acl-")?
+            let path = "${dir.path()}/普通 file"
+            assert peek.win.Win.config_safe(path) == 1
+            if std.sys.Env.var("APPDATA") is .Some(base) {
+                assert peek.win.Win.config_safe("$base\\unused\\..\\peek\\") == 0
+                assert peek.win.Win.config_safe("$base\\peek-blood") == 1
+            }
+            assert (try std.sys.write_text(path, "fixture")) is .Ok(_)
+            assert peek.win.Win.restrict_path(dir.path(), 1) == 0
+            assert peek.win.Win.restrict_path(path, 0) == 0
+            assert peek.win.Win.restrict_path(path, 1) != 0
+            assert (try std.sys.Fs.read_text(path)).ok() == .Some("fixture")
+            dir.close_quiet()
+        }
+    }
 }

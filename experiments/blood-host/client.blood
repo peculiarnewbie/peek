@@ -32,8 +32,8 @@ pub struct Client {
     opened: Vec<(str, str)>
     /// A request waiting for a provider's answer.
     plugin_job: Option<peek.plugins.Job> = .None
-    plugin_head: str = ""
-    plugin_close: bool = false
+    deferred_head: str = ""
+    deferred_close: bool = false
     asking: Option<Asking> = .None
     /// A file being streamed directly to disk for a cross-machine write operation.
     upload: Option<Upload> = .None
@@ -185,7 +185,7 @@ pub fn Client.open(c: Client) -> bool { c.live || c.page != "" }
 /// Nothing says yet that it may be here: it has no socket, and is not being
 /// answered.
 pub fn Client.waiting(c: Client) -> bool {
-    !c.dead && !c.open() && c.plugin_job is .None && c.asking is .None && c.upload is .None && c.file < 0
+    !c.dead && !c.open() && c.deferred_head == "" && c.plugin_job is .None && c.asking is .None && c.upload is .None && c.file < 0
 }
 
 /// Whether there is room for one more connection. When full, the one that

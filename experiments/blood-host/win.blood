@@ -219,26 +219,14 @@ pub fn install_binary_path(local_app_data: str) -> str {
     "$base\\Programs\\peek-blood\\peek-blood.exe"
 }
 
-/// Arguments for `schtasks` to register the per-user logon task on Windows.
-pub fn logon_task_args(exe_path: str, service_flags: Vec<str>) -> Vec<str> {
-    let tr = "\"$exe_path\""
-    for a in service_flags {
-        tr.push(" ")
-        if a.contains(" ") || a.contains("\"") { tr.push("\"$a\"") } else { tr.push(a) }
-    }
-    ["/Create", "/F", "/TN", "peek-blood", "/SC", "ONLOGON", "/RL", "LIMITED", "/TR", tr]
-}
-
-/// Arguments for `netsh advfirewall` to open the private-network TCP port.
-pub fn firewall_rule_args(port: u16) -> Vec<str> {
-    [
-        "advfirewall", "firewall", "add", "rule",
-        "name=peek-blood", "dir=in", "action=allow", "protocol=TCP",
-        "localport=$port", "profile=private",
-    ]
-}
-
 pub shareable extern service Win {
+    @target(os: "windows") fn config_safe(path: [u8]) -> i32 = "peek_win_config_safe";
+    @target(os: "windows") fn restrict_path(path: [u8], directory: i32) -> i32 = "peek_win_private";
+    @target(os: "windows") fn replace_process(cmd: [u8]) -> i32 = "peek_win_replace_process";
+    @target(os: "windows") fn wait_previous() = "peek_win_wait_previous";
+    @target(os: "windows") fn tool(cmd: [u8], timeout: u32, mut out: [u8]) -> i32 = "peek_win_tool";
+    @target(os: "windows") fn hash_file(path: [u8], mut digest: [u8]) -> i32 = "peek_win_hash_file";
+    @target(os: "windows") fn stage(src: [u8], dst: [u8], copy: i32) -> i32 = "peek_win_stage";
     @target(os: "windows") fn init() = "peek_win_init";
     @target(os: "windows") fn stop_requested() -> i32 = "peek_win_stop_requested";
     @target(os: "windows") fn timer_begin() -> i32 = "peek_win_timer_begin";
@@ -291,7 +279,7 @@ pub shareable extern service Win {
     @target(os: "windows") fn monitor_count(h: u64) -> u32 = "peek_win_monitor_count";
     @target(os: "windows") fn monitor_bounds(h: u64, idx: u32, @ptr mut out4: [i32]) -> i32 = "peek_win_monitor_bounds";
     @target(os: "windows") fn capture_acquire(h: u64, idx: u32, timeout_ms: u32, mut out: [u8], @ptr mut damage: [u32]) -> i64 = "peek_win_capture_acquire";
-    @target(os: "windows") fn capture_release(h: u64) = "peek_win_capture_release";
+    @target(os: "windows") fn capture_release(h: u64, keep: i32) = "peek_win_capture_release";
     @target(os: "windows") fn capture_close(h: u64) = "peek_win_capture_close";
 }
 
@@ -398,10 +386,7 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
     assert normalize_virtual_desktop(0, 540, -1920, 0, 3840, 1080) == (32776, 32798)
 
     assert install_binary_path("C:\\Users\\Me\\AppData\\Local\\") == "C:\\Users\\Me\\AppData\\Local\\Programs\\peek-blood\\peek-blood.exe"
-    let task = logon_task_args("C:\\peek-blood.exe", ["--port", "9320"])
-    assert task[0] == "/Create" && task[9] == "\"C:\\peek-blood.exe\" --port 9320"
-    let fw = firewall_rule_args(9320)
-    assert fw.contains("localport=9320") && fw.contains("profile=private")
+    assert format_cmdline(["--client", "D:\\a b\\é\\", "a\"b", ""]) == "--client \"D:\\a b\\é\\\\\" \"a\\\"b\" \"\""
 }
 
 test "Windows extended function, international, browser and keypad codes match Rust" {

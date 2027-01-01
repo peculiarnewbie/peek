@@ -57,6 +57,7 @@ pub struct Asset {
 pub struct Config {
     capture_every: u64
     verbose: bool
+    keep_gpu: bool = false
     ip: std.sys.IpAddr
     port: u16
     view_only: bool
@@ -240,7 +241,7 @@ fn Server.take(mut s: Server, i: u64, now: u64) needs { std.os.Libc, peek.sys.C,
     if s.clients[i].upload is .Some(_) {
         s.feed_upload(i, now)
     }
-    while !s.clients[i].dead && !s.clients[i].closing && s.clients[i].out.len() < MAX_OUT && s.clients[i].plugin_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None && s.clients[i].file < 0 {
+    while !s.clients[i].dead && !s.clients[i].closing && s.clients[i].out.len() < MAX_OUT && s.clients[i].deferred_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None && s.clients[i].file < 0 {
         let more = if s.clients[i].open() { s.take_message(i, now) } else { s.take_request(i, now) }
         if !more { return }
     }
@@ -275,7 +276,7 @@ fn Server.take_request(mut s: Server, i: u64, now: u64) -> bool needs { std.os.L
             else if request.method == "GET" && page_socket(request.path) is .Some(name) { s.open_page(i, request, name) }
             else {
                 s.respond(i, request, now)
-                if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].plugin_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None {
+                if close_after && !s.clients[i].open() && s.clients[i].file < 0 && s.clients[i].deferred_head == "" && s.clients[i].asking is .None && s.clients[i].upload is .None {
                     s.clients[i].closing = true
                 }
             }
@@ -438,11 +439,11 @@ fn Server.host_request(mut s: Server, i: u64, r: peek.http.Request) -> Option<(b
     .Some((local, obj))
 }
 
-fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.os.Libc, peek.sys.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { peek.win.Win, std.os.Libc, peek.sys.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let (local, obj) = s.host_request(i, r) ?? return
     let c = std.json.Cursor.new(obj)
     let do_check = (try c.bool_or("check", false)).ok() ?? false
-    if do_check {
+    if do_check && !(std.os.target() is .Windows) {
         match s.updater.check_self() {
             .Ok(checked) => {
                 let w = std.json.Writer.new()
@@ -475,6 +476,17 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
     let back = local && ((try c.bool_or("rollback", false)).ok() ?? false)
     let who = if local { "peek-blood update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
     s.log.note("update: asked by $who")
+    if std.os.target() is .Windows {
+        let action = if do_check { "check" } else if back { "rollback" } else { channel ?? peek.update.CHANNEL }
+        match s.updater.begin(action, s.clients[i].id, now) {
+            .Err(e) => s.answer(i, r, "409 Conflict", JSON, refusal(e)),
+            .Ok(()) => {
+                s.clients[i].deferred_head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
+                s.clients[i].deferred_close = r.close
+            },
+        }
+        return
+    }
     let done = if back { s.updater.rollback_self(now) } else { s.updater.update_self(channel, now) }
     match done {
         .Ok(.Current { version }) => {
@@ -500,6 +512,50 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
             s.log.note("update: $why")
             s.answer(i, r, "409 Conflict", JSON, refusal(why))
         },
+    }
+}
+
+// Finish even if the requesting browser disconnected. A later connection
+// reusing the same socket cannot receive its reply.
+fn Server.finish_update(mut s: Server, code: i32, value: str, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let w = std.json.Writer.new()
+    let why = ""
+    w.begin_object()
+    if code == 0 && s.updater.action == "check" {
+        let c = s.updater.record_latest(value)
+        w.field_str("t", "checked")
+        w.field_str("version", c.version)
+        w.field_str("latest", c.latest)
+        match c.update {
+            .Some(v) => { w.field_str("update", v); s.log.note("update: peek-blood $v is available") },
+            .None => w.field_null("update"),
+        }
+    } else if code == 0 && value == VERSION {
+        w.field_str("t", "current")
+        w.field_str("version", value)
+    } else if (code == 0 || code == 2) && s.updater.action != "check" {
+        if s.updater.action == peek.update.CHANNEL { s.updater.latest = .Some(value.clone()) }
+        if s.updater.restart_soon(now) is .Err(e) { why = e }
+        else {
+            s.log.note("update: $VERSION to $value; restarting")
+            w.field_str("t", "updated")
+            w.field_str("from", VERSION)
+            w.field_str("to", value)
+            w.field_str("instance", s.updater.instance)
+        }
+    } else { why = value.clone() }
+    w.end_object()
+    if why != "" { s.log.note("update: $why") }
+    if s.updater.requester == 0 { return }
+    let status = if why == "" { "200 OK" } else { "409 Conflict" }
+    let body = if why == "" { w.finish() } else { refusal(why) }
+    for c in mut s.clients {
+        if c.id != s.updater.requester { continue }
+        let head = c.deferred_head.clone()
+        peek.http.push_response(mut c.out, status, JSON, head, body)
+        c.deferred_head = ""
+        c.closing = c.deferred_close
+        c.heard_at = now
     }
 }
 
@@ -1253,7 +1309,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
         s.win_held = true
     } else if s.win_held && s.win_release_at() <= now {
         // Kept for a while, so that a reload need not open it again.
-        peek.win.Win.capture_release(s.win_cap)
+        peek.win.Win.capture_release(s.win_cap, if s.config.keep_gpu { 1 } else { 0 })
         // A new duplication always starts with a full picture. Retire the
         // screen with its two buffers so nobody can use the stale pixels.
         film.bufs = []
@@ -1334,7 +1390,8 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
     for l in s.plugins.links { if l.due_at() is .Some(due) { at = std.num.min(at, due) } }
     if s.clipboard.due_at() is .Some(due) { at = std.num.min(at, due) }
     if s.updater.restart_at is .Some(due) { at = std.num.min(at, due) }
-    if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 { at = std.num.min(at, s.updater.next_check_at) }
+    if s.updater.worker != 0 { at = std.num.min(at, s.updater.poll_at) }
+    if (std.os.target() is .Windows || s.clients.len() == 0) && s.updater.own is .Some(_) && s.updater.next_check_at > 0 { at = std.num.min(at, s.updater.next_check_at) }
     let any_viewer = false
     for c in s.clients { if c.watching() { any_viewer = true } }
     for m in 0..s.screens.len() {
@@ -1361,7 +1418,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
 /// Close the connections that ended or went quiet, letting go of what they held.
 fn Server.sweep(mut s: Server, now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     for i in 0..s.clients.len() {
-        if s.clients[i].plugin_head == "" && now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
+        if s.clients[i].deferred_head == "" && now > s.clients[i].heard_at + DEAD_AFTER { s.clients[i].dead = true }
         let arriving = s.clients[i].inbox.len() > 0 || s.clients[i].pending is .Some(_)
         if arriving && s.clients[i].waiting() && s.clients[i].out.len() == 0 && now > s.clients[i].waiting_since + REQUEST_WITHIN { s.clients[i].dead = true }
         if s.clients[i].closing && s.clients[i].open() {
@@ -1429,6 +1486,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
     let sig_fd = peek.sys.signal_fd()
     let film = peek.film.Film.new()
     let ended = try s.turn(mut film, listener, sig_fd)
+    if std.os.target() is .Windows { s.updater.stop_worker() }
     film.close()
     if sig_fd >= 0 { close(sig_fd) }
     // Always release held keys/buttons, stop providers, close encoders, and
@@ -1455,7 +1513,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
     close(listener)
     s.log.flush()
     let restart = ended?
-    if restart {
+    if restart && !(std.os.target() is .Windows) {
         s.log.note("restarting peek-blood")
         s.log.flush()
         let why = s.updater.exec_restart()
@@ -1492,17 +1550,20 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
                 }
             }
         }
+        if s.updater.worker != 0 && now >= s.updater.poll_at {
+            if s.updater.poll_worker(now) is .Some(result) { s.finish_update(result.0, result.1, now) }
+        }
         for i in 0..s.clients.len() {
             s.take(i, now)
             if s.clients[i].plugin_job.take() is .Some(job) {
                 if s.clients[i].dead || s.clients[i].closing { job.cancel() }
                 else if s.plugins.finish(mut s.poll, job, now) is .Some(answer) {
-                    let head = s.clients[i].plugin_head.clone()
+                    let head = s.clients[i].deferred_head.clone()
                     if head == "" { s.clients[i].text(answer) }
                     else {
                         peek.http.push_response(mut s.clients[i].out, "200 OK", JSON, head, answer)
-                        s.clients[i].plugin_head = ""
-                        s.clients[i].closing = s.clients[i].plugin_close
+                        s.clients[i].deferred_head = ""
+                        s.clients[i].closing = s.clients[i].deferred_close
                         s.clients[i].heard_at = now
                     }
                 } else { s.clients[i].plugin_job = .Some(move job) }
@@ -1536,19 +1597,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             }
         }
         for i in 0..s.clients.len() {
-            let mon = s.clients[i].link.view.mon
-            let known = if mon < s.screens.len() {
-                if std.os.target() is .Windows {
-                    if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
-                } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
-            } else { std.u64.MAX }
-            if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
-                s.throughput.frame(now, s.clients[i].out.len())
-            }
-            if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
-                let stat = s.clients[i].link.stat(now)
-                s.clients[i].text(stat)
-            }
+            s.queue_frame(i, film, now)
             s.flush(i, now)
         }
         if s.config.verbose && s.throughput.report(now) is .Some(line) { s.log.note(line) }
@@ -1556,9 +1605,21 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         s.warm_previews(film, now)
         s.tend_providers(now)
         if s.updater.restart_at is .Some(at) && now >= at {
-            return true
+            if !(std.os.target() is .Windows) { return true }
+            // Spawn while the listener, viewers and providers are still intact.
+            // The replacement waits for our exit before opening the port.
+            let why = s.updater.exec_restart()
+            if s.updater.handoff_succeeded(why) { s.log.note("restarting peek-blood"); return true }
+            s.log.note("cannot restart peek-blood: $why")
+            s.log.flush()
         }
-        if s.clients.len() == 0 && s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at {
+        let due = s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at
+        if std.os.target() is .Windows {
+            if due {
+                s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
+                if s.updater.worker == 0 && s.updater.begin("check", 0, now) is .Err(e) { s.log.note("update: $e") }
+            }
+        } else if s.clients.len() == 0 && due {
             s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
             match s.updater.check_self() {
                 .Ok(checked) => if checked.update is .Some(v) { s.log.note("update: peek-blood $v is available") },
@@ -1567,4 +1628,146 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         }
     }
     false
+}
+
+fn Server.queue_frame(mut s: Server, i: u64, film: peek.film.Film, now: u64) needs { std.tasks.Tasks, std.sys.Clock, peek.webp.Codec, peek.video.Codec } {
+    let mon = s.clients[i].link.view.mon
+    let known = if mon < s.screens.len() {
+        if std.os.target() is .Windows {
+            if now < s.screens[mon].captured_at + RECENT { 0 } else { s.asked_at[mon] + ANSWERS_WITHIN }
+        } else if s.wayland is .Some(w) { s.known_at(w, mon, now) } else { std.u64.MAX }
+    } else { std.u64.MAX }
+    if mon < s.screens.len() && s.clients[i].next_frame(s.screens[mon], s.screens[mon].pixels(film), known, std.sys.Clock.now()) && s.config.verbose {
+        s.throughput.frame(now, s.clients[i].out.len())
+    }
+    if s.clients[i].watching() && (s.clients[i].link.stat_at(now) ?? std.u64.MAX) <= now {
+        let stat = s.clients[i].link.stat(now)
+        s.clients[i].text(stat)
+    }
+}
+
+// Client.out contains complete, unmasked server messages. Translate their
+// headers at the provider boundary, leaving the normal socket path alone.
+fn pipe_frames(channel: u64, buf: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at + 2 <= buf.len() {
+        let kind = if buf[at] == 0x81 { peek.pipe.TEXT } else { peek.pipe.BINARY }
+        let n = buf[at + 1].to_u64()
+        at += 2
+        if n == 126 { n = std.bytes.load_u16_be(buf, at).to_u64(); at += 2 }
+        else if n == 127 { n = std.bytes.load_u64_be(buf, at); at += 8 }
+        peek.pipe.push(mut out, kind, channel, buf[at..at + n])
+        at += n
+    }
+    move out
+}
+
+fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id != m.channel { continue }
+        if m.kind == peek.pipe.CLOSE || m.kind == peek.pipe.OPEN {
+            s.release_held(i, now)
+            s.clients[i].close_video()
+            let _ = try s.clients.remove(i)
+            break
+        }
+        if m.kind == peek.pipe.TEXT {
+            let t = (try std.json.Cursor.new(m.payload).str_or("t", "")).ok() ?? ""
+            if t != "open" && t != "to" && t != "close" && t != "paircode" { s.whole(i, peek.ws.TEXT, m.payload, now) }
+        } else if m.kind == peek.pipe.BINARY { s.whole(i, peek.ws.BINARY, m.payload, now) }
+        return
+    }
+    if m.kind != peek.pipe.OPEN { return }
+    let q = std.json.Cursor.new(m.payload)
+    let c = peek.client.Client.new(-1, s.config.ip, now)
+    c.live = true
+    c.id = m.channel
+    for key in SETTINGS { c.set(key, (try q.str_or(key, "")).ok() ?? "") }
+    let page = (try q.str_or("from", "")).ok() == .Some("page")
+    c.visible = ((try q.str_or("vis", if page { "0" } else { "1" })).ok() ?? "0") != "0"
+    if s.clipboard.on && !s.wants_clipboard().0 { s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64()) }
+    s.clients.push(move c)
+    s.hello(s.clients.len() - 1)
+}
+
+fn screen_server(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) -> Server needs { std.sys.Host } fails { std.sys.IoError } {
+    Server {
+        config: Config { capture_every: 1_000_000_000 / fps, keep_gpu: keep, verbose, view_only: view,
+            ip: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 0, token: "", display: "", about: "", name: "",
+            web: [], assets: [], manager: std.bytes.Bytes.new() },
+        log: Log.new(""), poll: std.sys.Poll.open()?, clients: [], screens: [], captured_at: [], watched_at: [], asked_at: [],
+        pairing: peek.pairing.Pairing.offline(), clipboard: peek.clipboard.Clipboard.new(clipboard),
+        plugins: peek.plugins.Plugins.new("", view, ""), operations: peek.operations.Grants.new(),
+        updater: peek.update.Updater { args: [], instance: "" }, preview_tables: [], win_mons: [], win_back: [], win_still: [],
+    }
+}
+
+/// Windows screen plugin. No listener, token, pairing store or nested providers.
+pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.webp.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let s = screen_server(fps, keep, view, clipboard, verbose)?
+    let host = peek.pipe.Host.new()
+    let film = peek.film.Film.new()
+    loop {
+        let wait = if s.clients.len() == 0 && !s.win_held { -1 } else { (((s.wait_for(std.sys.Clock.now()) ?? MS) + MS - 1) / MS).to_i32() }
+        let .Ok(msg) = try host.hear(wait) else { break }
+        let now = std.sys.Clock.now()
+        if msg is .Some(m) { s.provider_message(m, now) }
+        if s.win_cap == 0 && s.clients.len() > 0 && now >= s.retry_at {
+            s.find_screens(now)
+            if s.win_cap != 0 { film.clear() }
+        }
+        s.capture_win(mut film, now)
+        let closed = false
+        for i in 0..s.clients.len() {
+            s.queue_frame(i, film, now)
+            if s.clients[i].out.len() == 0 { continue }
+            let bytes = pipe_frames(s.clients[i].id, s.clients[i].out)
+            if peek.win.Win.stdio_write(bytes) < 0 { closed = true; break }
+            s.clients[i].out.clear()
+        }
+        if closed { break }
+    }
+    for i in 0..s.clients.len() { s.release_held(i, std.sys.Clock.now()); s.clients[i].close_video() }
+    s.lose("")
+    film.close()
+}
+
+test "provider transport keeps text and long binary payloads on the same channel" {
+    let buf = std.bytes.Bytes.new()
+    peek.ws.push_message(mut buf, peek.ws.TEXT, "hello")
+    peek.ws.push_message(mut buf, peek.ws.BINARY, Vec.zeroed_u8(66000))
+    let frames = pipe_frames(17, buf)
+    let at = 0u64
+    assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.TEXT && m.channel == 17
+    assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.BINARY && m.payload.len() == 66000
+}
+
+test "fake update responses release the right HTTP request and retry a failed handoff" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host } {
+            let s = screen_server(60, false, true, false, false)?
+            let c = peek.client.Client.new(-1, s.config.ip, 0)
+            c.id = 8
+            c.deferred_head = "Cache-Control: no-store\r\n"
+            c.deferred_close = true
+            s.clients.push(move c)
+            s.updater.requester = 7
+            s.updater.action = "check"
+            s.finish_update(0, "42", 10)
+            assert s.updater.available() == .Some("42") && s.clients[0].out.len() == 0
+            s.updater.requester = 8
+            s.finish_update(1, "fake download failure", 12)
+            assert s.clients[0].closing && s.clients[0].deferred_head == ""
+            assert std.text.from_utf8_lossy(s.clients[0].out).contains("409 Conflict")
+            assert !s.updater.restarting
+            s.updater.exe = std.sys.Process.self_path()?
+            s.updater.action = "rollback"
+            s.updater.requester = 9
+            s.finish_update(2, "41", 14)
+            assert s.updater.restarting && s.updater.restart_at == .Some(14 + peek.update.RESTART_DELAY_NS)
+            assert !s.updater.handoff_succeeded("fake failure")
+            assert s.updater.restart_soon(15) is .Ok(())
+        }
+    }
 }
