@@ -701,6 +701,20 @@ fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sy
     }
 }
 
+fn client_time(seconds: u64) -> str needs { std.sys.Clock } {
+    if seconds > 9_223_372_036 { return "" }
+    let wall = std.time.Timestamp { ns: (seconds * 1_000_000_000).to_i64() }
+    std.time.format_civil(std.time.local(wall) ?? std.time.utc(wall), "%F %H:%M")
+}
+
+test "client dates show local time to the minute and reject overflowing timestamps" {
+    provide { std.sys.Clock.Fixed } {
+        assert client_time(0) == "1970-01-01 00:00"
+        assert client_time(1_700_000_000) == "2023-11-14 22:13"
+        assert client_time(std.u64.MAX) == ""
+    }
+}
+
 /// `pair`, `clients`, `unpair`, `install`, `uninstall`, `update`, `restart`.
 fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     if f.command == "pair" {
@@ -744,7 +758,11 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
         let any = false
         while all.next_elem()? is .Some(c) {
             any = true
-            print("${c.str_or("id", "")?}  ${c.str_or("label", "")?}")
+            let label = c.str_or("label", "")?
+            while label.len() < 24 { label.push(" ") }
+            let paired = client_time(c.u64_or("created", 0)?)
+            let seen = client_time(c.u64_or("last_seen", 0)?)
+            print("${c.str_or("id", "")?}  $label  paired $paired  last seen $seen")
         }
         if !any { print("No browsers are paired. `peek-blood pair` pairs one.") }
     } else if f.command == "unpair" {
