@@ -237,7 +237,22 @@ user's highest available level with `--detach` and a log under
 `%APPDATA%\peek-blood`. Port 9320 is the default and 9182 is reserved for
 the Rust host. Give host flags after `install`. Reinstalling checks the
 saved flags against the task. Use `install --defaults` to discard them.
-Uninstall leaves the profile and log intact. There is no SYSTEM service.
+Uninstall leaves the profile and log intact.
+
+On a disposable Windows machine, use `peek-blood install --service` to
+switch to the LocalSystem service, or `peek-blood install --task` to switch
+back to logon. Use the same administrator account for elevation. With no
+new flags either switch preserves the saved flags. A bare install keeps
+the existing mode. The service runs from `%ProgramFiles%\peek-blood` and
+uses `%ProgramData%\peek-blood`. Only the token, host ID and paired browsers
+follow a switch. Run management commands from an elevated terminal.
+
+Service access includes the lock, sign-in and UAC desktops. Treat anyone
+with a token or a paired browser as an administrator. Ctrl+Alt+Del requires
+the Windows software SAS policy for services. Installation leaves policy
+alone. Providers and plugins also run as SYSTEM. Browser plugin installation
+defaults to off in service mode. Use only administrator-controlled programs
+and plugin directories. This experimental mode still needs live VM testing.
 
 The Windows updater requires a Blood build identifying itself as
 `peek-blood VERSION`. A Rust release cannot safely take over this task.

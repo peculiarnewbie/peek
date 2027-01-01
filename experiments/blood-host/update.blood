@@ -302,12 +302,17 @@ pub fn rollback(target: str) -> Result<(), str> needs { peek.win.Win, std.sys.Fs
 }
 
 /// The installed executable, or `PEEK_UPDATE_TARGET` in tests.
-pub fn target() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+pub fn target() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, peek.win.Win } {
     if std.sys.Env.var("PEEK_UPDATE_TARGET") is .Some(p) && p.len() > 0 {
         if std.os.target() is .Windows && !std.text.ascii_lower_str(p).ends_with("peek-blood.exe") {
             return .Err("Windows update targets must be named peek-blood.exe")
         }
         return .Ok(p)
+    }
+    if std.os.target() is .Windows && peek.win.Win.has_service() == 1 {
+        let machine = peek.install.service_exe() ?? return .Err(NOT_INSTALLED)
+        if (try std.sys.Fs.stat(machine)) is .Ok(st) && st.kind == .File { return .Ok(machine) }
+        return .Err(NOT_INSTALLED)
     }
     let path = match peek.install.installed_exe() {
         .Ok(p) => p,
@@ -687,6 +692,10 @@ pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcS
     let argv: Vec<str> = [exe.clone()]
     for a in u.args { argv.push(a.clone()) }
     if std.os.target() is .Windows {
+        if u.args.any({ a => a == "--service" }) {
+            let helper = peek.win.format_cmdline([exe.clone(), "update", "--restart-service"])
+            return if peek.win.Win.replace_process(helper) == 0 { "" } else { "cannot launch service restart helper" }
+        }
         let code = peek.win.Win.replace_process(peek.win.format_cmdline(argv))
         return if code == 0 { "" } else { "CreateProcessW failed (Windows error $code)" }
     }

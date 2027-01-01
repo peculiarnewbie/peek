@@ -63,6 +63,9 @@ struct Flags {
     port: u16 = 9320
     fps: u64 = 60
     verbose: bool = false
+    service: bool = false
+    task: bool = false
+    restart_service: bool = false
     detach: bool = false
     detach_at: u64 = 0
     keep_gpu: bool = false
@@ -148,6 +151,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             continue
         }
         if std.os.target() is .Windows {
+            if name == "--service" { f.service = true; continue }
             if name == "--detach" {
                 if f.detach { return wrong("duplicate --detach")? }
                 f.detach = true
@@ -197,6 +201,8 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             while i < args.len() {
                 let a = args[i].clone()
                 i += 1
+                if std.os.target() is .Windows && a == "--service" { f.service = true; continue }
+                if std.os.target() is .Windows && a == "--task" { f.task = true; continue }
                 if a == "--defaults" {
                     f.defaults = true
                 } else {
@@ -240,6 +246,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             continue
         }
         if f.command == "update" {
+            if std.os.target() is .Windows && name == "--restart-service" { f.restart_service = true; continue }
             if name == "--check" {
                 f.check = true
                 continue
@@ -334,6 +341,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
     if std.os.target() is .Windows && f.port == 9182 { return wrong("port 9182 is reserved for the Rust host")? }
+    if f.service && (f.task || f.detach || (f.command != "" && f.command != "install")) { return wrong("invalid --service combination")? }
     if f.provider_page != "" && f.command != "--provider" { return wrong("--provider-page requires --provider")? }
     if f.detach && f.command != "" { return wrong("--detach accepts host flags only")? }
     if !web_set { f.web = default_web(peek.update.CHANNEL) }
@@ -351,7 +359,7 @@ fn check_service_args(args: Vec<str>) -> Result<(u16, bool), str> {
             if parsed.command != "" { return .Err("`peek-blood install` takes flags for peek-blood, not another command") }
             if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
             if std.os.target() is .Windows {
-                if parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek-blood install") }
+                if parsed.service || parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek-blood install") }
             }
             .Ok((parsed.port, parsed.no_token))
         },
@@ -369,9 +377,13 @@ fn socket_path() -> str needs { std.sys.Env } {
 
 /// Where the token and the paired browsers are kept, readable only by this user.
 fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
+    if std.os.target() is .Windows && peek.win.Win.is_system() != 0 {
+        let pd = std.sys.Env.var("PROGRAMDATA") ?? "C:\\ProgramData"
+        return "$pd\\peek-blood"
+    }
     if std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(d) && d.len() > 0 { return d }
     if std.os.target() is .Windows {
-        if peek.win.Win.is_system() != 0 {
+        if peek.win.Win.has_service() == 1 && peek.win.Win.is_elevated() != 0 {
             let pd = std.sys.Env.var("PROGRAMDATA") ?? "C:\\ProgramData"
             return "$pd\\peek-blood"
         }
@@ -388,7 +400,7 @@ fn prepare_private(dir: str) needs { std.sys.Env, std.sys.Fs, peek.win.Win } fai
     let existed = std.sys.Fs.exists(dir)?
     std.sys.Fs.make_dir_all(dir)?
     let stage = "$dir/.peek-blood-private"
-    if !custom || !existed {
+    if peek.win.Win.is_system() == 0 && (!custom || !existed) {
         let code = peek.win.Win.restrict_path(dir, 1)
         if code != 0 { return wrong("cannot protect $dir (Windows error $code)")? }
     }
@@ -462,7 +474,15 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         std.sys.Process.ignore_sigpipe()
     }
     let dir = config_dir()
-    if std.os.target() is .Windows { prepare_private(dir)? }
+    if std.os.target() is .Windows && !f.service && (std.sys.Env.var("PEEK_CONFIG_DIR") ?? "") == "" && peek.win.Win.has_service() == 1 {
+        return wrong("a service is installed; use a separate PEEK_CONFIG_DIR for a foreground host")?
+    }
+    if std.os.target() is .Windows {
+        if peek.win.Win.is_system() != 0 {
+            if f.client_set || !f.service || peek.win.Win.machine_safe(dir) == 0 { return wrong("unsafe machine configuration directory")? }
+        }
+        prepare_private(dir)?
+    }
     else { std.sys.Fs.make_dir_all(dir)? }
     if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
         return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
@@ -484,6 +504,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         manager = peek.sys.embedded_asset("plugins.html") ?? std.bytes.Bytes.new()
     }
     let plugs = peek.plugins.Plugins.new(dir, f.view_only, name)
+    plugs.service = f.service
     if std.os.target() is .Windows {
         plugs.self_exe = peek.win.self_exe_path() ?? "peek-blood.exe"
     }
@@ -522,8 +543,24 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     let raw_listener = std.os.into_raw(move listener)
     errdefer { std.os.close(std.os.from_raw(raw_listener)) ?? () }
     s.log.note("listening on ${peek.http.host_url(f.ip)}:${f.port}")
-    s.find_screens(std.sys.Clock.now())
+    if std.os.target() is .Windows && f.service {
+        let exe = peek.win.self_exe_path() ?? return wrong("cannot find service image")?
+        let words: Vec<str> = [exe, "--provider", "screen", "--fps", "${f.fps}"]
+        if f.view_only { words.push("--view-only") }
+        if !f.clipboard { words.push("--no-clipboard") }
+        if f.keep_gpu { words.push("--keep-gpu") }
+        s.clipboard.on = false
+        s.console.push(peek.provider.Link.new("screen", "", peek.provider.Program { words, env: [] }, f.view_only))
+        if peek.win.Win.service_ready() == 0 { return wrong("cannot report service status")? }
+    } else {
+        if std.os.target() is .Windows {
+            let _ = peek.win.Win.watch_desktop()
+            if !f.view_only && peek.win.Win.is_elevated() == 0 { s.log.note("Not running as administrator. Elevated windows may ignore input.") }
+        }
+        s.find_screens(std.sys.Clock.now())
+    }
     s.plugins.apply(mut s.poll, "")
+    if f.service { s.run(raw_listener)?; return }
     if f.no_token {
         print("http://${peek.http.host_url(f.ip)}:${f.port}/  (--no-token: Tailscale and loopback only)")
     } else {
@@ -640,8 +677,13 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
         return
     }
     let dir = config_dir()
+    let machine = std.os.target() is .Windows && (std.sys.Env.var("PEEK_CONFIG_DIR") ?? "") == "" && peek.win.Win.has_service() == 1
+    if machine && (peek.win.Win.is_elevated() == 0 || peek.win.Win.machine_safe(dir) == 0) {
+        return wrong("use an elevated terminal and a protected service configuration")?
+    }
     std.sys.Fs.make_dir_all(dir)?
     let p = peek.plugins.Plugins.new(dir, false, "")
+    p.service = machine
     let what = if f.words.len() > 0 { f.words[0].clone() } else { "" }
     if what == "list" || what == "" {
         let lines = if f.command == "provider" { p.commands() } else { p.lines() }
@@ -709,6 +751,7 @@ fn provide_one(name: str) -> u8 needs { std.sys.Host, std.os.Libc, peek.sys.C, p
 }
 
 fn install_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error } {
+    let mode: Option<bool> = if f.service { .Some(true) } else if f.task { .Some(false) } else { .None }
     let service_flags = f.install_args.clone()
     if f.bind_set && !flag_given(service_flags, "--bind") {
         service_flags.push("--bind")
@@ -722,14 +765,18 @@ fn install_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
         return wrong("--defaults starts peek-blood with no flags, so it takes no others")?
     }
     if service_flags.len() == 0 && !f.defaults {
-        if peek.install.install(.None, { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
+        if peek.install.install(mode, .None, { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
         return
     }
     if check_service_args(service_flags) is .Err(e) { return wrong(e)? }
-    if peek.install.install(.Some(service_flags), { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
+    if peek.install.install(mode, .Some(service_flags), { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
 }
 
 fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError, std.Malformed } {
+    if std.os.target() is .Windows && f.restart_service {
+        if peek.win.Win.service_restart() == 0 { return wrong("could not restart the peek-blood service")? }
+        return
+    }
     if f.check {
         if peek.update.check_cli(f.channel) is .Err(e) { return wrong(e)? }
         return
@@ -898,6 +945,7 @@ pub fn main() -> u8 {
                         if !((try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir) { return wrong("provider page is not a directory")? }
                         peek.pipe.say(peek.pipe.ABOUT, 0, "{\"page\":${std.json.encode(path)}}")?
                     }
+                    if peek.win.Win.console_attach() == 0 { return wrong("invalid screen pipe")? }
                     peek.win.Win.init()
                     let view = f.view_only || (std.sys.Env.var("PEEK_VIEW_ONLY") ?? "") == "1"
                     peek.server.screen_provider(f.fps, f.keep_gpu, view, f.clipboard, f.verbose)?
@@ -910,12 +958,18 @@ pub fn main() -> u8 {
             else if f.help {
                 print(HELP)
                 if std.os.target() is .Windows {
+                    print("  install --service | --task    run as SYSTEM or at user logon")
                     print("  --detach         start in the background without a console window")
                     print("  --keep-gpu       keep the GPU device open while idle")
                 }
             }
             else if f.command == "plugin" || f.command == "provider" { plugin_command(f)? }
             else if f.command != "" { command(f, raw_args)? }
+            else if std.os.target() is .Windows && f.service {
+                if peek.win.Win.service_begin() == 0 { return wrong("--service requires the Windows service manager")? }
+                start(f, raw_args, false)?
+                let _ = peek.win.Win.service_end()
+            }
             else { start(f, raw_args, false)? }
             0
         } catch {
@@ -1025,5 +1079,17 @@ test "Windows restricts a scratch directory and existing ordinary files" {
             assert (try std.sys.Fs.read_text(path)).ok() == .Some("fixture")
             dir.close_quiet()
         }
+    }
+}
+
+test "service switches keep host flags separate from installer modes" {
+    if std.os.target() is .Windows {
+        assert (try flags(["install", "--service", "--view-only"])) is .Ok(f) && f.service && f.install_args == ["--view-only"]
+        assert (try flags(["install", "--task"])) is .Ok(f) && f.task && f.install_args.is_empty()
+        assert (try flags(["install", "--service", "--task"])) is .Err(_)
+        assert (try flags(["--service", "--detach"])) is .Err(_)
+        assert (try flags(["--service", "--provider", "screen"])) is .Err(_)
+        assert (try flags(["update", "--restart-service"])) is .Ok(f) && f.restart_service
+        assert check_service_args(["--service"]) is .Err(_)
     }
 }
