@@ -21,6 +21,12 @@ typedef struct {
 
 #include "win_h264.h"
 
+// Closing returns at once, while the thread may still be starting a driver. A
+// viewer that keeps changing its settings must not pile those up, so this many
+// may exist at a time. Beyond it a stream does not open: ordinary tiles go.
+#define VIDEO_WORKERS 16
+static volatile LONG video_workers;
+
 static void video_free(Video *v) {
     if (v->wake) CloseHandle(v->wake);
     if (v->done) CloseHandle(v->done);
@@ -46,13 +52,21 @@ static DWORD WINAPI video_worker(void *arg) {
     if (v->h264) h264_close(&avc);
     else vp8_close(vp8);
     video_free(v);
+    InterlockedDecrement(&video_workers);
     return 0;
 }
 
 static uint64_t video_open(bool h264, uint32_t w, uint32_t h, uint32_t quality, uint32_t kbps) {
     if (w < 16 || h < 16 || w > 8192 || h > 8192 || (w | h) & 1) return 0;
+    if (InterlockedIncrement(&video_workers) > VIDEO_WORKERS) {
+        InterlockedDecrement(&video_workers);
+        return 0;
+    }
     Video *v = calloc(1, sizeof(*v));
-    if (!v) return 0;
+    if (!v) {
+        InterlockedDecrement(&video_workers);
+        return 0;
+    }
     v->w = w;
     v->h = h;
     v->quality = quality;
@@ -63,6 +77,7 @@ static uint64_t video_open(bool h264, uint32_t w, uint32_t h, uint32_t quality, 
     HANDLE t = v->wake && v->done ? CreateThread(NULL, 0, video_worker, v, 0, NULL) : NULL;
     if (!t) {
         video_free(v);
+        InterlockedDecrement(&video_workers);
         return 0;
     }
     CloseHandle(t);
