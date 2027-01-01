@@ -158,7 +158,7 @@ fn format_operation_answer(payload: [u8]) -> (str, str) {
 }
 
 test "oversized operation replies are refused before forwarding" {
-    let response = r#"{"t":"result","value":1}"#.clone()
+    let response = r#"{"t":"result","value":1}"#
     while response.len() < 16384 { response.push(" ") }
     let (ok, _) = format_operation_answer(response)
     response.push(" ")

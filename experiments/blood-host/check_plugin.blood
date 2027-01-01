@@ -60,7 +60,7 @@ fn Report.executable(mut r: Report, field: str, path: str) needs { std.sys.Fs } 
 
 fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
-    let fields = c.clone()
+    let fields = c
     let known: Vec<str> = ["manifest_version","provider_protocol","name","version","description","run","needs","settings","on_by_default"]
     let seen: Vec<str> = []
     while fields.next_field()? is .Some(f) {
@@ -101,7 +101,7 @@ fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sy
 
 fn Report.about(mut r: Report, dir: str, text: str) needs { std.sys.Fs } fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
-    let fields = c.clone()
+    let fields = c
     while fields.next_field()? is .Some(_) {}
     if !fields.at_end() { r.errors.push("ABOUT: trailing data"); return }
     for key in ["places", "events"] {

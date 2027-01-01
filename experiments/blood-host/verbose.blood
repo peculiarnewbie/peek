@@ -27,6 +27,7 @@ fn input_summary(t: str, m: std.json.Cursor) -> str fails { std.json.Bad } {
     }
 }
 
+@derive(Copy)
 struct Throughput {
     since: u64 = 0
     frames: u64 = 0

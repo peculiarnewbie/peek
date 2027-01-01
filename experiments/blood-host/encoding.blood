@@ -5,6 +5,7 @@ namespace peek.http
 @derive(Copy, Eq)
 pub enum Encoding { Brotli, Gzip, Identity, None }
 
+@derive(Copy)
 pub struct Encodings {
     br: Option<u64> = .None
     gzip: Option<u64> = .None

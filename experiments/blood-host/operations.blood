@@ -150,7 +150,7 @@ pub enum Request {
 
 /// Check the complete object, including fields that a cursor lookup would skip.
 fn only_fields(value: std.json.Cursor, allowed: Vec<str>) -> bool fails { std.json.Bad } {
-    let fields = value.clone()
+    let fields = value
     let seen: Vec<str> = []
     while fields.next_field()? is .Some(f) {
         let name = f.key_str()?
