@@ -16,7 +16,6 @@ const PROVIDER: u64 = 1u64 << 60
 /// Marks the signalfd for graceful SIGINT/SIGTERM shutdown.
 const SIGNAL: u64 = 1u64 << 59
 const MS: u64 = 1_000_000
-const CAPTURE_EVERY: u64 = 16_600_000
 const IDLE_RELEASE: u64 = 5000 * MS
 const RECENT: u64 = 20 * MS
 /// How often Windows is asked whether a still monitor changed.
@@ -52,6 +51,7 @@ pub struct Asset {
 }
 
 pub struct Config {
+    capture_every: u64
     ip: std.sys.IpAddr
     port: u16
     view_only: bool
@@ -1157,12 +1157,12 @@ fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.fil
             }
             w.done(i)?
             // Kept in step, so that images arriving a little late don't slow the rate.
-            let due = s.captured_at[i] + CAPTURE_EVERY
-            s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
+            let due = s.captured_at[i] + s.config.capture_every
+            s.captured_at[i] = if now < due + s.config.capture_every { due } else { now }
         }
         let (watched, room) = s.demand(i, now)
         if watched { s.watched_at[i] = now }
-        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY {
+        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + s.config.capture_every {
             if w.monitors[i].frame == 0 { s.asked_at[i] = now }
             w.request(i)?
         } else if !watched && w.monitors[i].manager != 0 && now >= s.watched_at[i] + IDLE_RELEASE {
@@ -1179,6 +1179,7 @@ fn Server.capture(mut s: Server, mut w: peek.wayland.Wayland, mut film: peek.fil
 /// Windows DXGI capture + cursor/clipboard/elevated-window polling.
 fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Random, peek.win.Win } {
     if !(std.os.target() is .Windows) || s.win_cap == 0 { return }
+    let CAPTURE_EVERY = s.config.capture_every
     let _ = peek.win.Win.desktop_follow()
     let any_watched = false
     for i in 0..s.screens.len() {
@@ -1291,7 +1292,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
         for i in 0..s.screens.len() {
             let (watched, room) = s.demand(i, now)
-            if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + CAPTURE_EVERY), s.win_still[i] + WIN_LOOK_EVERY)) }
+            if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + s.config.capture_every), s.win_still[i] + WIN_LOOK_EVERY)) }
             if watched { at = std.num.min(at, now + WIN_LOOK_EVERY) }
         }
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
@@ -1303,7 +1304,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
             .Some(w) => {
                 for i in 0..s.screens.len() {
                     let (watched, room) = s.demand(i, now)
-                    if room is .Some(from) && w.monitors[i].frame == 0 { at = std.num.min(at, std.num.max(from, s.captured_at[i] + CAPTURE_EVERY)) }
+                    if room is .Some(from) && w.monitors[i].frame == 0 { at = std.num.min(at, std.num.max(from, s.captured_at[i] + s.config.capture_every)) }
                     if !watched && w.monitors[i].manager != 0 { at = std.num.min(at, s.watched_at[i] + IDLE_RELEASE) }
                 }
             },

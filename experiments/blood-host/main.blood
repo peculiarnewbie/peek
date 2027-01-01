@@ -29,6 +29,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
 
   --bind ADDRESS   where to listen (127.0.0.1)
   --port PORT      (9320)
+  --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
   --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
   --view-only      show the screen, take no input
@@ -46,6 +47,7 @@ enum Error {
 struct Flags {
     ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
     port: u16 = 9320
+    fps: u64 = 60
     bind_set: bool = false
     port_set: bool = false
     client: str = ""
@@ -208,11 +210,11 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         }
         let opt = name.clone()
         let inline: Option<str> = .None
-        if (try name.split_once("=")).ok() is .Some(p) && (p.before == "--web" || p.before == "--bind" || p.before == "--port" || p.before == "--client") {
+        if (try name.split_once("=")).ok() is .Some(p) && (p.before == "--web" || p.before == "--bind" || p.before == "--port" || p.before == "--client" || p.before == "--fps") {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
-        if opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" { return wrong("unknown flag $name")? }
+        if opt != "--web" && opt != "--bind" && opt != "--port" && opt != "--client" && opt != "--fps" { return wrong("unknown flag $name")? }
         let value = match inline {
             .Some(v) => v,
             .None => {
@@ -231,6 +233,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
                 .None => f.web.clear(),
                 .Some(o) => if !f.web.contains(o) { f.web.push(o) },
             }
+        } else if opt == "--fps" {
+            let n = std.num.parse_u64(value) ?? 0
+            if n < 1 || n > 240 { return wrong("--fps must be between 1 and 240")? }
+            f.fps = n
         } else if opt == "--port" {
             let n = std.num.parse_u64(value) ?? 0
             if n == 0 || n > 65535 { return wrong("$value is not a port")? }
@@ -367,6 +373,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     }
     let s = peek.server.Server {
         config: peek.server.Config {
+            capture_every: 1_000_000_000 / f.fps,
             ip: f.ip, port: f.port, view_only: f.view_only, token: secret.clone(), display: if std.os.target() is .Windows { "" } else { socket_path() },
             about, name: name.clone(), web: f.web.clone(), assets: assets(f.client, f.client_set)?, manager: move manager,
         },
@@ -723,4 +730,13 @@ test "flags are read, and wrong ones refused" {
     assert (try flags(["update", "--channel", "beta"])) is .Err(_)
     assert (try flags(["update", "--rollback", "--channel", "next"])) is .Err(_)
     assert (try flags(["--web", "http://evil.example"])) is .Err(_)
+}
+
+test "host capture rate defaults to 60 and accepts only 1 through 240" {
+    assert (try flags([])) is .Ok(f) && f.fps == 60
+    assert (try flags(["--fps", "1"])) is .Ok(f) && f.fps == 1
+    assert (try flags(["--fps=240"])) is .Ok(f) && f.fps == 240
+    for bad in ["0", "-1", "241", "a", "1.2", ""] {
+        assert (try flags(["--fps", bad.clone()])) is .Err(_)
+    }
 }
