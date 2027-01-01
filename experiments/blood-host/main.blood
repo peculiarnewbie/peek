@@ -345,6 +345,9 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
         return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
     }
+    if !f.no_token && std.os.target() is .Linux && (try peek.pairing.protect_token("$dir/token")) is .Err(_) {
+        std.sys.Stdio.eprintln("warning: cannot restrict access to $dir/token to its owner")
+    }
     let secret = if f.no_token { "" } else { peek.pairing.kept("$dir/token", 24)? }
     let pairing = peek.pairing.Pairing.load(dir)?
     let instance = std.enc.hex_str(std.sys.Random.bytes(16)?)
