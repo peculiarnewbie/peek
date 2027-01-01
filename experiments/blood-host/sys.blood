@@ -14,7 +14,7 @@ pub shareable extern service C {
     @target(os: "linux") fn statvfs(path: std.ffi.CStr, mut into: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
     @target(os: "linux") fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
     @target(os: "linux") fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
-    fn peer_ip(fd: i32, mut out: [u8]) -> i32 = "peek_peer_ip";
+    fn peer_ip(socket: u64, mut out: [u8]) -> i32 = "peek_peer_ip";
     fn local_ip(socket: u64, mut out: [u8]) -> i32 = "peek_local_ip";
     fn signal_fd() -> i32 = "peek_signal_fd";
     fn proc_info(mut out: [u32]) = "peek_proc_info";
@@ -63,21 +63,18 @@ pub fn embedded_asset(name: str) -> Option<std.bytes.Bytes> needs { C } {
     .Some(move out)
 }
 
-/// The peer's IPv4 or IPv6 address on a connected socket.
-pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } {
-    if std.os.target() is .Windows {
-        // `fd` is an index into Blood's own table there, not a SOCKET that C
-        // could ask about. Blood looks it up, for IPv4 only.
-        let f = std.os.from_raw(fd)
-        let bits = (try std.os.peer_addr(f)).ok()
-        let _ = std.os.into_raw(move f)
-        return match bits {
-            .Some(b) => .Some(.V4(std.sys.Ipv4Addr.from_octets([(b >> 24).to_u8(), (b >> 16 & 255).to_u8(), (b >> 8 & 255).to_u8(), (b & 255).to_u8()]))),
-            .None => .None,
-        }
-    }
+/// Blood's Windows descriptors index a table. Only use the borrowed SOCKET
+/// inside the callback, and leave the original descriptor with the caller.
+fn address(fd: i32, peer: bool) -> Option<std.sys.IpAddr> needs { C } {
     let buf: [u8; 16] = [0; 16]
-    let fam = C.peer_ip(fd, mut buf)
+    let fam = if std.os.target() is .Windows {
+        let f = std.os.from_raw(fd)
+        let result = std.os.with_win32_socket(f.borrow(), { socket =>
+            if peer { C.peer_ip(socket, mut buf) } else { C.local_ip(socket, mut buf) }
+        })
+        let _ = std.os.into_raw(move f)
+        result ?? 0
+    } else if peer { C.peer_ip(fd.to_u64(), mut buf) } else { C.local_ip(fd.to_u64(), mut buf) }
     if fam == 4 {
         .Some(.V4(std.sys.Ipv4Addr.from_octets([buf[0], buf[1], buf[2], buf[3]])))
     } else if fam == 6 {
@@ -87,23 +84,8 @@ pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } {
     }
 }
 
-/// The local IPv4 or IPv6 address on a connected socket.
-pub fn local_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C } {
-    let buf: [u8; 16] = [0; 16]
-    let fam = if std.os.target() is .Windows {
-        let f = std.os.from_raw(fd)
-        let result = std.os.with_win32_socket(f.borrow(), { socket => C.local_ip(socket, mut buf) })
-        let _ = std.os.into_raw(move f)
-        result ?? 0
-    } else { C.local_ip(fd.to_u64(), mut buf) }
-    if fam == 4 {
-        .Some(.V4(std.sys.Ipv4Addr.from_octets([buf[0], buf[1], buf[2], buf[3]])))
-    } else if fam == 6 {
-        .Some(.V6(std.sys.Ipv6Addr.from_octets(buf)))
-    } else {
-        .None
-    }
-}
+pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C } { address(fd, true) }
+pub fn local_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C } { address(fd, false) }
 
 /// Two blocks of C memory, for headers and for data, kept for the program's life.
 @derive(Copy)
