@@ -336,9 +336,42 @@ pub fn send_key(code: str, down: bool) needs { Win } {
     }
 }
 
+@derive(Copy, Eq, Show)
+enum TextKey { Enter, Tab, Unicode(u16) }
+
+/// Collapse only CRLF. A lone CR or LF is also a physical Enter keystroke.
+fn text_key(unit: u16, after_cr: bool) -> Option<TextKey> {
+    match unit {
+        10 if after_cr => .None,
+        10 | 13 => .Some(.Enter),
+        9 => .Some(.Tab),
+        _ => .Some(.Unicode(unit)),
+    }
+}
+
 pub fn type_text(text: str) needs { Win } {
     if !(std.os.target() is .Windows) { return }
-    for u in utf16_units(text) { Win.type_utf16(u) }
+    let after_cr = false
+    for u in utf16_units(text) {
+        let key = text_key(u, after_cr)
+        after_cr = u == 13
+        match key {
+            .Some(.Unicode(unit)) => Win.type_utf16(unit),
+            .Some(.Enter) => { send_key("Enter", true); send_key("Enter", false) },
+            .Some(.Tab) => { send_key("Tab", true); send_key("Tab", false) },
+            .None => {},
+        }
+    }
+}
+
+test "Windows text maps CRLF, CR, LF and tab to keys while preserving UTF-16 pairs" {
+    let keys: Vec<TextKey> = []
+    let after_cr = false
+    for u in utf16_units("A\r\n\t\r\r\n\n🙂") {
+        if text_key(u, after_cr) is .Some(k) { keys.push(k) }
+        after_cr = u == 13
+    }
+    assert keys == [.Unicode(65), .Enter, .Tab, .Enter, .Enter, .Enter, .Unicode(0xd83d), .Unicode(0xde42)]
 }
 
 pub fn move_pointer(x: i32, y: i32) needs { Win } {
