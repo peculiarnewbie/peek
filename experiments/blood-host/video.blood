@@ -16,6 +16,7 @@ pub const CODEC_VP8: u8 = 0
 pub const CODEC_H264: u8 = 1
 
 pub shareable extern service Codec {
+    fn win_ready(handle: u64, wait: u32) -> i32 = "peek_win_video_ready";
     fn vp8_open(w: u32, h: u32, cq_level: u32, kbps: u32) -> u64 = "peek_vp8_open";
     fn vp8_encode(
         handle: u64,
@@ -83,6 +84,10 @@ pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
 
 pub struct Stream {
     handle: u64 = 0
+    /// Live viewers send ordinary tiles while a Windows encoder opens.
+    nonblocking_open: bool = false
+    opening: bool = false
+    requested: u8 = CODEC_VP8
     codec: u8 = CODEC_VP8
     stream_id: u16 = 0
     /// Region in screen pixels.
@@ -121,7 +126,7 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
         return false
     }
     let want_codec = if vid_pref >= 2 { CODEC_H264 } else { CODEC_VP8 }
-    if s.handle != 0 && s.codec == want_codec && s.x == x && s.y == y && s.w == w && s.h == h && s.coded_w == cw && s.coded_h == ch && s.factor == factor {
+    if s.handle != 0 && s.requested == want_codec && s.x == x && s.y == y && s.w == w && s.h == h && s.coded_w == cw && s.coded_h == ch && s.factor == factor {
         return true
     }
     s.stop()
@@ -138,6 +143,8 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
     }
     if hdl == 0 { return false }
     s.handle = hdl
+    s.opening = std.os.target() is .Windows
+    s.requested = if std.os.target() is .Windows { want_codec } else { chosen }
     s.codec = chosen
     s.stream_id = s.stream_id.wrapping_add(1)
     s.x = x
@@ -156,6 +163,20 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
 /// Returns the 11-byte FMT_VIDEO header followed by the encoded bitstream bytes.
 pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red_first: bool, jpeg_q: u32, link_bps: Option<f64>, force_kf: bool) -> Option<Vec<u8>> needs { Codec } {
     if s.handle == 0 || stride < s.coded_w * 4 { return .None }
+    if std.os.target() is .Windows && s.opening {
+        let ready = Codec.win_ready(s.handle, if s.nonblocking_open { 0 } else { 1 })
+        if ready == 0 { return .None }
+        if ready < 0 {
+            s.stop()
+            if s.codec == CODEC_H264 {
+                let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
+                s.codec = CODEC_VP8
+                s.handle = Codec.vp8_open(s.coded_w.to_u32(), s.coded_h.to_u32(), cq_for_quality(jpeg_q), kbps)
+            }
+            return .None
+        }
+        s.opening = false
+    }
     let cap = s.coded_w * s.coded_h + 65536
     let raw: Vec<u8> = Vec.zeroed_u8(cap)
     let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)

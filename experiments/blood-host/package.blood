@@ -24,7 +24,9 @@ Package {
         windows: Link {
             c_sources: ["c/codecs.c", "c/embedded_assets.c", "c/win_platform.c"]
             c_flags: ["-O3"]
-            libs: ["d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["peek_vpx", "peek_webp", "peek_brotli", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "advapi32", "shell32", "powrprof", "iphlpapi"]
         }
     }
 }

@@ -1,5 +1,6 @@
 // Thin C shims for Linux/Windows:
 // - signalfd & peer/local IP lookup
+// - Static Windows WebP, VP8 and Brotli (scripts/win-codecs.py).
 // - Optional codec libraries loaded lazily at runtime via dlopen (Linux) so the
 //   binary has zero hard codec .so dependencies and zero GPL code:
 //   * libbrotlienc (static asset Brotli compression)
@@ -13,10 +14,15 @@
 #include <string.h>
 #include <stdbool.h>
 #ifdef _WIN32
+#define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <webp/encode.h>
+#include <vpx/vpx_encoder.h>
+#include <vpx/vp8cx.h>
+#include <brotli/encode.h>
 #else
 #include <dlfcn.h>
 #include <sys/socket.h>
@@ -184,38 +190,7 @@ int32_t peek_local_ip(int32_t fd, uint8_t *out, size_t out_cap) {
     return 0;
 }
 
-#ifdef _WIN32
-
-// Windows optional codec stubs (falls back cleanly to pure-Blood JPEG + WebP lossless).
-int64_t peek_brotli_compress(const uint8_t *in, size_t in_len, uint32_t quality, uint8_t *out, size_t out_cap) {
-    (void)in; (void)in_len; (void)quality; (void)out; (void)out_cap;
-    return -1;
-}
-int64_t peek_webp_encode(const uint8_t *px, size_t px_len, uint64_t base, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap_rb, float quality, uint8_t *out, size_t out_cap) {
-    (void)px; (void)px_len; (void)base; (void)w; (void)h; (void)stride; (void)swap_rb; (void)quality; (void)out; (void)out_cap;
-    return -1;
-}
-uint64_t peek_vp8_open(uint32_t w, uint32_t h, uint32_t cq_level, uint32_t kbps) {
-    (void)w; (void)h; (void)cq_level; (void)kbps;
-    return 0;
-}
-int64_t peek_vp8_encode(uint64_t handle, const uint8_t *px, size_t px_len, uint64_t base, uint32_t stride, uint32_t swap_rb, uint32_t cq_level, uint32_t kbps, uint32_t force_kf, uint8_t *out, size_t out_cap) {
-    (void)handle; (void)px; (void)px_len; (void)base; (void)stride; (void)swap_rb; (void)cq_level; (void)kbps; (void)force_kf; (void)out; (void)out_cap;
-    return -1;
-}
-void peek_vp8_close(uint64_t handle) { (void)handle; }
-uint64_t peek_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
-    (void)w; (void)h; (void)crf; (void)kbps;
-    return 0;
-}
-int64_t peek_h264_encode(uint64_t handle, const uint8_t *px, size_t px_len, uint64_t base, uint32_t stride, uint32_t swap_rb, uint32_t crf, uint32_t kbps, uint32_t force_kf, uint8_t *out, size_t out_cap) {
-    (void)handle; (void)px; (void)px_len; (void)base; (void)stride; (void)swap_rb; (void)crf; (void)kbps; (void)force_kf; (void)out; (void)out_cap;
-    return -1;
-}
-void peek_h264_close(uint64_t handle) { (void)handle; }
-
-#else // !_WIN32
-
+#ifndef _WIN32
 // ---- dlopen helper ----
 
 static void *try_dlopen(const char *const *names) {
@@ -225,6 +200,8 @@ static void *try_dlopen(const char *const *names) {
     }
     return NULL;
 }
+
+#endif
 
 // ---- Shared BT.601 studio-swing BGRX/RGBX -> I420 / NV12 converters ----
 
@@ -337,11 +314,17 @@ typedef BROTLI_BOOL (*fn_BrotliEncoderCompress)(
     int, int, BrotliEncoderMode, size_t, const uint8_t *, size_t *, uint8_t *
 );
 
-static struct {
+typedef struct {
     int tried;
     int ok;
     fn_BrotliEncoderCompress compress;
-} g_brotli;
+} PeekBrotliApi;
+#ifdef _WIN32
+static const PeekBrotliApi g_brotli = {
+    .compress = BrotliEncoderCompress,
+};
+#else
+static PeekBrotliApi g_brotli;
 
 static int load_brotli(void) {
     if (g_brotli.tried) return g_brotli.ok;
@@ -354,6 +337,8 @@ static int load_brotli(void) {
     return g_brotli.ok;
 }
 
+#endif
+
 int64_t peek_brotli_compress(
     const uint8_t *in,
     size_t in_len,
@@ -362,7 +347,9 @@ int64_t peek_brotli_compress(
     size_t out_cap
 ) {
     if (!out || (!in && in_len > 0)) return -1;
+#ifndef _WIN32
     if (!load_brotli()) return -1;
+#endif
     size_t encoded = out_cap;
     int q = (int)(quality > 11u ? 11u : quality);
     BROTLI_BOOL ok = g_brotli.compress(
@@ -391,7 +378,7 @@ typedef int (*fn_WebPMemoryWrite)(const uint8_t *, size_t, const WebPPicture *);
 typedef void (*fn_WebPMemoryWriterClear)(WebPMemoryWriter *);
 typedef int (*fn_WebPEncode)(const WebPConfig *, WebPPicture *);
 
-static struct {
+typedef struct {
     int tried;
     int ok;
     fn_WebPConfigInitInternal config_init;
@@ -404,7 +391,22 @@ static struct {
     fn_WebPMemoryWrite writer_write;
     fn_WebPMemoryWriterClear writer_clear;
     fn_WebPEncode encode;
-} g_webp;
+} PeekWebpApi;
+#ifdef _WIN32
+static const PeekWebpApi g_webp = {
+    .config_init = WebPConfigInitInternal,
+    .validate_config = WebPValidateConfig,
+    .pic_init = WebPPictureInitInternal,
+    .import_rgbx = WebPPictureImportRGBX,
+    .import_bgrx = WebPPictureImportBGRX,
+    .pic_free = WebPPictureFree,
+    .writer_init = WebPMemoryWriterInit,
+    .writer_write = WebPMemoryWrite,
+    .writer_clear = WebPMemoryWriterClear,
+    .encode = WebPEncode,
+};
+#else
+static PeekWebpApi g_webp;
 
 static int load_webp(void) {
     if (g_webp.tried) return g_webp.ok;
@@ -429,6 +431,8 @@ static int load_webp(void) {
     return g_webp.ok;
 }
 
+#endif
+
 int64_t peek_webp_encode(
     const uint8_t *px,
     size_t px_len,
@@ -442,9 +446,14 @@ int64_t peek_webp_encode(
     size_t out_cap
 ) {
     if (!px || !out || w == 0 || h == 0 || stride < w * 4u) return -1;
+#ifdef _WIN32
+    if (w > WEBP_MAX_DIMENSION || h > WEBP_MAX_DIMENSION || stride > INT32_MAX || base > px_len) return -1;
+#endif
     uint64_t need = base + (uint64_t)(h - 1u) * (uint64_t)stride + (uint64_t)w * 4u;
     if (need > px_len) return -1;
+#ifndef _WIN32
     if (!load_webp()) return -1;
+#endif
 
     WebPConfig cfg;
     if (!g_webp.config_init(&cfg, WEBP_PRESET_TEXT, quality, WEBP_ENCODER_ABI_VERSION)) return -1;
@@ -500,7 +509,7 @@ typedef vpx_codec_err_t (*fn_vpx_codec_encode)(vpx_codec_ctx_t *, const vpx_imag
 typedef const vpx_codec_cx_pkt_t *(*fn_vpx_codec_get_cx_data)(vpx_codec_ctx_t *, vpx_codec_iter_t *);
 typedef vpx_codec_err_t (*fn_vpx_codec_destroy)(vpx_codec_ctx_t *);
 
-static struct {
+typedef struct {
     int tried;
     int ok;
     fn_vpx_codec_vp8_cx vp8_cx;
@@ -513,7 +522,22 @@ static struct {
     fn_vpx_codec_encode encode;
     fn_vpx_codec_get_cx_data get_cx_data;
     fn_vpx_codec_destroy destroy;
-} g_vpx;
+} PeekVpxApi;
+#ifdef _WIN32
+static const PeekVpxApi g_vpx = {
+    .vp8_cx = vpx_codec_vp8_cx,
+    .config_default = vpx_codec_enc_config_default,
+    .enc_init_ver = vpx_codec_enc_init_ver,
+    .config_set = vpx_codec_enc_config_set,
+    .control = vpx_codec_control_,
+    .img_alloc = vpx_img_alloc,
+    .img_free = vpx_img_free,
+    .encode = vpx_codec_encode,
+    .get_cx_data = vpx_codec_get_cx_data,
+    .destroy = vpx_codec_destroy,
+};
+#else
+static PeekVpxApi g_vpx;
 
 static int load_vpx(void) {
     if (g_vpx.tried) return g_vpx.ok;
@@ -539,6 +563,15 @@ static int load_vpx(void) {
     return g_vpx.ok;
 }
 
+#endif
+
+#ifdef _WIN32
+// The Windows worker owns initialization, encoding and destruction.
+#define peek_vp8_open vp8_open
+#define peek_vp8_encode vp8_encode
+#define peek_vp8_close vp8_close
+#endif
+
 typedef struct {
     vpx_codec_ctx_t ctx;
     vpx_codec_enc_cfg_t cfg;
@@ -553,7 +586,9 @@ typedef struct {
 
 uint64_t peek_vp8_open(uint32_t w, uint32_t h, uint32_t cq_level, uint32_t kbps) {
     if (w < 16 || h < 16 || (w & 1) || (h & 1)) return 0;
+#ifndef _WIN32
     if (!load_vpx()) return 0;
+#endif
     PeekVp8 *s = (PeekVp8 *)calloc(1, sizeof(PeekVp8));
     if (!s) return 0;
 
@@ -675,6 +710,20 @@ void peek_vp8_close(uint64_t handle) {
     free(s);
 }
 
+#ifdef _WIN32
+#include "win_video.h"
+uint64_t peek_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
+    (void)w; (void)h; (void)crf; (void)kbps;
+    return 0;
+}
+int64_t peek_h264_encode(uint64_t handle, const uint8_t *px, size_t px_len, uint64_t base, uint32_t stride, uint32_t swap_rb, uint32_t crf, uint32_t kbps, uint32_t force_kf, uint8_t *out, size_t out_cap) {
+    (void)handle; (void)px; (void)px_len; (void)base; (void)stride; (void)swap_rb; (void)crf; (void)kbps; (void)force_kf; (void)out; (void)out_cap;
+    return -1;
+}
+void peek_h264_close(uint64_t handle) { (void)handle; }
+
+
+#else
 // ---- Tagged H.264 encoder handles (VA-API hardware primary, OpenH264 BSD fallback) ----
 
 #define H264_KIND_VAAPI    1u

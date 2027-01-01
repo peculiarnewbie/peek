@@ -55,6 +55,13 @@ If the native build fails, there is a second way. On Linux, after the embed step
 Copy that folder over and run its `bootstrap.ps1`, which needs only
 `clang.exe` and the Build Tools. It names the result `blood0.exe`.
 
+The x64 codec build uses Python 3.12, Git for Windows (standard install),
+Windows tar and LLVM (clang, llvm-lib). It downloads SHA-256 pinned sources
+from the upstream GitHub archives, plus temporary NASM and MSYS2 make tools.
+It builds libwebp 1.6.0 and libvpx 1.16.0 (BSD-3-Clause) and Brotli 1.2.0
+(MIT) under ignored `vendor/`. Ship `vendor/CODECS.txt` with the executable.
+No codec DLLs or separate installs are needed on the viewer or host.
+
 ## Run
 
 ```powershell
@@ -81,8 +88,8 @@ that link is a secret: leave it out of reports.
    changing resolution, sleep and wake.
 8. Last, and only if agreed: `install`, `restart`, `uninstall`.
 
-The codecs in `c/codecs.c` are stubs on Windows, so expect JPEG for motion:
-no lossy WebP and no video. That is a known gap, not a failed test.
+Ask for `webp=1` for moving WebP or `vid=1` for sustained VP8 motion.
+The server uses ordinary tiles until a video encoder is ready.
 
 ## Measure
 
