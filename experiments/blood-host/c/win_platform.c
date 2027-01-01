@@ -632,10 +632,11 @@ static inline uint64_t ft_u64(FILETIME ft) {
     return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
 }
 
-// out[0..7] = { cpu_busy, cpu_total, mem_used, mem_total, disk_used, disk_total, uptime_sec }
+// The short form is used by CPU and process samples. A full reading adds
+// (used, total) for each fixed drive A through Z at out[7..59].
 int32_t peek_win_vitals(uint64_t *out, size_t len) {
     if (!out || len < 7) return 0;
-    memset(out, 0, 7 * sizeof(uint64_t));
+    memset(out, 0, len * sizeof(uint64_t));
     FILETIME idle, kernel, user;
     if (GetSystemTimes(&idle, &kernel, &user)) {
         uint64_t tot = ft_u64(kernel) + ft_u64(user);
@@ -650,21 +651,22 @@ int32_t peek_win_vitals(uint64_t *out, size_t len) {
         out[2] = ms.ullTotalPhys >= ms.ullAvailPhys ? (ms.ullTotalPhys - ms.ullAvailPhys) : 0;
         out[3] = ms.ullTotalPhys;
     }
+    out[6] = GetTickCount64() / 1000u;
+    if (len < 59) return 1;
     DWORD mask = GetLogicalDrives();
-    uint64_t d_used = 0, d_tot = 0;
     for (int i = 0; i < 26; i++) {
         if (!(mask & (1u << i))) continue;
         wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
         if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
         ULARGE_INTEGER avail, total, free_b;
         if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
-            d_tot += total.QuadPart;
-            if (total.QuadPart >= free_b.QuadPart) d_used += (total.QuadPart - free_b.QuadPart);
+            if (total.QuadPart < free_b.QuadPart) continue;
+            out[7 + 2*i] = total.QuadPart - free_b.QuadPart;
+            out[8 + 2*i] = total.QuadPart;
+            out[4] += out[7 + 2*i];
+            out[5] += out[8 + 2*i];
         }
     }
-    out[4] = d_used;
-    out[5] = d_tot;
-    out[6] = GetTickCount64() / 1000u;
     return 1;
 }
 
