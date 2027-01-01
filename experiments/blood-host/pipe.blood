@@ -11,6 +11,8 @@ pub const STATE: u8 = 5
 pub const LOG: u8 = 6
 pub const ABOUT: u8 = 7
 pub const OFFER: u8 = 8
+/// Private host-to-provider requests. Never sent for browser page text.
+pub const OPERATION: u8 = 9
 
 const HEADER: u64 = 13
 /// A length above it means the stream is out of step.

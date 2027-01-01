@@ -52,7 +52,7 @@ while True:
         break
     length, kind, ch = struct.unpack('<IBQ', hdr)
     body = stdin.read(length)
-    if kind == 3:
+    if kind == 9:
         msg = json.loads(body.decode('utf-8'))
         if msg.get("t") == "operation":
             if msg.get("name") == "echo":

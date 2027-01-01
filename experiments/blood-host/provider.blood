@@ -582,6 +582,8 @@ pub fn Link.watch(mut l: Link, channel: u64) {
     l.send(peek.pipe.TEXT, channel, WATCH_PAGE)
 }
 
+pub fn Link.operation(mut l: Link, channel: u64, message: [u8]) { l.send(peek.pipe.OPERATION, channel, message) }
+
 pub fn Link.text(mut l: Link, channel: u64, message: [u8]) { l.send(peek.pipe.TEXT, channel, message) }
 
 pub fn Link.binary(mut l: Link, channel: u64, bytes: [u8]) { l.send(peek.pipe.BINARY, channel, bytes) }
@@ -764,4 +766,16 @@ test "an offered file can be fetched once, and only for a while" {
             assert reply.str_or("name", "")? == "a b.txt"
         }
     }
+}
+
+test "only host operations use frame kind 9 even when the payload is identical" {
+    let link = Link.new("demo", "one", Program { words: ["demo"], env: [] }, false)
+    link.to = 1
+    let payload = r#"{"t":"operation"}"#
+    link.text(7, payload)
+    link.operation(8, payload)
+    let at = 0u64
+    assert peek.pipe.next(link.out.view_of(), mut at) is .Message(a) && a.kind == 3 && a.channel == 7
+    assert peek.pipe.next(link.out.view_of(), mut at) is .Message(b) && b.kind == 9 && b.channel == 8
+    assert at == link.out.len()
 }

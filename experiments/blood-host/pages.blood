@@ -261,7 +261,7 @@ fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: st
             channel, until: now + ANSWER_WITHIN, head: "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}", operation: true,
         })
         s.plugins.links[at].open(channel, "{\"from\":\"operation\"}")
-        s.plugins.links[at].text(channel, payload)
+        s.plugins.links[at].operation(channel, payload)
         return
     }
     s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
@@ -488,7 +488,7 @@ fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.
         channel, until: now + ANSWER_WITHIN, head: u.head, operation: true, temp_file: u.path,
     })
     s.plugins.links[at].open(channel, "{\"from\":\"operation\"}")
-    s.plugins.links[at].text(channel, payload)
+    s.plugins.links[at].operation(channel, payload)
 }
 
 /// Give a waiting request its answer.
