@@ -615,8 +615,7 @@ fn Server.upgrade(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         return
     }
     if std.os.target() is .Windows && s.clipboard.on && !s.wants_clipboard().0 {
-        // Never send a copy made while nobody was connected.
-        s.clipboard.seen = peek.win.Win.clip_seq().to_u64()
+        s.clipboard.resume_win(peek.win.Win.clip_seq().to_u64())
     }
     s.clients[i].live = true
     s.clients[i].asked_at = now

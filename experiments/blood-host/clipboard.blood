@@ -228,6 +228,14 @@ pub fn Clipboard.take_image(mut c: Clipboard, png: [u8]) -> bool {
     true
 }
 
+/// Don't overwrite a viewer's clipboard when it joins, or treat an old
+/// image as still present after a local copy while nobody was connected.
+pub fn Clipboard.resume_win(mut c: Clipboard, seq: u64) {
+    if c.seen != seq { c.forget() }
+    c.seen = seq
+    c.attempts = 0
+}
+
 /// On Windows the writer and watcher share one event loop. Record only
 /// successful writes so a busy clipboard never suppresses the next paste.
 pub fn Clipboard.put_win(mut c: Clipboard, kind: peek.seat.Kind, bytes: [u8]) needs { peek.win.Win } {
@@ -348,6 +356,10 @@ test "an echo is not news, and a new copy is" {
 test "Windows clipboard changes suppress echoes, retry busy reads and enforce limits" {
     let c = Clipboard.new(true)
     assert c.take_image(b"image") && c.changed(1, .Image, b"image") is .None
+    c.resume_win(1)
+    assert !c.take_image(b"image")
+    c.resume_win(2)
+    assert c.take_image(b"image")
     assert c.changed(2, .Text, b"text") is .Some(.Text(_))
     assert c.changed(3, .Text, b"text") is .None
     for _ in 0..3 { c.missed(4) }
