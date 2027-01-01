@@ -1167,11 +1167,13 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                 let place = i * 2 + s.win_back[i]
                 let need = w * h * 4
                 film.ensure_buf(place, need)
-                let got = peek.win.Win.capture_acquire(s.win_cap, i.to_u32(), 0, mut film.bufs[place])
+                let rect: [u32; 4] = [0; 4]
+                let got = peek.win.Win.capture_acquire(s.win_cap, i.to_u32(), 0, mut film.bufs[place], mut rect)
                 if got > 0 {
                     let shape = peek.wayland.Shape { w: w.to_u32(), h: h.to_u32(), stride: (w * 4).to_u32(), format: 1 }
                     let before = s.screens[i].generation
-                    if s.screens[i].update(film, place, shape, [], 0, false, s.wants_copies(i), now) {
+                    let damage = peek.wayland.Rect { x: rect[0].to_u64(), y: rect[1].to_u64(), w: rect[2].to_u64(), h: rect[3].to_u64() }
+                    if s.screens[i].update(film, place, shape, [damage], 0, false, s.wants_copies(i), now) {
                         for c in mut s.clients { if c.live && c.link.view.mon == i { c.note(s.screens[i], before) } }
                     }
                     s.win_back[i] = 1 - s.win_back[i]
@@ -1184,6 +1186,10 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                     // pass would wait for ever.
                     if s.asked_at[i] <= s.captured_at[i] { s.asked_at[i] = now }
                 } else {
+                    // lose clears win_still and the monitor list. wait_for
+                    // must not index them using the old screens on retry.
+                    s.screens.clear()
+                    film.bufs = []
                     s.lose("Windows display capture reset")
                     return
                 }
@@ -1201,6 +1207,14 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
     } else if s.win_held && s.win_release_at() <= now {
         // Kept for a while, so that a reload need not open it again.
         peek.win.Win.capture_release(s.win_cap)
+        // A new duplication always starts with a full picture. Retire the
+        // screen with its two buffers so nobody can use the stale pixels.
+        film.bufs = []
+        for screen in mut s.screens {
+            let generation = screen.generation
+            screen = peek.screen.Screen.new()
+            screen.generation = generation
+        }
         s.win_held = false
     }
     let (anyone, images) = s.wants_clipboard()

@@ -289,7 +289,7 @@ pub shareable extern service Win {
     @target(os: "windows") fn capture_open() -> u64 = "peek_win_capture_open";
     @target(os: "windows") fn monitor_count(h: u64) -> u32 = "peek_win_monitor_count";
     @target(os: "windows") fn monitor_bounds(h: u64, idx: u32, @ptr mut out4: [i32]) -> i32 = "peek_win_monitor_bounds";
-    @target(os: "windows") fn capture_acquire(h: u64, idx: u32, timeout_ms: u32, mut out: [u8]) -> i64 = "peek_win_capture_acquire";
+    @target(os: "windows") fn capture_acquire(h: u64, idx: u32, timeout_ms: u32, mut out: [u8], @ptr mut damage: [u32]) -> i64 = "peek_win_capture_acquire";
     @target(os: "windows") fn capture_release(h: u64) = "peek_win_capture_release";
     @target(os: "windows") fn capture_close(h: u64) = "peek_win_capture_close";
 }

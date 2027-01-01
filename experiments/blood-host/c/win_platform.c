@@ -1041,6 +1041,7 @@ int32_t peek_win_proc_end(uint32_t pid, uint64_t start, uint32_t end_any) {
 // Define COM IIDs inline so linking never requires dxguid.lib.
 static const GUID PEEK_IID_IDXGIFactory1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
 static const GUID PEEK_IID_IDXGIOutput1  = { 0x00cddea8, 0x939b, 0x4b83, { 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc } };
+static const GUID PEEK_IID_IDXGIDevice = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
 static const GUID PEEK_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
 #define MAX_WIN_MONITORS 16
@@ -1057,7 +1058,8 @@ typedef struct {
     ID3D11DeviceContext *ctx;
     IDXGIOutputDuplication *dup;
     ID3D11Texture2D *staging;
-    uint32_t st_w, st_h;
+    DXGI_MODE_ROTATION rotation;
+    RECT previous;       // damage on the last successful DXGI picture
     int seeded;          // GDI or duplication has given a picture since the last release
     HANDLE opening;      // the thread creating `dev` and `ctx`, which are its own until it ends
     int catch_up;        // what changed while `dev` was being created is still to be looked at
@@ -1067,7 +1069,16 @@ typedef struct {
 typedef struct {
     WinOutput outs[MAX_WIN_MONITORS];
     uint32_t count;
+    int attached;
 } WinCapture;
+
+// A desktop switch invalidates the duplication, but the device can stay.
+static void end_duplication(WinOutput *o) {
+    if (o->staging) { ID3D11Texture2D_Release(o->staging); o->staging = NULL; }
+    if (o->dup) { IDXGIOutputDuplication_Release(o->dup); o->dup = NULL; }
+    o->seeded = 0;
+    o->catch_up = 0;
+}
 
 static void release_output_dup(WinOutput *o) {
     if (o->opening) {
@@ -1075,18 +1086,32 @@ static void release_output_dup(WinOutput *o) {
         CloseHandle(o->opening);
         o->opening = NULL;
     }
-    if (o->staging) { ID3D11Texture2D_Release(o->staging); o->staging = NULL; }
-    if (o->dup) { IDXGIOutputDuplication_Release(o->dup); o->dup = NULL; }
+    end_duplication(o);
     if (o->ctx) { ID3D11DeviceContext_Release(o->ctx); o->ctx = NULL; }
     if (o->dev) { ID3D11Device_Release(o->dev); o->dev = NULL; }
-    o->st_w = o->st_h = 0;
-    o->seeded = 0;
-    o->catch_up = 0;
+}
+
+// Match Rust's monitor numbers: primary first, then left to right.
+static int monitor_order(const void *a, const void *b) {
+    const WinOutput *l = a, *r = b;
+    int lp = !l->x && !l->y, rp = !r->x && !r->y;
+    if (lp != rp) return rp - lp;
+    if (l->x != r->x) return l->x < r->x ? -1 : 1;
+    return (l->y > r->y) - (l->y < r->y);
+}
+
+static int bounds_current(const WinOutput *o) {
+    MONITORINFO m = { sizeof(m) };
+    if (!GetMonitorInfoW(o->hmon, &m)) return 0;
+    RECT r = m.rcMonitor;
+    return r.left == o->x && r.top == o->y &&
+           (uint32_t)(r.right - r.left) == o->w && (uint32_t)(r.bottom - r.top) == o->h;
 }
 
 uint64_t peek_win_capture_open(void) {
     WinCapture *c = (WinCapture *)calloc(1, sizeof(WinCapture));
     if (!c) return 0;
+    c->attached = GetSystemMetrics(SM_CMONITORS);
     IDXGIFactory1 *factory = NULL;
     if (FAILED(CreateDXGIFactory1(&PEEK_IID_IDXGIFactory1, (void **)&factory)) || !factory) {
         free(c);
@@ -1102,7 +1127,9 @@ uint64_t peek_win_capture_open(void) {
             if (!out0) break;
             DXGI_OUTPUT_DESC desc;
             memset(&desc, 0, sizeof(desc));
-            if (SUCCEEDED(IDXGIOutput_GetDesc(out0, &desc)) && desc.AttachedToDesktop) {
+            MONITORINFO m = { sizeof(m) };
+            if (SUCCEEDED(IDXGIOutput_GetDesc(out0, &desc)) && desc.AttachedToDesktop &&
+                GetMonitorInfoW(desc.Monitor, &m)) {
                 IDXGIOutput1 *out1 = NULL;
                 if (SUCCEEDED(IDXGIOutput_QueryInterface(out0, &PEEK_IID_IDXGIOutput1, (void **)&out1)) && out1) {
                     WinOutput *slot = &c->outs[c->count++];
@@ -1110,10 +1137,10 @@ uint64_t peek_win_capture_open(void) {
                     slot->adapter = adapter;
                     slot->output = out1;
                     slot->hmon = desc.Monitor;
-                    slot->x = desc.DesktopCoordinates.left;
-                    slot->y = desc.DesktopCoordinates.top;
-                    slot->w = (uint32_t)(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
-                    slot->h = (uint32_t)(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+                    slot->x = m.rcMonitor.left;
+                    slot->y = m.rcMonitor.top;
+                    slot->w = (uint32_t)(m.rcMonitor.right - m.rcMonitor.left);
+                    slot->h = (uint32_t)(m.rcMonitor.bottom - m.rcMonitor.top);
                 }
             }
             IDXGIOutput_Release(out0);
@@ -1121,6 +1148,7 @@ uint64_t peek_win_capture_open(void) {
         IDXGIAdapter1_Release(adapter);
     }
     IDXGIFactory1_Release(factory);
+    qsort(c->outs, c->count, sizeof(WinOutput), monitor_order);
     return (uint64_t)(uintptr_t)c;
 }
 
@@ -1142,11 +1170,17 @@ int32_t peek_win_monitor_bounds(uint64_t handle, uint32_t idx, int32_t *out4) {
 
 static DWORD WINAPI open_device(LPVOID param) {
     WinOutput *o = (WinOutput *)param;
-    D3D11CreateDevice(
+    HRESULT hr = D3D11CreateDevice(
         (IDXGIAdapter *)o->adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION,
         &o->dev, NULL, &o->ctx
     );
+    // Best effort, as in Rust. Raising priority may require elevation.
+    IDXGIDevice *dxgi = NULL;
+    if (SUCCEEDED(hr) && SUCCEEDED(ID3D11Device_QueryInterface(o->dev, &PEEK_IID_IDXGIDevice, (void **)&dxgi))) {
+        IDXGIDevice_SetGPUThreadPriority(dxgi, 7);
+        IDXGIDevice_Release(dxgi);
+    }
     return 0;
 }
 
@@ -1155,7 +1189,8 @@ static DWORD WINAPI open_device(LPVOID param) {
 // being created, -1 on error.
 static int ensure_dup(WinOutput *o) {
     if (o->dup) return 1;
-    if (!o->dev && !o->opening) {
+    // The worker owns dev and ctx until the wait below succeeds.
+    if (!o->opening && !o->dev) {
         o->opening = CreateThread(NULL, 0, open_device, o, 0, NULL);
         return o->opening ? 0 : -1;
     }
@@ -1169,6 +1204,9 @@ static int ensure_dup(WinOutput *o) {
     // it needs is the one this thread follows.
     HRESULT hr = IDXGIOutput1_DuplicateOutput(o->output, (IUnknown *)o->dev, &o->dup);
     if (FAILED(hr) || !o->dup) { release_output_dup(o); return -1; }
+    DXGI_OUTDUPL_DESC desc;
+    IDXGIOutputDuplication_GetDesc(o->dup, &desc);
+    o->rotation = desc.Rotation;
     o->catch_up = 1;
     o->dup_since = GetTickCount64();
     return 1;
@@ -1180,15 +1218,6 @@ static int64_t gdi_grab(WinOutput *o, uint8_t *out, size_t out_cap) {
     HDC screen = GetDC(NULL);
     if (!screen) return -1;
     HDC mem = CreateCompatibleDC(screen);
-    HBITMAP bmp = CreateCompatibleBitmap(screen, (int)o->w, (int)o->h);
-    if (!mem || !bmp) {
-        if (bmp) DeleteObject(bmp);
-        if (mem) DeleteDC(mem);
-        ReleaseDC(NULL, screen);
-        return -1;
-    }
-    HGDIOBJ prev = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, (int)o->w, (int)o->h, screen, o->x, o->y, SRCCOPY | CAPTUREBLT);
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1197,23 +1226,94 @@ static int64_t gdi_grab(WinOutput *o, uint8_t *out, size_t out_cap) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    int rows = GetDIBits(mem, bmp, 0, o->h, out, &bi, DIB_RGB_COLORS);
-    SelectObject(mem, prev);
+    void *pixels = NULL;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return -1;
+    }
+    HGDIOBJ prev = SelectObject(mem, bmp);
+    BOOL copied = prev && BitBlt(mem, 0, 0, (int)o->w, (int)o->h, screen, o->x, o->y, SRCCOPY | CAPTUREBLT)
+                       && GdiFlush();
+    if (copied) memcpy(out, pixels, need);
+    if (prev) SelectObject(mem, prev);
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
-    return rows > 0 ? (int64_t)need : -1;
+    return copied ? (int64_t)need : -1;
+}
+
+// Duplication returns the unrotated surface. GDI already gives upright pixels.
+static void rotate_frame(const WinOutput *o, uint32_t *out, const D3D11_MAPPED_SUBRESOURCE *map) {
+    const uint32_t *src = map->pData;
+    size_t pitch = map->RowPitch / 4;
+    for (uint32_t y = 0; y < o->h; y++) {
+        for (uint32_t x = 0; x < o->w; x++) {
+            if (o->rotation == DXGI_MODE_ROTATION_ROTATE90)
+                *out++ = src[(o->w - 1 - x) * pitch + y];
+            else if (o->rotation == DXGI_MODE_ROTATION_ROTATE270)
+                *out++ = src[x * pitch + o->h - 1 - y];
+            else
+                *out++ = src[(o->h - 1 - y) * pitch + o->w - 1 - x];
+        }
+    }
+}
+
+// Screen compares the enclosing rectangle. Include move destinations as
+// well as dirty pixels, taking both directly from the new texture. If the
+// metadata is missing, too large or invalid, take the whole picture.
+static RECT frame_damage(WinOutput *o, RECT full) {
+    DXGI_OUTDUPL_MOVE_RECT moves[64];
+    RECT dirty[64], area = {0};
+    UINT nm, nd;
+    if (FAILED(IDXGIOutputDuplication_GetFrameMoveRects(o->dup, sizeof(moves), moves, &nm)) ||
+        FAILED(IDXGIOutputDuplication_GetFrameDirtyRects(o->dup, sizeof(dirty), dirty, &nd)) ||
+        nm > sizeof(moves) || nm % sizeof(*moves) || nd > sizeof(dirty) || nd % sizeof(*dirty))
+        return full;
+    for (UINT i = 0; i < nm / sizeof(*moves); i++)
+        UnionRect(&area, &area, &moves[i].DestinationRect);
+    for (UINT i = 0; i < nd / sizeof(*dirty); i++)
+        UnionRect(&area, &area, &dirty[i]);
+    if (!IntersectRect(&area, &area, &full)) return full;
+    return area;
+}
+
+static void copy_frame(const WinOutput *o, uint8_t *out, const D3D11_MAPPED_SUBRESOURCE *map, RECT area) {
+    // The back buffer is two pictures old. Staging is current everywhere,
+    // so read both changes from it. Only this picture's damage needs diffing.
+    RECT copy;
+    UnionRect(&copy, &area, &o->previous);
+    size_t left = (size_t)copy.left * 4, bytes = (size_t)(copy.right - copy.left) * 4;
+    for (LONG y = copy.top; y < copy.bottom; y++) {
+        memcpy(out + (size_t)y * o->w * 4 + left,
+               (const uint8_t *)map->pData + (size_t)y * map->RowPitch + left, bytes);
+    }
 }
 
 // Acquire a BGRX frame into `out` (tight stride `w * 4`).
 // Returns: >0 bytes written, 0 on timeout (no change), -1 on error (re-open).
-int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout_ms, uint8_t *out, size_t out_cap) {
+int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout_ms, uint8_t *out, size_t out_cap, uint32_t *damage) {
     if (!handle || !out) return -1;
     WinCapture *c = (WinCapture *)(uintptr_t)handle;
     if (idx >= c->count) return -1;
     WinOutput *o = &c->outs[idx];
     size_t need = (size_t)o->w * (size_t)o->h * 4u;
     if (need > out_cap) return -1;
+
+    RECT full = { 0, 0, (LONG)o->w, (LONG)o->h };
+    damage[0] = damage[1] = 0;
+    damage[2] = o->w;
+    damage[3] = o->h;
+
+    // A mode change while idle cannot invalidate a duplication we dropped.
+    if (!o->dup && !o->opening) {
+        if (c->attached != GetSystemMetrics(SM_CMONITORS)) return -1;
+        for (uint32_t i = 0; i < c->count; i++) {
+            if (!bounds_current(&c->outs[i])) return -1;
+        }
+    }
 
     // A screenshot takes some 30 ms, the device about 200: show one first, and
     // start on the device with the next call.
@@ -1237,10 +1337,14 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         }
         return 0;
     }
-    if (FAILED(hr) || !res) {
-        release_output_dup(o);
-        return -1;
+    if (hr == DXGI_ERROR_ACCESS_LOST) {
+        // Input may have moved already. Try the new desktop immediately,
+        // checking for a mode change before the next screenshot.
+        peek_win_desktop_follow();
+        end_duplication(o);
+        return 0;
     }
+    if (FAILED(hr) || !res) return -1;
 
     // The first frame of a duplication is black, and one for the pointer alone
     // is no news: neither was presented.
@@ -1260,8 +1364,19 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
 
     D3D11_TEXTURE2D_DESC td;
     ID3D11Texture2D_GetDesc(tex, &td);
-    if (!o->staging || o->st_w != td.Width || o->st_h != td.Height) {
-        if (o->staging) ID3D11Texture2D_Release(o->staging);
+    int swap = o->rotation == DXGI_MODE_ROTATION_ROTATE90 || o->rotation == DXGI_MODE_ROTATION_ROTATE270;
+    if (td.Width != (swap ? o->h : o->w) || td.Height != (swap ? o->w : o->h)) {
+        ID3D11Texture2D_Release(tex);
+        IDXGIOutputDuplication_ReleaseFrame(o->dup);
+        return -1;
+    }
+    // The first real frame must replace GDI in full, even if DXGI reports
+    // only a tiny change made since duplication started.
+    RECT area = full;
+    if (o->staging && o->rotation == DXGI_MODE_ROTATION_IDENTITY && info.TotalMetadataBufferSize)
+        area = frame_damage(o, full);
+    if (!o->staging) {
+        o->previous = full;
         td.Usage = D3D11_USAGE_STAGING;
         td.BindFlags = 0;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -1272,28 +1387,37 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
             IDXGIOutputDuplication_ReleaseFrame(o->dup);
             return -1;
         }
-        o->st_w = td.Width;
-        o->st_h = td.Height;
     }
 
-    ID3D11DeviceContext_CopyResource(o->ctx, (ID3D11Resource *)o->staging, (ID3D11Resource *)tex);
+    if (EqualRect(&area, &full)) {
+        ID3D11DeviceContext_CopyResource(o->ctx, (ID3D11Resource *)o->staging, (ID3D11Resource *)tex);
+    } else {
+        D3D11_BOX box = { area.left, area.top, 0, area.right, area.bottom, 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(o->ctx, (ID3D11Resource *)o->staging, 0,
+            box.left, box.top, 0, (ID3D11Resource *)tex, 0, &box);
+    }
     ID3D11Texture2D_Release(tex);
+    if (FAILED(IDXGIOutputDuplication_ReleaseFrame(o->dup))) return -1;
 
     D3D11_MAPPED_SUBRESOURCE map;
     hr = ID3D11DeviceContext_Map(o->ctx, (ID3D11Resource *)o->staging, 0, D3D11_MAP_READ, 0, &map);
     int64_t written = -1;
     if (SUCCEEDED(hr)) {
-        uint32_t copy_w = o->st_w < o->w ? o->st_w : o->w;
-        uint32_t copy_h = o->st_h < o->h ? o->st_h : o->h;
-        for (uint32_t y = 0; y < copy_h; y++) {
-            memcpy(out + (size_t)y * o->w * 4u, (const uint8_t *)map.pData + (size_t)y * map.RowPitch, (size_t)copy_w * 4u);
+        if (o->rotation >= DXGI_MODE_ROTATION_ROTATE90) {
+            rotate_frame(o, (uint32_t *)out, &map);
+        } else {
+            copy_frame(o, out, &map, area);
         }
+        o->previous = area;
+        damage[0] = area.left;
+        damage[1] = area.top;
+        damage[2] = area.right - area.left;
+        damage[3] = area.bottom - area.top;
         ID3D11DeviceContext_Unmap(o->ctx, (ID3D11Resource *)o->staging, 0);
         o->seeded = 1;
         o->catch_up = 0;
         written = (int64_t)need;
     }
-    IDXGIOutputDuplication_ReleaseFrame(o->dup);
     return written;
 }
 
