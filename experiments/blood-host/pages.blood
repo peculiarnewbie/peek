@@ -11,6 +11,7 @@ const MAX_PAGE_OUT: u64 = 16 << 20
 const DOWNLOAD_WAITS: u64 = 600_000 * MS
 /// Maximum concurrent cross-machine file uploads.
 const MAX_UPLOADS: u64 = 4
+const UPLOAD_WITHIN: u64 = 120_000 * MS
 const VIEW_ONLY: str = "this machine is view-only"
 const JSON: str = "application/json"
 
@@ -375,6 +376,7 @@ fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, co
     s.clients[i].upload = .Some(peek.client.Upload {
         fd,
         path: temp_path,
+        started_at: now,
         left: file.size,
         provider: name,
         client_id,
@@ -399,10 +401,27 @@ fn Server.abort_upload(mut s: Server, i: u64) needs { std.os.Libc, std.sys.Fs } 
     }
 }
 
+fn upload_expired(started_at: u64, now: u64) -> bool {
+    now >= started_at + UPLOAD_WITHIN
+}
+
+test "receiving more bytes cannot extend an upload beyond two minutes" {
+    let start = 1234u64
+    assert !upload_expired(start, start + 119_999 * MS)
+    assert upload_expired(start, start + 120_000 * MS)
+}
+
 /// Drain received upload bytes straight from `inbox` to disk; once complete,
 /// recheck pairing/provider and dispatch the operation.
 fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let .Some(u) = s.clients[i].upload.take() else { return }
+    if upload_expired(u.started_at, now) {
+        close(u.fd)
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "400 Bad Request", JSON, u.head, refusal("incomplete or oversized file"))
+        s.clients[i].closing = true
+        return
+    }
     let failed = false
     while u.left > 0 && s.clients[i].inbox.len() > 0 {
         let take = std.num.min(u.left, s.clients[i].inbox.len())

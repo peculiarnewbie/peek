@@ -137,6 +137,7 @@ pub struct Asking {
 }
 
 pub struct Upload {
+    started_at: u64
     fd: i32
     path: str
     left: u64

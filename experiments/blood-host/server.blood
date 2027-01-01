@@ -1299,6 +1299,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         } else { std.u64.MAX }
         if mon < s.screens.len() && (s.wayland is .Some(_) || s.win_cap != 0) && c.due_at(s.screens[mon], known, now) is .Some(due) { at = std.num.min(at, due) }
         if c.asking is .Some(a) { at = std.num.min(at, a.until) }
+        if c.upload is .Some(u) { at = std.num.min(at, u.started_at + UPLOAD_WITHIN) }
         if c.watching() && c.link.stat_at(now) is .Some(due) { at = std.num.min(at, due) }
     }
     .Some(if at > now { at - now } else { 0 })
