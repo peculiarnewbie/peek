@@ -15,8 +15,7 @@ pub struct Request {
     origin: str = ""
     key: str = ""
     upgrade: bool = false
-    gzip: bool = false
-    br: bool = false
+    encodings: Encodings = Encodings {}
     chunked: bool = false
     close: bool = false
     /// The token of an `Authorization: Bearer` header.
@@ -72,12 +71,7 @@ pub fn parse(buf: [u8]) -> Parsed {
         } else if name == "upgrade" {
             r.upgrade = std.text.ascii_lower_str(value) == "websocket"
         } else if name == "accept-encoding" {
-            for coding in value.split(",") {
-                let raw = if (try coding.split_once(";")).ok() is .Some(parts) { parts.before } else { coding }
-                let tok = std.text.ascii_lower_str(raw.trim())
-                if tok == "gzip" { r.gzip = true }
-                else if tok == "br" { r.br = true }
-            }
+            r.encodings.add(value)
         } else if name == "connection" {
             for tok in value.split(",") {
                 if std.text.ascii_lower_str(tok.trim()) == "close" { r.close = true }
@@ -282,7 +276,7 @@ test "a request's line and headers are read" {
     let raw = "GET /ws?v=4&token=abc HTTP/1.1\r\nHost: a:1\r\nORIGIN: http://A:1\r\nAccept-Encoding: gzip;q=0.8, br\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: k\r\n\r\nrest"
     match parse(raw) {
         .Request { request, size } => {
-            assert request.path == "/ws" && request.query == "v=4&token=abc" && request.key == "k" && request.upgrade && request.gzip && request.br
+            assert request.path == "/ws" && request.query == "v=4&token=abc" && request.key == "k" && request.upgrade && request.encodings.choose(true, true) == .Brotli
             assert size == raw.len() - 4
             assert origin_ok(request.host, request.origin)
             assert (param(request.query, "token") ?? "") == "abc"

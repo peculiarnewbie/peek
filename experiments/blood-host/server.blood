@@ -327,6 +327,11 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
         if a.path == r.path {
             let cache = if a.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
             let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
+            let encoding = r.encodings.choose(a.br.len() > 0, a.gzip.len() > 0)
+            if encoding == .None {
+                peek.http.push_response(mut s.clients[i].out, "406 Not Acceptable", "text/plain", head, "")
+                return
+            }
             if a.etag != "" {
                 head.push("ETag: ${a.etag}\r\n")
                 if peek.http.unchanged(r.if_none_match,a.etag) {
@@ -334,9 +339,9 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                     return
                 }
             }
-            if r.br && a.br.len() > 0 {
+            if encoding == .Brotli {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
-            } else if r.gzip && a.gzip.len() > 0 {
+            } else if encoding == .Gzip {
                 peek.http.push_response(mut s.clients[i].out, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
             } else if a.body.len() == 0 && a.gzip.len() > 18 {
                 // scripts/embed.ts emits gzip with no optional header fields.

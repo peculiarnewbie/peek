@@ -1,0 +1,74 @@
+/// RFC 9110 Accept-Encoding, as in src/server.rs. Use thousandths so
+/// explicit exclusions, ties and malformed weights are unambiguous.
+namespace peek.http
+
+@derive(Copy, Eq)
+pub enum Encoding { Brotli, Gzip, Identity, None }
+
+pub struct Encodings {
+    br: Option<u64> = .None
+    gzip: Option<u64> = .None
+    identity: Option<u64> = .None
+    any: Option<u64> = .None
+}
+
+fn weight(param: str) -> u64 {
+    let .Ok(pair) = (try param.split_once("=")) else { return 0 }
+    if std.text.ascii_lower_str(pair.before.trim()) != "q" { return 0 }
+    let v = pair.after.trim()
+    if v == "1" { return 1000 }
+    if v.len() > 5 || !(v.starts_with("0.") || v.starts_with("1.")) { return 0 }
+    let q = if v.starts_with("1.") { 1000u64 } else { 0u64 }
+    let factor = 100u64
+    for i in 2..v.len() {
+        let b = v.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        q += (b - 48).to_u64() * factor
+        factor /= 10
+    }
+    if q <= 1000 { q } else { 0 }
+}
+
+fn Encodings.add(mut e: Encodings, value: str) {
+    for item in value.split(",") {
+        let (name, q) = if (try item.split_once(";")).ok() is .Some(p) {
+            (std.text.ascii_lower_str(p.before.trim()), weight(p.after))
+        } else { (std.text.ascii_lower_str(item.trim()), 1000u64) }
+        match name {
+            "br" => e.br = .Some(std.num.min(e.br ?? q, q)),
+            "gzip" | "x-gzip" => e.gzip = .Some(std.num.min(e.gzip ?? q, q)),
+            "identity" => e.identity = .Some(std.num.min(e.identity ?? q, q)),
+            "*" => e.any = .Some(std.num.min(e.any ?? q, q)),
+            _ => (),
+        }
+    }
+}
+
+pub fn Encodings.choose(e: Encodings, has_br: bool, has_gzip: bool) -> Encoding {
+    let br = if has_br { e.br ?? e.any ?? 0 } else { 0u64 }
+    let gzip = if has_gzip { e.gzip ?? e.any ?? 0 } else { 0u64 }
+    let plain = e.identity ?? e.any ?? 0
+    if br > 0 && br >= gzip && br >= plain { return .Brotli }
+    if gzip > 0 && gzip >= plain { return .Gzip }
+    if plain == 0 && (e.identity is .Some(_) || e.any is .Some(_)) { return .None }
+    .Identity
+}
+
+test "Accept-Encoding respects repeated exclusions, wildcard, malformed weights and available assets" {
+    let examples: Vec<(str, Encoding)> = [
+        ("*", .Brotli), ("br;q=0.1", .Brotli), ("gzip, br", .Brotli),
+        ("gzip ; Q=1.000", .Gzip), ("x-gzip", .Gzip), ("br;q=0.2, gzip;q=0.3", .Gzip),
+        ("br;q=0, *", .Gzip), ("br;q=abc, *", .Gzip), ("br;q=0, gzip, identity;q=0", .Gzip),
+        ("", .Identity), ("gzip;q=1.001", .Identity), ("gzip;q=0.1234", .Identity),
+        ("gzip;q=1;q=0", .Identity), ("br;q=0.4, gzip;q=0.5, identity", .Identity),
+        ("gzip\r\nAccept-Encoding: x-gzip;q=0", .Identity), ("*;q=0, identity", .Identity),
+        ("*;q=0", .None), ("identity;q=0", .None), ("br, gzip\r\nAccept-Encoding: br;q=0", .Gzip),
+    ]
+    for pair in examples {
+        let .Request { request, .. } = parse("GET / HTTP/1.1\r\nAccept-Encoding: ${pair.0}\r\n\r\n") else { assert false; return }
+        assert request.encodings.choose(true, true) == pair.1
+    }
+    let e = Encodings {}
+    e.add("br, gzip;q=0.5, identity;q=0")
+    assert e.choose(false, true) == .Gzip && e.choose(false, false) == .None
+}
