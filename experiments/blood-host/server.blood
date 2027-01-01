@@ -19,6 +19,8 @@ const MS: u64 = 1_000_000
 const CAPTURE_EVERY: u64 = 16_600_000
 const IDLE_RELEASE: u64 = 5000 * MS
 const RECENT: u64 = 20 * MS
+/// How often Windows is asked whether a still monitor changed.
+const WIN_LOOK_EVERY: u64 = 8 * MS
 /// How soon the compositor hands over an image that has changed.
 const ANSWERS_WITHIN: u64 = 5 * MS
 /// How long after the last viewer left the next is taken for the same one.
@@ -97,6 +99,8 @@ pub struct Server {
     win_cap: u64 = 0
     win_mons: Vec<[i32; 4]>
     win_back: Vec<u64>
+    /// When each monitor was last asked for a picture and had nothing new.
+    win_still: Vec<u64>
     win_timer: bool = false
     win_clip_seq: u32 = 0
     win_cursor: i32 = -1
@@ -986,6 +990,7 @@ fn Server.lose(mut s: Server, why: str) needs { std.os.Libc, std.sys.Stdio, peek
         }
         s.win_mons.clear()
         s.win_back.clear()
+        s.win_still.clear()
         return
     }
     if s.wayland.take() is .Some(w) {
@@ -1016,6 +1021,7 @@ pub fn Server.find_screens(mut s: Server, now: u64) needs { std.sys.Unix, std.sy
         s.win_cap = h
         s.win_mons = []
         s.win_back = Vec.filled(n, 0u64)
+        s.win_still = Vec.filled(n, 0u64)
         s.screens = []
         s.captured_at = Vec.filled(n, 0u64)
         s.watched_at = Vec.filled(n, 0u64)
@@ -1147,7 +1153,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
             any_watched = true
             s.watched_at[i] = now
         }
-        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY {
+        if (room ?? std.u64.MAX) <= now && now >= s.captured_at[i] + CAPTURE_EVERY && now >= s.win_still[i] + WIN_LOOK_EVERY {
             let mb = s.win_mons[i]
             let w = mb[2].to_u64()
             let h = mb[3].to_u64()
@@ -1166,6 +1172,7 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                     let due = s.captured_at[i] + CAPTURE_EVERY
                     s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
                 } else if got == 0 {
+                    s.win_still[i] = now
                     // Nothing new since the last picture. Only the first such
                     // answer counts: were it moved on with each, the sharp
                     // pass would wait for ever.
@@ -1237,8 +1244,8 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
         if s.win_cap == 0 && s.clients.len() > 0 { at = std.num.min(at, s.retry_at) }
         for i in 0..s.screens.len() {
             let (watched, room) = s.demand(i, now)
-            if room is .Some(from) { at = std.num.min(at, std.num.max(from, s.captured_at[i] + CAPTURE_EVERY)) }
-            if watched { at = std.num.min(at, now + 8 * MS) }
+            if room is .Some(from) { at = std.num.min(at, std.num.max(std.num.max(from, s.captured_at[i] + CAPTURE_EVERY), s.win_still[i] + WIN_LOOK_EVERY)) }
+            if watched { at = std.num.min(at, now + WIN_LOOK_EVERY) }
         }
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
         if s.clients.len() > 0 { at = std.num.min(at, now + 50 * MS) }

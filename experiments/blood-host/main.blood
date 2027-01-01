@@ -381,6 +381,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         preview_tables: [],
         win_mons: [],
         win_back: [],
+        win_still: [],
     }
     if !f.view_only && std.os.target() is .Linux {
         let opened = try peek.keys.open()
