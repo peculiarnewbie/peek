@@ -606,14 +606,20 @@ pub fn Link.watches(l: Link) -> Vec<u64> {
 pub fn Link.flush(mut l: Link, mut poll: std.sys.Poller, token: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.os.Libc, peek.win.Win } {
     if std.os.target() is .Windows {
         if l.win_proc == 0 || l.out.len() == 0 { return }
-        let n = peek.win.Win.proc_write(l.win_proc, l.out)
-        if n > 0 { l.out.consume(n.to_u64()) }
-        else if n < 0 { l.out.clear() }
+        let at = 0u64
+        while at < l.out.len() && at < TURN {
+            let n = peek.win.Win.proc_write(l.win_proc, l.out.view_range(at, l.out.len()))
+            if n < 0 { l.out.clear(); return }
+            if n == 0 { break }
+            at += n.to_u64()
+        }
+        l.out.consume(at)
         if l.out.len() > MAX_WAITING {
             l.note("it does not read what it is sent; ending it", true)
             l.out.clear()
             peek.win.Win.proc_close(l.win_proc, 1)
             l.win_proc = 0
+            l.detach(mut poll)
         }
         return
     }
@@ -697,10 +703,20 @@ test "a program is started, answers, and is started again when it ends" {
         let message = if std.os.target() is .Windows { "cannot start: /no/such/program" } else { "cannot start: there is no /no/such/program" }
         assert !l.running() && l.ended == message
         l.program.words = if std.os.target() is .Windows {
-            ["${l.program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 100"]
+            ["${l.program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 2"]
         } else { ["sleep", "100"] }
         l.start(mut poll, 0, std.sys.Clock.now())
         assert l.running()
+        if std.os.target() is .Windows {
+            // More than the pipe can hold. The sleeping child never reads.
+            let message: Vec<u8> = Vec.zeroed_u8(1 << 20)
+            l.text(7, message)
+            l.flush(mut poll, 0)
+            let left = l.out.len()
+            assert left > 0 && left < message.len()
+            l.flush(mut poll, 0)
+            assert l.out.len() == left
+        }
         l.stop(mut poll)
         assert !l.running()
     }

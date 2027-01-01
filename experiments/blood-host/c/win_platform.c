@@ -535,7 +535,11 @@ uint64_t peek_win_proc_spawn(
     sa.bInheritHandle = TRUE;
 
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    // A provider busy writing its own reply may not read our input yet.
+    // Never let a full pipe block the host's event loop.
+    DWORD mode = PIPE_NOWAIT;
     if (!CreatePipe(&in_r, &in_w, &sa, 256 * 1024) ||
+        !SetNamedPipeHandleState(in_w, &mode, NULL, NULL) ||
         !CreatePipe(&out_r, &out_w, &sa, 256 * 1024) ||
         !CreatePipe(&err_r, &err_w, &sa, 64 * 1024)) {
         close_h(&in_r); close_h(&in_w); close_h(&out_r); close_h(&out_w); close_h(&err_r); close_h(&err_w);
@@ -595,8 +599,12 @@ int64_t peek_win_proc_write(uint64_t h, const uint8_t *data, size_t len) {
     if (!h) return -1;
     WinChild *ch = (WinChild *)(uintptr_t)h;
     if (!ch->in_w) return -1;
+    // A nonblocking write larger than the pipe quota can make no progress
+    // even on an empty pipe. Keep each request below the quota.
+    if (len > 65536) len = 65536;
     DWORD written = 0;
-    if (!WriteFile(ch->in_w, data, (DWORD)len, &written, NULL)) return -1;
+    if (!WriteFile(ch->in_w, data, (DWORD)len, &written, NULL))
+        return GetLastError() == ERROR_NO_DATA ? 0 : -1;
     return (int64_t)written;
 }
 
