@@ -115,21 +115,32 @@ static int desk_name(HDESK d, wchar_t *buf, DWORD bytes) {
     return GetUserObjectInformationW(d, UOI_NAME, buf, bytes, &needed) ? 1 : 0;
 }
 
-int32_t peek_win_desktop_follow(void) {
+static volatile LONG epoch = 1;
+static BOOL console_child;
+
+// During capture reuse the input-desktop lookup we already do each turn.
+// A change, including away and back, invalidates the entire captured state.
+static int follow(uint64_t expected) {
     HDESK input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-    if (!input) return 0;
+    if (!input) return -1;
     wchar_t wanted[128] = {0}, cur[128] = {0};
     HDESK cur_d = GetThreadDesktop(GetCurrentThreadId());
     int ok_w = desk_name(input, wanted, sizeof(wanted));
     int ok_c = cur_d ? desk_name(cur_d, cur, sizeof(cur)) : 0;
-    if (!ok_w || (ok_c && wcscmp(wanted, cur) == 0) || !SetThreadDesktop(input)) {
+    if (!ok_w || (expected && ((expected >> 1) != (DWORD)epoch ||
+            _wcsicmp(wanted, (expected & 1) ? L"Winlogon" : L"Default")))) {
         CloseDesktop(input);
-        return 0;
+        return -1;
     }
+    if (ok_c && !wcscmp(wanted, cur)) { CloseDesktop(input); return 0; }
+    if (!SetThreadDesktop(input)) { CloseDesktop(input); return -1; }
     if (g_opened_desk) CloseDesktop(g_opened_desk);
     g_opened_desk = input;
     return 1;
 }
+
+int32_t peek_win_desktop_follow(void) { return follow(0) > 0; }
+int32_t peek_win_capture_desktop(uint64_t expected) { return expected && follow(expected) >= 0; }
 
 int32_t peek_win_is_system(void) {
     HANDLE tok = NULL;
@@ -169,13 +180,24 @@ int32_t peek_win_is_elevated(void) {
 }
 
 int32_t peek_win_foreground_elevated(void) {
-    if (peek_win_is_elevated()) return 0;
+    static int elevated = -1;
+    static DWORD previous;
+    static ULONGLONG expires;
+    static int blocked;
+    if (elevated < 0) elevated = peek_win_is_elevated();
+    if (elevated) return 0;
     HWND fg = GetForegroundWindow();
     if (!fg) return 0;
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     if (pid == 0 || pid == GetCurrentProcessId()) return 0;
-    return proc_is_elevated(pid);
+    ULONGLONG now = GetTickCount64();
+    if (pid != previous || now >= expires) {
+        blocked = proc_is_elevated(pid);
+        previous = pid;
+        expires = now + 500;
+    }
+    return blocked;
 }
 
 // 0 = ready, 1 = needs service, 2 = needs policy
@@ -195,7 +217,7 @@ int32_t peek_win_sas_state(int32_t is_service) {
 }
 
 int32_t peek_win_send_sas(void) {
-    HMODULE mod = LoadLibraryW(L"sas.dll");
+    HMODULE mod = LoadLibraryExW(L"sas.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return 0;
     typedef void (WINAPI *fn_SendSAS)(BOOL);
     fn_SendSAS fn = (fn_SendSAS)GetProcAddress(mod, "SendSAS");
@@ -217,6 +239,9 @@ int32_t peek_win_elevate_ps(const uint8_t *params, size_t len) {
     SHELLEXECUTEINFOW info = { sizeof(info) };
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     info.lpVerb = peek_win_is_elevated() ? L"open" : L"runas";
+    wchar_t sys[MAX_PATH];
+    if (!GetSystemDirectoryW(sys, MAX_PATH)) return -ERROR_PATH_NOT_FOUND;
+    info.lpDirectory = sys;
     info.lpFile = exe;
     info.lpParameters = wparams;
     info.nShow = SW_HIDE;
@@ -470,6 +495,8 @@ static void close_h(HANDLE *h) {
     }
 }
 
+#include "win_service.h"
+
 // Merge each UTF-8 NAME=value into the sorted Windows environment block.
 // Windows looks up names case-insensitively and uses the first duplicate.
 // NUL delimiters let settings contain newlines without creating new entries.
@@ -553,18 +580,27 @@ uint64_t peek_win_proc_spawn(
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_r;
-    si.hStdOutput = out_w;
-    si.hStdError = err_w;
+    STARTUPINFOEXW si = {0};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_r;
+    si.StartupInfo.hStdOutput = out_w;
+    si.StartupInfo.hStdError = err_w;
+    HANDLE permitted[] = {in_r, out_w, err_w};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    si.lpAttributeList = malloc(size);
+    BOOL initialized = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (wenv ? CREATE_UNICODE_ENVIRONMENT : 0);
-    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, flags, wenv, wcwd, &si, &pi);
+    BOOL ok = initialized && UpdateProcThreadAttribute(si.lpAttributeList, 0,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, permitted, sizeof(permitted), NULL, NULL) &&
+        CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, flags | EXTENDED_STARTUPINFO_PRESENT,
+                       wenv, wcwd, &si.StartupInfo, &pi);
+    if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
+    free(si.lpAttributeList);
     close_h(&in_r); close_h(&out_w); close_h(&err_w);
     free(wcmd); free(wcwd); free(wenv);
     if (!ok) {
@@ -577,10 +613,15 @@ uint64_t peek_win_proc_spawn(
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
         memset(&jli, 0, sizeof(jli));
         jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof(jli));
-        AssignProcessToJobObject(job, pi.hProcess);
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof(jli)) ||
+            !AssignProcessToJobObject(job, pi.hProcess)) close_h(&job);
     }
-    ResumeThread(pi.hThread);
+    if (!job || ResumeThread(pi.hThread) == (DWORD)-1) {
+        TerminateProcess(pi.hProcess, 1);
+        close_h(&pi.hThread); close_h(&pi.hProcess); close_h(&job);
+        close_h(&in_w); close_h(&out_r); close_h(&err_r);
+        return 0;
+    }
     CloseHandle(pi.hThread);
 
     WinChild *ch = (WinChild *)calloc(1, sizeof(WinChild));
@@ -647,6 +688,13 @@ int32_t peek_win_proc_poll_exit(uint64_t h) {
 void peek_win_proc_close(uint64_t h, uint32_t kill_it) {
     if (!h) return;
     WinChild *ch = (WinChild *)(uintptr_t)h;
+    if (kill_it == 2 && ch->proc) {
+        // Let the screen worker release held input on EOF. Closing the read
+        // side also wakes one blocked in a large picture write.
+        close_h(&ch->in_w);
+        close_h(&ch->out_r);
+        if (WaitForSingleObject(ch->proc, 500) == WAIT_OBJECT_0) kill_it = 0;
+    }
     if (kill_it && ch->proc) {
         TerminateProcess(ch->proc, 1);
         WaitForSingleObject(ch->proc, 2000);

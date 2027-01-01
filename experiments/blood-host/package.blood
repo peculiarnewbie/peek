@@ -26,7 +26,7 @@ Package {
             c_flags: ["-O3"]
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]
-            libs: ["peek_vpx", "peek_webp", "peek_brotli", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+            libs: ["peek_vpx", "peek_webp", "peek_brotli", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
         }
     }
 }
