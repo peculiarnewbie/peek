@@ -29,7 +29,35 @@ static BOOL fake_end(HANDLE h, UINT code) {
 #define IsWellKnownSid(s,k) (service == 1)
 #define TerminateProcess fake_end
 #define CloseHandle(h) TRUE
+static int sends, bind_error, send_error, closed, pauses;
+static int fake_bind(const struct sockaddr_in *a) {
+    assert(a->sin_family == AF_INET && !a->sin_port && ntohl(a->sin_addr.s_addr) == 0xc0a80103);
+    return bind_error;
+}
+static int fake_send(const struct sockaddr_in *a, int len) {
+    assert(ntohs(a->sin_port) == 9 && len == 102);
+    assert(ntohl(a->sin_addr.s_addr) == (sends % 2 ? INADDR_BROADCAST : 0xc0a801ff));
+    sends++;
+    return send_error ? -1 : len;
+}
+#define socket(a,b,c) 7
+#define bind(s,a,n) fake_bind((const struct sockaddr_in *)(a))
+#define setsockopt(s,l,o,v,n) (assert(l == SOL_SOCKET && o == SO_BROADCAST && *(v)), 0)
+#define sendto(s,p,n,f,a,z) fake_send((const struct sockaddr_in *)(a),n)
+#define closesocket(s) (++closed)
+#define Sleep(ms) (assert((ms) == 50), ++pauses)
 #include "../c/win_platform.c"
+
+static void broadcasts(void) {
+    uint8_t packet[102] = {0};
+    bind_error = 1;
+    assert(!peek_win_send_wol(0xc0a80103,0xc0a801ff,packet,102) && !sends && closed == 1);
+    bind_error = 0;
+    send_error = 1;
+    assert(!peek_win_send_wol(0xc0a80103,0xc0a801ff,packet,102) && sends == 2 && closed == 2);
+    send_error = 0;
+    assert(peek_win_send_wol(0xc0a80103,0xc0a801ff,packet,102) && sends == 8 && closed == 3 && pauses == 4);
+}
 
 static void processes(void) {
     assert(peek_win_proc_end(0,42,1) == 2 && peek_win_proc_end(4,42,1) == 2);
@@ -57,5 +85,6 @@ static void processes(void) {
 
 int main(void) {
     processes();
+    broadcasts();
     puts("Windows provider fakes passed");
 }

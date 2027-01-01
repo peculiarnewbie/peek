@@ -876,20 +876,42 @@ int64_t peek_win_adapters(uint8_t *out, size_t out_cap) {
     return (int64_t)pos;
 }
 
-int32_t peek_win_send_wol(uint32_t dst_ipv4_host, const uint8_t *pkt, size_t len) {
+static int32_t send_wol(uint32_t local, uint32_t dst_ipv4_host, const uint8_t *pkt, size_t len) {
     if (!pkt || len == 0) return 0;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return 0;
     BOOL on = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof(on));
+    struct sockaddr_in src = {0};
+    src.sin_family = AF_INET;
+    src.sin_addr.s_addr = htonl(local);
+    if (bind(s, (const struct sockaddr *)&src, sizeof(src)) ||
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof(on))) {
+        closesocket(s);
+        return 0;
+    }
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(9);
-    dst.sin_addr.s_addr = htonl(dst_ipv4_host);
-    int sent = sendto(s, (const char *)pkt, (int)len, 0, (const struct sockaddr *)&dst, sizeof(dst));
+    int ok = 1;
+    for (int i = 0; i < 3 && ok; ++i) {
+        dst.sin_addr.s_addr = htonl(dst_ipv4_host);
+        ok = sendto(s, (const char *)pkt, (int)len, 0, (const struct sockaddr *)&dst, sizeof(dst)) == (int)len;
+        dst.sin_addr.s_addr = INADDR_BROADCAST;
+        sendto(s, (const char *)pkt, (int)len, 0, (const struct sockaddr *)&dst, sizeof(dst));
+        Sleep(50);
+    }
     closesocket(s);
-    return sent == (int)len ? 1 : 0;
+    return ok;
+}
+
+// A standalone provider has not necessarily run the host's Winsock init.
+int32_t peek_win_send_wol(uint32_t local, uint32_t dst, const uint8_t *pkt, size_t len) {
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data)) return 0;
+    int ok = send_wol(local, dst, pkt, len);
+    WSACleanup();
+    return ok;
 }
 
 // ---- Windows Processes (NtQuerySystemInformation + TerminateProcess) ----

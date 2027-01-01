@@ -153,14 +153,7 @@ fn networks() -> Vec<Net> needs { std.os.Libc, peek.win.Win } {
 fn send_wake(mac: str, local: u32, broadcast: u32) -> bool needs { std.sys.Net, std.os.Libc, peek.win.Win } {
     let packet = magic_packet(mac)
     if std.os.target() is .Windows {
-        let sent = true
-        for _ in 0..3u64 {
-            if !sent { break }
-            sent = peek.win.Win.send_wol(broadcast, packet) != 0
-            let _ = peek.win.Win.send_wol(0xffff_ffff, packet)
-            peek.win.Win.sleep_ms(50)
-        }
-        return sent
+        return peek.win.Win.send_wol(local, broadcast, packet) != 0
     }
     let sock = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(local), 0)) ?? return false
     let sent = (try std.os.set_option(sock, SOL_SOCKET, SO_BROADCAST, 1)) is .Ok(_)

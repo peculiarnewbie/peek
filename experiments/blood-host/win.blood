@@ -283,7 +283,7 @@ pub shareable extern service Win {
     @target(os: "windows") fn wake_timer_close(h: u64) = "peek_win_wake_timer_close";
     @target(os: "windows") fn stay_awake(ms: u32) = "peek_win_stay_awake";
     @target(os: "windows") fn adapters(mut out: [u8]) -> i64 = "peek_win_adapters";
-    @target(os: "windows") fn send_wol(dst_ipv4_host: u32, pkt: [u8]) -> i32 = "peek_win_send_wol";
+    @target(os: "windows") fn send_wol(local: u32, dst_ipv4_host: u32, pkt: [u8]) -> i32 = "peek_win_send_wol";
     @target(os: "windows") fn proc_snapshot(mut out: [u8]) -> i64 = "peek_win_proc_snapshot";
     @target(os: "windows") fn proc_end(pid: u32, start: u64, end_any: u32) -> i32 = "peek_win_proc_end";
     @target(os: "windows") fn capture_open() -> u64 = "peek_win_capture_open";
