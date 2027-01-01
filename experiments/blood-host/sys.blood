@@ -64,7 +64,18 @@ pub fn embedded_asset(name: str) -> Option<std.bytes.Bytes> needs { C } {
 }
 
 /// The peer's IPv4 or IPv6 address on a connected socket.
-pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C } {
+pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } {
+    if std.os.target() is .Windows {
+        // `fd` is an index into Blood's own table there, not a SOCKET that C
+        // could ask about. Blood looks it up, for IPv4 only.
+        let f = std.os.from_raw(fd)
+        let bits = (try std.os.peer_addr(f)).ok()
+        let _ = std.os.into_raw(move f)
+        return match bits {
+            .Some(b) => .Some(.V4(std.sys.Ipv4Addr.from_octets([(b >> 24).to_u8(), (b >> 16 & 255).to_u8(), (b >> 8 & 255).to_u8(), (b & 255).to_u8()]))),
+            .None => .None,
+        }
+    }
     let buf: [u8; 16] = [0; 16]
     let fam = C.peer_ip(fd, mut buf)
     if fam == 4 {
