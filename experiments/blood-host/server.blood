@@ -940,7 +940,8 @@ fn Server.point(mut s: Server, mon: u64, what: Pointer, ms: u32) needs { std.os.
                 peek.win.move_pointer(px, py)
             },
             .Button { button, down } => peek.win.Win.mouse_button(button.to_u32(), if down { 1u32 } else { 0u32 }),
-            .Wheel { dx, dy } => peek.win.Win.mouse_wheel(dx, -dy),
+            // Protocol 4 already uses Windows units, with positive dy up.
+            .Wheel { dx, dy } => peek.win.Win.mouse_wheel(dx, dy),
         }
         return
     }
