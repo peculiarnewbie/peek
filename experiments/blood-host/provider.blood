@@ -549,7 +549,7 @@ pub fn Link.take_offer(mut l: Link, id: str, now: u64) -> Option<(str, str)> {
 pub fn Link.is_open(l: Link, channel: u64) -> bool { l.channels.any({ c => c.id == channel }) }
 
 fn Link.send(mut l: Link, kind: u8, channel: u64, payload: [u8]) {
-    if l.to >= 0 { peek.pipe.push(mut l.out, kind, channel, payload) }
+    if l.to >= 0 || l.win_proc != 0 { peek.pipe.push(mut l.out, kind, channel, payload) }
 }
 
 /// Open a channel, saying `how`, a JSON object.
