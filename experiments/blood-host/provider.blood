@@ -659,7 +659,14 @@ test "a program is started, answers, and is started again when it ends" {
         let poll = std.sys.Poll.open()?
         // Sends back what it is sent, up to the end of the first text; stderr has its folder.
         let script = "pwd >&2; echo $$PEEK_VIEW_ONLY$$X >&2; exec head -c 30"
-        let l = Link.new("echo", "one", Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }, true)
+        let program = Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }
+        if std.os.target() is .Windows {
+            program.dir = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            let shell = "${program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            let echo = "[Console]::Error.WriteLine([Environment]::CurrentDirectory); [Console]::Error.WriteLine($$env:PEEK_VIEW_ONLY + $$env:X); $$r = [IO.BinaryReader]::new([Console]::OpenStandardInput()); [Console]::OpenStandardOutput().Write($$r.ReadBytes(30), 0, 30)"
+            program.words = [shell, "-NoProfile", "-NonInteractive", "-Command", echo]
+        }
+        let l = Link.new("echo", "one", move program, true)
         l.open(7, "{}")
         l.start(mut poll, 0, std.sys.Clock.now())
         l.text(7, b"\"\"")
@@ -668,16 +675,24 @@ test "a program is started, answers, and is started again when it ends" {
         let until = std.sys.Clock.now() + 5 * SECOND
         while l.running() && std.sys.Clock.now() < until {
             l.flush(mut poll, 0)
+            if std.os.target() is .Windows {
+                peek.win.Win.sleep_ms(10)
+                l.poll_win(mut poll, false, std.sys.Clock.now(), mut said)
+                continue
+            }
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100 * MS))?
             for ev in ready { if l.has(ev.token.raw.to_i32()) { l.moved(mut poll, ev.token.raw.to_i32(), false, std.sys.Clock.now(), mut said) } }
         }
         assert said.len() == 1 && said[0] is .Text { channel, payload } && channel == 7 && payload == b"\"\""
-        assert l.log.contains("/usr") && l.log.contains("1y") && l.ended == "exited (exit status: 0)"
+        assert l.log.contains(l.program.dir) && l.log.contains("1y") && l.ended == "exited (exit status: 0)"
         assert l.is_open(7) && (l.due_at() ?? 0) > std.sys.Clock.now()
         l.program.words = ["/no/such/program"]
         l.start(mut poll, 0, std.sys.Clock.now())
-        assert !l.running() && l.ended == "cannot start: there is no /no/such/program"
-        l.program.words = ["sleep", "100"]
+        let message = if std.os.target() is .Windows { "cannot start: /no/such/program" } else { "cannot start: there is no /no/such/program" }
+        assert !l.running() && l.ended == message
+        l.program.words = if std.os.target() is .Windows {
+            ["${l.program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 100"]
+        } else { ["sleep", "100"] }
         l.start(mut poll, 0, std.sys.Clock.now())
         assert l.running()
         l.stop(mut poll)
