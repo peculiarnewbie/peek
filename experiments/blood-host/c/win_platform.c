@@ -317,16 +317,24 @@ void peek_win_key_vk(uint16_t vk, uint32_t down) {
     send_one(&in);
 }
 
-void peek_win_type_utf16(uint16_t unit) {
-    INPUT ins[2];
-    memset(ins, 0, sizeof(ins));
-    ins[0].type = INPUT_KEYBOARD;
-    ins[0].ki.wScan = unit;
-    ins[0].ki.dwFlags = KEYEVENTF_UNICODE;
-    ins[1].type = INPUT_KEYBOARD;
-    ins[1].ki.wScan = unit;
-    ins[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-    SendInput(2, ins, (int)sizeof(INPUT));
+void peek_win_type_utf16(const uint16_t *units, size_t count) {
+    INPUT ins[256] = {0};
+    while (count) {
+        size_t n = count < 128 ? count : 128;
+        // Keep both halves of a surrogate pair in the same SendInput call.
+        if (n < count && (units[n-1] & 0xfc00) == 0xd800) n--;
+        for (size_t i = 0; i < n; i++) {
+            INPUT *down = &ins[i*2];
+            down->type = INPUT_KEYBOARD;
+            down->ki.wScan = units[i];
+            down->ki.dwFlags = KEYEVENTF_UNICODE;
+            down[1] = *down;
+            down[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        }
+        SendInput((UINT)(2*n), ins, (int)sizeof(INPUT));
+        count -= n;
+        units += n;
+    }
 }
 
 void peek_win_virtual_desktop(int32_t *out4) {
