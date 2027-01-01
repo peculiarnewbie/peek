@@ -55,6 +55,13 @@ fn hashed(token: str) -> str { std.enc.hex_str(std.crypto.sha256(token)) }
 /// Write a file other users cannot read, replacing it in one step.
 fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tmp = "$path.tmp"
+    if std.os.target() is .Windows {
+        // Same-volume rename retains the staging directory's private ACL,
+        // including when PEEK_CONFIG_DIR names an existing shared folder.
+        let slash = 0u64
+        for i in 0..path.len() { if path.byte(i) == 47 || path.byte(i) == 92 { slash = i } }
+        tmp = "${path[..slash]}/.peek-blood-private/${path[slash + 1..]}.tmp"
+    }
     // The mode applies only to a file it creates, not to one left over.
     let _ = try std.sys.Fs.remove(tmp)
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
@@ -291,6 +298,7 @@ test "a code lapses, and guessing is stopped" {
 test "pairings outlast a restart" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/x")?
+        if std.os.target() is .Windows { std.sys.Fs.make_dir_all("/x/.peek-blood-private")? }
         let p = Pairing.load("/x")?
         let code = p.new_code(0)?
         let r = p.redeem(code, "a \"b\"", 0, 7)?

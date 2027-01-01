@@ -333,6 +333,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         return wrong("plugin update takes a name and an optional source")?
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
+    if std.os.target() is .Windows && f.port == 9182 { return wrong("port 9182 is reserved for the Rust host")? }
     if f.provider_page != "" && f.command != "--provider" { return wrong("--provider-page requires --provider")? }
     if f.detach && f.command != "" { return wrong("--detach accepts host flags only")? }
     if !web_set { f.web = default_web(peek.update.CHANNEL) }
@@ -351,7 +352,6 @@ fn check_service_args(args: Vec<str>) -> Result<(u16, bool), str> {
             if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
             if std.os.target() is .Windows {
                 if parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek-blood install") }
-                if parsed.port == 9182 { return .Err("port 9182 is reserved for the Rust host") }
             }
             .Ok((parsed.port, parsed.no_token))
         },
@@ -379,6 +379,29 @@ fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
         return "$ad\\peek-blood"
     }
     "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
+}
+
+// Do not change the ACL of an existing caller-supplied parent directory.
+// Protect the default folder before creating any files and repair old secrets.
+fn prepare_private(dir: str) needs { std.sys.Env, std.sys.Fs, peek.win.Win } fails { Error, std.sys.IoError } {
+    let custom = (std.sys.Env.var("PEEK_CONFIG_DIR") ?? "") != ""
+    let existed = std.sys.Fs.exists(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    let stage = "$dir/.peek-blood-private"
+    if !custom || !existed {
+        let code = peek.win.Win.restrict_path(dir, 1)
+        if code != 0 { return wrong("cannot protect $dir (Windows error $code)")? }
+    }
+    std.sys.Fs.make_dir_all(stage)?
+    let protected = peek.win.Win.restrict_path(stage, 1)
+    if protected != 0 { return wrong("cannot protect $stage (Windows error $protected)")? }
+    for name in ["token", "host-id", "local-secret", "clients.json"] {
+        let path = "$dir/$name"
+        if std.sys.Fs.exists(path)? {
+            let code = peek.win.Win.restrict_path(path, 0)
+            if code != 0 { return wrong("cannot protect $path (Windows error $code)")? }
+        }
+    }
 }
 
 fn disk_asset(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
@@ -439,7 +462,8 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         std.sys.Process.ignore_sigpipe()
     }
     let dir = config_dir()
-    std.sys.Fs.make_dir_all(dir)?
+    if std.os.target() is .Windows { prepare_private(dir)? }
+    else { std.sys.Fs.make_dir_all(dir)? }
     if f.no_token && !(peek.http.is_unspecified(f.ip) || peek.http.is_loopback(f.ip) || peek.http.tailnet(f.ip)) {
         return wrong("--no-token accepts only Tailscale connections; --bind ${f.ip.text()} is not a Tailscale address")?
     }
@@ -842,6 +866,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
+            if std.os.target() is .Windows && std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(dir) && dir != "" {
+                if peek.win.Win.config_safe(dir) == 0 { return wrong("choose a separate Blood config directory")? }
+            }
             if std.os.target() is .Windows {
                 if raw_args.len() == 2 && raw_args[0] == "--blood-update-worker" { return peek.update.worker(raw_args[1]) }
                 peek.win.Win.wait_previous()
@@ -978,5 +1005,25 @@ test "Windows launch options and install-owned arguments" {
         assert (try flags(["pair", "--detach"])) is .Err(_)
         assert check_service_args(["--detach"]) is .Err(_) && check_service_args(["--log=x"]) is .Err(_)
         assert check_service_args(["--port=9182"]) is .Err(_)
+    }
+}
+
+test "Windows restricts a scratch directory and existing ordinary files" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, peek.win.Win } {
+            let dir = std.r#test.TempDir.with_prefix("peek-acl-")?
+            let path = "${dir.path()}/普通 file"
+            assert peek.win.Win.config_safe(path) == 1
+            if std.sys.Env.var("APPDATA") is .Some(base) {
+                assert peek.win.Win.config_safe("$base\\unused\\..\\peek\\") == 0
+                assert peek.win.Win.config_safe("$base\\peek-blood") == 1
+            }
+            assert (try std.sys.write_text(path, "fixture")) is .Ok(_)
+            assert peek.win.Win.restrict_path(dir.path(), 1) == 0
+            assert peek.win.Win.restrict_path(path, 0) == 0
+            assert peek.win.Win.restrict_path(path, 1) != 0
+            assert (try std.sys.Fs.read_text(path)).ok() == .Some("fixture")
+            dir.close_quiet()
+        }
     }
 }

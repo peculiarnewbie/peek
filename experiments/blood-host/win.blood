@@ -220,6 +220,8 @@ pub fn install_binary_path(local_app_data: str) -> str {
 }
 
 pub shareable extern service Win {
+    @target(os: "windows") fn config_safe(path: [u8]) -> i32 = "peek_win_config_safe";
+    @target(os: "windows") fn restrict_path(path: [u8], directory: i32) -> i32 = "peek_win_private";
     @target(os: "windows") fn replace_process(cmd: [u8]) -> i32 = "peek_win_replace_process";
     @target(os: "windows") fn wait_previous() = "peek_win_wait_previous";
     @target(os: "windows") fn tool(cmd: [u8], timeout: u32, mut out: [u8]) -> i32 = "peek_win_tool";
