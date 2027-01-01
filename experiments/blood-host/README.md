@@ -119,7 +119,7 @@ and optional saved provider announcement without running it.
 - Self-update, rollback and in-place `execve` restart (`peek-blood update`,
   `peek-blood restart`, `POST /api/update`, `POST /api/restart`), verifying
   `SHA256SUMS` and `--version` before swapping.
-- Full Windows parity (`win.blood` + `c/win_platform.c`, wired under
+- Windows support (`win.blood` + `c/win_platform.c`, wired under
   `Ffi.windows` in `package.blood` and across `server`, `film`, `pipe`,
   `provider`, `plugins`, `vitals`, `power`, `files`, `processes`, `install`,
   `update`, and `tailscale`): DXGI Desktop Duplication + GDI first-frame
@@ -128,8 +128,8 @@ and optional saved provider announcement without running it.
   typing, cursor shape sync, Win32 clipboard, JobObject-supervised child
   providers, native vitals (`GetSystemTimes`/`GlobalMemoryStatusEx`), power
   (S3/Modern standby, wake timers, `GetAdaptersAddresses`, UDP WoL), processes
-  (`NtQuerySystemInformation`/`TerminateProcess`), `schtasks`/`netsh` install
-  and uninstall, detached self-update restart, and Tailscale discovery. Cross-target
+  (`NtQuerySystemInformation`/`TerminateProcess`), elevated PowerShell logon task
+  and firewall setup, detached self-update restart, and Tailscale discovery. Cross-target
   LLVM IR emission (`--target x86_64-pc-windows-msvc --emit ir`) compiles cleanly
   into 73 shards + `bootstrap.ps1` with zero reachable Linux-only symbols.
   Built and run natively too: see [Windows](#windows) for what does not work yet.
@@ -230,6 +230,19 @@ on it. The times are from opening the page, over loopback, where bytes are free:
 | one small change | 286 KB: blurry at 147 ms, sharp at 212 ms | 6 KB: first picture at 176 ms, complete at 181 ms |
 
 ## Windows
+
+The Windows logon task and firewall rule are both named `peek-blood`.
+The task runs `%LOCALAPPDATA%\Programs\peek-blood\peek-blood.exe` at the
+user's highest available level with `--detach` and a log under
+`%APPDATA%\peek-blood`. Port 9320 is the default and 9182 is reserved for
+the Rust host. Give host flags after `install`. Reinstalling checks the
+saved flags against the task. Use `install --defaults` to discard them.
+Uninstall leaves the profile and log intact. There is no SYSTEM service.
+
+The Windows updater requires a Blood build identifying itself as
+`peek-blood VERSION`. A Rust release cannot safely take over this task.
+Use `PEEK_UPDATE_URL` with a Blood release directory containing
+`version.json`, `SHA256SUMS` and `peek-win32-x64.exe`.
 
 Build the static encoders once with `python scripts/win-codecs.py` before
 running Blood on Windows. [WINDOWS.md](WINDOWS.md) covers the tools,

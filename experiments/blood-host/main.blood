@@ -319,13 +319,17 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
 }
 
 /// Validate flags meant for a background installed peek-blood.
-fn check_service_args(args: Vec<str>) -> Result<(), str> {
+fn check_service_args(args: Vec<str>) -> Result<(u16, bool), str> {
     match try flags(args) {
         .Err(Error.Usage { why }) => .Err("not a valid flag for peek-blood: $why"),
         .Ok(parsed) => {
             if parsed.command != "" { return .Err("`peek-blood install` takes flags for peek-blood, not another command") }
             if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
-            .Ok(())
+            if std.os.target() is .Windows {
+                if parsed.log.len() > 0 { return .Err("--log is set by peek-blood install") }
+                if parsed.port == 9182 { return .Err("port 9182 is reserved for the Rust host") }
+            }
+            .Ok((parsed.port, parsed.no_token))
         },
     }
 }
@@ -866,7 +870,9 @@ test "flags are read, and wrong ones refused" {
     assert pr.command == "pair" && pr.serve_port == .Some(8443u16)
     let up = flags(["update", "--channel", "stable", "--check", "--no-restart"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
     assert up.command == "update" && up.channel == .Some("stable") && up.check && up.no_restart && !up.rollback
-    assert check_service_args(["--view-only", "--port", "9321"]) is .Ok(())
+    assert check_service_args(["--view-only", "--port", "9321"]) == .Ok((9321, false))
+    assert check_service_args([]) == .Ok((9320, false))
+    assert check_service_args(["--port=9888", "--no-token"]) == .Ok((9888, true))
     assert check_service_args(["--no-tokn"]) is .Err(_) && check_service_args(["pair"]) is .Err(_)
     assert (try flags(["unpair"])) is .Err(_)
     assert (try flags(["--port"])) is .Err(_) && (try flags(["--port", "70000"])) is .Err(_) && (try flags(["--veiw-only"])) is .Err(_)

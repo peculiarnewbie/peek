@@ -219,25 +219,6 @@ pub fn install_binary_path(local_app_data: str) -> str {
     "$base\\Programs\\peek-blood\\peek-blood.exe"
 }
 
-/// Arguments for `schtasks` to register the per-user logon task on Windows.
-pub fn logon_task_args(exe_path: str, service_flags: Vec<str>) -> Vec<str> {
-    let tr = "\"$exe_path\""
-    for a in service_flags {
-        tr.push(" ")
-        if a.contains(" ") || a.contains("\"") { tr.push("\"$a\"") } else { tr.push(a) }
-    }
-    ["/Create", "/F", "/TN", "peek-blood", "/SC", "ONLOGON", "/RL", "LIMITED", "/TR", tr]
-}
-
-/// Arguments for `netsh advfirewall` to open the private-network TCP port.
-pub fn firewall_rule_args(port: u16) -> Vec<str> {
-    [
-        "advfirewall", "firewall", "add", "rule",
-        "name=peek-blood", "dir=in", "action=allow", "protocol=TCP",
-        "localport=$port", "profile=private",
-    ]
-}
-
 pub shareable extern service Win {
     @target(os: "windows") fn init() = "peek_win_init";
     @target(os: "windows") fn stop_requested() -> i32 = "peek_win_stop_requested";
@@ -397,10 +378,7 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
     assert normalize_virtual_desktop(0, 540, -1920, 0, 3840, 1080) == (32776, 32798)
 
     assert install_binary_path("C:\\Users\\Me\\AppData\\Local\\") == "C:\\Users\\Me\\AppData\\Local\\Programs\\peek-blood\\peek-blood.exe"
-    let task = logon_task_args("C:\\peek-blood.exe", ["--port", "9320"])
-    assert task[0] == "/Create" && task[9] == "\"C:\\peek-blood.exe\" --port 9320"
-    let fw = firewall_rule_args(9320)
-    assert fw.contains("localport=9320") && fw.contains("profile=private")
+    assert format_cmdline(["--client", "D:\\a b\\é\\", "a\"b", ""]) == "--client \"D:\\a b\\é\\\\\" \"a\\\"b\" \"\""
 }
 
 test "Windows extended function, international, browser and keypad codes match Rust" {
