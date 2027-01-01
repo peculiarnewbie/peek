@@ -300,6 +300,9 @@ fn how(status: i32) -> str { if status & 0x7f == 0 { "exited (exit status: ${sta
 pub fn Link.poll_win(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: u64, mut said: Vec<Said>)
     needs { std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
     if !(std.os.target() is .Windows) || l.win_proc == 0 { return }
+    // A provider can write its last reply and exit between checking the
+    // pipe and checking its handle. Observe exit before draining the pipes.
+    let code = peek.win.Win.proc_poll_exit(l.win_proc)
     let ebuf: Vec<u8> = Vec.zeroed_u8(8192)
     for _ in 0..8u64 {
         let n = peek.win.Win.proc_read_err(l.win_proc, mut ebuf)
@@ -340,8 +343,7 @@ pub fn Link.poll_win(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: 
         l.note("its output is not peek messages, so peek stopped reading it. It began ${std.json.encode(began)}.", true)
     }
     l.inbox.consume(at)
-    let code = peek.win.Win.proc_poll_exit(l.win_proc)
-    if code >= 0 || bad {
+    if (code >= 0 && taken < TURN) || bad {
         l.end_line()
         l.detach(mut poll)
         l.ended = "exited (exit status: $code)"
