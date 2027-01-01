@@ -131,7 +131,7 @@ pub fn Screen.tile(s: Screen, t: u64) -> (u64, u64, u64, u64) {
 /// for what merely moved. `transform` is the Wayland `wl_output::transform`
 /// (0..=7) to apply when the buffer is still in physical panel orientation.
 /// Returns whether any tile really changed.
-pub fn Screen.update(mut s: Screen, film: peek.film.Film, place: u64, shape: peek.wayland.Shape, damage: Vec<peek.wayland.Rect>, transform: i32, y_invert: bool, scrolls: bool, now: u64) -> bool {
+pub fn Screen.update(mut s: Screen, film: peek.film.Film, place: u64, shape: peek.wayland.Shape, damage: [peek.wayland.Rect], transform: i32, y_invert: bool, scrolls: bool, now: u64) -> bool {
     let raw_w = shape.w.to_u64()
     let raw_h = shape.h.to_u64()
     let raw_stride = shape.stride.to_u64()
@@ -658,7 +658,7 @@ fn Screen.try_move_2d(mut s: Screen, old: [u8], px: [u8], dx: i64, dy: i64, box:
     s.probe = .Found
 }
 
-priv fn bounds(damage: Vec<peek.wayland.Rect>, w: u64, h: u64) -> (u64, u64, u64, u64) {
+priv fn bounds(damage: [peek.wayland.Rect], w: u64, h: u64) -> (u64, u64, u64, u64) {
     let x0 = w
     let y0 = h
     let x1: u64 = 0

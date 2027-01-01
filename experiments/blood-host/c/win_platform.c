@@ -964,6 +964,7 @@ typedef struct {
     IDXGIOutputDuplication *dup;
     ID3D11Texture2D *staging;
     DXGI_MODE_ROTATION rotation;
+    RECT previous;       // damage on the last successful DXGI picture
     int seeded;          // GDI or duplication has given a picture since the last release
     HANDLE opening;      // the thread creating `dev` and `ctx`, which are its own until it ends
     int catch_up;        // what changed while `dev` was being created is still to be looked at
@@ -1163,15 +1164,51 @@ static void rotate_frame(const WinOutput *o, uint32_t *out, const D3D11_MAPPED_S
     }
 }
 
+// Screen compares the enclosing rectangle. Include move destinations as
+// well as dirty pixels, taking both directly from the new texture. If the
+// metadata is missing, too large or invalid, take the whole picture.
+static RECT frame_damage(WinOutput *o, RECT full) {
+    DXGI_OUTDUPL_MOVE_RECT moves[64];
+    RECT dirty[64], area = {0};
+    UINT nm, nd;
+    if (FAILED(IDXGIOutputDuplication_GetFrameMoveRects(o->dup, sizeof(moves), moves, &nm)) ||
+        FAILED(IDXGIOutputDuplication_GetFrameDirtyRects(o->dup, sizeof(dirty), dirty, &nd)) ||
+        nm > sizeof(moves) || nm % sizeof(*moves) || nd > sizeof(dirty) || nd % sizeof(*dirty))
+        return full;
+    for (UINT i = 0; i < nm / sizeof(*moves); i++)
+        UnionRect(&area, &area, &moves[i].DestinationRect);
+    for (UINT i = 0; i < nd / sizeof(*dirty); i++)
+        UnionRect(&area, &area, &dirty[i]);
+    if (!IntersectRect(&area, &area, &full)) return full;
+    return area;
+}
+
+static void copy_frame(const WinOutput *o, uint8_t *out, const D3D11_MAPPED_SUBRESOURCE *map, RECT area) {
+    // The back buffer is two pictures old. Staging is current everywhere,
+    // so read both changes from it. Only this picture's damage needs diffing.
+    RECT copy;
+    UnionRect(&copy, &area, &o->previous);
+    size_t left = (size_t)copy.left * 4, bytes = (size_t)(copy.right - copy.left) * 4;
+    for (LONG y = copy.top; y < copy.bottom; y++) {
+        memcpy(out + (size_t)y * o->w * 4 + left,
+               (const uint8_t *)map->pData + (size_t)y * map->RowPitch + left, bytes);
+    }
+}
+
 // Acquire a BGRX frame into `out` (tight stride `w * 4`).
 // Returns: >0 bytes written, 0 on timeout (no change), -1 on error (re-open).
-int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout_ms, uint8_t *out, size_t out_cap) {
+int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout_ms, uint8_t *out, size_t out_cap, uint32_t *damage) {
     if (!handle || !out) return -1;
     WinCapture *c = (WinCapture *)(uintptr_t)handle;
     if (idx >= c->count) return -1;
     WinOutput *o = &c->outs[idx];
     size_t need = (size_t)o->w * (size_t)o->h * 4u;
     if (need > out_cap) return -1;
+
+    RECT full = { 0, 0, (LONG)o->w, (LONG)o->h };
+    damage[0] = damage[1] = 0;
+    damage[2] = o->w;
+    damage[3] = o->h;
 
     // A mode change while idle cannot invalidate a duplication we dropped.
     if (!o->dup && !o->opening) {
@@ -1236,7 +1273,13 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         IDXGIOutputDuplication_ReleaseFrame(o->dup);
         return -1;
     }
+    // The first real frame must replace GDI in full, even if DXGI reports
+    // only a tiny change made since duplication started.
+    RECT area = full;
+    if (o->staging && o->rotation == DXGI_MODE_ROTATION_IDENTITY && info.TotalMetadataBufferSize)
+        area = frame_damage(o, full);
     if (!o->staging) {
+        o->previous = full;
         td.Usage = D3D11_USAGE_STAGING;
         td.BindFlags = 0;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -1249,8 +1292,15 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         }
     }
 
-    ID3D11DeviceContext_CopyResource(o->ctx, (ID3D11Resource *)o->staging, (ID3D11Resource *)tex);
+    if (EqualRect(&area, &full)) {
+        ID3D11DeviceContext_CopyResource(o->ctx, (ID3D11Resource *)o->staging, (ID3D11Resource *)tex);
+    } else {
+        D3D11_BOX box = { area.left, area.top, 0, area.right, area.bottom, 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(o->ctx, (ID3D11Resource *)o->staging, 0,
+            box.left, box.top, 0, (ID3D11Resource *)tex, 0, &box);
+    }
     ID3D11Texture2D_Release(tex);
+    if (FAILED(IDXGIOutputDuplication_ReleaseFrame(o->dup))) return -1;
 
     D3D11_MAPPED_SUBRESOURCE map;
     hr = ID3D11DeviceContext_Map(o->ctx, (ID3D11Resource *)o->staging, 0, D3D11_MAP_READ, 0, &map);
@@ -1259,16 +1309,18 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         if (o->rotation >= DXGI_MODE_ROTATION_ROTATE90) {
             rotate_frame(o, (uint32_t *)out, &map);
         } else {
-            for (uint32_t y = 0; y < o->h; y++) {
-                memcpy(out + (size_t)y * o->w * 4u, (const uint8_t *)map.pData + (size_t)y * map.RowPitch, (size_t)o->w * 4u);
-            }
+            copy_frame(o, out, &map, area);
         }
+        o->previous = area;
+        damage[0] = area.left;
+        damage[1] = area.top;
+        damage[2] = area.right - area.left;
+        damage[3] = area.bottom - area.top;
         ID3D11DeviceContext_Unmap(o->ctx, (ID3D11Resource *)o->staging, 0);
         o->seeded = 1;
         o->catch_up = 0;
         written = (int64_t)need;
     }
-    IDXGIOutputDuplication_ReleaseFrame(o->dup);
     return written;
 }
 
