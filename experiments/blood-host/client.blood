@@ -15,6 +15,10 @@ pub struct Client {
     live: bool = false
     /// Close once `out` is sent.
     closing: bool = false
+    /// When a socket being closed was first seen so, or 0.
+    closed_at: u64 = 0
+    /// When the request now arriving began, or the connection did.
+    waiting_since: u64
     dead: bool = false
     /// The poller watches for room to write.
     wants_write: bool = false
@@ -158,7 +162,7 @@ pub struct Upload {
 
 pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
     Client {
-        fd, ip, heard_at: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        fd, ip, heard_at: now, waiting_since: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
         link: peek.link.Link.new(peek.link.View {}, now), shared: peek.frame.Shared.new(),
         video: peek.video.Stream.new(), hot_streak: [],
         dirty: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
@@ -174,6 +178,43 @@ pub fn Client.close_video(mut c: Client) needs { peek.video.Codec } {
 
 /// A socket is open: a viewer's, or that of a provider's page.
 pub fn Client.open(c: Client) -> bool { c.live || c.page != "" }
+
+/// Nothing says yet that it may be here: it has no socket, and is not being
+/// answered.
+pub fn Client.waiting(c: Client) -> bool {
+    !c.dead && !c.open() && c.asking is .None && c.upload is .None && c.file < 0
+}
+
+/// Whether there is room for one more connection. When full, the one that
+/// waited longest without being let in makes way, so that silent connections
+/// cannot keep everybody else out.
+pub fn make_room(mut clients: Vec<Client>, most: u64) -> bool {
+    let here = 0u64
+    let oldest: Option<u64> = .None
+    for i in 0..clients.len() {
+        if clients[i].dead { continue }
+        here += 1
+        if !clients[i].waiting() { continue }
+        if oldest is .Some(o) && clients[o].waiting_since <= clients[i].waiting_since { continue }
+        oldest = .Some(i)
+    }
+    if here < most { return true }
+    let i = oldest ?? return false
+    clients[i].dead = true
+    true
+}
+
+test "a full host lets go of who waited longest, never of a viewer" {
+    let ip = std.sys.IpAddr.parse("192.168.1.10")?
+    let clients: Vec<Client> = []
+    for i in 0..4u64 { clients.push(Client.new(-1, ip, 100 - i)) }
+    clients[3].live = true
+    assert make_room(mut clients, 5) && !clients[2].dead
+    assert make_room(mut clients, 4) && clients[2].dead && !clients[3].dead
+    assert make_room(mut clients, 3) && clients[1].dead
+    assert make_room(mut clients, 2) && clients[0].dead
+    assert !make_room(mut clients, 1) && !clients[3].dead
+}
 
 /// It has no channel on this provider any more.
 pub fn Client.forget(mut c: Client, provider: str) { c.opened.retain({ o => o.0 != provider }) }
