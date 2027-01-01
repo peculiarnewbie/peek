@@ -590,7 +590,7 @@ fn Server.open_page(mut s: Server, i: u64, r: peek.http.Request, name: str) need
     }
     if !s.shake_hands(i, r) { return }
     let holder = s.pairing.holder(s.scope(name), param(r.query, "ticket"), unix_seconds())
-    let browser = if peek.http.origin_ok(r.host, r.origin) { holder } else { Option<str>.None }
+    let browser = if peek.http.origin_ok_trusted(r.host, r.origin, s.config.token.is_empty()) { holder } else { Option<str>.None }
     let who = browser ?? {
         s.clients[i].refuse(4403, "bad ticket")
         return

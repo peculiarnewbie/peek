@@ -355,7 +355,7 @@ fn Server.answer(mut s: Server, i: u64, r: peek.http.Request, status: str, conte
 /// Trade a one-time code for a token of this browser's own.
 fn Server.pair(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     // Other pages must not even try. Outside a browser there is no origin.
-    if r.origin.len() > 0 && !s.config.web.contains(r.origin) && !peek.http.origin_ok(r.host, r.origin) {
+    if r.origin.len() > 0 && !s.config.web.contains(r.origin) && !peek.http.origin_ok_trusted(r.host, r.origin, s.config.token.is_empty()) {
         s.answer(i, r, "403 Forbidden", "application/json", "{\"error\":\"origin\"}")
         return
     }

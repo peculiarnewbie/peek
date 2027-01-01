@@ -211,7 +211,7 @@ pub fn trusted_name(host: str) -> bool {
     }
     let name = host.clone()
     if (try host.split_once(":")).ok() is .Some(p) { name = p.before.clone() }
-    while name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    if name.ends_with(".") { name = name[..name.len() - 1].clone() }
     let lower = std.text.ascii_lower_str(name)
     if lower.len() == 0 { return false }
     if (try std.sys.Ipv4Addr.parse(lower)).ok() is .Some(_) { return true }
@@ -288,6 +288,15 @@ test "a request's line and headers are read" {
     assert parse("POST / HTTP/1.1\r\nAuthorization: bearer  a1 \r\nContent-Length: 2\r\n\r\nhi") is .Request { request, .. } && request.bearer == "a1" && request.body == b"hi"
     assert parse("POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n") is .Bad
     assert parse("nonsense\r\n\r\n") is .Bad
+}
+
+test "a tokenless host refuses a rebound name even when Host matches Origin" {
+    assert origin_ok_trusted("evil.example:9440", "http://evil.example:9440", false)
+    assert !origin_ok_trusted("evil.example:9440", "http://evil.example:9440", true)
+    assert !origin_ok_trusted("evil.example", "https://other.example", false)
+    for host in ["localhost:9440", "box", "box.tail.ts.net.", "[::1]", "127.0.0.1"] {
+        assert origin_ok_trusted(host, "http://$host", true)
+    }
 }
 
 test "only a hosted client's page may read answers" {
