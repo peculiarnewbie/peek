@@ -115,7 +115,7 @@ fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -
         } else { s.answer(i, r, "200 OK", JSON, answer) }
     } else if what == "frame" {
         let ticket = s.pairing.ticket(s.scope(name), browser, unix_seconds())
-        let has_remote = if s.plugins.at(name) is .Some(at) { s.plugins.links[at].remote is .Some(_) } else { false }
+        let has_remote = if browser != "" && s.plugins.at(name) is .Some(at) { s.plugins.links[at].remote is .Some(_) } else { false }
         if ticket is .None || !s.has_page(name) {
             s.answer(i, r, "404 Not Found", JSON, "{\"error\":\"no page\"}")
         } else {
