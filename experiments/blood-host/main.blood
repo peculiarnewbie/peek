@@ -1,7 +1,13 @@
 /// `peek-blood`: peek's host, as an experiment in Blood. See README.md.
 namespace peek
 
-const DEFAULT_WEB: str = "https://peek.peculiarnewbie.com"
+const STABLE_WEB: str = "https://peek.peculiarnewbie.com"
+const NEXT_WEB: str = "https://next.peek.peculiarnewbie.com"
+const DEV_WEB: str = "https://dev.peek.peculiarnewbie.com"
+
+fn default_web(channel: str) -> Vec<str> {
+    if channel == "next" { [NEXT_WEB, STABLE_WEB, DEV_WEB] } else { [STABLE_WEB, NEXT_WEB] }
+}
 
 const HELP: str = "peek-blood: serve this machine's screen to a browser
 
@@ -37,7 +43,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   --port PORT      (9320)
   --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
-  --web ORIGIN     hosted client origin (default: https://peek.peculiarnewbie.com; \"none\" for none)
+  --web ORIGIN     hosted client origin (repeatable; \"none\" for none)
   --log FILE       append host log lines to this file
   --verbose, -v    log input events and throughput
   --view-only      show the screen, take no input
@@ -124,6 +130,7 @@ fn flag_given(list: Vec<str>, name: str) -> bool {
 fn flags(args: Vec<str>) -> Flags fails { Error } {
     let f = Flags { web: [], words: [], program: [], install_args: [] }
     let web_set = false
+    let web_disabled = false
     let i: u64 = 0
     while i < args.len() {
         let name = args[i].clone()
@@ -281,8 +288,9 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             f.bind_set = true
         } else if opt == "--web" {
             web_set = true
+            if web_disabled { continue }
             match web_origin(value)? {
-                .None => f.web.clear(),
+                .None => { web_disabled = true; f.web.clear() },
                 .Some(o) => if !f.web.contains(o) { f.web.push(o) },
             }
         } else if opt == "--fps" {
@@ -303,7 +311,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         return wrong("plugin update takes a name and an optional source")?
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
-    if !web_set { f.web.push(DEFAULT_WEB.clone()) }
+    if !web_set { f.web = default_web(peek.update.CHANNEL) }
     if f.command == "update" && f.rollback && (f.channel is .Some(_) || f.check) {
         return wrong("--rollback cannot be combined with --channel or --check")?
     }
@@ -799,7 +807,7 @@ pub fn main() -> u8 {
 
 test "flags are read, and wrong ones refused" {
     let f = flags(["--view-only", "--port", "9321", "--bind", "10.0.0.2"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
-    assert f.port == 9321 && f.ip == .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0002)) && f.port_set && f.bind_set && f.web == [DEFAULT_WEB]
+    assert f.port == 9321 && f.ip == .V4(std.sys.Ipv4Addr.from_bits(0x0a00_0002)) && f.port_set && f.bind_set && f.web == default_web(peek.update.CHANNEL)
     let fnone = flags(["--web", "none"]) ?? Flags { web: ["x"], words: [], program: [], install_args: [] }
     assert fnone.web.len() == 0
     let f6 = flags(["--bind", "::1", "--port", "9322"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
@@ -854,4 +862,12 @@ test "purge applies only to a single plugin remove" {
     assert (try flags(["uninstall", "--purge"])) is .Err(_)
     assert (try flags(["plugin", "remove", "--purge"])) is .Err(_)
     assert (try flags(["plugin", "remove", "a", "b", "--purge"])) is .Err(_)
+}
+
+test "hosted sites prefer the build channel and web none wins in either order" {
+    assert default_web("next") == [NEXT_WEB, STABLE_WEB, DEV_WEB]
+    assert default_web("stable") == [STABLE_WEB, NEXT_WEB]
+    assert (try flags(["--web", "none", "--web=https://a.example"])) is .Ok(f) && f.web.is_empty()
+    assert (try flags(["--web=https://a.example", "--web", "NONE"])) is .Ok(f) && f.web.is_empty()
+    assert (try flags(["--web=https://A.example/", "--web", "https://a.example"])) is .Ok(f) && f.web == ["https://a.example"]
 }

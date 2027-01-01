@@ -46,7 +46,8 @@ file. Use `peek-blood logs [-n LINES] [-f]` for the latest messages on the
 running host (50 by default, up to 1,000) and to follow new ones.
 
 `--web ORIGIN` lets a page from elsewhere pair and connect (`--web none`
-refuses them all), `--no-clipboard` leaves the clipboard alone, `--version`
+refuses them all). By default stable and next are allowed, with the build’s
+channel first. Next builds also allow the dev site. `--no-clipboard` leaves the clipboard alone, `--version`
 prints the version. `./peek-blood pair [--serve-port 443|8443|10000]` sets up
 Tailscale Serve when Tailscale is up and prints a code and link for a new
 browser (starting the host in place if none is running yet), `clients` lists
