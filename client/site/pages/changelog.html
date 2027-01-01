@@ -8,21 +8,19 @@
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
 <h2>Unreleased</h2>
+<h3>Experimental Blood host for Windows</h3>
 <ul>
-  <li>On the experimental Blood host for Windows, holding a key now repeats it.</li>
-  <li>The Windows Blood host recognizes F13–F24, international, extra keypad and browser keys.</li>
-  <li>Typing text on the Windows Blood host now presses Enter for line breaks and Tab for tabs.</li>
-  <li>The Windows Blood host retries missed input after switching desktops.</li>
-  <li>Vertical scrolling on the Windows Blood host follows the direction sent by the viewer.</li>
-  <li>Clicks near the edges of Windows displays land on the same pixels as on the Rust host.</li>
-  <li>Copy images in either direction with the Windows Blood host.</li>
-  <li>The Windows Blood host accepts loopback and Tailscale connections with <code>--no-token</code> again.</li>
-  <li>IPv6 viewers can connect to the Windows Blood host.</li>
-  <li>Vitals shows each fixed Windows drive by letter on the Blood host.</li>
-  <li>Providers on the Windows Blood host can give an absolute path for their page.</li>
-  <li>Windows providers receive the host’s view-only setting even if an inherited setting conflicts.</li>
-  <li>A slow provider can no longer stall the Windows Blood host by leaving its input pipe full.</li>
-  <li>Provider downloads on Windows use the file name without its folder path.</li>
+  <li>Held keys repeat. The host also recognizes F13–F24, international,
+    keypad and browser keys, and handles tabs and line breaks when typing text.</li>
+  <li>Vertical scrolling follows the viewer’s direction. Clicks near display edges
+    are more precise, and the host retries missed input after switching desktops.</li>
+  <li>Copy images both ways, including transparent PNGs and Windows bitmaps.</li>
+  <li>IPv6 viewers can connect. With <code>--no-token</code>, connections work
+    over loopback and Tailscale.</li>
+  <li>Vitals shows each fixed drive by letter.</li>
+  <li>Providers can use absolute page paths. Downloads show just the file name.
+    Providers receive the host’s view-only setting even when an inherited setting
+    conflicts, and a full provider input pipe no longer stalls the host.</li>
 </ul>
 
 <h2 id="0.6.0"><a href="#0.6.0">0.6.0</a><span class="date">18 December 2026</span><span class="latest">Latest</span></h2>
