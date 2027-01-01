@@ -61,10 +61,13 @@ pub fn parse(buf: [u8]) -> Parsed {
         let name = std.text.ascii_lower_str(p.before)
         let value = p.after.trim()
         if name == "host" {
+            if value.is_empty() || !r.host.is_empty() { return .Bad }
             r.host = value.clone()
         } else if name == "if-none-match" {
             r.if_none_match = value.clone()
         } else if name == "origin" {
+            // Only a missing header represents a non-browser request.
+            if value.is_empty() || !r.origin.is_empty() { return .Bad }
             r.origin = value.clone()
         } else if name == "sec-websocket-key" {
             r.key = value.clone()
@@ -311,6 +314,13 @@ test "a request's line and headers are read" {
     assert parse("POST / HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n") is .Partial
     assert parse("POST / HTTP/1.1\r\nContent-Length: 2097153\r\n\r\n") is .TooLarge
     assert parse("nonsense\r\n\r\n") is .Bad
+}
+
+test "empty or repeated Origin and Host headers are never treated as local" {
+    for fields in ["Origin: ", "Host: ", "Origin: https://a\r\nOrigin: https://b", "Host: a\r\nHost: b"] {
+        assert parse("POST /api/pair HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
+        assert parse("GET /api/frame/jobs/ws HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
+    }
 }
 
 test "a tokenless host refuses a rebound name even when Host matches Origin" {
