@@ -775,7 +775,7 @@ fn Plugins.describe_staged(p: Plugins, st: Staged, mark: str) -> str needs { std
     for o in specs { if o.name == st.name && o.plugin { installed_ver = o.version.clone() } }
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("t", "staged")
+    w.field_str("t", "inspected")
     let _ = try w.field_raw("ref", mark)
     w.field_str("id", st.id)
     w.field_str("name", st.name)
@@ -1004,7 +1004,7 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
         why = p.remove(name, ask.bool_or("purge", false)?)
         p.apply(mut poll, "")
     } else if t == "inspect" {
-        let from = ask.str_or("from", "")?
+        let from = ask.str_or("source", "")?
         match p.fetch(from, now) {
             .Err(e) => { why = e },
             .Ok(st) => {
@@ -1013,35 +1013,21 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
                 return reply
             },
         }
-    } else if t == "install" {
+    } else if t == "install" || t == "update" {
         let id = ask.str_or("id", "")?
         match p.take_staged(id, now) {
-            .None => { why = "look at it again first: the staged plugin expired" },
-            .Some(st) => match p.install_from_staged(st, now) {
-                .Err(e) => { why = e },
-                .Ok(_) => p.apply(mut poll, ""),
+            .None => { why = "look at it again first: that was a while ago" },
+            .Some(st) => {
+                let target = st.name.clone()
+                let updating = t == "update"
+                if updating && p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
+                let result = if updating { p.update_from_staged(st, now) } else { p.install_from_staged(st, now) }
+                if updating || result is .Ok(_) { p.apply(mut poll, if updating { target } else { "" }) }
+                match result {
+                    .Err(e) => { why = e },
+                    .Ok(n) => return "{\"t\":\"ok\",\"name\":${std.json.encode(n)},\"ref\":$mark}",
+                }
             },
-        }
-    } else if t == "update" {
-        let id = ask.str_or("id", "")?
-        if id.len() > 0 {
-            match p.take_staged(id, now) {
-                .None => { why = "look at it again first: the staged plugin expired" },
-                .Some(st) => {
-                    let target = st.name.clone()
-                    if p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
-                    match p.update_from_staged(st, now) {
-                        .Err(e) => { why = e },
-                        .Ok(_) => p.apply(mut poll, target),
-                    }
-                },
-            }
-        } else {
-            if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
-            match p.update_plugin(name, .None, now) {
-                .Err(e) => { why = e },
-                .Ok(_) => p.apply(mut poll, name),
-            }
         }
     } else {
         why = "the plugins page does not know that"

@@ -241,7 +241,7 @@ console.log('3) Plugin fetching: CLI add/update/remote-install + browser inspect
     const blocked: any = await (await fetch(`${r.base}/api/plugins`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${r.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ t: 'inspect', from: plugB, ref: 1 }),
+      body: JSON.stringify({ t: 'inspect', source: plugB, ref: 1 }),
     })).json();
     check('remote-install off blocks browser inspect', blocked.t === 'error' && blocked.why.includes('turned off'), blocked);
 
@@ -250,16 +250,16 @@ console.log('3) Plugin fetching: CLI add/update/remote-install + browser inspect
     const staged: any = await (await fetch(`${r.base}/api/plugins`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${r.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ t: 'inspect', from: plugB, ref: 2 }),
+      body: JSON.stringify({ t: 'inspect', source: plugB, ref: 2 }),
     })).json();
-    check('browser inspect stages plugin and returns manifest', staged.t === 'staged' && staged.name === 'beta' && staged.version === '0.2.0' && typeof staged.id === 'string', staged);
+    check('browser inspect stages plugin and returns manifest', staged.t === 'inspected' && staged.name === 'beta' && staged.version === '0.2.0' && typeof staged.id === 'string', staged);
 
     const inst: any = await (await fetch(`${r.base}/api/plugins`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${r.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ t: 'install', id: staged.id, ref: 3 }),
     })).json();
-    check('browser install installs staged plugin', inst.t === 'ok' && existsSync(join(cfgDir, 'plugins/beta/peek-plugin.json')), inst);
+    check('browser install installs staged plugin', inst.t === 'ok' && inst.name === 'beta' && existsSync(join(cfgDir, 'plugins/beta/peek-plugin.json')), inst);
   } finally {
     await r.stop();
     rmSync(srcDir, { recursive: true, force: true });
