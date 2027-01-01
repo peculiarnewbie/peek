@@ -1200,6 +1200,14 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
     } else if s.win_held && s.win_release_at() <= now {
         // Kept for a while, so that a reload need not open it again.
         peek.win.Win.capture_release(s.win_cap)
+        // A new duplication always starts with a full picture. Retire the
+        // screen with its two buffers so nobody can use the stale pixels.
+        film.bufs = []
+        for screen in mut s.screens {
+            let generation = screen.generation
+            screen = peek.screen.Screen.new()
+            screen.generation = generation
+        }
         s.win_held = false
     }
     let (anyone, _) = s.wants_clipboard()
