@@ -58,7 +58,7 @@ Copy that folder over and run its `bootstrap.ps1`, which needs only
 The x64 codec build uses Python 3.12, Git for Windows (standard install),
 Windows tar and LLVM (clang, llvm-lib). It downloads SHA-256 pinned sources
 from the upstream GitHub archives, plus temporary NASM and MSYS2 make tools.
-It builds libwebp 1.6.0 and libvpx 1.16.0 (BSD-3-Clause) and Brotli 1.2.0
+It builds libwebp 1.6.0 and libvpx 1.16.0 (BSD-3-Clause, ISC assembly macros) and Brotli 1.2.0
 (MIT) under ignored `vendor/`. Ship `vendor/CODECS.txt` with the executable.
 No codec DLLs or separate installs are needed on the viewer or host.
 
@@ -88,8 +88,12 @@ that link is a secret: leave it out of reports.
    changing resolution, sleep and wake.
 8. Last, and only if agreed: `install`, `restart`, `uninstall`.
 
-Ask for `webp=1` for moving WebP or `vid=1` for sustained VP8 motion.
-The server uses ordinary tiles until a video encoder is ready.
+Ask for `webp=1` for moving WebP, `vid=1` for sustained VP8 motion, or
+`vid=2` for H.264. The host tries hardware Media Foundation transforms
+then Microsoft's software encoder. It requires low-latency Annex B output
+with Constrained Baseline SPS, PPS and IDR. If unavailable, it tries VP8.
+A worker opens and primes the encoder while the server sends ordinary
+tiles. An encode failure returns to tiles and discards the reference chain.
 
 ## Measure
 

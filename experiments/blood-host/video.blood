@@ -1,4 +1,4 @@
-/// Stateful real-time VP8 (libvpx) and H.264 Constrained Baseline (libx264)
+/// Stateful real-time VP8 (libvpx) and H.264 Constrained Baseline
 /// inter-frame encoders for sustained moving hot regions. Static UI/text stays
 /// on tile cache, palette and lossless WebP; hot regions stream as tiny
 /// inter-frame P-frames with live link-adaptive bitrate capping and sharpen
@@ -16,7 +16,7 @@ pub const CODEC_VP8: u8 = 0
 pub const CODEC_H264: u8 = 1
 
 pub shareable extern service Codec {
-    fn win_ready(handle: u64, wait: u32) -> i32 = "peek_win_video_ready";
+    @target(os: "windows") fn win_ready(handle: u64, wait: u32) -> i32 = "peek_win_video_ready";
     fn vp8_open(w: u32, h: u32, cq_level: u32, kbps: u32) -> u64 = "peek_vp8_open";
     fn vp8_encode(
         handle: u64,
@@ -159,27 +159,35 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
     true
 }
 
+/// Never transmit a delta after losing a reference. Keep the requested
+/// preference so ensure() reuses a fallback until the region changes.
+fn Stream.failed_windows(mut s: Stream, jpeg_q: u32, kbps: u32) needs { Codec } {
+    s.stop()
+    if s.codec == CODEC_H264 {
+        s.codec = CODEC_VP8
+        s.handle = Codec.vp8_open(s.coded_w.to_u32(), s.coded_h.to_u32(), cq_for_quality(jpeg_q), kbps)
+        s.opening = s.handle != 0
+        s.stream_id = s.stream_id.wrapping_add(1)
+        s.ts_us = 0
+    }
+}
+
 /// Encode one frame from `px[base..]` (stride `stride`, dimensions `coded_w x coded_h`).
 /// Returns the 11-byte FMT_VIDEO header followed by the encoded bitstream bytes.
 pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red_first: bool, jpeg_q: u32, link_bps: Option<f64>, force_kf: bool) -> Option<Vec<u8>> needs { Codec } {
     if s.handle == 0 || stride < s.coded_w * 4 { return .None }
+    let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
     if std.os.target() is .Windows && s.opening {
         let ready = Codec.win_ready(s.handle, if s.nonblocking_open { 0 } else { 1 })
         if ready == 0 { return .None }
         if ready < 0 {
-            s.stop()
-            if s.codec == CODEC_H264 {
-                let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
-                s.codec = CODEC_VP8
-                s.handle = Codec.vp8_open(s.coded_w.to_u32(), s.coded_h.to_u32(), cq_for_quality(jpeg_q), kbps)
-            }
+            s.failed_windows(jpeg_q, kbps)
             return .None
         }
         s.opening = false
     }
     let cap = s.coded_w * s.coded_h + 65536
     let raw: Vec<u8> = Vec.zeroed_u8(cap)
-    let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
     let kf = if force_kf || s.frames == 0 { 1u32 } else { 0u32 }
     let swap = if red_first { 1u32 } else { 0u32 }
     let res = if s.codec == CODEC_H264 {
@@ -187,7 +195,10 @@ pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red
     } else {
         Codec.vp8_encode(s.handle, px, base, stride.to_u32(), swap, cq_for_quality(jpeg_q), kbps, kf, mut raw)
     }
-    if res <= 0 { return .None }
+    if res <= 0 {
+        if std.os.target() is .Windows { s.failed_windows(jpeg_q, kbps) }
+        return .None
+    }
     let n = (res >> 1).to_u64()
     let is_kf = (res & 1) != 0
     let out = std.bytes.Bytes.with_capacity(HEADER + n)
@@ -247,5 +258,40 @@ test "VP8 and H.264 streams emit keyframes then tiny delta frames, and cap bitra
             st.stop()
             assert !st.active()
         }
+    }
+}
+
+@target(os: "windows")
+test "Windows polling, cancelled opens and fallback start a fresh reference chain" {
+    provide { Codec, peek.win.Win } {
+        let st = Stream.new()
+        st.nonblocking_open = true
+        assert st.ensure(0, 0, 320, 240, 1, 70, 1, .None)
+        st.stop()
+        assert st.ensure(0, 0, 320, 240, 1, 70, 2, .None)
+        let px = Vec.zeroed_u8(320 * 240 * 4)
+        let first = st.stream_id
+        for _ in 0..500u64 {
+            if st.encode_pixels(px, 0, 1280, false, 70, .None, false) is .Some(packet) {
+                assert st.codec == CODEC_H264 && packet[0] == 3
+                break
+            }
+            peek.win.Win.sleep_ms(10)
+        }
+        assert st.frames == 1
+        // A truncated source fails before it can touch pixels. The next
+        // frame must reset the decoder, even for the same region.
+        assert st.encode_pixels(px, 1, 1280, false, 70, .None, false) is .None
+        assert st.ensure(0, 0, 320, 240, 1, 70, 2, .None)
+        assert st.codec == CODEC_VP8 && st.stream_id != first
+        for _ in 0..500u64 {
+            if st.encode_pixels(px, 0, 1280, false, 70, .None, false) is .Some(packet) {
+                assert packet[0] == 1
+                break
+            }
+            peek.win.Win.sleep_ms(10)
+        }
+        assert st.frames == 1
+        st.stop()
     }
 }

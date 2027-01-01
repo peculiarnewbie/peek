@@ -19,6 +19,8 @@ typedef struct {
     int64_t result;
 } Video;
 
+#include "win_h264.h"
+
 static void video_free(Video *v) {
     if (v->wake) CloseHandle(v->wake);
     if (v->done) CloseHandle(v->done);
@@ -27,15 +29,22 @@ static void video_free(Video *v) {
 
 static DWORD WINAPI video_worker(void *arg) {
     Video *v = arg;
-    uint64_t vp8 = vp8_open(v->w, v->h, v->quality, v->kbps);
-    v->opened = vp8 != 0;
+    H264 avc = {0};
+    uint64_t vp8 = 0;
+    if (v->h264) v->opened = h264_open(&avc, v);
+    else {
+        vp8 = vp8_open(v->w, v->h, v->quality, v->kbps);
+        v->opened = vp8 != 0;
+    }
     SetEvent(v->done);
     while (WaitForSingleObject(v->wake, INFINITE) == WAIT_OBJECT_0 && !v->close) {
-        v->result = vp8_encode(vp8, v->px, v->len, 0, v->stride, v->swap,
+        if (v->h264) v->result = h264_encode(&avc, v);
+        else v->result = vp8_encode(vp8, v->px, v->len, 0, v->stride, v->swap,
                                v->quality, v->kbps, v->key, v->out, v->cap);
         SetEvent(v->done);
     }
-    vp8_close(vp8);
+    if (v->h264) h264_close(&avc);
+    else vp8_close(vp8);
     video_free(v);
     return 0;
 }
@@ -97,4 +106,18 @@ void peek_vp8_close(uint64_t handle) {
         v->close = true;
         SetEvent(v->wake);
     }
+}
+
+uint64_t peek_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
+    return video_open(true, w, h, crf, kbps);
+}
+
+int64_t peek_h264_encode(uint64_t handle, const uint8_t *px, size_t len, uint64_t base,
+                         uint32_t stride, uint32_t swap, uint32_t quality, uint32_t kbps,
+                         uint32_t key, uint8_t *out, size_t cap) {
+    return peek_vp8_encode(handle, px, len, base, stride, swap, quality, kbps, key, out, cap);
+}
+
+void peek_h264_close(uint64_t handle) {
+    peek_vp8_close(handle);
 }

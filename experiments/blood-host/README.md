@@ -221,6 +221,11 @@ on it. The times are from opening the page, over loopback, where bytes are free:
 
 ## Windows
 
+Build the static encoders once with `python scripts/win-codecs.py` before
+running Blood on Windows. [WINDOWS.md](WINDOWS.md) covers the tools,
+notices and Media Foundation fallback. The first-run results below predate
+this change.
+
 First run there, 2027-01-01, following [WINDOWS.md](WINDOWS.md): Windows 11 Pro
 10.0.26300, Ryzen 9 5950X, one 1920x1080 virtual display, Blood 0.0.28, LLVM
 23.1.7, MSVC 14.44, SDK 10.0.26100, Bun 1.4.4, Python 3.12. `build.py`, `embed.ts`
@@ -243,7 +248,7 @@ Does not work:
 - `--no-token` refuses everyone, and IPv6 peers are refused: `getsockname` and
   `getpeername` in `codecs.c` are given Blood's descriptor, not a SOCKET.
 - Vitals names the disks `/`.
-- `blood test`: 90 of 98 pass. Four need codecs, which are stubs on Windows; two
+- `blood test`: 90 of 98 passed then. Four needed the codecs added since. Two
   need Linux descriptors, one `sh`, and one takes `/usr` for a folder.
 
 Beside the Rust host of the same commit, with other work on the machine:

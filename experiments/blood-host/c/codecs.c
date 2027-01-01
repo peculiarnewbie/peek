@@ -712,17 +712,6 @@ void peek_vp8_close(uint64_t handle) {
 
 #ifdef _WIN32
 #include "win_video.h"
-uint64_t peek_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
-    (void)w; (void)h; (void)crf; (void)kbps;
-    return 0;
-}
-int64_t peek_h264_encode(uint64_t handle, const uint8_t *px, size_t px_len, uint64_t base, uint32_t stride, uint32_t swap_rb, uint32_t crf, uint32_t kbps, uint32_t force_kf, uint8_t *out, size_t out_cap) {
-    (void)handle; (void)px; (void)px_len; (void)base; (void)stride; (void)swap_rb; (void)crf; (void)kbps; (void)force_kf; (void)out; (void)out_cap;
-    return -1;
-}
-void peek_h264_close(uint64_t handle) { (void)handle; }
-
-
 #else
 // ---- Tagged H.264 encoder handles (VA-API hardware primary, OpenH264 BSD fallback) ----
 
