@@ -723,12 +723,22 @@ pub fn Plugins.add(p: Plugins, source: str, now: u64) -> Result<str, str>
     }
 }
 
-/// CLI `peek-blood plugin update NAME`: re-fetch from its recorded source and replace.
-pub fn Plugins.update_plugin(p: Plugins, name: str, now: u64) -> Result<str, str>
+fn update_source(name: str, requested: Option<str>, s: State) -> Result<str, str> {
+    if !name_ok(name) { return .Err("invalid or reserved plugin name") }
+    if find(s.links, name) is .Some(_) { return .Err("$name is linked from its folder: update it there") }
+    let from = requested ?? find(s.sources, name) ?? return .Err("give a source for $name")
+    if from.trim().is_empty() { return .Err("give a source for $name") }
+    .Ok(from.clone())
+}
+
+/// Re-fetch from the recorded source unless the CLI supplies a new one.
+pub fn Plugins.update_plugin(p: Plugins, name: str, requested: Option<str>, now: u64) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
     let s = p.state()
-    if find(s.links, name) is .Some(_) { return .Err("$name is linked from its folder: update it there") }
-    let from = find(s.sources, name) ?? return .Err("peek does not know where $name came from")
+    let from = match update_source(name, requested, s) {
+        .Err(why) => return .Err(why),
+        .Ok(source) => source,
+    }
     match p.fetch(from, now) {
         .Err(why) => .Err(why),
         .Ok(st) => {
@@ -1013,7 +1023,7 @@ pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, ask: std.json.Cu
                 }
             } else {
                 if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
-                match p.update_plugin(name, now) {
+                match p.update_plugin(name, .None, now) {
                     .Err(e) => { why = e },
                     .Ok(_) => p.apply(mut poll, name),
                 }
@@ -1091,7 +1101,7 @@ test "plugins can be fetched, installed, updated and remote-install toggled" {
         assert on_now(p).contains("hello")
         // Update picks up version 1.1.0 from the recorded source folder.
         std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.1.0\",\"description\":\"hi2\",\"run\":[\"./run.sh\"]}")?
-        assert p.update_plugin("hello", 2000) == .Ok("hello")
+        assert p.update_plugin("hello", .None, 2000) == .Ok("hello")
         let ver = ""
         for o in p.specs(p.state()) { if o.name == "hello" { ver = o.version.clone() } }
         assert ver == "1.1.0"
@@ -1114,4 +1124,14 @@ test "purge removes retained data but refuses to delete a linked source" {
         assert p.remove("other", true) == "" && !std.sys.Fs.exists("/c/plugin-data/other")?
         assert p.remove("../jobs", true) != ""
     }
+}
+
+test "plugin update prefers a supplied source but never replaces linked or built-in plugins" {
+    let state = State { off: [], on: [], settings: [], sources: [("jobs", "old")], links: [("linked", "/src")], installations: [] }
+    assert update_source("jobs", .None, state) == .Ok("old")
+    assert update_source("jobs", .Some("new"), state) == .Ok("new")
+    assert update_source("other", .None, state) is .Err(_)
+    assert update_source("other", .Some("new"), state) == .Ok("new")
+    assert update_source("linked", .Some("new"), state) is .Err(_)
+    assert update_source("files", .Some("new"), state) is .Err(_)
 }

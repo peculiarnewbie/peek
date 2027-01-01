@@ -23,7 +23,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood plugin list                what runs beside the screen, on and off
   peek-blood plugin on|off NAME         start or stop one
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
-  peek-blood plugin update NAME         update an installed plugin from its source
+  peek-blood plugin update NAME [SOURCE]  use the saved source or a new one
   peek-blood plugin link FOLDER         run a plugin from its folder
   peek-blood plugin remove NAME [--purge]  keep data unless --purge is given
   peek-blood plugin remote-install on|off
@@ -298,6 +298,9 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             f.client = value
             f.client_set = true
         }
+    }
+    if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "update" && f.words.len() > 3 {
+        return wrong("plugin update takes a name and an optional source")?
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
     if !web_set { f.web.push(DEFAULT_WEB.clone()) }
@@ -594,7 +597,8 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
             }
         }
         else if f.command == "plugin" && what == "update" {
-            match p.update_plugin(name, now) {
+            let source: Option<str> = if f.words.len() == 3 { .Some(f.words[2].clone()) } else { Option<str>.None }
+            match p.update_plugin(name, source, now) {
                 .Ok(updated) => { print("Updated $updated."); "" },
                 .Err(e) => e,
             }
