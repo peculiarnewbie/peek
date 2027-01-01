@@ -25,7 +25,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
   peek-blood plugin update NAME         update an installed plugin from its source
   peek-blood plugin link FOLDER         run a plugin from its folder
-  peek-blood plugin remove NAME         its data stays
+  peek-blood plugin remove NAME [--purge]  keep data unless --purge is given
   peek-blood plugin remote-install on|off
                                         allow or forbid browser plugin installs
   peek-blood provider add NAME -- COMMAND...
@@ -75,6 +75,7 @@ struct Flags {
     id: str = ""
     /// The words of `plugin` and `provider`, and a program after `--`.
     words: Vec<str>
+    purge: bool = false
     init_dir: str = ""
     about_file: str = ""
     json: bool = false
@@ -246,6 +247,10 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             opt = p.before.clone()
             inline = .Some(p.after.clone())
         }
+        if name == "--purge" && f.command == "plugin" && f.words.len() > 0 && f.words[0] == "remove" {
+            f.purge = true
+            continue
+        }
         let checking = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "check"
         if checking && name == "--json" { f.json = true; continue }
         let init_opt = f.command == "plugin" && f.words.len() > 0 && f.words[0] == "init" && (opt == "--dir" || opt == "--lang")
@@ -294,6 +299,7 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             f.client_set = true
         }
     }
+    if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
     if !web_set { f.web.push(DEFAULT_WEB.clone()) }
     if f.command == "update" && f.rollback && (f.channel is .Some(_) || f.check) {
         return wrong("--rollback cannot be combined with --channel or --check")?
@@ -579,7 +585,7 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
     let name = if f.words.len() > 1 { f.words[1].clone() } else { return wrong("${f.command} $what needs a ${if what == "link" { "folder" } else if what == "add" { "source" } else { "name" }}")? }
     let now = std.sys.Clock.now()
     let why = if f.command == "provider" && what == "add" { p.add_command(name, f.program) }
-        else if what == "remove" { p.remove(name, false) }
+        else if what == "remove" { p.remove(name, f.purge) }
         else if f.command == "plugin" && what == "link" { p.link(name) }
         else if f.command == "plugin" && what == "add" {
             match p.add(name, now) {
@@ -835,4 +841,13 @@ test "log flags distinguish the host file from the requested line count" {
     assert (try flags(["logs", "--lines=20", "--follow"])) is .Ok(f) && f.follow && f.lines == 20
     assert (try flags(["logs", "-n", "-1"])) is .Err(_)
     assert (try flags(["--lines", "3"])) is .Err(_)
+}
+
+test "purge applies only to a single plugin remove" {
+    assert (try flags(["plugin", "remove", "jobs", "--purge"])) is .Ok(f) && f.purge
+    assert (try flags(["plugin", "remove", "--purge", "jobs"])) is .Ok(f) && f.purge
+    assert (try flags(["plugin", "remove", "jobs"])) is .Ok(f) && !f.purge
+    assert (try flags(["uninstall", "--purge"])) is .Err(_)
+    assert (try flags(["plugin", "remove", "--purge"])) is .Err(_)
+    assert (try flags(["plugin", "remove", "a", "b", "--purge"])) is .Err(_)
 }
