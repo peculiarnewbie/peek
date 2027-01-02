@@ -445,7 +445,7 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
     ]
     let prefix = if from_disk { "/" } else { std.bytes.to_str(peek.sys.embedded_asset("prefix") ?? std.bytes.Bytes.new()) ?? "" }
     if prefix == "" { return wrong("missing client: run bun scripts/embed.ts and rebuild")? }
-    for name in ["desktop.js","app.js","tiles.js","desktop.wasm","app.wasm","tiles.wasm"] {
+    for name in ["desktop.js","app.js","tiles.js","audio.js","desktop.wasm","app.wasm","tiles.wasm"] {
         let mime = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript" }
         files.push(("${prefix}$name",name.clone(),mime))
     }
