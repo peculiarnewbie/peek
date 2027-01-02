@@ -476,6 +476,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
                 }
             }
             s.desktop.keys = false
+            s.desktop.apps = false
             if s.desktop.session != 0 {
                 if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }
                 out.push(.Focus)

@@ -490,10 +490,22 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
             v.div(class:"more") { v =>
                 v.leaf("span",class:"sep")
                 if bar.home is .Some(b) { action(mut v,b,"tb") }
-                if !bar.apps.is_empty() || !bar.pins.is_empty() {
-                    v.div(class:"pages") { v => buttons(mut v,bar.apps,"tb text"); buttons(mut v,bar.pins,"tb") }
+                if bar.apps_toggle is .Some(b) { action(mut v,b,"tb icon") }
+                if !bar.pins.is_empty() {
+                    v.div(class:"pages") { v => buttons(mut v,bar.pins,"tb") }
                 }
                 for b in bar.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "tb" }) }
+            }
+        }
+        if bar.apps_open && !bar.apps.is_empty() {
+            v.div(id:"apps-menu",class:"panel",role:"menu",label:"Plugins") { v =>
+                v.cls_text("p","km-head","Plugins")
+                for b in bar.apps {
+                    v.el("button",class:"km-item",key:b.key) { v =>
+                        v.on_click(b.msg.clone())
+                        v.text(b.label)
+                    }
+                }
             }
         }
     }
@@ -530,12 +542,6 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                         }
                     }
                 }
-                for a in p.providers {
-                    v.div(class:"section") { v =>
-                        v.div(class:"section-title") { v => v.text(a.title); v.cls_text("span","aside",a.aside) }
-                        provider(mut v,a)
-                    }
-                }
                 let chart = p.chart
                 v.div(class:"section") { v =>
                     v.div(class:"section-title") { v => v.text("Received per second, ${chart.unit}"); v.cls_text("span","aside","last 60 s") }
@@ -569,9 +575,41 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                         }
                     }
                 }
-                v.table(id:"details") { v => v.tbody { v =>
-                    for (k,t) in p.details { v.tr { v => v.th { v => v.text(k) }; v.td { v => v.text(t) } } }
-                } }
+                v.div(class:"section") { v =>
+                    let dt = p.details_toggle
+                    v.el("button",class:"section-title stats-toggle",key:dt.key) { v =>
+                        v.attr("type","button"); v.attr("data-action",dt.key)
+                        v.attr("aria-expanded",if dt.selected { "true" } else { "false" })
+                        v.on_click(dt.msg.clone())
+                        v.cls_text("span","sgroup-chev",if dt.selected { "▾" } else { "▸" })
+                        v.text(dt.label)
+                    }
+                    if dt.selected {
+                        v.table(id:"details") { v => v.tbody { v =>
+                            for (k,t) in p.details { v.tr { v => v.th { v => v.text(k) }; v.td { v => v.text(t) } } }
+                        } }
+                    }
+                }
+                if !p.providers.is_empty() {
+                    v.div(class:"section") { v =>
+                        let pt = p.plugins_toggle
+                        v.el("button",class:"section-title stats-toggle",key:pt.key) { v =>
+                            v.attr("type","button"); v.attr("data-action",pt.key)
+                            v.attr("aria-expanded",if pt.selected { "true" } else { "false" })
+                            v.on_click(pt.msg.clone())
+                            v.cls_text("span","sgroup-chev",if pt.selected { "▾" } else { "▸" })
+                            v.text(pt.label)
+                        }
+                        if pt.selected {
+                            for a in p.providers {
+                                v.div(class:"section stats-plugin") { v =>
+                                    v.div(class:"section-title") { v => v.text(a.title); v.cls_text("span","aside",a.aside) }
+                                    provider(mut v,a)
+                                }
+                            }
+                        }
+                    }
+                }
                 v.div(class:"stats-foot") { v =>
                     action(mut v,p.download,"btn alt small")
                     if p.codecs is .Some(b) { action(mut v,b,"btn alt small") }

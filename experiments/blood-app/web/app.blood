@@ -208,7 +208,8 @@ priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
         "bar" => .Control(.Bar),
         "resume" => .Control(.Sleep(false)),
         "escape" => {
-            if page.state.desktop.keys { .Control(.Keys) }
+            if page.state.desktop.apps { .Control(.Apps) }
+            else if page.state.desktop.keys { .Control(.Keys) }
             else if !page.state.section.is_empty() || !page.state.confirm.is_empty() || !page.state.page.is_empty() ||
                 page.state.pairing.scan != 0 || page.state.op.step is .Choose | .Approve { .Back("") }
             else { return }

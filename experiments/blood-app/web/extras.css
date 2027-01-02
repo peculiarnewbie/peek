@@ -1,5 +1,6 @@
 @media(max-width:600px){.wide-layout{display:none!important}}
-#keys-menu { position:fixed;top:56px;z-index:4 }
+#keys-menu, #apps-menu { position:fixed;top:56px;z-index:4 }
+#apps-menu { min-width:170px; transform:translateX(-50%); padding:6px }
 #bar:focus-within .more { display:flex!important }
 #bar:focus-within #status-text { display:inline!important }
 #devices, #s-body, #stats, .card { user-select:text }
@@ -22,3 +23,6 @@
 .sgroup-toggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; padding:6px 0; cursor:pointer; font:inherit; color:var(--muted); text-align:left }
 .sgroup-toggle:hover { color:var(--ink) }
 .sgroup-chev { display:inline-block; width:12px }
+.stats-toggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; padding:4px 0; cursor:pointer; font:inherit; color:var(--muted); text-align:left }
+.stats-toggle:hover { color:var(--ink) }
+.stats-plugin { margin-top:8px }

@@ -351,7 +351,7 @@ priv fn machine_groups(s:State) -> Vec<Group> {
 }
 
 pub fn settings_view(s:State) -> SettingsPage {
-    let page = SettingsPage { close:icon_button("close","Close settings",.X,.Settings("","")) }
+    let page = SettingsPage { close:icon_button("settings-close","Close settings",.X,.Settings("","")) }
     for (key,title,icon) in [("stream","Stream",Icon.Picture),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
         ("toolbar","Shortcuts",Icon.Star),("plugins","Plugins",Icon.Puzzle),("machines",if s.direct { "This machine" } else { "Machines" },Icon.Monitor)] {
         if s.direct && key == "toolbar" { continue }

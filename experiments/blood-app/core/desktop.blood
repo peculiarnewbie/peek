@@ -30,6 +30,9 @@ pub struct Desktop {
     pub fullscreen: bool = false
     pub keyboard: bool = false
     pub keys: bool = false
+    pub apps: bool = false
+    pub stats_details: bool = false
+    pub stats_plugins: bool = false
     pub bar: bool = false
     pub sas: str = ""
     priv delay: u64 = 0
@@ -79,6 +82,9 @@ pub enum Control {
     Fullscreen
     Keyboard
     Keys
+    Apps
+    StatsDetails
+    StatsPlugins
     Bar
     Audio
     Send(StreamCommand)
@@ -290,7 +296,10 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
             if !s.desktop.keyboard { out.push(.Stream(session, .Release)) }
             out.push(.Focus)
         },
-        .Keys => { s.desktop.keys = !s.desktop.keys; s.desktop.sas = "" },
+        .Keys => { s.desktop.keys = !s.desktop.keys; if s.desktop.keys { s.desktop.apps = false }; s.desktop.sas = "" },
+        .Apps => { s.desktop.apps = !s.desktop.apps; if s.desktop.apps { s.desktop.keys = false } },
+        .StatsDetails => s.desktop.stats_details = !s.desktop.stats_details,
+        .StatsPlugins => s.desktop.stats_plugins = !s.desktop.stats_plugins,
         .Bar => s.desktop.bar = !s.desktop.bar,
         .Audio => {
             if !s.desktop.audio_available { return }

@@ -82,7 +82,6 @@ priv fn legend(mut v:ui.View<Msg>,shade:u32,title:str,ms:Option<f64>) {
 }
 priv fn stats(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
     figures(mut v,p.figures,true)
-    for item in p.providers { provider(kit,mut v,item) }
     v.col("rates",ui.Box {gap:4.0}) { mut v =>
         section(mut v,"rate","Received per second, ${p.chart.unit}","last 60 s")
         chart(mut v,p.chart)
@@ -120,6 +119,13 @@ priv fn stats(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.StatsView) {
         v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.all(0.0),..label_style(13.0,18.0,INK_2,false) }),.Menu(if kit.menu=="details" { "" } else { "details" }))
     if kit.menu == "details" {
         for (k,t) in p.details { line(mut v,k,"$k · $t",.Quiet) }
+    }
+    if !p.providers.is_empty() {
+        v.button_box("plugins",if p.plugins_toggle.selected { "⌄ Plugins" } else { "› Plugins" },.Hug,.Hug,
+            v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.all(0.0),..label_style(13.0,18.0,INK_2,false) }),action(p.plugins_toggle))
+        if p.plugins_toggle.selected {
+            for item in p.providers { provider(kit,mut v,item) }
+        }
     }
     tap(mut v,p.download)
 }
