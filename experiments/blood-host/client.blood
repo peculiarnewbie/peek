@@ -53,6 +53,8 @@ pub struct Client {
     back: bool = false
     /// It takes images copied on this machine.
     images: bool = false
+    /// It wants desktop audio streamed as Opus packets.
+    audio: bool = false
     /// It fetches them over HTTP.
     clip_url: bool = false
     link: peek.link.Link

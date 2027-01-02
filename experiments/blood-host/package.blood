@@ -21,15 +21,16 @@ Package {
             "peek_peer_ip", "peek_local_ip",
             "peek_vp8_open", "peek_vp8_encode", "peek_vp8_close",
             "peek_h264_open", "peek_h264_encode", "peek_h264_close",
+            "peek_audio_available", "peek_audio_open", "peek_audio_fd", "peek_audio_read", "peek_audio_close",
             "peek_win_*",
         ]
         linux: Link {
-            c_sources: ["c/codecs.c", "c/embedded_assets.c"]
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c"]
             c_flags: ["-O3"]
             libs: []
         }
         windows: Link {
-            c_sources: ["c/codecs.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
             c_flags: ["-O3"]
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]

@@ -478,7 +478,7 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
     found
 }
 
-fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     // Writing to a program that no longer reads must fail, not end this one.
     if std.os.target() is .Windows {
         peek.win.Win.init()
@@ -536,6 +536,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
         asked_at: [],
         pairing: move pairing,
         clipboard: peek.clipboard.Clipboard.new(f.clipboard),
+        audio: peek.audio.Audio.new(),
         plugins: move plugs,
         operations: peek.operations.Grants.new(),
         updater: move updater,
@@ -845,7 +846,7 @@ test "client dates show local time to the minute and reject overflowing timestam
 }
 
 /// `pair`, `clients`, `unpair`, `install`, `uninstall`, `update`, `restart`.
-fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     if f.command == "pair" {
         let ts = peek.tailscale.tailscale_cmd()
         let host = peek.tailscale.tailscale_name()
@@ -924,7 +925,7 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
             if std.os.target() is .Windows {

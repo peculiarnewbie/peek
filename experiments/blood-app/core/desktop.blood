@@ -24,6 +24,8 @@ pub struct Desktop {
     pub auto_slept: bool = false
     pub view_only: bool = false
     pub clipboard: bool = false
+    pub audio_available: bool = false
+    pub audio: bool = false
     pub monitors: Vec<(u64, u64)> = []
     pub fullscreen: bool = false
     pub keyboard: bool = false
@@ -43,7 +45,7 @@ pub enum DesktopMsg {
     BadToken
     BadOrigin
     Outdated
-    Welcome { monitor: u64, monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool }
+    Welcome { monitor: u64, monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool, audio: bool }
     Scale(u8)
     Blocked(bool)
     Fullscreen(bool)
@@ -61,6 +63,7 @@ pub enum StreamCommand {
     Watch(Vec<str>)
     Provider(str,std.json.Value)
     Type(str)
+    Audio(bool)
 }
 
 pub enum Control {
@@ -77,6 +80,7 @@ pub enum Control {
     Keyboard
     Keys
     Bar
+    Audio
     Send(StreamCommand)
 }
 
@@ -207,10 +211,12 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
                 else { "$name runs a different version of peek than this site. Update peek there, or open its own page meanwhile." }
             s.desktop.action = if s.direct { "Reload" } else { "Retry" }
         },
-        .Welcome { monitor, monitors, view_only, clipboard } => {
+        .Welcome { monitor, monitors, view_only, clipboard, audio } => {
             s.desktop.monitors = monitors.clone()
             s.desktop.view_only = view_only
             s.desktop.clipboard = clipboard
+            s.desktop.audio_available = audio
+            if !audio { s.desktop.audio = false }
             if monitor < monitors.len() {
                 put(mut s.prefs,"mon",string("$monitor"))
                 remember_size(mut s,monitor,mut out)
@@ -280,6 +286,12 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
         },
         .Keys => { s.desktop.keys = !s.desktop.keys; s.desktop.sas = "" },
         .Bar => s.desktop.bar = !s.desktop.bar,
+        .Audio => {
+            if !s.desktop.audio_available { return }
+            s.desktop.audio = !s.desktop.audio
+            out.push(.Stream(session, .Audio(s.desktop.audio)))
+            out.push(.Focus)
+        },
         .Send(command) => {
             if !s.desktop.live || s.desktop.view_only { return }
             if command is .Sas && text(s.machines[i].data, "sas") != "ready" { return }

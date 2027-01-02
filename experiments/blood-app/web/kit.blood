@@ -2,7 +2,7 @@ namespace peek_web
 @derive(Copy)
 pub struct Adapter { plugin:bool = false }
 priv fn icon(mut v:web.View<peek_core.Msg>, i:peek_core.Icon) {
-    let name = match i { .None => return, .Pause => "pause",.Play => "play",.Sliders => "sliders",.Chart => "chart",.Expand => "expand",.Shrink => "shrink",.Pin => "pin",.X => "x",.Chev => "chev",.Shield => "shield",.Trackpad => "trackpad",.Hand => "hand",.Keyboard => "keyboard",.Backspace => "backspace",.Enter => "enter",.Monitor => "monitor",.Back => "back",.Plus => "plus",.Qr => "qr",.Copy => "copy",.Check => "check",.Star => "star",.Undo => "undo",.Picture => "picture",.Gear => "gear",.Puzzle => "puzzle",.Keys => "keys",.Download => "download",.Out => "out",.Grid => "grid",.List => "list", }
+    let name = match i { .None => return, .Pause => "pause",.Play => "play",.Sliders => "sliders",.Chart => "chart",.Expand => "expand",.Shrink => "shrink",.Pin => "pin",.X => "x",.Chev => "chev",.Shield => "shield",.Trackpad => "trackpad",.Hand => "hand",.Keyboard => "keyboard",.Backspace => "backspace",.Enter => "enter",.Monitor => "monitor",.Back => "back",.Plus => "plus",.Qr => "qr",.Copy => "copy",.Check => "check",.Star => "star",.Undo => "undo",.Picture => "picture",.Gear => "gear",.Puzzle => "puzzle",.Keys => "keys",.Download => "download",.Out => "out",.Grid => "grid",.List => "list",.Volume => "volume",.Mute => "mute", }
     v.el("svg",class:"i") { v => v.el("use") { v => v.attr("href","#i-$name") } }
 }
 priv fn action(mut v:web.View<peek_core.Msg>, b:peek_core.Button, cls:str) {

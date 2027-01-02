@@ -79,6 +79,60 @@ async function wakeLock() {
   } catch {} finally { pendingWake = false; }
 }
 const avc = 'avc1.42E01F';
+const audioWorkletCode = `class P extends AudioWorkletProcessor{constructor(){super();this.N=24000;this.l=new Float32Array(this.N);this.r=new Float32Array(this.N);this.h=0;this.t=0;this.play=false;this.port.onmessage=({data})=>{const L=data.l,R=data.r,n=L.length;for(let i=0;i<n;i++){this.l[this.t%this.N]=L[i];this.r[this.t%this.N]=R[i];this.t++;}if(this.t-this.h>7680)this.h=this.t-2880;if(!this.play&&this.t-this.h>=1920)this.play=true;};}process(_,out){const L=out[0][0],R=out[0][1],n=L.length;if(!this.play||this.t-this.h<n){L.fill(0);R.fill(0);if(this.t-this.h<n)this.play=false;return true;}for(let i=0;i<n;i++){const idx=this.h%this.N;L[i]=this.l[idx];R[i]=this.r[idx];this.h++;}return true;}}registerProcessor('peek-audio',P);`;
+let audioOn = false, audioCtx = null, audioNode = null, audioDec = null, audioUrl = null;
+async function setAudio(on) {
+  if (on === audioOn) return;
+  audioOn = on;
+  if (!on) {
+    try { audioDec?.close(); } catch {}
+    try { audioNode?.disconnect(); } catch {}
+    try { await audioCtx?.close(); } catch {}
+    if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
+    audioDec = audioNode = audioCtx = null;
+    return;
+  }
+  if (typeof AudioDecoder !== 'function' || typeof AudioContext !== 'function') { audioOn = false; return; }
+  try {
+    const ctx = audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    await ctx.resume();
+    if (!audioOn || audioCtx !== ctx) { await ctx.close(); return; }
+    audioUrl = URL.createObjectURL(new Blob([audioWorkletCode], { type: 'application/javascript' }));
+    await ctx.audioWorklet.addModule(audioUrl);
+    if (!audioOn || audioCtx !== ctx) { await ctx.close(); return; }
+    const node = audioNode = new AudioWorkletNode(ctx, 'peek-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    node.connect(ctx.destination);
+    const dec = audioDec = new AudioDecoder({
+      output(frame) {
+        if (!audioOn || !audioNode) { frame.close(); return; }
+        const n = frame.numberOfFrames;
+        const l = new Float32Array(n), r = new Float32Array(n);
+        if (frame.format === 'f32-planar') {
+          frame.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
+          frame.copyTo(r, { planeIndex: frame.numberOfChannels > 1 ? 1 : 0, format: 'f32-planar' });
+        } else {
+          const inter = new Float32Array(n * Math.max(1, frame.numberOfChannels));
+          frame.copyTo(inter, { planeIndex: 0, format: 'f32' });
+          if (frame.numberOfChannels > 1) {
+            for (let i = 0; i < n; i++) { l[i] = inter[i * 2]; r[i] = inter[i * 2 + 1]; }
+          } else { l.set(inter); r.set(inter); }
+        }
+        audioNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+        frame.close();
+      },
+      error() {},
+    });
+    dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  } catch { void setAudio(false); }
+}
+function playAudio(view) {
+  if (!audioOn || !audioDec || audioDec.state !== 'configured') return;
+  const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+  const ptsMs = dv.getUint32(5, true);
+  try {
+    audioDec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ptsMs * 1000, data: view.subarray(9) }));
+  } catch {}
+}
 let overlay, reused, previewPacket, previewImage;
 function attach(ws,id) {
   generation=id; socket=ws; ws.binaryType='arraybuffer';
@@ -86,13 +140,15 @@ function attach(ws,id) {
   ws.onmessage = ({data}) => {
     if (ws !== socket) return;
     if (typeof data === 'string') return reply(id,2,0,data);
+    const view = new Uint8Array(data);
+    if (view.length > 9 && view[0] === 3) { playAudio(view); return; }
     reused = data === previewPacket ? previewImage : null;
-    const len = load(new Uint8Array(data));
+    const len = load(view);
     wasm.peek_packet(handle,id,performance.now(),scratch,len);
     if (reused) reused.then(bm=>bm.close(),()=>{});
     reused = previewPacket = previewImage = null;
   };
-  ws.onclose = e => reply(id,3,e.code);
+  ws.onclose = e => { void setAudio(false); reply(id,3,e.code); };
 }
 const browser = {
   peek_selection(p,cap) {
@@ -117,6 +173,7 @@ const browser = {
   peek_hide() { overlay?.remove(); overlay = null; },
   peek_close(id) {
     if (id !== generation || !socket) return;
+    void setAudio(false);
     socket.onmessage = socket.onclose = socket.onopen = null;
     socket.close(); socket = null;
   },
@@ -449,6 +506,7 @@ function open(selection,hash,active) {
 }
 export function stop(id) {
   if (id !== session) return;
+  void setAudio(false);
   session = undefined;
   if (handle) wasm.peek_stop(handle);
   handle = 0n;
@@ -459,6 +517,7 @@ export function stop(id) {
 }
 export function stream(id,cmd) {
   if (session !== id || !handle) return;
+  if (cmd && cmd.t === 'audio') void setAudio(!!cmd.on);
   const n = load(JSON.stringify(cmd));
   wasm.peek_command(handle,performance.now(),scratch,n);
 }

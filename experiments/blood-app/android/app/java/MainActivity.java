@@ -44,6 +44,7 @@ public final class MainActivity extends Activity {
     final Pages pages = new Pages(this);
     final Feed feed = new Feed(this);
     final TileStore tiles = new TileStore(this);
+    final AudioPlayer audio = new AudioPlayer();
     private QrOverlay scan;
     // Set only by the optional in-process instrumentation. No Intent interface.
     byte[] scannedFixture;
@@ -172,15 +173,21 @@ public final class MainActivity extends Activity {
                 @Override public void onMessage(WebSocket ws, String data) { event(id, 2, data.getBytes(UTF_8)); }
                 @Override public void onMessage(WebSocket ws, ByteString data) {
                     if (generation != id) return;
+                    if (data.size() > 9 && data.getByte(0) == 3) {
+                        audio.play(data.toByteArray());
+                        return;
+                    }
                     ByteBuffer b = buffer(data.size() + 8).putLong(id);
                     data.copyInto(0, b.array(), 8, data.size());
                     view.postEvent(4, b.array());
                 }
                 @Override public void onClosing(WebSocket ws, int code, String reason) {
+                    audio.setEnabled(false);
                     ws.close(1000, null);
                     event(id, 3, buffer(4).putInt(code).array());
                 }
                 @Override public void onFailure(WebSocket ws, Throwable t, Response r) {
+                    audio.setEnabled(false);
                     event(id, 3, new byte[4]);
                 }
             });
@@ -210,6 +217,7 @@ public final class MainActivity extends Activity {
     // Called only by the BloodView worker, including shutdown on detach.
     void shutdown() {
         generation = 0;
+        audio.setEnabled(false);
         if (socket != null) socket.close(1000, null);
         socket = null;
     }
@@ -302,6 +310,7 @@ public final class MainActivity extends Activity {
             });
             case 26 -> ui.post(() -> controls = at*density);
             case 27 -> { if (Build.TEST) Log.i("Peek","first microseconds " + text(data)); }
+            case 28 -> audio.setEnabled(at != 0);
             case 30 -> requests.start(id,at,text(data));
             case 31 -> getPreferences(0).edit().remove(text(data)).apply();
             case 32 -> ui.postAtTime(() -> event(id,32,null),at);

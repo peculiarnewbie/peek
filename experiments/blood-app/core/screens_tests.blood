@@ -48,7 +48,7 @@ test "typed settings, rule editors and dock geometry can be consumed without key
 test "machine settings expose fleet status, scope changes and automatic half resolution" {
     let s = loaded("/screen/desk")
     let session = s.desktop.session
-    let _ = update(mut s,.Desktop(session,.Welcome { monitor:0,monitors:[(1921,1081)],view_only:false,clipboard:true }))
+    let _ = update(mut s,.Desktop(session,.Welcome { monitor:0,monitors:[(1921,1081)],view_only:false,clipboard:true,audio:false }))
     let _ = update(mut s,.Desktop(session,.Scale(2)))
     let _ = update(mut s,.Settings("stream","first"))
     assert settings_view(s).groups[0].rows[3].value == "961 × 541 (half)"

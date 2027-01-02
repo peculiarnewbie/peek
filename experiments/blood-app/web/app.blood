@@ -55,6 +55,7 @@ priv fn command(mut c:web.Cmds<Ui>, session:u64, cmd:peek_core.StreamCommand) {
         .Watch(names) => "{\"t\":\"watch\",\"names\":${std.json.encode(names)}}",
         .Provider(name,data) => "{\"t\":\"to\",\"p\":${q(name)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}",
         .Type(text) => "{\"t\":\"type\",\"s\":${q(text)}}",
+        .Audio(on) => "{\"t\":\"audio\",\"on\":$on}",
     }
     emit(mut c,"stream","$session,$data")
 }
@@ -142,7 +143,7 @@ priv fn host_event(mut page:Page, mut c:web.Cmds<Ui>, session:u64, v:std.json.Va
             peek_core.put(mut info,"monitor",list.at(num(data,"mon")) ?? .Null)
             update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",move info)),mut c)
             update_page(mut page,.Stats(session,.Info(data.clone())),mut c)
-            .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard") }
+            .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard"),audio:peek_core.yes(data,"audio") }
         },
         "from" => .Page(txt(data,"p"),peek_core.field(data,"m")),
         "sas" => .Sas(peek_core.yes(data,"ok")),

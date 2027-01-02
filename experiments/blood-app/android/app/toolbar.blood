@@ -26,7 +26,7 @@ priv fn glyph(i:peek_core.Icon) -> str {
         .Pin => "⚐", .X => "×", .Chev => "›", .Shield => "◇", .Trackpad => "▤", .Hand => "☝",
         .Keyboard => "⌨", .Backspace => "⌫", .Enter => "↵", .Monitor => "▣", .Back => "‹", .Plus => "+",
         .Qr => "⊞", .Copy => "▧", .Check => "✓", .Star => "☆", .Undo => "↶", .Picture => "▧", .Gear => "⚙",
-        .Puzzle => "◆", .Keys => "⌘", .Download => "↓", .Out => "↗", .Grid => "⊞", .List => "☰", .None => "·",
+        .Puzzle => "◆", .Keys => "⌘", .Download => "↓", .Out => "↗", .Grid => "⊞", .List => "☰", .Volume => "♪", .Mute => "×", .None => "·",
     }
 }
 
