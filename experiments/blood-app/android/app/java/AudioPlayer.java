@@ -17,7 +17,14 @@ final class AudioPlayer {
 
     private final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(MAX_QUEUE);
     private volatile boolean running;
+    private volatile float gain = 1f;
     private Thread worker;
+
+    /** Out of 100. Squared as in web/desktop.js, so half way sounds about half as loud. */
+    void setVolume(int percent) {
+        float v = Math.max(0, Math.min(100, percent)) / 100f;
+        gain = v * v;
+    }
 
     synchronized void setEnabled(boolean on) {
         if (on == running) return;
@@ -95,6 +102,8 @@ final class AudioPlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
+            float applied = gain;
+            track.setVolume(applied);
             track.play();
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -127,6 +136,8 @@ final class AudioPlayer {
                         if (pcm.length < info.size) pcm = new byte[info.size];
                         outBuf.position(info.offset);
                         outBuf.get(pcm, 0, info.size);
+                        // Only this thread touches the track. AudioTrack smooths the step.
+                        if (applied != gain) track.setVolume(applied = gain);
                         track.write(pcm, 0, info.size);
                     }
                     codec.releaseOutputBuffer(outIx, false);

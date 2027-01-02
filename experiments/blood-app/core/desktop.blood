@@ -67,6 +67,8 @@ pub enum StreamCommand {
     Provider(str,std.json.Value)
     Type(str)
     Audio(bool)
+    /// How loud to play here, 0 to 100. The host has no part in it.
+    Volume(u64)
 }
 
 pub enum Control {
@@ -103,6 +105,22 @@ pub fn config(s: State) -> std.json.Value {
 /// Each machine keeps its own choice: unmuting one must not make another
 /// play. Muted is the default, so it is stored as no key at all.
 priv fn audio_key(id: str) -> str { "audio:$id" }
+
+/// A volume out of 100. Full is the default, so it is stored as no key at all.
+pub const MAX_VOLUME: u64 = 100
+priv fn volume_of(raw: str) -> u64 { std.num.min(std.num.parse_u64(raw) ?? MAX_VOLUME,MAX_VOLUME) }
+
+/// What to play at now: a held slider counts before it is let go.
+pub fn volume(s: State) -> u64 {
+    if s.sliding is .Some(at) && at.1 == "volume" { return std.num.min(at.2,MAX_VOLUME) }
+    volume_of(s.pref("volume"))
+}
+
+/// The volume goes first, so that nothing plays louder than it was set.
+priv fn start_audio(s: State, mut out: Vec<Effect>) {
+    out.push(.Stream(s.desktop.session, .Volume(volume(s))))
+    out.push(.Stream(s.desktop.session, .Audio(true)))
+}
 
 pub fn active(s: State) -> bool { !s.hidden && !s.desktop.sleeping && s.page.is_empty() }
 
@@ -228,7 +246,7 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
             s.desktop.clipboard = clipboard
             s.desktop.audio_available = audio
             s.desktop.audio = audio && s.pref(audio_key(s.current)) == "1"
-            if s.desktop.audio { out.push(.Stream(s.desktop.session, .Audio(true))) }
+            if s.desktop.audio { start_audio(s, mut out) }
             if monitor < monitors.len() {
                 put(mut s.prefs,"mon",string("$monitor"))
                 remember_size(mut s,monitor,mut out)
@@ -305,7 +323,7 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
             if !s.desktop.audio_available { return }
             s.desktop.audio = !s.desktop.audio
             preference(mut s, audio_key(s.current), if s.desktop.audio { "1" } else { "" }, mut out)
-            out.push(.Stream(session, .Audio(s.desktop.audio)))
+            if s.desktop.audio { start_audio(s, mut out) } else { out.push(.Stream(session, .Audio(false))) }
             out.push(.Focus)
         },
         .Send(command) => {

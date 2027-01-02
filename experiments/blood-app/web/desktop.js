@@ -83,6 +83,19 @@ async function wakeLock() {
 }
 const avc = 'avc1.42E01F';
 let audioOn = false, audioCtx = null, audioNode = null, audioDec = null, audioWait = null;
+// Loudness is heard roughly as a power of the gain: squared, half way
+// along sounds about half as loud.
+let audioGain = null, loudness = 1;
+function setVolume(v) {
+  loudness = (Math.min(100, Math.max(0, +v || 0)) / 100) ** 2;
+  if (!audioGain) return;
+  // A jump clicks, so glide there. The glide never quite arrives: finish it,
+  // for silence at 0 and the samples untouched at 100.
+  const now = audioCtx.currentTime, gain = audioGain.gain;
+  gain.cancelScheduledValues(now);
+  gain.setTargetAtTime(loudness, now, 0.015);
+  gain.setValueAtTime(loudness, now + 0.15);
+}
 // A saved choice turns audio on before any gesture, and the browser may
 // then hold the context suspended. Wait for input that lets it play. Not
 // every event does (Escape, or a finger going down rather than up), so
@@ -101,7 +114,7 @@ async function setAudio(on) {
   if (!on) {
     const ctx = audioCtx, node = audioNode, dec = audioDec;
     // Clear these before waiting: audio may be turned on again meanwhile.
-    audioDec = audioNode = audioCtx = null;
+    audioDec = audioNode = audioGain = audioCtx = null;
     audioWait?.abort();
     audioWait = null;
     try { dec?.close(); } catch {}
@@ -118,7 +131,8 @@ async function setAudio(on) {
     await ctx.audioWorklet.addModule(new URL("audio.js", import.meta.url));
     if (audioCtx !== ctx) return;
     const node = audioNode = new AudioWorkletNode(ctx, 'peek-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-    node.connect(ctx.destination);
+    audioGain = new GainNode(ctx, { gain: loudness });
+    node.connect(audioGain).connect(ctx.destination);
     const dec = audioDec = new AudioDecoder({
       output(frame) {
         if (!audioOn || !audioNode) { frame.close(); return; }
@@ -544,6 +558,7 @@ export function stop(id) {
 }
 export function stream(id,cmd) {
   if (session !== id || !handle) return;
+  if (cmd && cmd.t === 'volume') return setVolume(cmd.v);
   if (cmd && cmd.t === 'audio') void setAudio(!!cmd.on);
   const n = load(JSON.stringify(cmd));
   wasm.peek_command(handle,performance.now(),scratch,n);

@@ -201,7 +201,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     let raw = storage.finish()
     s.settings = settings_from(raw)
     s.prefs = object([])
-    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","mon","machines-view",
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","volume","mon","machines-view",
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
@@ -375,6 +375,7 @@ priv fn timer(mut s: State, id: u64, now: u64, mut out: Vec<Effect>) {
 pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
     let out: Vec<Effect> = []
     let embedded = s.direct && s.section == "plugins" && s.page.is_empty()
+    let loud = volume(s)
     let watch = m is .Desktop(_,_) | .Preference(_,_) | .Hidden(_) | .Control(_) | .Reply(_) | .Frame(_) | .Go(_) | .History(_) | .Back(_)
     match m {
         .Copy => { s.copy_id = s.issue(); out.push(.Copy(s.copy_id,COMMAND.clone())) },
@@ -498,6 +499,11 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
         },
         .Preference(key, v) => {
+            if key == "volume" {
+                s.sliding = .None
+                let n = volume_of(v)
+                preference(mut s, key, if n == MAX_VOLUME { "" } else { "$n" }, mut out)
+            }
             if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
                 if key == "stats-record" { set_recording(mut s.stats,v != "0") }
@@ -530,6 +536,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
     if s.direct && s.section == "plugins" && s.frame.id == 0 && s.frame.request == 0 &&
         s.frame.error.is_empty() && embedded_plugins(s) { ticket(mut s,mut out) }
     finish_fleet(mut s)
+    // Picked, held, or let go without picking: what plays follows at once.
+    if s.desktop.audio && volume(s) != loud { out.push(.Stream(s.desktop.session,.Volume(volume(s)))) }
     if watch { watch_pages(mut s,mut out) }
     if s.loading == 0 { watch_updates(mut s,mut out) }
     out

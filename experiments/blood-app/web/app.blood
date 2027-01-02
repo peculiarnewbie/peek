@@ -56,6 +56,7 @@ priv fn command(mut c:web.Cmds<Ui>, session:u64, cmd:peek_core.StreamCommand) {
         .Provider(name,data) => "{\"t\":\"to\",\"p\":${q(name)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}",
         .Type(text) => "{\"t\":\"type\",\"s\":${q(text)}}",
         .Audio(on) => "{\"t\":\"audio\",\"on\":$on}",
+        .Volume(n) => "{\"t\":\"volume\",\"v\":$n}",
     }
     emit(mut c,"stream","$session,$data")
 }

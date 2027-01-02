@@ -51,7 +51,7 @@ test "the Stream page is short, and sliders reach the machine once let go" {
     let collapsed = settings_view(s)
     assert collapsed.groups.len() == 2 && collapsed.groups[1].rows.is_empty() && collapsed.groups[1].toggle is .Some(t) && !t.selected
     let rows = collapsed.groups[0].rows.clone()
-    assert rows.len() == 3 && rows[0].key == "bw" && rows[1].key == "fps" && rows[2].key == "scale"
+    assert rows.len() == 4 && rows[0].key == "bw" && rows[1].key == "fps" && rows[2].key == "scale" && rows[3].key == "volume"
     let _ = update(mut s,.ToggleAdvanced)
     let page = settings_view(s)
     assert page.crumb == "Stream" && page.groups[1].toggle is .Some(t) && t.selected

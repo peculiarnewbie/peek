@@ -90,6 +90,7 @@ priv fn control(mut s: Screen, c: peek_core.StreamCommand) needs { Host, ui.Wind
             for n in names { send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"view\",\"place\":\"page\"}}")) }
         },
         .Provider(n,data) => send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}")),
+        .Volume(n) => command(s,29,n),
         .Audio(on) => {
             command(s,28,if on { 1 } else { 0 })
             send(mut s,.Input("{\"t\":\"audio\",\"on\":$on}"))

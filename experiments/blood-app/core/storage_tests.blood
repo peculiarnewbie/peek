@@ -171,3 +171,83 @@ test "a machine's own page remembers audio too" {
     let _ = update(mut s,.Loaded { id:1,values:[("peek-token","key"),("peek-audio:own","1")],path:"/",search:"",hash:"" })
     assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
 }
+
+/// The volumes these effects set, in order.
+priv fn volumes(effects: Vec<Effect>) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for e in effects { if e is .Stream(_,.Volume(n)) { list.push(n) } }
+    list
+}
+
+priv fn volume_slider(s: State) -> Slider {
+    for r in settings_view(s).groups[0].rows {
+        if r.key == "volume" && r.control is .Slider(range) { return range.clone() }
+    }
+    assert false
+    Slider { scope:"",key:"",label:"",min:0,max:1,step:1,value:0,text:"" }
+}
+
+test "volume is full by default, clamped when loaded and set, and saved" {
+    for (raw,n) in [("",100u64),("0",0),("37",37),("100",100),("250",100),("-4",100),("loud",100)] {
+        let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-volume",raw.clone())])
+        assert volume(s) == n
+    }
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone())])
+    assert volume(s) == 100
+    assert saved_value(update(mut s,.Preference("volume","40")),"volume") == "40" && volume(s) == 40
+    // Full is the default, so it leaves nothing behind.
+    let full = update(mut s,.Preference("volume","900"))
+    assert full.any { e => e is .Remove("peek-volume") } && volume(s) == 100
+    assert saved_value(update(mut s,.Preference("volume","0")),"volume") == "0" && volume(s) == 0
+    // One volume for every machine, kept when one of them is forgotten.
+    let _ = update(mut s,.Go("/screen/b"))
+    assert volume(s) == 0
+}
+
+test "the Stream page has a volume slider in percent, whichever machine it is for" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone())])
+    for scope in ["","b1"] {
+        let _ = update(mut s,.Settings("stream",scope.clone()))
+        let range = volume_slider(s)
+        assert range.min == 0 && range.max == 100 && range.value == 100 && range.text == "100%"
+        let _ = update(mut s,range.moved(0))
+        assert volume_slider(s).value == 0 && volume_slider(s).text == "0%"
+        let out = update(mut s,range.picked(55))
+        assert saved_value(out,"volume") == "55" && volume_slider(s).text == "55%"
+        // Not one of the settings the host gets.
+        assert s.settings.all.len() == 0 && s.settings.machines.len() == 0 && !has(config(s),"volume")
+        let _ = update(mut s,range.picked(100))
+    }
+}
+
+test "volume is set before audio starts and follows the slider while it plays" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-volume","30")])
+    assert volumes(welcome(mut s,true)).is_empty()
+    let _ = update(mut s,.Settings("stream",""))
+    let range = volume_slider(s)
+    // Silent: nothing to change yet.
+    assert update(mut s,range.moved(20)).is_empty()
+    let _ = update(mut s,.Slide("","",0))
+    let on = update(mut s,.Control(.Audio))
+    assert on.len() >= 2 && volumes(on) == [30]
+    let first = for e in on { if e is .Stream(_,c) { break c.clone() } } else { .Release }
+    assert first is .Volume(30)
+    // Each step is heard, but only the last is saved, and never as a new stream.
+    let held = update(mut s,range.moved(60))
+    assert volumes(held) == [60] && held.len() == 1 && s.pref("volume") == "30"
+    assert update(mut s,range.moved(60)).is_empty()
+    let picked = update(mut s,range.picked(60))
+    assert saved_value(picked,"volume") == "60" && volumes(picked).is_empty() && audio_commands(picked) == (0,0)
+    assert volumes(update(mut s,range.picked(10))) == [10]
+    // Let go without picking, or Settings closed on the way: back to the saved one.
+    let _ = update(mut s,range.moved(90))
+    assert volumes(update(mut s,.Slide("","",0))) == [10]
+    let _ = update(mut s,range.moved(90))
+    assert volumes(update(mut s,.Settings("",""))) == [10]
+    // A reconnect starts at the same volume.
+    let _ = update(mut s,.Desktop(s.desktop.session,.Lost(1)))
+    let again = welcome(mut s,true)
+    assert volumes(again) == [10] && audio_commands(again) == (1,0)
+    let off = update(mut s,.Control(.Audio))
+    assert volumes(off).is_empty() && audio_commands(off) == (0,1)
+}

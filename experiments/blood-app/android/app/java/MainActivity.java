@@ -311,6 +311,7 @@ public final class MainActivity extends Activity {
             case 26 -> ui.post(() -> controls = at*density);
             case 27 -> { if (Build.TEST) Log.i("Peek","first microseconds " + text(data)); }
             case 28 -> audio.setEnabled(at != 0);
+            case 29 -> audio.setVolume((int)at);
             case 30 -> requests.start(id,at,text(data));
             case 31 -> getPreferences(0).edit().remove(text(data)).apply();
             case 32 -> ui.postAtTime(() -> event(id,32,null),at);

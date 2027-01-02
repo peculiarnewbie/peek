@@ -13,7 +13,8 @@ pub enum RowControl {
 }
 
 /// A whole number to drag. Send `moved` while it is held, and `picked` once
-/// it is let go: each change that is picked reaches the machine.
+/// it is let go: each change that is picked reaches the machine. The volume
+/// is this device's own preference instead, and is heard while held.
 pub struct Slider {
     pub scope:str
     pub key:str
@@ -36,6 +37,7 @@ pub fn Slider.along(r:Slider) -> f64 {
 }
 pub fn Slider.moved(r:Slider, n:u64) -> Msg { .Slide(r.scope.clone(),r.key.clone(),std.num.clamp(n,r.min,r.max)) }
 pub fn Slider.picked(r:Slider, n:u64) -> Msg {
+    if r.key == "volume" { return .Preference("volume","${std.num.clamp(n,r.min,r.max)}") }
     .Change(r.scope.clone(),r.key.clone(),number(std.num.clamp(n,r.min,r.max)))
 }
 
@@ -123,7 +125,7 @@ priv fn toggle(s:State, key:str, title:str, desc:str, default_on:bool) -> Settin
 priv fn slider(s:State, key:str, title:str, desc:str, range:(u64,u64,u64), value:u64) -> SettingsRow {
     let held = value
     if s.sliding is .Some(at) && at.0 == s.scope && at.1 == key { held = at.2 }
-    let said = if key == "bw" { bandwidth(held) } else { "$held" }
+    let said = match key { "bw" => bandwidth(held),"volume" => "$held%",_ => "$held" }
     row(s,key,title,desc,.Slider(Slider { scope:s.scope.clone(),key:key.clone(),label:title.clone(),
         min:range.0,max:range.1,step:range.2,value:held,text:said }))
 }
@@ -162,6 +164,8 @@ priv fn stream_group(s:State, device:str) -> Group {
         group.rows.push(SettingsRow { key:"monitor",title:"Monitor",control:.Segmented(options),
             description:"This ${device}'s choice, kept for each machine. ${size.0} × ${size.1}." })
     }
+    group.rows.push(slider(s,"volume","Volume","How loud desktop audio plays in this $device, for every machine. Audio in the toolbar turns it on.",
+        (0,MAX_VOLUME,1),volume(s)))
     group
 }
 
