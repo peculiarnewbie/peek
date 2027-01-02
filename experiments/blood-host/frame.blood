@@ -28,6 +28,16 @@ pub const FMT_VIDEO: u8 = 4
 const CHUNK_TILES: u64 = 4
 const MAX_PALETTE: u64 = 16
 
+/// Threads to encode with at most, as MAX_ENCODE_THREADS in src/engine.rs:
+/// enough for a full screen in chunks, without waking one for every processor,
+/// each with a megabyte of its own.
+const MAX_THREADS: u64 = 6
+
+pub layer FewTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), MAX_THREADS) }
+    ..
+}
+
 /// A rectangle of whole tiles, in tiles.
 @derive(Copy, Eq, Show)
 pub struct Span {

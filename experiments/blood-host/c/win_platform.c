@@ -1316,6 +1316,9 @@ static const GUID PEEK_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9
 // Two refreshes at 60 Hz: a changing screen has given a picture by then.
 #define CATCH_UP_MS 35
 
+// What `peek_win_capture_wait` found.
+enum { NO_PICTURE = 0, SCREENSHOT = 1, DUPLICATED = 2 };
+
 typedef struct {
     IDXGIAdapter1 *adapter;
     IDXGIOutput1 *output;
@@ -1328,7 +1331,10 @@ typedef struct {
     ID3D11Texture2D *staging;
     DXGI_MODE_ROTATION rotation;
     RECT previous;       // damage on the last successful DXGI picture
+    RECT area;           // damage on the one in `staging`, until it is taken
+    int waiting;         // what `peek_win_capture_take` is to fetch
     int seeded;          // GDI or duplication has given a picture since the last release
+    int no_screenshot;   // the first GDI one failed
     HANDLE opening;      // the thread creating `dev` and `ctx`, which are its own until it ends
     int catch_up;        // what changed while `dev` was being created is still to be looked at
     ULONGLONG dup_since; // when `dup` started, in ms
@@ -1345,6 +1351,8 @@ static void end_duplication(WinOutput *o) {
     if (o->staging) { ID3D11Texture2D_Release(o->staging); o->staging = NULL; }
     if (o->dup) { IDXGIOutputDuplication_Release(o->dup); o->dup = NULL; }
     o->seeded = 0;
+    o->no_screenshot = 0;
+    o->waiting = NO_PICTURE;
     o->catch_up = 0;
 }
 
@@ -1560,20 +1568,15 @@ static void copy_frame(const WinOutput *o, uint8_t *out, const D3D11_MAPPED_SUBR
     }
 }
 
-// Acquire a BGRX frame into `out` (tight stride `w * 4`).
-// Returns: >0 bytes written, 0 on timeout (no change), -1 on error (re-open).
-int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout_ms, uint8_t *out, size_t out_cap, uint32_t *damage) {
-    if (!handle || !out) return -1;
+// Whether monitor `idx` has a picture to take, without needing memory for one:
+// 0 when nothing is new, -1 on error (re-open), otherwise one that
+// `peek_win_capture_take` is to fetch before the next call.
+int32_t peek_win_capture_wait(uint64_t handle, uint32_t idx) {
+    if (!handle) return -1;
     WinCapture *c = (WinCapture *)(uintptr_t)handle;
     if (idx >= c->count) return -1;
     WinOutput *o = &c->outs[idx];
-    size_t need = (size_t)o->w * (size_t)o->h * 4u;
-    if (need > out_cap) return -1;
-
-    RECT full = { 0, 0, (LONG)o->w, (LONG)o->h };
-    damage[0] = damage[1] = 0;
-    damage[2] = o->w;
-    damage[3] = o->h;
+    o->waiting = NO_PICTURE;
 
     // A mode change while idle cannot invalidate a duplication we dropped.
     if (!o->dup && !o->opening) {
@@ -1583,25 +1586,22 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
         }
     }
 
-    // A screenshot takes some 30 ms, the device about 200: show one first, and
+    // A screenshot takes some 40 ms, the device about 200: show one first, and
     // start on the device with the next call.
-    if (!o->seeded) {
-        int64_t got = gdi_grab(o, out, out_cap);
-        if (got > 0) { o->seeded = 1; return got; }
-    }
+    if (!o->seeded && !o->no_screenshot) return o->waiting = SCREENSHOT;
     int ready = ensure_dup(o);
     if (ready <= 0) return ready;
 
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
-    HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(o->dup, timeout_ms, &info, &res);
+    HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(o->dup, 0, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         // Duplication only tells of changes after it started. What changed
         // between the screenshot and then, on a screen still since, takes
         // another screenshot.
         if (o->catch_up && GetTickCount64() - o->dup_since >= CATCH_UP_MS) {
             o->catch_up = 0;
-            return gdi_grab(o, out, out_cap);
+            return o->waiting = SCREENSHOT;
         }
         return 0;
     }
@@ -1640,6 +1640,7 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
     }
     // The first real frame must replace GDI in full, even if DXGI reports
     // only a tiny change made since duplication started.
+    RECT full = { 0, 0, (LONG)o->w, (LONG)o->h };
     RECT area = full;
     if (o->staging && o->rotation == DXGI_MODE_ROTATION_IDENTITY && info.TotalMetadataBufferSize)
         area = frame_damage(o, full);
@@ -1666,27 +1667,50 @@ int64_t peek_win_capture_acquire(uint64_t handle, uint32_t idx, uint32_t timeout
     }
     ID3D11Texture2D_Release(tex);
     if (FAILED(IDXGIOutputDuplication_ReleaseFrame(o->dup))) return -1;
+    o->area = area;
+    return o->waiting = DUPLICATED;
+}
 
-    D3D11_MAPPED_SUBRESOURCE map;
-    hr = ID3D11DeviceContext_Map(o->ctx, (ID3D11Resource *)o->staging, 0, D3D11_MAP_READ, 0, &map);
-    int64_t written = -1;
-    if (SUCCEEDED(hr)) {
+// Fetch what was waiting as BGRX into `out` (tight stride `w * 4`).
+// Returns 1 with the part that changed in `damage`, 0 when there is no picture
+// after all, -1 on error (re-open).
+int32_t peek_win_capture_take(uint64_t handle, uint32_t idx, uint8_t *out, size_t out_cap, uint32_t *damage) {
+    if (!handle || !out) return -1;
+    WinCapture *c = (WinCapture *)(uintptr_t)handle;
+    if (idx >= c->count) return -1;
+    WinOutput *o = &c->outs[idx];
+    int waiting = o->waiting;
+    o->waiting = NO_PICTURE;
+    if (waiting == NO_PICTURE) return 0;
+    if ((size_t)o->w * (size_t)o->h * 4u > out_cap) return -1;
+
+    RECT area = { 0, 0, (LONG)o->w, (LONG)o->h };
+    if (waiting == SCREENSHOT) {
+        if (gdi_grab(o, out, out_cap) <= 0) {
+            // Where a first one fails, duplication may still work.
+            if (o->seeded || o->no_screenshot) return -1;
+            o->no_screenshot = 1;
+            return 0;
+        }
+    } else {
+        D3D11_MAPPED_SUBRESOURCE map;
+        if (FAILED(ID3D11DeviceContext_Map(o->ctx, (ID3D11Resource *)o->staging, 0, D3D11_MAP_READ, 0, &map))) return -1;
+        area = o->area;
         if (o->rotation >= DXGI_MODE_ROTATION_ROTATE90) {
             rotate_frame(o, (uint32_t *)out, &map);
         } else {
             copy_frame(o, out, &map, area);
         }
         o->previous = area;
-        damage[0] = area.left;
-        damage[1] = area.top;
-        damage[2] = area.right - area.left;
-        damage[3] = area.bottom - area.top;
         ID3D11DeviceContext_Unmap(o->ctx, (ID3D11Resource *)o->staging, 0);
-        o->seeded = 1;
         o->catch_up = 0;
-        written = (int64_t)need;
     }
-    return written;
+    o->seeded = 1;
+    damage[0] = area.left;
+    damage[1] = area.top;
+    damage[2] = area.right - area.left;
+    damage[3] = area.bottom - area.top;
+    return 1;
 }
 
 void peek_win_capture_release(uint64_t handle, int32_t keep) {

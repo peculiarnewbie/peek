@@ -219,6 +219,9 @@ pub fn install_binary_path(local_app_data: str) -> str {
     "$base\\Programs\\peek\\peek.exe"
 }
 
+/// What `capture_wait` says of a picture taken by GDI, always whole.
+pub const SCREENSHOT: i32 = 1
+
 pub shareable extern service Win {
     @target(os: "windows") fn restrict_path(path: [u8], directory: i32) -> i32 = "peek_win_private";
     @target(os: "windows") fn replace_process(cmd: [u8]) -> i32 = "peek_win_replace_process";
@@ -290,7 +293,8 @@ pub shareable extern service Win {
     @target(os: "windows") fn capture_open() -> u64 = "peek_win_capture_open";
     @target(os: "windows") fn monitor_count(h: u64) -> u32 = "peek_win_monitor_count";
     @target(os: "windows") fn monitor_bounds(h: u64, idx: u32, @ptr mut out4: [i32]) -> i32 = "peek_win_monitor_bounds";
-    @target(os: "windows") fn capture_acquire(h: u64, idx: u32, timeout_ms: u32, mut out: [u8], @ptr mut damage: [u32]) -> i64 = "peek_win_capture_acquire";
+    @target(os: "windows") fn capture_wait(h: u64, idx: u32) -> i32 = "peek_win_capture_wait";
+    @target(os: "windows") fn capture_take(h: u64, idx: u32, mut out: [u8], @ptr mut damage: [u32]) -> i32 = "peek_win_capture_take";
     @target(os: "windows") fn capture_release(h: u64, keep: i32) = "peek_win_capture_release";
     @target(os: "windows") fn capture_close(h: u64) = "peek_win_capture_close";
 }

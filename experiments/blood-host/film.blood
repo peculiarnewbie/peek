@@ -52,7 +52,8 @@ pub fn Film.view(f: Film, place: u64) -> [u8] {
 
 pub fn Film.drop(mut f: Film, place: u64) needs { std.os.Libc } {
     if std.os.target() is .Windows {
-        if place < f.bufs.len() { f.bufs[place].clear() }
+        // Not clear(), which keeps the memory.
+        if place < f.bufs.len() { f.bufs[place] = [] }
         return
     }
     if place >= f.serials.len() || f.serials[place] == 0 { return }
@@ -62,7 +63,7 @@ pub fn Film.drop(mut f: Film, place: u64) needs { std.os.Libc } {
 
 pub fn Film.clear(mut f: Film) needs { std.os.Libc } {
     for place in 0..f.serials.len() { f.drop(place) }
-    for place in 0..f.bufs.len() { f.bufs[place].clear() }
+    f.bufs = []
 }
 
 pub fn Film.close(move f: Film) needs { std.os.Libc } {

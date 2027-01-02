@@ -1,6 +1,6 @@
 // Synthetic capture checks. No desktop, device or viewer required.
 // From experiments/blood-host on Windows:
-// clang -O2 tests/win_capture.c -o win_capture.exe -ld3d11 -ldxgi -luser32 -lgdi32 -lwinmm -lws2_32 -ladvapi32 -lshell32 -lpowrprof -liphlpapi
+// clang -O2 tests/win_capture.c -o win_capture.exe -ld3d11 -ldxgi -luser32 -lgdi32 -lwinmm -lws2_32 -lwtsapi32 -ladvapi32 -lshell32 -lpowrprof -liphlpapi
 #include "../c/win_platform.c"
 #include <assert.h>
 
@@ -50,6 +50,26 @@ static void check_buffers(void) {
     }
 }
 
+// A picture is fetched once, and only after a wait that found one. A first
+// screenshot that fails is not tried again until the capture starts over.
+static void check_take(void) {
+    uint8_t out[16];
+    uint32_t damage[4];
+    WinCapture c = { .count = 1 };
+    WinOutput *o = &c.outs[0];
+    uint64_t h = (uint64_t)(uintptr_t)&c;
+    o->w = o->h = 2;
+    assert(peek_win_capture_wait(0, 0) == -1 && peek_win_capture_wait(h, 1) == -1);
+    assert(peek_win_capture_take(h, 0, out, sizeof(out), damage) == 0);
+    o->waiting = SCREENSHOT;
+    assert(peek_win_capture_take(h, 0, out, sizeof(out) - 1, damage) == -1);
+    assert(peek_win_capture_take(h, 0, out, sizeof(out), damage) == 0);
+    o->no_screenshot = o->seeded = o->catch_up = 1;
+    o->waiting = DUPLICATED;
+    end_duplication(o);
+    assert(!o->no_screenshot && !o->seeded && !o->catch_up && o->waiting == NO_PICTURE);
+}
+
 int main(void) {
     WinOutput outputs[] = {{.x=200}, {.x=-20, .y=30}, {.x=-20, .y=-30}, {.x=0}, {.x=0, .y=-20}};
     qsort(outputs, 5, sizeof(WinOutput), monitor_order);
@@ -59,5 +79,6 @@ int main(void) {
     check_rotation(DXGI_MODE_ROTATION_ROTATE180, 3, 2, (uint32_t[]){6, 5, 4, 3, 2, 1});
     check_rotation(DXGI_MODE_ROTATION_ROTATE270, 2, 3, (uint32_t[]){3, 6, 2, 5, 1, 4});
     check_buffers();
+    check_take();
     puts("Windows capture checks passed");
 }

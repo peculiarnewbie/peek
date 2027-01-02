@@ -47,9 +47,23 @@ pub struct Asset {
     etag: str = ""
     path: str
     content_type: str
+    /// The embedded file it is, read from the program for each answer. One
+    /// from disk has no name here, and is kept below.
+    embedded: str = ""
     body: std.bytes.Bytes
     gzip: std.bytes.Bytes
     br: std.bytes.Bytes
+}
+
+/// Whether there is a copy packed as `suffix` says: ".br" or ".gz".
+fn Asset.has(a: Asset, suffix: str) -> bool needs { peek.sys.C } {
+    if a.embedded != "" { return peek.sys.C.embedded_size("${a.embedded}$suffix") > 0 }
+    if suffix == ".br" { a.br.len() > 0 } else { a.gzip.len() > 0 }
+}
+
+fn Asset.read(a: Asset, suffix: str) -> std.bytes.Bytes needs { peek.sys.C } {
+    if a.embedded != "" { return peek.sys.embedded_asset("${a.embedded}$suffix") ?? std.bytes.Bytes.new() }
+    if suffix == ".br" { a.br.clone() } else if suffix == ".gz" { a.gzip.clone() } else { a.body.clone() }
 }
 
 pub struct Config {
@@ -362,7 +376,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
             let cache = if a.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
             let head = "Cache-Control: $cache\r\nVary: Accept-Encoding\r\n"
             if r.path == "/p/_sdk.js" { head.push("X-Content-Type-Options: nosniff\r\n") }
-            let encoding = r.encodings.choose(a.br.len() > 0, a.gzip.len() > 0)
+            let encoding = r.encodings.choose(a.has(".br"), a.has(".gz"))
             if encoding == .None {
                 peek.http.reply(mut s.clients[i].out, r, "406 Not Acceptable", "text/plain", head, "")
                 return
@@ -375,18 +389,22 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 }
             }
             if encoding == .Brotli {
-                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.br)
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: br\r\n", a.read(".br"))
             } else if encoding == .Gzip {
-                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.gzip)
-            } else if a.body.len() == 0 && a.gzip.len() > 18 {
-                // scripts/embed.ts emits gzip with no optional header fields.
-                if (try std.compress.deflate.inflate_raw(a.gzip.view_of()[10..a.gzip.len()-8], 8388608)) is .Ok(raw) {
-                    peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, raw)
-                } else {
-                    s.answer(i, r, "500 Internal Server Error", "text/plain", "Bad embedded asset")
-                }
+                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, "${head}Content-Encoding: gzip\r\n", a.read(".gz"))
             } else {
-                peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, a.body)
+                let body = a.read("")
+                let gzip = if body.len() == 0 { a.read(".gz") } else { std.bytes.Bytes.new() }
+                if gzip.len() > 18 {
+                    // scripts/embed.ts emits gzip with no optional header fields.
+                    if (try std.compress.deflate.inflate_raw(gzip.view_of()[10..gzip.len()-8], 8388608)) is .Ok(raw) {
+                        peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, raw)
+                    } else {
+                        s.answer(i, r, "500 Internal Server Error", "text/plain", "Bad embedded asset")
+                    }
+                } else {
+                    peek.http.reply(mut s.clients[i].out, r, "200 OK", a.content_type, head, body)
+                }
             }
             return
         }
@@ -1358,10 +1376,15 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
             let h = mb[3].to_u64()
             if w > 0 && h > 0 {
                 let place = i * 2 + s.win_back[i]
-                let need = w * h * 4
-                film.ensure_buf(place, need)
                 let rect: [u32; 4] = [0; 4]
-                let got = peek.win.Win.capture_acquire(s.win_cap, i.to_u32(), 0, mut film.bufs[place], mut rect)
+                // A second buffer waits until there is a second picture:
+                // none comes while the device opens, or from a still screen.
+                let how = peek.win.Win.capture_wait(s.win_cap, i.to_u32())
+                let got = how
+                if how > 0 {
+                    film.ensure_buf(place, w * h * 4)
+                    got = peek.win.Win.capture_take(s.win_cap, i.to_u32(), mut film.bufs[place], mut rect)
+                }
                 if got > 0 {
                     let shape = peek.wayland.Shape { w: w.to_u32(), h: h.to_u32(), stride: (w * 4).to_u32(), format: 1 }
                     let before = s.screens[i].generation
@@ -1370,6 +1393,9 @@ fn Server.capture_win(mut s: Server, mut film: peek.film.Film, now: u64) needs {
                         for c in mut s.clients { if c.live && c.link.view.mon == i { c.note(s.screens[i], before) } }
                     }
                     s.win_back[i] = 1 - s.win_back[i]
+                    // The first picture of a duplication, which follows, is
+                    // whole: it needs nothing of the one before this.
+                    if how == peek.win.SCREENSHOT { film.drop(i * 2 + s.win_back[i]) }
                     let due = s.captured_at[i] + CAPTURE_EVERY
                     s.captured_at[i] = if now < due + CAPTURE_EVERY { due } else { now }
                 } else if got == 0 {
@@ -1705,6 +1731,9 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             if !s.audio.drain(mut s.poll, mut s.clients, now) { s.log.note("audio capture stopped") }
         }
         for i in 0..s.clients.len() {
+            // What capturing had to say, such as the cursor's shape, goes
+            // first: a frame is not built behind something unsent.
+            if s.clients[i].out.len() > 0 { s.flush(i, now) }
             if s.console.len() == 0 { s.queue_frame(i, film, now) }
             s.flush(i, now)
         }
@@ -1817,6 +1846,14 @@ fn screen_server(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: boo
     }
 }
 
+/// Pass on what a viewer is to be sent. False when nobody reads the pipe.
+fn Server.say(mut s: Server, i: u64) -> bool needs { peek.win.Win } {
+    if s.clients[i].out.len() == 0 { return true }
+    let bytes = pipe_frames(s.clients[i].id, s.clients[i].out)
+    s.clients[i].out.clear()
+    peek.win.Win.stdio_write(bytes) >= 0
+}
+
 /// Windows screen plugin. No listener, token, pairing store or nested providers.
 pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let s = screen_server(fps, keep, view, clipboard, verbose)?
@@ -1847,11 +1884,11 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
         let _ = s.audio.drain(mut s.poll, mut s.clients, now)
         let closed = false
         for i in 0..s.clients.len() {
+            // As in `turn`: what is waiting first, so that a frame can follow.
+            closed = !s.say(i)
             s.queue_frame(i, film, now)
-            if s.clients[i].out.len() == 0 { continue }
-            let bytes = pipe_frames(s.clients[i].id, s.clients[i].out)
-            if peek.win.Win.stdio_write(bytes) < 0 { closed = true; break }
-            s.clients[i].out.clear()
+            closed = closed || !s.say(i)
+            if closed { break }
         }
         if closed { break }
         s.warm_previews(film, now)

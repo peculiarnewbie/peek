@@ -58,9 +58,7 @@ pub fn embedded_asset(name: str) -> Option<std.bytes.Bytes> needs { C } {
     let n = sz.to_u64()
     let buf: Vec<u8> = Vec.zeroed_u8(n)
     if n > 0 && C.embedded_copy(name, mut buf) != sz { return .None }
-    let out = std.bytes.Bytes.with_capacity(n)
-    out.push_bytes(buf)
-    .Some(move out)
+    .Some(std.bytes.Bytes.from_vec(move buf))
 }
 
 /// Blood's Windows descriptors index a table. Only use the borrowed SOCKET
