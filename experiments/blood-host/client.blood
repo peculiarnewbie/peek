@@ -71,6 +71,8 @@ pub struct Client {
     h: u64 = 0
     /// Tiles it lacks the current content of.
     dirty: Vec<bool>
+    /// Dirty tiles that only saw subtle (±4/255) RGB changes since last sent.
+    subtle: Vec<bool>
     /// Tiles it has only with loss, and when each last moved.
     lossy: Vec<bool>
     moved_at: Vec<u64>
@@ -174,7 +176,7 @@ pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
         fd, ip, heard_at: now, waiting_since: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
         link: peek.link.Link.new(peek.link.View {}, now), shared: peek.frame.Shared.new(),
         video: move video, hot_streak: [],
-        dirty: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
+        dirty: [], subtle: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
     }
 }
 
@@ -394,7 +396,13 @@ pub fn Client.note(mut c: Client, s: peek.screen.Screen, before: u64) {
         }
         c.link.diag.refused[why] += 1
     }
-    add(mut c.dirty, s.changed)
+    for t in 0..c.dirty.len() {
+        if s.changed[t] {
+            if !c.dirty[t] { c.subtle[t] = s.subtle[t] }
+            else if !s.subtle[t] { c.subtle[t] = false }
+            c.dirty[t] = true
+        }
+    }
 }
 
 /// Per-tile refine deadline, respecting drag deferral for background tiles
@@ -649,6 +657,7 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
         c.w = s.w
         c.h = s.h
         c.dirty = Vec.filled(total, false)
+        c.subtle = Vec.filled(total, false)
         c.lossy = Vec.filled(total, false)
         c.moved_at = Vec.filled(total, 0u64)
         c.exact = Vec.filled(total, false)
@@ -664,7 +673,21 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
         if c.link.moving_ready_at() > now { return false }
         tiles = c.dirty.clone()
         before = c.lossy.clone()
+        if c.moves.len() == 0 && !c.video.active() {
+            for t in 0..total {
+                if tiles[t] && c.subtle[t] && !c.lossy[t] && peek.frame.looks_flat(s, px, t) {
+                    tiles[t] = false
+                    c.dirty[t] = false
+                    c.subtle[t] = false
+                }
+            }
+        }
         for t in 0..total { if tiles[t] { count += 1 } }
+        if c.moves.len() == 0 && count == 0 {
+            c.canvas = .Some(s.generation)
+            c.pending_since = .None
+            return false
+        }
     } else {
         // Sharpening what has since moved on is a waste, and holds up the news.
         if known_at > now { return false }
@@ -746,6 +769,7 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
     for op in work.hits { if !built.lossy[op.tile] && !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
     if pass != .Refine {
         for d in mut c.dirty { d = false }
+        for sb in mut c.subtle { sb = false }
         c.canvas = .Some(s.generation)
     }
     let done = std.sys.Clock.now()

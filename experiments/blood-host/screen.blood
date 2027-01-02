@@ -51,6 +51,8 @@ pub struct Screen {
     rows: u64 = 0
     /// Tiles the last `update` changed.
     changed: Vec<bool>
+    /// Changed tiles whose per-channel RGB diff stayed within `NOISE_TOL`.
+    subtle: Vec<bool>
     /// What the last `update` scrolled, and the tiles to draw after it.
     moves: Vec<Move>
     residual: Vec<bool>
@@ -77,7 +79,7 @@ struct Signs {
 
 /// With dimensions, allocate a black frame. Capture normally starts empty.
 pub fn Screen.new(w:u64 = 0,h:u64 = 0) -> Screen {
-    let s = Screen { own: [], changed: [], moves: [], residual: [], signs: [], previews: [] }
+    let s = Screen { own: [], changed: [], subtle: [], moves: [], residual: [], signs: [], previews: [] }
     if w > 0 && h > 0 {
         s.size(w,h,w * 4)
         s.own = Vec.zeroed_u8(w * h * 4)
@@ -114,6 +116,7 @@ fn Screen.size(mut s: Screen, w: u64, h: u64, stride: u64) {
     s.cols = (w + TILE - 1) / TILE
     s.rows = (h + TILE - 1) / TILE
     s.changed = Vec.filled(s.cols * s.rows, true)
+    s.subtle = Vec.filled(s.cols * s.rows, false)
 }
 
 /// Its pixels.
@@ -227,6 +230,7 @@ fn Screen.take(mut s: Screen, old: [u8], px: [u8], fresh: bool, area: (u64, u64,
     }
     let (x0, y0, x1, y1) = area
     for c in mut s.changed { c = false }
+    for sb in mut s.subtle { sb = false }
     if x0 >= x1 || y0 >= y1 { return false }
     let count: u64 = 0
     let first = x0 / TILE
@@ -242,14 +246,22 @@ fn Screen.take(mut s: Screen, old: [u8], px: [u8], fresh: bool, area: (u64, u64,
             let row = y * s.stride
             if same(px, row + a, old, row + a, b - a) { continue }
             for tx in first..last {
-                if s.changed[ty * s.cols + tx] { continue }
+                let t = ty * s.cols + tx
+                if s.changed[t] && !s.subtle[t] { continue }
                 let l = tx * TILE * 4
                 let r = std.num.min((tx + 1) * TILE, s.w) * 4
-                if !same(px, row + l, old, row + l, r - l) && row_changed(px, old, row + l, r - l) {
-                    s.changed[ty * s.cols + tx] = true
-                    count += 1
-                    left -= 1
-                    box = Area { c0: std.num.min(box.c0, tx), r0: std.num.min(box.r0, ty), c1: std.num.max(box.c1, tx + 1), r1: ty + 1 }
+                if !same(px, row + l, old, row + l, r - l) {
+                    let big = row_changed(px, old, row + l, r - l)
+                    if !s.changed[t] {
+                        s.changed[t] = true
+                        s.subtle[t] = !big
+                        count += 1
+                        if big { left -= 1 }
+                        box = Area { c0: std.num.min(box.c0, tx), r0: std.num.min(box.r0, ty), c1: std.num.max(box.c1, tx + 1), r1: ty + 1 }
+                    } else if big {
+                        s.subtle[t] = false
+                        left -= 1
+                    }
                 }
             }
         }
