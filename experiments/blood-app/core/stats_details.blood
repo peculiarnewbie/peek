@@ -39,10 +39,48 @@ priv fn step_reason(why: str) -> str {
     }
 }
 
+priv fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// How motion is being sent, or none after a minute without video or moving
+/// WebP. The frames drawn here decide; the host's reports only fill in.
+priv fn motion_codec(stats: Stats, reports: [std.json.Value]) -> Option<str> {
+    let now = stats.shown.at.to_f64()
+    let keys = 0.0f64
+    let reopens = 0.0f64
+    let reported = ""
+    for h in reports {
+        let video = field(h,"video")
+        keys += field(video,"keys").as_f64() ?? 0.0
+        reopens += field(video,"reopens").as_f64() ?? 0.0
+        if (field(video,"frames").as_f64() ?? 0.0) > 0.0 {
+            reported = match text(video,"codec") { "h264" | "H.264" => "H.264","vp8" | "VP8" => "VP8",_ => reported }
+        } else if (field(video,"webp").as_f64() ?? 0.0) > 0.0 { reported = "WebP" }
+    }
+    let out = reported
+    if stats.coded is .Some(f) && now-f.at < 60000.0 {
+        out = match f.video { 2 => "H.264",1 => "VP8",_ => "WebP" }
+        if f.video != 0 && f.webp { out.push(" and WebP") }
+        if now-f.at >= 5000.0 { out.push(", ${duration((now-f.at).to_u64())} ago") }
+    }
+    if out.is_empty() { return .None }
+    let counts: Vec<str> = []
+    if keys > 0.0 { counts.push(counted(keys.to_u64(),"key frame")) }
+    if reopens > 0.0 { counts.push(counted(reopens.to_u64(),"reopen")) }
+    if !counts.is_empty() { out.push(" (${std.text.join(counts,", ")} in the last minute)") }
+    .Some(out)
+}
+
 /// Aggregate on the Stats screen only. Stream sends already counted seconds.
 pub fn host_details(stats: Stats) -> Vec<(str,str)> {
     let rows: Vec<(str,str)> = []
-    if !stats.latest.is_object() { return [("Host figures","none yet (an older peek, or nothing sent)")] }
+    let now = stats.shown.at.to_f64()
+    let reports = host_since(stats,now-60000.0)
+    let codec = motion_codec(stats,reports)
+    if !stats.latest.is_object() {
+        if codec is .Some(name) { rows.push(("Motion codec",name)) }
+        rows.push(("Host figures","none yet (an older peek, or nothing sent)"))
+        return rows
+    }
     let bo = field(stats.latest,"bo").as_u64() ?? 0
     let max = field(stats.latest,"max").as_u64() ?? 0
     let motion = if bo > 0 { "$bo of $max steps down" } else { "not stepped down" }
@@ -52,7 +90,7 @@ pub fn host_details(stats: Stats) -> Vec<(str,str)> {
         else if f.stretch > 2 { motion.push(", 1/${f.stretch} size") }
     }
     rows.push(("Motion quality",motion))
-    let now = stats.shown.at.to_f64()
+    if codec is .Some(name) { rows.push(("Motion codec",name)) }
     if stats.step.is_object() {
         let age = (now-(field(stats.step,"at").as_f64() ?? now)).to_u64()
         rows.push(("Last step","${step_reason(text(stats.step,"why"))}, ${duration(age)} ago"))
@@ -68,7 +106,7 @@ pub fn host_details(stats: Stats) -> Vec<(str,str)> {
     let labels = ["found","sent as copies","overtaken by the next","canvas behind","tiles still to send",
         "odd distance at half resolution","copies off","large changes matched no scroll","too small to copy"]
     let worst = 0.0f64
-    for h in host_since(stats,now-60000.0) {
+    for h in reports {
         let delays = field(h,"acks")
         for i in 0u64..4u64 { acks[i] += (delays.at(i) ?? std.json.Value.Null).as_f64() ?? 0.0 }
         let x = field(h,"xmax").as_f64() ?? 0.0
@@ -87,6 +125,32 @@ pub fn host_details(stats: Stats) -> Vec<(str,str)> {
         rows.push(("Scrolls, last minute",std.text.join(parts,", ")))
     }
     rows
+}
+
+priv fn codec_row(stats: Stats) -> str {
+    for row in host_details(stats) { if row.0 == "Motion codec" { return row.1.clone() } }
+    ""
+}
+
+test "the motion codec shows while in use, with the host's counts, and goes when idle" {
+    let stats = Stats {}
+    tick(mut stats,Tick { at:100000 })
+    record_frame(mut stats,FrameSample { at:99000.0,..sample(1,0) })
+    assert codec_row(stats).is_empty()
+    record_frame(mut stats,FrameSample { at:99000.0,video:1,..sample(2,0) })
+    assert codec_row(stats) == "VP8"
+    record_frame(mut stats,FrameSample { at:99100.0,webp:true,..sample(3,0) })
+    assert codec_row(stats) == "WebP"
+    record_frame(mut stats,FrameSample { at:99200.0,video:2,webp:true,..sample(4,0) })
+    assert codec_row(stats) == "H.264 and WebP"
+    record_host(mut stats,99300.0,json(r#"{"bo":0,"video":{"codec":"h264","frames":30,"keys":2,"reopens":1,"bytes":9000,"webp":0}}"#))
+    record_frame(mut stats,FrameSample { at:99400.0,video:2,..sample(5,0) })
+    assert codec_row(stats) == "H.264 (2 key frames, 1 reopen in the last minute)"
+    tick(mut stats,Tick { at:111400 })
+    assert codec_row(stats) == "H.264, 12s ago (2 key frames, 1 reopen in the last minute)"
+    tick(mut stats,Tick { at:170000 })
+    record_host(mut stats,169000.0,json(r#"{"bo":0,"video":{"codec":null,"frames":0,"keys":0,"reopens":0,"bytes":0,"webp":0}}"#))
+    assert codec_row(stats).is_empty()
 }
 
 test "stat details use the last minute, decimal link speed and binary transfer sizes" {

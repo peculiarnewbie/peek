@@ -341,12 +341,13 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
             let (at,len,decoded) = d.timing.remove(0) ?? return
             let h = f.head
             let copies = f.copies
+            let (video,webp) = (peek_stream.video_codec(f),f.moving_webp)
             d.free.push(move f)
             send(mut d, .Drawn(n))
             if (d.s.config.record || d.s.config.stats) && d.samples.len() < 240 {
                 d.samples.push(peek_core.FrameSample { at,seq:n.to_u64(),bytes:len,w:h.width,h:h.height,rects:h.count,
                     q:h.quality.to_u64(),flags:h.flags.to_u64(),copies,stretch:if h.flags & 4 == 0 { 1 } else { 2 },
-                    host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at })
+                    host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at,video,webp })
             }
         },
         7 => send(mut d, .Fail(match n { 1 => .Video, 2 => .Atlas, 3 => .File, _ => .Frame })),

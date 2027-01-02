@@ -99,6 +99,7 @@ test "video reconfiguration requires a key, stream and timestamp are little endi
     decode(mut d, b, mut f)?
     let c = Codec { h264: true, id: 1, w: 320, h: 240 }
     assert f.images[0] == Image { source: .Video { codec: c, reset: true, key: true, micros: 0x04030201 }, start: 41, len: 4 }
+    assert video_codec(f) == 2 && !f.moving_webp
     b[30] = 2
     assert !valid(b)
     decode(mut d, b, mut f)?

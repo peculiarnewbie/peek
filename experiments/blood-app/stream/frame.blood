@@ -63,6 +63,15 @@ pub struct Frame {
     pub moving_webp: bool = false
 }
 
+/// What the stats record for this frame: 0 none, 1 VP8, 2 H.264.
+pub fn video_codec(f: Frame) -> u8 {
+    if !f.video { return 0 }
+    for img in f.images {
+        if img.source is .Video { codec, .. } { return if codec.h264 { 2 } else { 1 } }
+    }
+    0
+}
+
 pub struct Decoder {
     pub argb: bool = false
     /// A decoder that can warm up may skip deltas until a new key frame.

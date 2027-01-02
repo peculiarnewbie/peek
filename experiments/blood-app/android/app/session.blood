@@ -134,5 +134,6 @@ priv fn record(mut s:Screen, done:u64) {
     peek_core.record_frame(mut s.panel.shared.stats,peek_core.FrameSample {
         at:s.arrived.to_f64()/1000.0,seq:h.seq.to_u64(),bytes:s.received,w:h.width,h:h.height,
         rects:h.count,q:h.quality.to_u64(),flags:h.flags.to_u64(),copies:s.frame.copies,stretch:0,
-        host:h.host_us.to_f64()/1000.0,decoded:decode.to_f64()/1000.0,drawn:(done-s.arrived).to_f64()/1000.0 })
+        host:h.host_us.to_f64()/1000.0,decoded:decode.to_f64()/1000.0,drawn:(done-s.arrived).to_f64()/1000.0,
+        video:peek_stream.video_codec(s.frame),webp:s.frame.moving_webp })
 }

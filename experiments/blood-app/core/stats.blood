@@ -15,6 +15,10 @@ pub struct FrameSample {
     pub host: f64
     pub decoded: f64
     pub drawn: f64
+    /// 0 none, 1 VP8, 2 H.264.
+    pub video: u8 = 0
+    /// Carries moving (lossy) WebP.
+    pub webp: bool = false
 }
 
 pub struct Ring<T> {
@@ -55,6 +59,8 @@ pub struct Stats {
     pub latest: std.json.Value = .Null
     pub step: std.json.Value = .Null
     pub moving: Option<FrameSample> = .None
+    /// The last frame that carried video or moving WebP.
+    pub coded: Option<FrameSample> = .None
     pub shown: Tick = Tick { at:0 }
     pub total_in: u64 = 0
     pub total_out: u64 = 0
@@ -83,6 +89,7 @@ pub enum StatMsg {
 /// Called directly from stream's recording hook, without rebuilding the UI.
 pub fn record_frame(mut stats: Stats, move sample: FrameSample) {
     if sample.flags & 2 == 0 { stats.moving = .Some(sample.clone()) }
+    if sample.video != 0 || sample.webp { stats.coded = .Some(sample.clone()) }
     if stats.recording { append(mut stats.frames,move sample) }
 }
 
@@ -149,7 +156,7 @@ pub fn host_since(stats: Stats, from_ms: f64) -> Vec<std.json.Value> {
 }
 
 priv fn record_host(mut stats: Stats, at: f64, data: std.json.Value) {
-    let host = selected_fields(data,["bo","max","why","cong","bw","rtt0","hold","inflight","budget","tile","acks","xmax","frames","bytes","scroll","view"])
+    let host = selected_fields(data,["bo","max","why","cong","bw","rtt0","hold","inflight","budget","tile","acks","xmax","frames","bytes","scroll","view","video"])
     put(mut host,"at",rounded(at))
     if !text(host,"why").is_empty() { stats.step = host.clone() }
     stats.latest = host.clone()
@@ -157,7 +164,7 @@ priv fn record_host(mut stats: Stats, at: f64, data: std.json.Value) {
 }
 
 pub fn snapshot(stats: Stats, name: str, cfg: std.json.Value, canvas: std.json.Value, browser: std.json.Value, saved: str, origin: str) -> str {
-    let legend = json(r#"{"at": "ms since the page opened (see origin)", "frames": "one per frame drawn: bytes, canvas w×h, rects, JPEG q, flags (1 full colour, 2 sharp, 4 half size, 8 lossless text, 16 copy), copies, stretch (1 none, 2 half, 4 quarter of the canvas), host ms (capture to send), decoded and drawn ms after arriving", "hostStats": "the host's figures, about once a second while frames flow and at once when motion quality steps: bo/max steps down and why; bw bytes/s and rtt0 ms as it measures the link; acks by delay beyond rtt0 (≤50, ≤100, ≤250, more ms) and xmax the longest; frames and bytes (moving, sharpening, whole); scroll: found, copied, sent as tiles by why (off, superseded, behind, pending, scale), dropped, missed (large change, no scroll matched), small (a copy would save too little)", "seconds": "each second while connected and active: fps, KB in and out, ping rtt, host and browser ms per frame"}"#)
+    let legend = json(r#"{"at": "ms since the page opened (see origin)", "frames": "one per frame drawn: bytes, canvas w×h, rects, JPEG q, flags (1 full colour, 2 sharp, 4 half size, 8 lossless text, 16 copy), copies, stretch (1 none, 2 half, 4 quarter of the canvas), host ms (capture to send), decoded and drawn ms after arriving, video (0 none, 1 VP8, 2 H.264), webp (true when it carries moving lossy WebP)", "hostStats": "the host's figures, about once a second while frames flow and at once when motion quality steps: bo/max steps down and why; bw bytes/s and rtt0 ms as it measures the link; acks by delay beyond rtt0 (≤50, ≤100, ≤250, more ms) and xmax the longest; frames and bytes (moving, sharpening, whole); scroll: found, copied, sent as tiles by why (off, superseded, behind, pending, scale), dropped, missed (large change, no scroll matched), small (a copy would save too little); video, from hosts that send it: codec, frames, keys (key frames), reopens (encoder opened again), bytes, and webp (moving lossy WebP)", "seconds": "each second while connected and active: fps, KB in and out, ping rtt, host and browser ms per frame"}"#)
     let head = object([("peek",string("stats")),("format",number(1)),("saved",string(saved)),("origin",string(origin)),
         ("machine",string(name)),("host",stats.host_info.clone()),("browser",browser.clone()),("settings",cfg.clone()),
         ("canvas",canvas.clone()),("legend",legend),("events",array(ordered(stats.events).view_of())),
@@ -245,6 +252,33 @@ test "snapshot round trip, host figures and last quality step" {
     assert !raw.contains("private") && text(snap,"peek") == "stats" && field(snap,"browser").is_null()
     assert text(field(snap,"host"),"version") == "0.4.7" && field(snap,"frames").len() == 1
     assert text(field(snap,"events").at(0)?,"q") == "low" && field(field(snap,"hostStats").at(1)?,"bw") == number(2000000)
+}
+
+test "video and moving WebP reach the snapshot, per frame and from the host" {
+    let stats = Stats {}
+    record_frame(mut stats,FrameSample { video:2,..sample(1,0) })
+    record_frame(mut stats,FrameSample { webp:true,..sample(2,0) })
+    record_frame(mut stats,sample(3,0))
+    assert stats.coded is .Some(f) && f.seq == 2 && f.webp
+    record_host(mut stats,1.0,json(r#"{"t":"stat","video":{"codec":"h264","frames":30,"keys":1,"reopens":2,"bytes":9000,"webp":4}}"#))
+    record_host(mut stats,2.0,json(r#"{"t":"stat","bo":0}"#))
+    let snap = json(snapshot(stats,"desk",.Null,.Null,.Null,"now","then"))
+    let frames = field(snap,"frames")
+    assert field(frames.at(0)?,"video") == number(2) && !yes(frames.at(0)?,"webp")
+    assert field(frames.at(1)?,"video") == number(0) && yes(frames.at(1)?,"webp")
+    assert field(frames.at(2)?,"video") == number(0) && !yes(frames.at(2)?,"webp")
+    let hosts = field(snap,"hostStats")
+    let video = field(hosts.at(0)?,"video")
+    assert text(video,"codec") == "h264" && field(video,"frames") == number(30) && field(video,"keys") == number(1)
+    assert field(video,"reopens") == number(2) && field(video,"bytes") == number(9000) && field(video,"webp") == number(4)
+    assert !has(hosts.at(1)?,"video")
+    assert text(field(snap,"legend"),"frames").contains("2 H.264")
+}
+
+test "frames from a page without codec fields still decode" {
+    let old = r#"{"at":1,"seq":1,"bytes":1,"w":1,"h":1,"rects":1,"q":70,"flags":0,"copies":0,"stretch":1,"host":1,"decoded":1,"drawn":1}"#
+    let f = std.json.decode<FrameSample>(old)?
+    assert f.video == 0 && !f.webp
 }
 
 test "recording off forgets frames, seconds and events but retains visible figures" {
