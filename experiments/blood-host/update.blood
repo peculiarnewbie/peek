@@ -1,6 +1,7 @@
 /// Updating peek-blood from a release channel (version.json + SHA256SUMS +
 /// binary), atomic swap with rollback, and in-place restart via execve.
-/// Matches the Linux half of src/update.rs.
+/// Matches the Linux half of src/update.rs, except that there is no default
+/// channel address: peek-blood has no releases yet, and must never fetch Rust's.
 namespace peek.update
 
 pub const VERSION: str = "0.1.0-blood"
@@ -9,6 +10,7 @@ pub const CHANNEL: str = "next"
 pub const MISMATCH: str = "the download does not match SHA256SUMS; nothing was changed"
 pub const NOT_INSTALLED: str = "peek-blood is not installed here; peek-blood update updates an installed peek-blood (see peek-blood install)"
 pub const NOT_SELF: str = "this peek-blood does not run from its installed file, so it cannot update itself; run `peek-blood install` from the new version instead"
+pub const DISABLED: str = "self-update is disabled in peek-blood until it has its own release feed; install a newer build with `peek-blood install`, or set PEEK_UPDATE_URL to a peek-blood release directory"
 
 const SECOND: u64 = 1_000_000_000
 /// How often a running peek-blood looks for a new version, and how soon after it starts.
@@ -71,6 +73,18 @@ pub fn base_url(s: str) -> Result<str, str> {
     let end = s.len()
     while end > 0 && s.byte(end - 1) == 47 { end -= 1 }
     .Ok("${s[..end]}/")
+}
+
+/// Whether someone named a release directory with `PEEK_UPDATE_URL`.
+pub fn has_feed() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("PEEK_UPDATE_URL") ?? "").len() > 0
+}
+
+/// The release directory to update from. Only ever the one in
+/// `PEEK_UPDATE_URL`: without it, updating is disabled.
+pub fn feed_url() -> Result<str, str> needs { std.sys.Env } {
+    if !has_feed() { return .Err(DISABLED) }
+    base_url(std.sys.Env.var("PEEK_UPDATE_URL") ?? "")
 }
 
 fn is_hex_byte(b: u8) -> bool {
@@ -339,16 +353,7 @@ pub fn fetch_published(channel: str) -> Result<Published, str> needs { peek.win.
         .Ok(n) => n,
         .Err(e) => return .Err(e),
     }
-    let default_url = if channel == "next" {
-        "https://github.com/peculiarnewbie/peek/releases/download/nightly/"
-    } else {
-        "https://github.com/peculiarnewbie/peek/releases/latest/download/"
-    }
-    let raw_url = match std.sys.Env.var("PEEK_UPDATE_URL") {
-        .Some(u) if u.len() > 0 => u,
-        _ => default_url,
-    }
-    let url = match base_url(raw_url) {
+    let url = match feed_url() {
         .Ok(u) => u,
         .Err(e) => return .Err(e),
     }
@@ -359,9 +364,6 @@ pub fn fetch_published(channel: str) -> Result<Published, str> needs { peek.win.
     let verfile = "$dir/version.json"
     if download("${url}version.json", verfile) is .Err(e) {
         let _ = try std.sys.Fs.remove_tree(dir)
-        if channel == "stable" {
-            return .Err("there is no stable release to update from yet; update with npm: npm install -g @peculiarnewbie/peek, then peek install")
-        }
         return .Err(e)
     }
     let sumfile = "$dir/SHA256SUMS"
@@ -484,6 +486,8 @@ pub enum Outcome {
 }
 
 pub struct Updater {
+    /// Whether there is a release feed. Without one, only rollback works.
+    feed: bool = false
     /// The installed file, if this process runs it.
     own: Option<str> = .None
     exe: str = ""
@@ -519,8 +523,9 @@ pub fn Updater.init(args: Vec<str>, pair_here: bool, instance: str, now: u64) ->
             if eq { own = .Some(t) }
         }
     }
-    let next = if own is .Some(_) { now + FIRST_CHECK_NS } else { 0 }
-    Updater { own, exe, args: restart_args(args, pair_here), instance: instance.clone(), next_check_at: next }
+    let feed = has_feed()
+    let next = if feed && own is .Some(_) { now + FIRST_CHECK_NS } else { 0 }
+    Updater { feed, own, exe, args: restart_args(args, pair_here), instance: instance.clone(), next_check_at: next }
 }
 
 fn update_to(latest: str) -> Option<str> {
@@ -550,6 +555,7 @@ pub fn Updater.restart_exe(u: Updater) -> Option<str> needs { std.sys.Fs } {
 }
 
 pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !u.feed { return .Err(DISABLED) }
     if u.own is .None { return .Err(NOT_SELF) }
     let p = match fetch_published(CHANNEL) {
         .Ok(pub_rel) => pub_rel,
@@ -570,6 +576,7 @@ pub fn Updater.restart_soon(mut u: Updater, now: u64) -> Result<(), str> needs {
 }
 
 pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Result<Outcome, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
+    if !u.feed { return .Err(DISABLED) }
     if u.restarting { return .Err("peek-blood is already restarting") }
     let t = u.own ?? return .Err(NOT_SELF)
     let ch = channel ?? CHANNEL
@@ -643,6 +650,7 @@ pub fn Updater.stop_worker(mut u: Updater) needs { peek.win.Win } {
 }
 
 pub fn Updater.begin(mut u: Updater, action: str, requester: u64, now: u64) -> Result<(), str> needs { peek.win.Win } {
+    if !u.feed && action != "rollback" { return .Err(DISABLED) }
     if u.own is .None { return .Err(NOT_SELF) }
     if u.restarting { return .Err("peek-blood is already restarting") }
     if u.worker != 0 {
@@ -714,6 +722,7 @@ pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcS
 
 /// `peek-blood update --check`.
 pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if feed_url() is .Err(e) { return .Err(e) }
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -735,6 +744,8 @@ pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { peek.win.Win, 
 
 /// `peek-blood update` with no peek-blood running (or `--no-restart`).
 pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
+    // Going back needs no feed: the previous version is already here.
+    if !back && feed_url() is .Err(e) { return .Err(e) }
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -837,4 +848,43 @@ test "restart_args drops pair and serve-port flags, and Updater tracks available
     assert u.available() == .Some("99.0.0")
     let c2 = u.record_latest(VERSION)
     assert c2.update is .None && u.available() is .None
+}
+
+test "without a feed every update path refuses before it touches the network or disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.os.Libc, peek.sys.C, peek.win.Win } {
+        for empty in [false, true] {
+            if empty { std.sys.Env.Test.set("PEEK_UPDATE_URL", "") }
+            assert !has_feed() && feed_url() == .Err(DISABLED)
+            for ch in ["stable", "next"] {
+                assert fetch_published(ch) is .Err(e) && e == DISABLED
+                assert check_cli(.Some(ch.clone())) == .Err(DISABLED)
+                assert run_here(.Some(ch.clone()), false) == .Err(DISABLED)
+            }
+            // Even an installed host neither schedules a check nor starts a worker.
+            let u = Updater.init([], false, "abc", 5)
+            assert !u.feed && u.next_check_at == 0
+            u.own = .Some("/app/peek-blood.exe")
+            assert u.check_self() is .Err(e) && e == DISABLED
+            assert u.update_self(.None, 5) is .Err(f) && f == DISABLED
+            for action in ["check", "next", "stable"] { assert u.begin(action, 1, 5) == .Err(DISABLED) }
+            assert u.worker == 0 && u.available() is .None && !u.restarting
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "an explicit feed is used, and rollback needs none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.os.Libc, peek.sys.C, peek.win.Win } {
+        // Gets past the gate to the rollback itself, which finds no old file.
+        std.sys.Env.Test.set("PEEK_UPDATE_TARGET", "/peek-blood.exe")
+        assert run_here(.None, true) == .Err("there is no previous version to go back to")
+        let u = Updater { args: [], instance: "abc" }
+        assert u.begin("rollback", 1, 5) == .Err(NOT_SELF)
+
+        std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://127.0.0.1:3")
+        assert feed_url() == .Ok("http://127.0.0.1:3/")
+        assert Updater.init([], false, "abc", 5).feed
+        std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://example.com/")
+        assert feed_url() is .Err(e) && e != DISABLED
+    }
 }

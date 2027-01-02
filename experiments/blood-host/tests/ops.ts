@@ -300,6 +300,14 @@ async function testUpdateAndRestart(check: Check) {
     chmodSync(targetFile, 0o755);
     const updEnv = { PEEK_UPDATE_URL: updateUrl, PEEK_UPDATE_TARGET: targetFile };
 
+    // Without PEEK_UPDATE_URL there is no feed: nothing is fetched or changed.
+    for (const args of [['--check'], ['--no-restart'], ['--channel', 'stable', '--no-restart']]) {
+      const off = await s.run(bloodBin, ['update', ...args], { PEEK_UPDATE_TARGET: targetFile });
+      check(`update ${args.join(' ')} without a feed is disabled`,
+        off.code !== 0 && off.err.includes('self-update is disabled in peek-blood')
+        && readFileSync(targetFile, 'utf8').includes('1.0.0') && !existsSync(`${targetFile}.prev`), off);
+    }
+
     const chk = await s.run(bloodBin, ['update', '--check'], updEnv);
     check('update --check reports installed and channel version', chk.code === 0 && chk.out.includes('installed: 1.0.0; next: 2.0.0'), chk);
 
@@ -325,8 +333,8 @@ async function testUpdateAndRestart(check: Check) {
     const again = await s.run(bloodBin, ['update', '--no-restart'], updEnv);
     check('second update sees target is already latest', again.code === 0 && again.out.includes('already the latest'), again);
 
-    const rb1 = await s.run(bloodBin, ['update', '--rollback', '--no-restart'], updEnv);
-    check('rollback restores previous version', rb1.code === 0 && readFileSync(targetFile, 'utf8').includes('1.0.0'), rb1);
+    const rb1 = await s.run(bloodBin, ['update', '--rollback', '--no-restart'], { PEEK_UPDATE_TARGET: targetFile });
+    check('rollback restores previous version without a feed', rb1.code === 0 && readFileSync(targetFile, 'utf8').includes('1.0.0'), rb1);
 
     const rb2 = await s.run(bloodBin, ['update', '--rollback', '--no-restart'], updEnv);
     check('second rollback swaps back to 2.0.0', rb2.code === 0 && readFileSync(targetFile, 'utf8').includes('2.0.0'), rb2);
@@ -345,6 +353,27 @@ async function testUpdateAndRestart(check: Check) {
     chmodSync(fakeV9, 0o755);
     servedVersion = '9.9.9';
     servedFile = fakeV9;
+
+    // An installed host without a feed: no check offered, and updating refused.
+    const offPort = 9354;
+    host = Bun.spawn([installedExe, '--view-only', '--port', String(offPort)],
+      { env: s.env, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'off.log')) });
+    await until('host without a feed up', () => fetch(`http://127.0.0.1:${offPort}/.well-known/peek`));
+    const aboutOff: any = await (await fetch(`http://127.0.0.1:${offPort}/.well-known/peek`)).json();
+    check('without a feed discovery offers no update check', aboutOff.update_check === false && aboutOff.update === null, aboutOff);
+    const offSecret = readFileSync(join(s.peekConfig, 'local-secret'), 'utf8').trim();
+    for (const body of [{ check: true }, {}]) {
+      const r = await fetch(`http://127.0.0.1:${offPort}/api/update`, {
+        method: 'POST', headers: { Authorization: `Bearer ${offSecret}` }, body: JSON.stringify(body),
+      });
+      const said: any = await r.json();
+      check(`/api/update ${JSON.stringify(body)} without a feed is disabled`,
+        r.status === 409 && String(said.why).includes('self-update is disabled in peek-blood'), said);
+    }
+    const offUpd = await s.run(bloodBin, ['update', '--port', String(offPort)]);
+    check('live update without a feed is refused', offUpd.code !== 0 && offUpd.err.includes('self-update is disabled in peek-blood'), offUpd);
+    host.kill();
+    await host.exited;
 
     host = Bun.spawn([installedExe, '--view-only', '--port', String(livePort)],
       { env: { ...s.env, PEEK_UPDATE_URL: updateUrl }, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'live.log')) });

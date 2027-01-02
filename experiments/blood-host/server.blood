@@ -344,7 +344,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 .None => "null",
             }
         }
-        let about = "{${s.config.about}${sas_field(s.console.len() > 0)},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        let about = "{${s.config.about}${sas_field(s.console.len() > 0)},\"update_check\":${s.updater.feed},\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
@@ -686,11 +686,11 @@ pub fn Server.offer(mut s: Server, now: u64, t: str) -> str needs { std.os.Libc,
 /// Accept a socket. A refusal comes after it, since only then can the page
 /// read the reason.
 fn Server.shake_hands(mut s: Server, i: u64, r: peek.http.Request) -> bool {
-    if !r.upgrade || r.key.len() == 0 || r.method != "GET" {
+    let key = peek.ws.accept(r.key)
+    if !r.upgrade || key == "" || r.method != "GET" {
         peek.http.push_response(mut s.clients[i].out, "426 Upgrade Required", "text/plain", "", "")
         return false
     }
-    let key = peek.ws.accept(r.key)
     s.clients[i].out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n")
     true
 }
@@ -1847,6 +1847,27 @@ test "provider transport keeps text and long binary payloads on the same channel
     let at = 0u64
     assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.TEXT && m.channel == 17
     assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.BINARY && m.payload.len() == 66000
+}
+
+test "POST /api/update says self-update is disabled and discovery offers none" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let s = screen_server(60, false, false, false, false)?
+        s.pairing.local_secret = "secret"
+        s.config.about = "\"id\":\"x\""
+        // Installed, so only the missing feed stands in the way.
+        s.updater.own = .Some("/app/peek-blood.exe")
+        s.clients.push(peek.client.Client.new(-1, s.config.ip, 0))
+        for body in ["{}", "{\"check\":true}", "{\"channel\":\"stable\"}"] {
+            s.respond(0, peek.http.Request { method: "POST", path: "/api/update", query: "", bearer: "secret", body: std.bytes.of_str(body) }, 10)
+            let said = std.text.from_utf8_lossy(s.clients[0].out)
+            assert said.contains("409 Conflict") && said.contains("self-update is disabled in peek-blood")
+            assert s.updater.worker == 0 && !s.updater.restarting
+            s.clients[0].out.clear()
+        }
+        s.respond(0, peek.http.Request { method: "GET", path: "/.well-known/peek", query: "", body: [] }, 10)
+        let about = std.text.from_utf8_lossy(s.clients[0].out)
+        assert about.contains("\"update_check\":false,\"update\":null")
+    }
 }
 
 test "fake update responses release the right HTTP request and retry a failed handoff" {

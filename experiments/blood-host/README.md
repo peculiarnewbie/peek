@@ -56,8 +56,12 @@ the paired ones, `unpair ID` removes one.
 systemd user unit (keeping prior flags unless new ones or `--defaults` are
 given), `uninstall` removes both and reminds if Tailscale Serve still forwards
 to its port. `update [--channel stable|next] [--check] [--no-restart]
-[--rollback]` checks, downloads and verifies releases (`version.json` +
-`SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
+[--rollback]` is disabled by default: there are no Blood releases yet, and it
+never fetches Rust `peek`'s. Without `PEEK_UPDATE_URL`, the periodic check is
+off, `POST /api/update` and `update` refuse and say so, and discovery reports
+`update_check: false`; only `--rollback` works. With it set, for the running
+host as well as the command, `update` checks, downloads and verifies releases
+(`version.json` + `SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
 a running installed host to update and `execve`-restart in place; `restart`
 restarts a running host in place.
 Use `plugin init NAME [--dir FOLDER] [--lang js|ts|py]` to create a sample
@@ -115,7 +119,7 @@ and optional saved provider announcement without running it.
   pairing links, and `X-Forwarded-For` client IP logging behind Serve.
 - Autostart install/uninstall (`peek-blood install` / `uninstall`) via a
   `peek-blood.service` systemd user unit, preserving flags across reinstalls.
-- Self-update, rollback and in-place `execve` restart (`peek-blood update`,
+- Self-update (only from an explicit `PEEK_UPDATE_URL`), rollback and in-place `execve` restart (`peek-blood update`,
   `peek-blood restart`, `POST /api/update`, `POST /api/restart`), verifying
   `SHA256SUMS` and `--version` before swapping.
 - Windows support (`win.blood` + `c/win_platform.c`, wired under
@@ -151,7 +155,8 @@ loaded via `dlopen` with live `link.bps` capping), `wayland` + `wire` (the compo
 `pairing`, `tailscale` (Tailscale Serve and LAN discovery), `install` (systemd
 user unit and binary copy), `update` (channel downloads, SHA-256 verification,
 atomic swap/rollback and `execve` restart), `http` (IPv4/IPv6 rules, Brotli,
-CORS), `ws`, `plugins` (catalogue, fetching, staging, settings), `operations`
+CORS), `chunks` and `ws` (all three over the parsers in Blood's `http`
+package, which touches no socket here), `plugins` (catalogue, fetching, staging, settings), `operations`
 (cross-machine grants and validation), `provider` (one running provider),
 `pipe` (framed IPC), `pages` (provider/operation HTTP & WebSocket routing),
 `vitals`, `power`, `files`, and `processes` (built-in providers), and `sys` (C syscalls).
@@ -257,7 +262,8 @@ and plugin directories. This experimental mode still needs live VM testing.
 
 The Windows updater requires a Blood build identifying itself as
 `peek-blood VERSION`. A Rust release cannot safely take over this task.
-Use `PEEK_UPDATE_URL` with a Blood release directory containing
+Self-update, also in the service, is off unless `PEEK_UPDATE_URL` names a
+Blood release directory (HTTPS, or a local test server) containing
 `version.json`, `SHA256SUMS` and `peek-win32-x64.exe`.
 
 Build the static VP8 encoder once with `python scripts/win-codecs.py` before

@@ -20,7 +20,8 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
                                         start peek-blood in the background at logon
   peek-blood uninstall                  undo `peek-blood install`
   peek-blood update [--channel stable|next] [--check] [--no-restart] [--rollback]
-                                        update the installed peek-blood
+                                        update from PEEK_UPDATE_URL (there is no default
+                                        release feed yet), or go back
   peek-blood restart                    restart the running peek-blood
   peek-blood plugin init NAME [--dir FOLDER] [--lang js|ts|py]
                                         create a sample plugin with local SDKs
