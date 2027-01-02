@@ -61,7 +61,11 @@ priv fn chips(mut v:ui.View<Msg>,list:Vec<peek_core.Button>,limit:f32,built_in:b
 }
 
 priv fn group(kit:Adapter,mut v:ui.View<Msg>,g:peek_core.Group) {
-    if !g.title.is_empty() {
+    if g.toggle is .Some(b) {
+        gap(mut v,"before",18.0)
+        let style = v.style(ui.Style { pad:ui.Insets.xy(0.0,4.0),..label_style(11.0,18.0,MUTED,true) })
+        v.button_box(b.key,"${if b.selected { "▾  " } else { "▸  " }}${std.text.ascii_upper_str(b.label)}",.Fill,.Hug,style,action(b))
+    } else if !g.title.is_empty() {
         gap(mut v,"before",18.0)
         v.row("title",ui.Box { gap:8.0,align:.Center }) { mut v =>
             if g.reach is .Some(reach) { dot(mut v,if reach == .Up { GOOD } else { 0x4a4a47 }) }

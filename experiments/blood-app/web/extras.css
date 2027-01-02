@@ -19,3 +19,6 @@
 .slide { display:flex; align-items:center; gap:12px; min-width:260px }
 .slide input { flex:1; min-width:0; margin:0; height:28px; accent-color:var(--s1) }
 .slide .val { min-width:62px; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums }
+.sgroup-toggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; padding:6px 0; cursor:pointer; font:inherit; color:var(--muted); text-align:left }
+.sgroup-toggle:hover { color:var(--ink) }
+.sgroup-chev { display:inline-block; width:12px }

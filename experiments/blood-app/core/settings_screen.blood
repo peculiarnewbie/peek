@@ -62,6 +62,7 @@ pub struct Group {
     pub title:str = ""
     pub note:str = ""
     pub help:str = ""
+    pub toggle:Option<Button> = .None
     pub rows:Vec<SettingsRow> = []
     pub reach:Option<Reach> = .None
     pub status:str = ""
@@ -185,25 +186,19 @@ priv fn preset_row(s:State, device:str) -> SettingsRow {
         description:"Quality, resolution, motion and frame rate together. Yours are kept in this $device." }
 }
 
-priv fn advanced(s:State, device:str) -> Vec<Group> {
+priv fn advanced_group(s:State, device:str) -> Group {
+    let g = Group { toggle:.Some(Button { selected:s.advanced,..button("advanced","Advanced",.ToggleAdvanced) }) }
+    if !s.advanced { return g }
     let cfg = s.settings.resolve(s.scope)
     let quality = quality_pair(field(cfg,"quality"))
-    let g = Group { rows:[preset_row(s,device)] }
+    g.rows.push(preset_row(s,device))
     g.rows.push(slider(s,"quality","Moving quality","Out of 100, for what is changing. Once still it goes up to ${quality.1}.",
         (MIN_QUALITY,MAX_QUALITY,1),quality.0))
     g.rows.push(slider(s,"bw","Bandwidth cap","The most to send, video included. Auto: as much as the connection carries.",
         (0,20_000,500),field(cfg,"bw").as_u64() ?? 0))
     g.rows.push(choice(s,"soft","Motion","Soft: changing parts at half resolution.",[("Sharp",boolean(false)),("Soft",boolean(true))]))
     g.rows.push(choice(s,"lossless","Lossless text","Text and flat UI exact; photos stay lossy.",[("Off",boolean(false)),("On",boolean(true))]))
-    let desc = "Images copied on either side, up to 8 MB."
-    if !s.origin.starts_with("https://") { desc.push(" Pasting only: this page is not HTTPS.") }
-    if s.android { desc.push(" Paste one into Send text.") }
-    if !s.current.is_empty() && !s.desktop.clipboard { desc.push(" The machine shown has the clipboard turned off.") }
-    g.rows.push(choice(s,"clipImages","Clipboard images",desc,[("Off",boolean(false)),("On",boolean(true))]))
-    if s.android { return [g] }
-    let own = Group { title:"This $device",note:"the same for every machine" }
-    own.rows.push(toggle(s,"pause","Pause when unfocused","Stop the picture while this window is in the background.",true))
-    [g,own]
+    g
 }
 
 priv fn keyboard_group(s:State) -> Group {
@@ -228,7 +223,13 @@ priv fn keyboard_group(s:State) -> Group {
 }
 
 priv fn general(s:State, device:str) -> Vec<Group> {
+    let desc = "Images copied on either side, up to 8 MB."
+    if !s.origin.starts_with("https://") { desc.push(" Pasting only: this page is not HTTPS.") }
+    if s.android { desc.push(" Paste one into Send text.") }
+    if !s.current.is_empty() && !s.desktop.clipboard { desc.push(" The machine shown has the clipboard turned off.") }
+    let clip = choice(s,"clipImages","Clipboard images",desc,[("Off",boolean(false)),("On",boolean(true))])
     let g = Group { title:"This $device",note:"the same for every machine" }
+    if !s.android { g.rows.push(toggle(s,"pause","Pause when unfocused","Stop the picture while this window is in the background.",true)) }
     g.rows.push(toggle(s,"pin","Pin the toolbar","Keep it open instead of a dot until hovered.",false))
     g.rows.push(toggle(s,"stats-pin","Pin the stats","Keep the stats panel open over the screen.",false))
     g.rows.push(toggle(s,"stats-record","Keep a stats record","The last few minutes of the stream in detail, for Download in Stats. Off: nothing is kept, and the machine sends its own figures only while Stats is open.",true))
@@ -239,7 +240,7 @@ priv fn general(s:State, device:str) -> Vec<Group> {
                 Button { selected:direct,..button("direct","Direct",.Preference("touch","direct")) }]) })
         if !s.desktop.view_only { g.rows.push(toggle(s,"scroll-strip","Scroll strip","One finger scrolls at the right edge.",false)) }
     }
-    [g]
+    [Group { rows:[clip] },g]
 }
 
 priv fn shortcut_groups(s:State, device:str) -> Vec<Group> {
@@ -351,7 +352,7 @@ priv fn machine_groups(s:State) -> Vec<Group> {
 
 pub fn settings_view(s:State) -> SettingsPage {
     let page = SettingsPage { close:icon_button("close","Close settings",.X,.Settings("","")) }
-    for (key,title,icon) in [("stream","Stream",Icon.Picture),("advanced","Advanced",Icon.Sliders),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
+    for (key,title,icon) in [("stream","Stream",Icon.Picture),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
         ("toolbar","Shortcuts",Icon.Star),("plugins","Plugins",Icon.Puzzle),("machines",if s.direct { "This machine" } else { "Machines" },Icon.Monitor)] {
         if s.direct && key == "toolbar" { continue }
         if key == s.section { page.crumb = title.clone() }
@@ -365,8 +366,7 @@ pub fn settings_view(s:State) -> SettingsPage {
     }
     let device = if s.android { "app" } else { "browser" }
     match s.section {
-        "stream" => page.groups.push(stream_group(s,device)),
-        "advanced" => page.groups = advanced(s,device),
+        "stream" => page.groups = [stream_group(s,device),advanced_group(s,device)],
         "keyboard" => page.groups.push(keyboard_group(s)),
         "general" => page.groups = general(s,device),
         "toolbar" => page.groups = shortcut_groups(s,device),

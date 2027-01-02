@@ -37,7 +37,10 @@ pub fn sample(page:str) -> peek_core.State {
         s.desktop.keyboard = page == "dock"
         if page == "stats" { let _ = peek_core.update(mut s,.Preference("stats","open")) }
     }
-    if (["stream","advanced","keyboard","general","toolbar","machines-settings","plugins-settings"].any { name => name == page }) {
+    if page == "advanced" {
+        let _ = peek_core.update(mut s,.Settings("stream",""))
+        let _ = peek_core.update(mut s,.ToggleAdvanced)
+    } else if (["stream","keyboard","general","toolbar","machines-settings","plugins-settings"].any { name => name == page }) {
         let key = page.strip_suffix("-settings") ?? page.clone()
         let _ = peek_core.update(mut s,.Settings(key,""))
     }

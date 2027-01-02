@@ -31,10 +31,10 @@ test "typed settings, rule editors and dock geometry can be consumed without key
     let s = loaded("/screen/desk")
     let _ = update(mut s,.Settings("stream","first"))
     let page = settings_view(s)
-    assert page.sections.len() == 7 && page.scopes.len() == 3
+    assert page.sections.len() == 6 && page.scopes.len() == 3
     assert page.groups[0].rows[0].key == "bw"
     assert page.groups[0].rows[1].control is .Segmented(options) && options[0].selected
-    let _ = update(mut s,page.sections[2].msg.clone())
+    let _ = update(mut s,page.sections[1].msg.clone())
     let keyboard = settings_view(s)
     assert keyboard.groups[0].rows[2].control is .Rules(rules) && rules.kind == .Key
     assert keyboard.groups[0].rows[4].control is .Rules(rules) && rules.built_in.len() == 8
@@ -48,27 +48,31 @@ test "typed settings, rule editors and dock geometry can be consumed without key
 test "the Stream page is short, and sliders reach the machine once let go" {
     let s = loaded("/screen/desk")
     let _ = update(mut s,.Settings("stream",""))
-    let rows = settings_view(s).groups[0].rows.clone()
+    let collapsed = settings_view(s)
+    assert collapsed.groups.len() == 2 && collapsed.groups[1].rows.is_empty() && collapsed.groups[1].toggle is .Some(t) && !t.selected
+    let rows = collapsed.groups[0].rows.clone()
     assert rows.len() == 3 && rows[0].key == "bw" && rows[1].key == "fps" && rows[2].key == "scale"
-    let _ = update(mut s,.Settings("advanced",""))
+    let _ = update(mut s,.ToggleAdvanced)
     let page = settings_view(s)
-    assert page.crumb == "Advanced" && page.groups[0].rows[0].control is .Presets(_)
-    assert page.groups[1].rows[0].key == "pause"
-    let .Slider(quality) = page.groups[0].rows[1].control.clone() else { assert false; return }
+    assert page.crumb == "Stream" && page.groups[1].toggle is .Some(t) && t.selected
+    assert page.groups[1].rows[0].control is .Presets(_)
+    let .Slider(quality) = page.groups[1].rows[1].control.clone() else { assert false; return }
     assert quality.value == 30 && quality.at(0.0) == 20 && quality.at(1.0) == 85 && quality.at(-3.0) == 20
-    let .Slider(band) = page.groups[0].rows[2].control.clone() else { assert false; return }
+    let .Slider(band) = page.groups[1].rows[2].control.clone() else { assert false; return }
     assert band.text == "Auto" && band.at(0.5) == 10_000 && band.at(0.18) == 3500
     assert update(mut s,band.moved(3500)).is_empty()
-    assert settings_view(s).groups[0].rows[2].control is .Slider(held) && held.text == "3.5 Mbps" && s.settings.all.len() == 0
+    assert settings_view(s).groups[1].rows[2].control is .Slider(held) && held.text == "3.5 Mbps" && s.settings.all.len() == 0
     let _ = update(mut s,.Slide("","",0))
-    assert settings_view(s).groups[0].rows[2].control is .Slider(held) && held.text == "Auto"
+    assert settings_view(s).groups[1].rows[2].control is .Slider(held) && held.text == "Auto"
     let out = update(mut s,band.picked(3500))
     assert out.any { e => e is .Stream(_,.Configure(cfg)) && field(cfg,"bw") == number(3500) }
     let _ = update(mut s,quality.picked(52))
-    let _ = update(mut s,.Settings("stream",""))
     let band_row = settings_view(s).groups[0].rows[0].clone()
     assert band_row.value == "3.5 Mbps" && band_row.control is .Segmented(options) && !(options.any { b => b.selected })
     assert field(s.settings.resolve(""),"quality") == number(52)
+    let _ = update(mut s,.Settings("general",""))
+    let gen = settings_view(s)
+    assert gen.groups[0].rows[0].key == "clipImages" && gen.groups[1].rows[0].key == "pause"
 }
 
 test "machine settings expose fleet status, scope changes and automatic half resolution" {

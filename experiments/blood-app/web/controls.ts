@@ -33,7 +33,8 @@ try {
       const scan=Bun.spawnSync(['zbarimg','--quiet','--raw','-'],{stdin:Buffer.from(bitmap,'base64')});
       assert(scan.success && scan.stdout.toString().trim()===own);
       console.log('pairing URL round-trip with zbar');
-      await click('.s-tab:nth-child(2)');
+      await click('.s-tab:nth-child(1)');
+      await click('[data-action="advanced"]');
       const slide=(key:string,value:number,event:string)=>js(`(()=>{
         const range=document.querySelector('[data-setting="${key}"] input[type=range]');
         range.value='${value}';range.dispatchEvent(new Event('${event}',{bubbles:true}));
@@ -49,7 +50,7 @@ try {
       await until('numeric quality',()=>t.inputs.some(m=>m.t==='cfg' && m.q==='52' && m.bw===3500));
       await shows('quality','52');
       console.log('sliders show their value while held and reach the host once let go');
-      await click('.s-tab:nth-child(3)');
+      await click('.s-tab:nth-child(2)');
       await click('[data-action="add-keyMap"]');
       await p.key('a','KeyA',65);
       await p.until('!!document.querySelector("[data-setting=keyMap] .keysel")',2500);

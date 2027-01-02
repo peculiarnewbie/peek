@@ -459,7 +459,16 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                             }
                             continue
                         }
-                        if !g.title.is_empty() { v.h3(class:"sgroup") { v => v.text(g.title); v.span { v => v.text(g.note) } } }
+                        if g.toggle is .Some(b) {
+                            v.el("button",class:"sgroup sgroup-toggle",key:b.key) { v =>
+                                v.attr("type","button")
+                                v.attr("data-action",b.key)
+                                v.attr("aria-expanded",if b.selected { "true" } else { "false" })
+                                v.on_click(b.msg.clone())
+                                v.cls_text("span","sgroup-chev",if b.selected { "▾" } else { "▸" })
+                                v.text(b.label)
+                            }
+                        } else if !g.title.is_empty() { v.h3(class:"sgroup") { v => v.text(g.title); v.span { v => v.text(g.note) } } }
                         if !g.status.is_empty() { v.cls_text("p","sm-status",g.status) }
                         if !g.help.is_empty() { v.cls_text("p",if shortcuts && i == 1 { "srow-desc toolbar-settings-intro" } else { "srow-desc" },g.help) }
                         for r in g.rows { settings_row(mut v,r) }

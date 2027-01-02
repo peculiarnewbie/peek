@@ -38,6 +38,7 @@ pub struct State {
     pub settings: Settings = Settings {}
     pub section: str = ""
     pub scope: str = ""
+    pub advanced: bool = false
     pub tile_settings: std.json.Value = .Null
     pub pairing: Pairing = Pairing {}
     pub checks: std.json.Value = .Null
@@ -156,6 +157,7 @@ pub enum Msg {
     DropSaved(u64)
     Confirm(u64,bool)
     Settings(str, str)
+    ToggleAdvanced
     Change(str, str, std.json.Value)
     /// A slider held at a value, by scope and key. No key: let go without picking.
     Slide(str, str, u64)
@@ -478,6 +480,10 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
                 if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }
                 out.push(.Focus)
             }
+        },
+        .ToggleAdvanced => {
+            s.sliding = .None
+            s.advanced = !s.advanced
         },
         .Slide(scope, key, at) => s.sliding = if key.is_empty() { .None } else { .Some((scope.clone(),key.clone(),at)) },
         .Change(scope, key, v) => { s.sliding = .None; change(mut s, scope, object([(key.clone(), v.clone())]), mut out) },
