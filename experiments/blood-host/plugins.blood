@@ -4,7 +4,7 @@
 /// linked in place. What is turned off, and settings, are in `plugins.json`.
 namespace peek.plugins
 
-const MANIFEST: str = "peek-plugin.json"
+pub const MANIFEST: str = "peek-plugin.json"
 const STAGING_DIR: str = ".staging"
 const STAGED_FOR_NS: u64 = 600_000_000_000
 /// The page that manages plugins, which the host serves itself.

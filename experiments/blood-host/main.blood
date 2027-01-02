@@ -27,6 +27,9 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
                                         create a sample plugin with local SDKs
   peek-blood plugin check [FOLDER] [--about FILE] [--json]
                                         check a local plugin without running it
+  peek-blood plugin dev [FOLDER] [--view-only]
+                                        run one trusted plugin with a live preview
+                                        on 127.0.0.1, and reload it on edits
   peek-blood plugin list                what runs beside the screen, on and off
   peek-blood plugin on|off NAME         start or stop one
   peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
@@ -41,7 +44,7 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   peek-blood provider list              list added commands
 
   --bind ADDRESS   where to listen (127.0.0.1)
-  --port PORT      (9320)
+  --port PORT      (9320; `plugin dev` takes any that is free)
   --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
   --web ORIGIN     hosted client origin (repeatable; \"none\" for none)
@@ -328,8 +331,8 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             if n < 1 || n > 240 { return wrong("--fps must be between 1 and 240")? }
             f.fps = n
         } else if opt == "--port" {
-            let n = std.num.parse_u64(value) ?? 0
-            if n == 0 || n > 65535 { return wrong("$value is not a port")? }
+            let n = std.num.parse_u64(value) ?? 65536
+            if n > 65535 { return wrong("$value is not a port")? }
             f.port = n.to_u16()
             f.port_set = true
         } else {
@@ -341,6 +344,8 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
         return wrong("plugin update takes a name and an optional source")?
     }
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
+    // Any free one: only a preview says which it got.
+    if f.port == 0 && f.command != "plugin" { return wrong("0 is not a port")? }
     if std.os.target() is .Windows && f.port == 9182 { return wrong("port 9182 is reserved for the Rust host")? }
     if f.service && (f.task || f.detach || (f.command != "" && f.command != "install")) { return wrong("invalid --service combination")? }
     if f.provider_page != "" && f.command != "--provider" { return wrong("--provider-page requires --provider")? }
@@ -676,6 +681,7 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
         let dest = if f.init_dir.is_empty() { name } else { f.init_dir }
         if peek.plugins.scaffold(name, dest, f.lang) is .Err(why) { return wrong(why)? }
         print("Created $name in $dest.")
+        print("Preview it with `peek-blood plugin dev \"$dest\"`.")
         return
     }
     let dir = config_dir()
@@ -933,6 +939,15 @@ pub fn main() -> u8 {
                 if f.json { print(std.json.encode(report)) } else { report.show_report() }
                 return if report.errors.is_empty() { 0 } else { 1 }
             }
+            if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "dev" && !f.help && !f.version {
+                if f.words.len() > 2 { return wrong("plugin dev takes one folder")? }
+                let dir = if f.words.len() == 2 { f.words[1] } else { "." }
+                if peek.server.plugin_dev(dir, if f.port_set { f.port } else { 0 }, f.view_only) is .Err(why) {
+                    std.sys.Stdio.eprintln("peek: $why")
+                    return 1
+                }
+                return 0
+            }
             if std.os.target() is .Windows && f.detach && !f.version && !f.help {
                 let exe = peek.win.self_exe_path() ?? return wrong("cannot find the running executable")?
                 let words: Vec<str> = [exe]
@@ -1018,6 +1033,19 @@ test "flags are read, and wrong ones refused" {
     assert (try flags(["update", "--channel", "beta"])) is .Err(_)
     assert (try flags(["update", "--rollback", "--channel", "next"])) is .Err(_)
     assert (try flags(["--web", "http://evil.example"])) is .Err(_)
+}
+
+test "plugin dev takes a folder, a port and view-only, in any order" {
+    assert (try flags(["plugin", "dev"])) is .Ok(f) && f.words == ["dev"] && !f.port_set && !f.view_only
+    assert (try flags(["plugin", "dev", "a b", "--view-only", "--port", "9360"])) is .Ok(f) && f.words == ["dev", "a b"] && f.view_only && f.port_set && f.port == 9360
+    assert (try flags(["--port=0", "plugin", "dev", "--view-only", "x"])) is .Ok(f) && f.words == ["dev", "x"] && f.view_only && f.port_set && f.port == 0
+    assert (try flags(["plugin", "dev", "--help"])) is .Ok(f) && f.help
+    for bad in ["plugin dev --json", "plugin dev --port x", "plugin dev --port=65536", "--port 0", "clients --port=0"] {
+        let args: Vec<str> = Vec.new()
+        for a in bad.split(" ") { args.push(a.clone()) }
+        assert (try flags(args)) is .Err(_)
+    }
+    assert HELP.contains("plugin dev [FOLDER] [--view-only]")
 }
 
 test "host capture rate defaults to 60 and accepts only 1 through 240" {

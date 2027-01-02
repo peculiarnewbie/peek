@@ -24,9 +24,12 @@ pub fn Report.show_report(r: Report) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${r.name ?? ""} passed static checks$path\n") ?? ()
 }
 
-fn regular(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File
+/// What `path` is, or what it leads to: `python3` is often a link.
+fn target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone())).ok()
 }
+
+pub fn regular(path: str) -> bool needs { std.sys.Fs } { target(path) is .Some(st) && st.kind == .File }
 
 fn has_index(dir: str) -> bool needs { std.sys.Fs } {
     let root = std.sys.Fs.resolve(dir) ?? return false
@@ -52,13 +55,15 @@ fn direct_script(words: Vec<str>) -> bool {
 }
 
 fn Report.executable(mut r: Report, field: str, path: str) needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) ?? { r.errors.push("$field: cannot read $path"); return }
+    let st = target(path) ?? { r.errors.push("$field: cannot read $path"); return }
     if st.kind != .File || (std.os.target() is .Linux && st.mode != 0 && st.mode & 0o111 == 0) {
         r.errors.push("$field: $path is not an executable file")
     }
 }
 
-fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+/// What the manifest says to run, when it can be. `data` is the folder with
+/// the data of each plugin.
+fn Report.source(mut r: Report, dir: str, text: str, data: str) -> Option<peek.provider.Program> needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
     let fields = c
     let known: Vec<str> = ["manifest_version","provider_protocol","name","version","description","run","needs","settings","on_by_default"]
@@ -69,15 +74,17 @@ fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sy
         else if seen.contains(key) { r.errors.push("$MANIFEST: duplicate field $key") }
         seen.push(key)
     }
-    if !fields.at_end() { r.errors.push("$MANIFEST: trailing data"); return }
+    if !fields.at_end() { r.errors.push("$MANIFEST: trailing data"); return .None }
     r.name = .Some(c.field("name")?.as_str()?)
     let empty = State { off: [], on: [], settings: [], sources: [], links: [], installations: [] }
-    match read_manifest(text, dir, "", empty, true)? {
+    let found: Option<peek.provider.Program> = .None
+    match read_manifest(text, dir, data, empty, true)? {
         .Err(why) => r.errors.push(why),
         .Ok(spec) => {
             let path = spec.program.words[0]
             r.executable("run[0]", path)
             r.program = .Some(path.clone())
+            found = .Some(spec.program.clone())
         },
     }
     let words = strings(c, "run")?
@@ -94,9 +101,10 @@ fn Report.source(mut r: Report, dir: str, text: str) needs { std.sys.Env, std.sy
     if has_dependencies(dir) && !((try std.sys.Fs.stat("$dir/node_modules")) is .Ok(st) && st.kind == .Dir) {
         r.warnings.push("package.json declares dependencies but node_modules is missing")
     }
+    move found
 }
 
-fn Report.about(mut r: Report, dir: str, text: str) needs { std.sys.Fs } fails { std.json.Bad } {
+pub fn Report.about(mut r: Report, dir: str, text: str) needs { std.sys.Fs } fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
     let fields = c
     while fields.next_field()? is .Some(_) {}
@@ -124,13 +132,25 @@ fn text_file(path: str) -> Option<str> needs { std.sys.Fs } {
     text
 }
 
-pub fn check_plugin(dir: str, about: str) -> Report needs { std.sys.Env, std.sys.Fs } {
+/// Check the folder alone, whatever its provider announces. With what there
+/// is to run, if nothing is wrong.
+pub fn check_source(dir: str, data: str) -> (Report, Option<peek.provider.Program>) needs { std.sys.Env, std.sys.Fs } {
     let r = Report { errors: [], warnings: [] }
+    let found: Option<peek.provider.Program> = .None
     let manifest = "$dir/$MANIFEST"
     if !regular(manifest) { r.errors.push("$manifest: expected a regular file") }
     else if text_file(manifest) is .Some(text) {
-        if (try r.source(dir, text)) is .Err(_) { r.errors.push("$MANIFEST: malformed JSON or invalid field type") }
+        match try r.source(dir, text, data) {
+            .Ok(program) => found = move program,
+            .Err(_) => r.errors.push("$MANIFEST: malformed JSON or invalid field type"),
+        }
     } else { r.errors.push("cannot read $manifest") }
+    if !r.errors.is_empty() { found = .None }
+    (r, move found)
+}
+
+pub fn check_plugin(dir: str, about: str) -> Report needs { std.sys.Env, std.sys.Fs } {
+    let (r, _) = check_source(dir, "")
     if about.is_empty() {
         if (try std.sys.Fs.stat("$dir/page")) is .Ok(st) && st.kind == .Dir && !has_index("$dir/page") {
             r.warnings.push("page/index.html is missing or outside the page folder")

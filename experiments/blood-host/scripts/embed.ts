@@ -1,7 +1,8 @@
-// Build the machine client first with ../blood-app/web/build.py. A common
+// Build the machine client first with ../blood-app/web/build.py, and the
+// `plugin dev` page with bun run build:plugin-dev in client/. A common
 // content address covers the cycle desktop.js -> app.js -> desktop.js.
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 
@@ -32,6 +33,12 @@ asset('index.html',Buffer.from(read('index.html').toString().replace(/"(desktop\
 asset('page_sdk.js',readFileSync(resolve(root,'src/page_sdk.js')));
 for (const [key,path] of [['plugins.html','src/plugins.html'],['files.html','apps/files/page/index.html'],['processes.html','apps/processes/page/index.html']])
   data.set(key,readFileSync(resolve(root,path)));
+
+// `plugin dev`'s preview page, which the Rust host has too. It is unpacked
+// once, when a preview starts.
+const preview = resolve(root,'client/dist-plugin-dev/index.html');
+if (!existsSync(preview)) throw Error('missing '+preview+': run `bun install && bun run build:plugin-dev` in '+resolve(root,'client'));
+data.set('plugin_dev.html.gz',gzipSync(readFileSync(preview),{level:9}));
 
 // Shared with the Rust host so plugin init always gets matching SDKs.
 for (const name of ['provider.mjs','provider.py','index.html','tsconfig.json'])

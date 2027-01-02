@@ -115,7 +115,7 @@ fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -
     let what = if parts.len() > 2 { parts[2].clone() } else { "" }
     let name = if parts.len() > 3 { parts[3].clone() } else { "" }
     if r.method == "GET" && what == "frame" && parts.len() == 6 && parts[4] == "file" {
-        s.download(i, r, name, parts[5], now)
+        s.download(i, name, parts[5], "", now)
         return true
     }
     if r.method == "POST" && what == "operations" && parts.len() == 4 {
@@ -612,8 +612,24 @@ fn Server.serve_page(mut s: Server, i: u64, r: peek.http.Request) needs { std.sy
 fn read_inside(dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let root = std.sys.Fs.resolve(dir) ?? return .None
     let file = std.sys.Fs.resolve("$dir/$path") ?? return .None
-    if !file.starts_with("$root/") { return .None }
+    // Windows resolves to paths with backslashes.
+    if !std.path.is_under_in(std.path.host_flavor(), file, root) { return .None }
     (try std.sys.Fs.read(file)).ok()
+}
+
+test "a page's file is read from its folder, and never from beside it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-page-")?
+        defer { temp.close_quiet() }
+        let dir = "${temp.path()}/page"
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        std.sys.write_text("$dir/index.html", "index")?
+        std.sys.write_text("$dir/sub/a.js", "script")?
+        std.sys.write_text("${temp.path()}/page-secret", "no")?
+        assert std.text.from_utf8_lossy(read_inside(dir, "index.html") ?? []) == "index"
+        assert std.text.from_utf8_lossy(read_inside(dir, "sub/a.js") ?? []) == "script"
+        for no in ["../page-secret", "missing.js", "sub", "."] { assert read_inside(dir, no) is .None }
+    }
 }
 
 /// Whether a socket is asked for at a page's own address, and whose page.
@@ -672,12 +688,13 @@ fn Server.from_page(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) 
     }
 }
 
-/// A file a provider offered, once, as a download however big.
-fn Server.download(mut s: Server, i: u64, r: peek.http.Request, name: str, id: str, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+/// A file a provider offered, once, as a download however big. `more`:
+/// further headers.
+fn Server.download(mut s: Server, i: u64, name: str, id: str, more: str, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
     let offered: Option<(str, str)> = .None
     if s.plugins.at(name) is .Some(at) { offered = s.plugins.links[at].take_offer(id, now) }
     let (path, called) = offered ?? {
-        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "This link is used or expired.")
+        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", more, "This link is used or expired.")
         return
     }
     let opened = try {
@@ -686,11 +703,11 @@ fn Server.download(mut s: Server, i: u64, r: peek.http.Request, name: str, id: s
         (std.os.into_raw(move f), n)
     }
     let (fd, size) = opened.ok() ?? {
-        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "The file cannot be read.")
+        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", more, "The file cannot be read.")
         return
     }
     s.log.note("$name: sending $called ($size bytes)")
-    s.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: ${attachment(called)}\r\n\r\n")
+    s.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: ${attachment(called)}\r\n$more\r\n")
     s.clients[i].file = fd
     s.clients[i].file_left = size
 }

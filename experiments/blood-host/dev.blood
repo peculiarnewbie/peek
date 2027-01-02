@@ -1,0 +1,815 @@
+/// `plugin dev`: one explicitly trusted provider, served from its source
+/// folder and started again when that is edited. As src/plugins/dev.rs: no
+/// installed catalog, screen, machine token or paired browsers. It has the
+/// server's connections, and an allowlist of routes of its own.
+namespace peek.server
+
+/// The channel on which the Stats view is watched. Connections come after it.
+const STATS: u64 = 1
+const LOOK_EVERY: u64 = 300 * MS
+const ABOUT_WITHIN: u64 = 3000 * MS
+/// Of every answer. None of it is for other sites, or for later.
+const LOCAL: str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+const CHANGED: str = "The preview changed. Try again."
+const NO_REPLY: str = "The provider did not reply."
+
+/// A browser's request is good only for the revision that showed its control.
+struct Dev {
+    s: Server
+    /// The only address it answers to, and the token in the printed link.
+    host: str
+    token: str
+    /// The plugin's folder, and one for its data until this ends.
+    root: str
+    temp: str
+    /// `--view-only` was asked for: no browser can undo it.
+    locked: bool
+    preview: std.bytes.Bytes
+    sdk: std.bytes.Bytes
+    watch: peek.watch.Watch
+    look_at: u64 = 0
+    revision: u64 = 0
+    page_revision: u64 = 0
+    report: peek.plugins.Report
+    /// The last Stats view, as JSON, and whether it is asked for.
+    stats: str = "null"
+    watching: bool = false
+}
+
+// -------------------------------------------------------------------- running
+
+/// An embedded file, unpacked if only the packed one is kept.
+fn unpacked(name: str) -> Option<std.bytes.Bytes> needs { peek.sys.C } {
+    if peek.sys.embedded_asset(name) is .Some(body) { return .Some(move body) }
+    let packed = peek.sys.embedded_asset("$name.gz") ?? return .None
+    // scripts/embed.ts emits gzip with no optional header fields.
+    if packed.len() < 18 { return .None }
+    let body = (try std.compress.deflate.inflate_raw(packed.view_range(10, packed.len() - 8), 8 << 20)).ok() ?? return .None
+    .Some(std.bytes.Bytes.from_vec(move body))
+}
+
+fn secret() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    std.enc.hex_str(std.sys.Random.bytes(24) ?? fail std.sys.io(.Other { code: std.os.EIO }, "random numbers"))
+}
+
+/// A folder only this user can read.
+fn private_temp() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(12) ?? return .None)
+    let path = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "peek-dev-$id")
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(_) { return .None }
+    .Some(path)
+}
+
+/// A program that has just ended may still hold a file on Windows.
+fn remove_temp(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..20u64 {
+        if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return true }
+        if !(std.os.target() is .Windows) { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+    false
+}
+
+/// Serve the plugin in `dir` until this is asked to stop. Port 0 takes any
+/// that is free.
+pub fn plugin_dev(dir: str, port: u16, view_only: bool) -> Result<(), str>
+    needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+    let root = std.sys.Fs.resolve(dir) ?? return .Err("cannot find $dir")
+    if !peek.plugins.regular("$root/${peek.plugins.MANIFEST}") {
+        return .Err("Expected ${peek.plugins.MANIFEST} in $root. Run `peek-blood plugin init` to create a plugin.")
+    }
+    let preview = unpacked("plugin_dev.html") ?? return .Err("missing preview page: run bun scripts/embed.ts and rebuild")
+    let sdk = unpacked("page_sdk.js") ?? return .Err("missing page SDK: run bun scripts/embed.ts and rebuild")
+    // From here Ctrl+C is ours to act on, so that the data is always removed.
+    if std.os.target() is .Windows { peek.win.Win.init() } else { std.sys.Process.ignore_sigpipe() }
+    let signals = peek.sys.signal_fd()
+    let temp = private_temp() ?? return .Err("cannot create a preview folder in ${std.sys.temp_dir()}")
+    let locked = view_only || (std.sys.Env.var("PEEK_VIEW_ONLY") ?? "") == "1"
+    let ended = try run_preview(root, temp, port, locked, signals, move preview, move sdk)
+    if signals >= 0 { close(signals) }
+    if !remove_temp(temp) { return .Err("cannot remove preview data: $temp") }
+    if ended is .Err(e) { return .Err("plugin preview: $e") }
+    .Ok(())
+}
+
+fn run_preview(root: str, temp: str, port: u16, locked: bool, signals: i32, move page: std.bytes.Bytes, move sdk: std.bytes.Bytes)
+    needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), port), std.sys.ListenOptions {})?
+    let bound = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        std.sys.Net.local_port(socket)?
+    }
+    let listener = std.os.into_raw(move socket)
+    defer { close(listener) }
+    let d = Dev.new(root, temp, "127.0.0.1:${bound?}", locked, move page, move sdk)?
+    std.sys.Stdio.eprintln("Running trusted code from $root with your OS permissions.")
+    let ended = try {
+        d.replace(locked)?
+        std.sys.Stdio.write_out("Open http://${d.host}/#token=${d.token}\n") ?? ()
+        std.sys.Stdio.eprintln("Watching for edits. Ctrl+C stops the preview and removes its temporary data.")
+        d.turn(listener, signals)?
+    }
+    for i in 0..d.s.clients.len() {
+        if d.s.clients[i].file >= 0 { close(d.s.clients[i].file) }
+        close(d.s.clients[i].fd)
+    }
+    d.s.plugins.stop_all(mut d.s.poll)
+    d.s.log.flush()
+    ended?
+}
+
+fn Dev.new(root: str, temp: str, host: str, locked: bool, move preview: std.bytes.Bytes, move sdk: std.bytes.Bytes) -> Dev
+    needs { std.sys.Host } fails { std.sys.IoError } {
+    let s = screen_server(60, false, locked, false, false)?
+    s.last_id = STATS
+    s.config.token = secret()?
+    Dev {
+        token: s.config.token.clone(), host: host.clone(), root: root.clone(), temp: temp.clone(), locked, preview: move preview, sdk: move sdk,
+        watch: peek.watch.Watch.new(root)?, report: peek.plugins.Report { errors: [], warnings: [] }, s: move s,
+    }
+}
+
+fn Dev.turn(mut d: Dev, listener: i32, signals: i32)
+    needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut d.s.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if signals >= 0 { std.sys.Poll.register(mut d.s.poll, signals, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))? }
+    let ready: Vec<std.sys.PollEvent> = []
+    d.look_at = std.sys.Clock.now() + LOOK_EVERY
+    while true {
+        if std.os.target() is .Windows && peek.win.Win.stop_requested() != 0 { return }
+        d.s.log.flush()
+        let _ = std.sys.Poll.wait(mut d.s.poll, mut ready, .Some(d.wait_for(std.sys.Clock.now())))?
+        let now = std.sys.Clock.now()
+        for ev in ready {
+            if ev.token.raw == SIGNAL { return }
+            if ev.token.raw == LISTENER { d.s.accept(listener, now) }
+            else if ev.token.raw & PROVIDER != 0 { d.moved((ev.token.raw ^ PROVIDER).to_i32(), now) }
+            else {
+                for i in 0..d.s.clients.len() {
+                    if d.s.clients[i].fd.to_u64() == ev.token.raw && (ev.readable || ev.hangup || ev.error) { d.s.read(i, now) }
+                }
+            }
+        }
+        d.tend(now)
+        for i in 0..d.s.clients.len() { d.take(i, now) }
+        for l in mut d.s.plugins.links { l.flush(mut d.s.poll, PROVIDER) }
+        if now >= d.look_at {
+            d.look()?
+            d.look_at = std.sys.Clock.now() + LOOK_EVERY
+        }
+        for i in 0..d.s.clients.len() { d.s.flush(i, now) }
+        d.s.sweep(now)
+    }
+}
+
+fn Dev.wait_for(d: Dev, now: u64) -> u64 {
+    let at = d.look_at
+    let asking = false
+    for c in d.s.clients {
+        if c.asking is .Some(a) {
+            asking = true
+            at = std.num.min(at, a.until)
+        }
+    }
+    for l in d.s.plugins.links {
+        if l.due_at() is .Some(due) { at = std.num.min(at, due) }
+        // Windows has no event for its pipes.
+        if std.os.target() is .Windows && l.running() { at = std.num.min(at, now + (if asking { 2 } else { 20 }) * MS) }
+    }
+    if at > now { at - now } else { 0 }
+}
+
+// ------------------------------------------------------------------- provider
+
+/// End the provider, and what waits for it. Its pages come again by
+/// themselves, with the ticket of the next one.
+fn Dev.stop(mut d: Dev) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.os.Libc, peek.win.Win } {
+    d.s.plugins.stop_all(mut d.s.poll)
+    d.stats = "null"
+    d.watching = false
+    for i in 0..d.s.clients.len() {
+        if d.s.clients[i].asking is .Some(_) { d.s.answered(i, "503 Service Unavailable", refusal(NO_REPLY)) }
+        if d.s.clients[i].page != "" && !d.s.clients[i].closing { d.s.clients[i].refuse(1012, "provider restarted") }
+    }
+}
+
+/// Check the source again, and run what it has now. Only one provider may
+/// have the data folder at a time.
+fn Dev.replace(mut d: Dev, view_only: bool)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } fails { std.sys.IoError } {
+    d.stop()
+    d.revision += 1
+    d.page_revision += 1
+    d.s.config.view_only = view_only
+    let data = "${d.temp}/data"
+    let (report, found) = peek.plugins.check_source(d.root, data)
+    d.report = move report
+    let program = found ?? {
+        d.report.show_report()
+        return
+    }
+    let name = d.report.name ?? ""
+    std.sys.Fs.make_dir_all("$data/$name")?
+    program.env.push(("PEEK_CONFIG_DIR", d.temp.clone()))
+    std.sys.Stdio.eprintln("Starting $name${if view_only { " view-only" } else { "" }} (revision ${d.revision}).")
+    let link = peek.provider.Link.new(name, secret()?, move program, view_only)
+    link.loud = true
+    d.s.plugins.links.push(move link)
+}
+
+/// Look for edits. One in the page alone leaves the provider running.
+fn Dev.look(mut d: Dev)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } fails { std.sys.IoError } {
+    let page = if d.s.plugins.links.len() > 0 { d.s.plugins.links[0].page.clone() } else { "" }
+    match d.watch.poll(page)? {
+        .None => {},
+        .Some(.Provider) => d.replace(d.s.config.view_only)?,
+        .Some(.Page) => {
+            d.page_revision += 1
+            std.sys.Stdio.eprintln("Page changed. Reloading the preview.")
+        },
+    }
+}
+
+fn Dev.hear(mut d: Dev, said: Vec<peek.provider.Said>) needs { std.sys.Fs } {
+    let name = d.report.name ?? ""
+    for one in said {
+        match one {
+            .Text { channel, payload } if channel == STATS => {
+                d.stats = if valid(payload) { std.text.from_utf8_lossy(payload) } else { refusal("Invalid Stats JSON") }
+            },
+            .Binary { channel, .. } if channel == STATS => {},
+            _ => d.s.pass_on(name, one),
+        }
+    }
+}
+
+/// Something happened on one of its descriptors.
+fn Dev.moved(mut d: Dev, fd: i32, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
+    let said: Vec<peek.provider.Said> = []
+    for l in mut d.s.plugins.links { if l.has(fd) { l.moved(mut d.s.poll, fd, false, now, mut said) } }
+    d.hear(said)
+}
+
+/// Start it when it is due, and let go of requests that waited too long.
+fn Dev.tend(mut d: Dev, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let said: Vec<peek.provider.Said> = []
+    for l in mut d.s.plugins.links {
+        if (l.due_at() ?? std.u64.MAX) <= now {
+            d.stats = "null"
+            l.start(mut d.s.poll, PROVIDER, now)
+        }
+        l.poll_win(mut d.s.poll, false, now, mut said)
+    }
+    d.hear(said)
+    for i in 0..d.s.clients.len() {
+        if d.s.clients[i].asking is .Some(a) && now >= a.until { d.s.answered(i, "503 Service Unavailable", refusal(NO_REPLY)) }
+    }
+}
+
+/// Where the provider called `name` is, if it is this one.
+fn Dev.named(d: Dev, name: str) -> Option<u64> { if name != "" && (d.report.name ?? "") == name { d.s.plugins.at(name) } else { .None } }
+
+/// What the preview shows. It asks twice a second.
+fn Dev.snapshot(mut d: Dev, now: u64) -> str needs { std.sys.Fs } {
+    let shown = peek.plugins.Report { errors: d.report.errors.clone(), warnings: d.report.warnings.clone() }
+    let places: Vec<str> = []
+    let ticket: Option<str> = .None
+    let status = "{\"running\":false,\"ready\":false,\"starts\":0,\"ended\":null,\"log\":[]}"
+    if d.s.plugins.links.len() > 0 {
+        let l = d.s.plugins.links[0]
+        let ended: Option<str> = if l.ended == "" { .None } else { .Some(l.ended.clone()) }
+        status = "{\"running\":${l.running()},\"ready\":${l.about is .Some(_)},\"starts\":${l.starts},\"ended\":${std.json.encode(ended)},\"log\":${std.json.encode(l.log)}}"
+        if l.page != "" { ticket = .Some(l.installation.clone()) }
+        if l.about is .Some(about) { places = places_of("{$about}") }
+        match l.heard {
+            .TooLarge { bytes } => shown.errors.push("ABOUT is $bytes bytes. The limit is ${peek.provider.MAX_ABOUT} bytes."),
+            .Said { payload } => {
+                if (try shown.about(d.root, std.text.from_utf8_lossy(payload))) is .Err(_) { shown.errors.push("Invalid ABOUT: malformed JSON or invalid field type") }
+            },
+            .Nothing => if (l.started_for(now) ?? 0) >= ABOUT_WITHIN {
+                shown.errors.push("No ABOUT after 3 seconds. Send a kind 7 JSON object on channel 0 at startup.")
+            },
+        }
+    }
+    if !d.watching && places.contains("page") {
+        d.watching = true
+        d.s.plugins.links[0].watch(STATS)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("revision", d.revision)
+    w.field_u64("pageRevision", d.page_revision)
+    w.field("name", d.report.name)
+    w.field("places", places)
+    w.field("ticket", ticket)
+    w.field_bool("viewOnly", d.s.config.view_only)
+    w.field_bool("locked", d.locked)
+    peek.plugins.raw(mut w, "status", status)
+    peek.plugins.raw(mut w, "stats", d.stats)
+    w.field("errors", shown.errors)
+    w.field("warnings", shown.warnings)
+    w.end_object()
+    w.finish()
+}
+
+fn places_of(about: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try std.json.Cursor.new(about).opt_field("places")) is .Ok(.Some(list)) {
+        let items = list
+        while (try items.next_elem()).ok() is .Some(.Some(item)) { if (try item.as_str()).ok() is .Some(place) { out.push(place) } }
+    }
+    out
+}
+
+// ------------------------------------------------------------------- requests
+
+/// Answer every whole request or message received so far.
+fn Dev.take(mut d: Dev, i: u64, now: u64) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+    while !d.s.clients[i].dead && !d.s.clients[i].closing && d.s.clients[i].out.len() < MAX_OUT && d.s.clients[i].asking is .None && d.s.clients[i].file < 0 {
+        let more = if d.s.clients[i].open() { d.s.take_message(i, now) } else { d.take_request(i, now) }
+        if !more { return }
+    }
+}
+
+fn Dev.take_request(mut d: Dev, i: u64, now: u64) -> bool
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    if d.s.clients[i].inbox.len() == 0 { return false }
+    let pending = d.s.clients[i].pending.take()
+    let parsed = peek.http.receive(mut d.s.clients[i].inbox, mut pending)
+    d.s.clients[i].pending = move pending
+    let status = match move parsed {
+        .Partial => return false,
+        .Request { request, size } => {
+            d.s.clients[i].inbox.consume(size)
+            d.respond(i, request, now)
+            if request.close && !d.s.clients[i].open() && d.s.clients[i].file < 0 && d.s.clients[i].asking is .None { d.s.clients[i].closing = true }
+            return true
+        },
+        .TooLarge => "413 Payload Too Large",
+        // There are no uploads here. What follows one is not read.
+        .StreamUpload { .. } => "404 Not Found",
+        .Bad | .Chunked { .. } => "400 Bad Request",
+    }
+    peek.http.push_response(mut d.s.clients[i].out, status, "text/plain", "${LOCAL}Connection: close\r\n", "")
+    d.s.clients[i].closing = true
+    false
+}
+
+fn Dev.say(mut d: Dev, i: u64, r: peek.http.Request, status: str, body: str) {
+    peek.http.reply(mut d.s.clients[i].out, r, status, if body == "" { "text/plain" } else { JSON }, LOCAL, body)
+}
+
+/// Only the preview itself may ask, under the one address it was opened at:
+/// other sites can reach a loopback port too, also under a name of theirs.
+fn Dev.ours(d: Dev, r: peek.http.Request) -> bool {
+    r.host == d.host && (r.origin == "" || r.origin == "http://${d.host}")
+        && (r.path == "/" || r.fetch_site == "" || r.fetch_site == "same-origin" || r.fetch_site == "none")
+}
+
+fn Dev.respond(mut d: Dev, i: u64, r: peek.http.Request, now: u64)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    if !d.ours(r) {
+        d.say(i, r, "403 Forbidden", "")
+        return
+    }
+    let parts = r.path.split("/")
+    let reads = r.method == "GET" || r.method == "HEAD"
+    let provider = parts.len() == 4 && parts[1] == "api" && parts[2] == "provider" && parts[3] != ""
+    if r.path == "/api/dev" || provider {
+        if !peek.http.token_ok(r.bearer, d.token) { d.say(i, r, "401 Unauthorized", "") }
+        else if r.method == "POST" { if provider { d.ask(i, r, parts[3], now) } else { d.control(i, r) } }
+        else if reads && !provider { d.say(i, r, "200 OK", d.snapshot(now)) }
+        else { d.say(i, r, "405 Method Not Allowed", "") }
+        return
+    }
+    let page = parts.len() >= 4 && parts[1] == "p" && parts[2] != ""
+    let frame = parts.len() >= 5 && parts[1] == "api" && parts[2] == "frame" && parts[3] != ""
+    let socket = frame && parts.len() == 5 && parts[4] == "ws"
+    let file = frame && parts.len() == 6 && parts[4] == "file" && parts[5] != ""
+    if !(r.path == "/" || r.path == "/p/_sdk.js" || page || socket || file) { d.say(i, r, "404 Not Found", "") }
+    else if !reads || (socket && r.method == "HEAD") { d.say(i, r, "405 Method Not Allowed", "") }
+    else if r.path == "/" {
+        peek.http.reply(mut d.s.clients[i].out, r, "200 OK", content_type("index.html"), "${LOCAL}Content-Security-Policy: frame-ancestors 'none'\r\n", d.preview)
+    } else if r.path == "/p/_sdk.js" {
+        peek.http.reply(mut d.s.clients[i].out, r, "200 OK", content_type("sdk.js"), "${LOCAL}X-Content-Type-Options: nosniff\r\n", d.sdk)
+    } else if page { d.page_file(i, r, parts[2]) }
+    else if socket { d.open_socket(i, r, parts[3]) }
+    else { d.s.download(i, if d.named(parts[3]) is .Some(_) { parts[3] } else { "" }, parts[5], LOCAL, now) }
+}
+
+fn is_json(content_type: str) -> bool {
+    let kind = std.text.ascii_lower_str(content_type.split(";")[0].trim())
+    kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
+}
+
+/// A restart, or a change of view-only: the revision it is for, and the mode.
+/// A field it does not know may matter to whoever sent it, so that is refused.
+fn command_of(body: [u8]) -> Option<(u64, Option<bool>)> {
+    let action = ""
+    let revision: Option<u64> = .None
+    let mode: Option<bool> = .None
+    let m = std.json.Cursor.new(body)
+    while (try m.next_field()) is .Ok(next) {
+        let f = next ?? {
+            let whole = if action == "restart" { mode is .None } else { action == "viewOnly" && mode is .Some(_) }
+            return if whole && revision is .Some(at) { .Some((at, mode)) } else { .None }
+        }
+        let key = f.key_str() ?? return .None
+        if key == "action" && action == "" { action = f.value.as_str() ?? return .None }
+        else if key == "revision" && revision is .None { revision = .Some(f.value.as_u64() ?? return .None) }
+        else if key == "viewOnly" && mode is .None { mode = .Some(f.value.as_bool() ?? return .None) }
+        else { return .None }
+    }
+    .None
+}
+
+fn because(why: str) -> str { "{\"error\":${std.json.encode(why)}}" }
+
+fn Dev.control(mut d: Dev, i: u64, r: peek.http.Request)
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    if !is_json(r.content_type) {
+        d.say(i, r, "415 Unsupported Media Type", because("Expected JSON."))
+        return
+    }
+    let (revision, asked) = command_of(r.body) ?? {
+        d.say(i, r, if valid(r.body) { "422 Unprocessable Content" } else { "400 Bad Request" }, because("Expected a restart or view-only command."))
+        return
+    }
+    let mode = asked ?? d.s.config.view_only
+    if revision != d.revision { d.say(i, r, "409 Conflict", because(CHANGED)) }
+    else if d.locked && !mode { d.say(i, r, "403 Forbidden", because("This session is locked to view-only.")) }
+    else {
+        match try d.replace(mode) {
+            .Ok(_) => d.say(i, r, "204 No Content", ""),
+            .Err(e) => d.say(i, r, "500 Internal Server Error", because("$e")),
+        }
+    }
+}
+
+/// What a message asks for, when every provider would read it the same: a
+/// view of a place, or an action.
+fn wanted(body: [u8]) -> (str, str) {
+    let m = std.json.Cursor.new(body)
+    let kind = ""
+    let place = ""
+    while (try m.next_field()).ok() is .Some(.Some(f)) {
+        let key = f.key_str() ?? return ("", "")
+        if key == "t" {
+            if kind != "" { return ("", "") }
+            kind = f.value.as_str() ?? return ("", "")
+        } else if key == "place" {
+            if place != "" { return ("", "") }
+            place = f.value.as_str() ?? return ("", "")
+        }
+    }
+    (kind, place)
+}
+
+/// Pass a view or an action on to the provider, whose answer comes later.
+fn Dev.ask(mut d: Dev, i: u64, r: peek.http.Request, name: str, now: u64) {
+    if !is_json(r.content_type) {
+        d.say(i, r, "415 Unsupported Media Type", refusal("Expected JSON."))
+        return
+    }
+    let (kind, place) = if valid(r.body) { wanted(r.body) } else { ("", "") }
+    if (try std.num.parse_u64(r.peek_revision)).ok() != .Some(d.revision) { d.say(i, r, "409 Conflict", refusal(CHANGED)) }
+    else if kind != "do" && !(kind == "view" && (place == "card" || place == "toolbar")) { d.say(i, r, "400 Bad Request", refusal("Expected a view or action.")) }
+    else if kind == "do" && d.s.config.view_only { d.say(i, r, "403 Forbidden", refusal("This preview is view-only.")) }
+    else if d.named(name) is .Some(at) {
+        if !d.s.plugins.links[at].running() {
+            d.say(i, r, "503 Service Unavailable", refusal(NO_REPLY))
+            return
+        }
+        d.s.last_id += 1
+        let channel = d.s.last_id
+        d.s.clients[i].asking = .Some(peek.client.Asking { channel, until: now + ANSWER_WITHIN, head: LOCAL })
+        d.s.plugins.links[at].open(channel, "{}")
+        d.s.plugins.links[at].text(channel, r.body)
+    } else { d.say(i, r, "404 Not Found", refusal("Provider unavailable.")) }
+}
+
+fn Dev.page_file(mut d: Dev, i: u64, r: peek.http.Request, name: str) needs { std.sys.Fs } {
+    // After "/p/NAME/".
+    let path = page_path(r.path[name.len() + 4..].clone()) ?? ""
+    let body: Option<Vec<u8>> = .None
+    if path != "" && d.named(name) is .Some(at) && d.s.plugins.links[at].page != "" { body = read_inside(d.s.plugins.links[at].page, path) }
+    let found = body ?? {
+        d.say(i, r, "404 Not Found", "")
+        return
+    }
+    peek.http.reply(mut d.s.clients[i].out, r, "200 OK", content_type(path),
+        "${LOCAL}X-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'self'\r\n", found)
+}
+
+/// Open a page's socket. The ticket is of this one run of the provider: a
+/// restart or a change of mode closes the socket, and retires the ticket.
+fn Dev.open_socket(mut d: Dev, i: u64, r: peek.http.Request, name: str) {
+    let at = d.named(name) ?? {
+        d.say(i, r, "404 Not Found", "")
+        return
+    }
+    let installation = d.s.plugins.links[at].installation.clone()
+    if r.origin == "" || !peek.http.token_ok(param(r.query, "ticket"), installation) || d.s.plugins.links[at].page == "" {
+        d.say(i, r, "403 Forbidden", "")
+        return
+    }
+    if !d.s.shake_hands(i, r) { return }
+    d.s.clients[i].page = name.clone()
+    d.s.clients[i].page_of = installation
+    d.s.plugins.links[at].open(d.s.clients[i].id, "{\"from\":\"page\"}")
+}
+
+// ---------------------------------------------------------------------- tests
+
+const AT: str = "127.0.0.1:9360"
+
+/// A preview of a plugin in `base`, and one connection to it. Nothing tends
+/// it, so its provider, which is not a program, is never started.
+priv fn preview_in(base: str, locked: bool) -> Dev needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.sys.IoError, std.os.Errno } {
+    let root = "$base/demo"
+    std.sys.Fs.make_dir_all("$root/page")?
+    std.sys.Fs.make_dir_all("$base/temp")?
+    std.sys.write_text("$root/run", "not a real program")?
+    peek.sys.chmod("$root/run", 0o755)?
+    std.sys.write_text("$root/page/index.html", "first page")?
+    std.sys.write_text("$root/${peek.plugins.MANIFEST}", r#"{"name":"demo","run":["./run"],"settings":{"n":{"kind":"text","default":"one"}}}"#)?
+    let page = std.bytes.Bytes.new()
+    page.push_str("<title>preview</title>")
+    let sdk = std.bytes.Bytes.new()
+    sdk.push_str("sdk")
+    let d = Dev.new(std.sys.Fs.resolve(root)?, "$base/temp", AT, locked, move page, move sdk)?
+    d.replace(locked)?
+    let c = peek.client.Client.new(-1, d.s.config.ip, 0)
+    c.id = 2
+    d.s.last_id = 2
+    d.s.clients.push(move c)
+    d
+}
+
+/// As its provider would be once it has announced itself.
+priv fn announce(mut d: Dev) {
+    d.s.plugins.links[0].about = .Some("\"places\":[\"card\",\"page\",7]")
+    d.s.plugins.links[0].page = std.path.join_in(std.path.host_flavor(), d.root, "page")
+    d.s.plugins.links[0].heard = .Said { payload: std.bytes.of_str(r#"{"places":["card","page"],"page":"page"}"#) }
+}
+
+priv fn request(d: Dev, method: str, path: str, body: str) -> peek.http.Request {
+    let (before, query) = match try path.split_once("?") { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (path.clone(), "") }
+    peek.http.Request {
+        method: method.clone(), path: before, query, host: AT, bearer: d.token.clone(), content_type: JSON, body: std.bytes.of_str(body), peek_revision: "${d.revision}",
+    }
+}
+
+/// What the connection is answered.
+priv fn answer_to(mut d: Dev, r: peek.http.Request) -> str
+    needs { std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    d.respond(0, r, 0)
+    let said = std.text.from_utf8_lossy(d.s.clients[0].out)
+    d.s.clients[0].out.clear()
+    said
+}
+
+test "a preview answers its own page and token only, and has no other routes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        let index = answer_to(mut d, request(d, "GET", "/", ""))
+        assert index.starts_with("HTTP/1.1 200 OK") && index.ends_with("<title>preview</title>") && index.contains("frame-ancestors 'none'")
+        assert index.contains("Cache-Control: no-store") && index.contains("Referrer-Policy: no-referrer") && index.contains("Cross-Origin-Resource-Policy: same-origin")
+        assert !answer_to(mut d, request(d, "HEAD", "/", "")).contains("<title>")
+        assert answer_to(mut d, request(d, "GET", "/p/_sdk.js", "")).ends_with("\r\n\r\nsdk")
+        assert answer_to(mut d, request(d, "GET", "/api/dev", "")).starts_with("HTTP/1.1 200 OK")
+        for path in ["/api/dev", "/api/provider/demo"] {
+            let r = request(d, "POST", path, "{}")
+            r.bearer = ""
+            assert answer_to(mut d, r).starts_with("HTTP/1.1 401")
+            r.bearer = "${d.token}0"
+            assert answer_to(mut d, r).starts_with("HTTP/1.1 401")
+        }
+        for host in ["", "localhost:9360", "127.0.0.1", "evil.test:9360"] {
+            let r = request(d, "GET", "/", "")
+            r.host = host.clone()
+            assert answer_to(mut d, r).starts_with("HTTP/1.1 403")
+        }
+        for origin in ["https://other.test", "https://$AT", "null", "http://$AT.test"] {
+            let r = request(d, "GET", "/api/dev", "")
+            r.origin = origin.clone()
+            assert answer_to(mut d, r).starts_with("HTTP/1.1 403")
+        }
+        let r = request(d, "GET", "/api/dev", "")
+        r.origin = "http://$AT"
+        r.fetch_site = "same-origin"
+        assert answer_to(mut d, r).starts_with("HTTP/1.1 200")
+        r.fetch_site = "cross-site"
+        assert answer_to(mut d, r).starts_with("HTTP/1.1 403")
+        // A link to the preview may be followed from anywhere.
+        r.path = "/"
+        assert answer_to(mut d, r).starts_with("HTTP/1.1 200")
+        for path in ["/ws", "/api/plugins", "/api/clients", "/api/pair-code", "/api/restart", "/.well-known/peek", "/p/demo", "/api/frame/demo", "/api/provider/", "/api/provider/a/b", "/index.html"] {
+            assert answer_to(mut d, request(d, "GET", path, "")).starts_with("HTTP/1.1 404")
+        }
+        for asked in [("PUT", "/api/dev"), ("GET", "/api/provider/demo"), ("POST", "/"), ("POST", "/p/demo/"), ("HEAD", "/api/frame/demo/ws")] {
+            assert answer_to(mut d, request(d, asked.0, asked.1, "")).starts_with("HTTP/1.1 405")
+        }
+    }
+}
+
+test "requests are read from the connection, and what is not one ends it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        d.s.clients[0].inbox.push_str("GET /p/_sdk.js HTTP/1.1\r\nHost: $AT\r\n\r\nGET /api/dev HTTP/1.1\r\nHost: $AT\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer ${d.token}\r\n\r\nGET / HT")
+        d.take(0, 0)
+        let said = std.text.from_utf8_lossy(d.s.clients[0].out)
+        assert said.contains("200 OK") && said.contains("403 Forbidden") && !d.s.clients[0].closing
+        d.s.clients[0].out.clear()
+        d.s.clients[0].inbox.clear()
+        d.s.clients[0].inbox.push_str("POST /api/operations/demo/file HTTP/1.1\r\nHost: $AT\r\nContent-Length: 9\r\n\r\n")
+        d.take(0, 0)
+        assert std.text.from_utf8_lossy(d.s.clients[0].out).starts_with("HTTP/1.1 404") && d.s.clients[0].closing
+    }
+}
+
+test "a restart is for the revision shown, and a locked preview stays view-only" {
+    for bad in ["", "[]", "{}", "{", r#"{"action":"restart"}"#, r#"{"revision":1}"#, r#"{"action":"restart","revision":-1}"#, r#"{"action":"viewOnly","revision":1}"#,
+        r#"{"action":"restart","revision":1,"viewOnly":true}"#, r#"{"action":"restart","revision":1,"extra":1}"#, r#"{"action":"stop","revision":1}"#,
+        r#"{"action":"restart","revision":1,"revision":2}"#, r#"{"action":"restart","revision":1"#] { assert command_of(std.bytes.of_str(bad)) is .None }
+    assert command_of(b"{\"revision\":3,\"action\":\"restart\"}") == .Some((3, .None))
+    assert command_of(b"{\"action\":\"viewOnly\",\"revision\":3,\"viewOnly\":false}") == .Some((3, .Some(false)))
+    assert is_json("application/json; charset=utf-8") && is_json("Application/Problem+JSON") && !is_json("") && !is_json("text/plain") && !is_json("application/jsonp")
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        assert d.revision == 1 && d.page_revision == 1 && d.s.plugins.links.len() == 1
+        let first = d.s.plugins.links[0].installation.clone()
+        let text = request(d, "POST", "/api/dev", r#"{"action":"restart","revision":1}"#)
+        text.content_type = "text/plain"
+        assert answer_to(mut d, text).starts_with("HTTP/1.1 415")
+        assert answer_to(mut d, request(d, "POST", "/api/dev", "{")).starts_with("HTTP/1.1 400")
+        assert answer_to(mut d, request(d, "POST", "/api/dev", "{}")).starts_with("HTTP/1.1 422")
+        assert answer_to(mut d, request(d, "POST", "/api/dev", r#"{"action":"restart","revision":0}"#)).starts_with("HTTP/1.1 409")
+        assert d.revision == 1
+        assert answer_to(mut d, request(d, "POST", "/api/dev", r#"{"action":"viewOnly","revision":1,"viewOnly":true}"#)).starts_with("HTTP/1.1 204")
+        assert d.revision == 2 && d.s.config.view_only && d.s.plugins.links.len() == 1 && d.s.plugins.links[0].installation != first
+        // It keeps the mode when it is only started again.
+        assert answer_to(mut d, request(d, "POST", "/api/dev", r#"{"action":"restart","revision":2}"#)).starts_with("HTTP/1.1 204")
+        assert d.revision == 3 && d.s.config.view_only
+        assert answer_to(mut d, request(d, "POST", "/api/dev", r#"{"action":"viewOnly","revision":3,"viewOnly":false}"#)).starts_with("HTTP/1.1 204") && !d.s.config.view_only
+        let locked = preview_in("${temp.path()}/locked", true)?
+        assert answer_to(mut locked, request(locked, "POST", "/api/dev", r#"{"action":"viewOnly","revision":1,"viewOnly":false}"#)).contains("locked to view-only")
+        assert locked.revision == 1 && locked.s.config.view_only
+        assert answer_to(mut locked, request(locked, "POST", "/api/dev", r#"{"action":"restart","revision":1}"#)).starts_with("HTTP/1.1 204") && locked.s.config.view_only
+    }
+}
+
+test "only a view or an action that reads the same to everyone is passed on" {
+    assert wanted(b"{\"t\":\"view\",\"place\":\"card\"}") == ("view", "card") && wanted(b"{\"do\":{\"t\":\"x\"},\"t\":\"do\"}") == ("do", "")
+    assert wanted(b"{\"t\":\"view\",\"t\":\"do\"}") == ("", "") && wanted(b"{\"t\":\"view\",\"\\u0074\":\"do\"}") == ("", "") && wanted(b"[]") == ("", "")
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        let view = r#"{"t":"view","place":"card"}"#
+        let act = r#"{"t":"do","do":{}}"#
+        let stale = request(d, "POST", "/api/provider/demo", view)
+        for revision in ["", "0", "x", "2"] {
+            stale.peek_revision = revision.clone()
+            assert answer_to(mut d, stale).starts_with("HTTP/1.1 409")
+        }
+        for body in [r#"{"t":"view","place":"page"}"#, r#"{"t":"peer"}"#, "{}", "", r#"{"t":"view","place":"card"} {}"#] {
+            assert answer_to(mut d, request(d, "POST", "/api/provider/demo", body)).starts_with("HTTP/1.1 400")
+        }
+        assert answer_to(mut d, request(d, "POST", "/api/provider/other", view)).starts_with("HTTP/1.1 404")
+        // It has not been started.
+        for body in [view.clone(), act.clone()] { assert answer_to(mut d, request(d, "POST", "/api/provider/demo", body)).starts_with("HTTP/1.1 503") }
+        d.s.config.view_only = true
+        assert answer_to(mut d, request(d, "POST", "/api/provider/demo", act)).starts_with("HTTP/1.1 403")
+        assert answer_to(mut d, request(d, "POST", "/api/provider/demo", view)).starts_with("HTTP/1.1 503")
+        d.s.clients[0].asking = .Some(peek.client.Asking { channel: 9, until: 5, head: LOCAL })
+        d.hear([.Text { channel: 9, payload: std.bytes.of_str("{\"items\":[]}") }])
+        let answered = std.text.from_utf8_lossy(d.s.clients[0].out)
+        assert answered.starts_with("HTTP/1.1 200 OK") && answered.ends_with("{\"items\":[]}") && answered.contains("no-store") && d.s.clients[0].asking is .None
+        d.s.clients[0].out.clear()
+        // One that waits is not left waiting by a restart.
+        d.s.clients[0].asking = .Some(peek.client.Asking { channel: 10, until: 5, head: LOCAL })
+        d.replace(false)?
+        assert std.text.from_utf8_lossy(d.s.clients[0].out).contains("did not reply") && d.s.clients[0].asking is .None
+    }
+}
+
+test "the preview is told of places, Stats, the page's ticket and what is wrong" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        let before = std.json.Cursor.new(d.snapshot(0))
+        assert before.u64_or("revision", 0)? == 1 && before.str_or("name", "")? == "demo" && before.field("ticket")?.kind()? == .Null && before.field("stats")?.kind()? == .Null
+        assert before.field("status")?.field("ended")?.kind()? == .Null && !before.field("status")?.bool_or("ready", true)? && !d.watching
+        announce(mut d)
+        let after = std.json.Cursor.new(d.snapshot(0))
+        assert after.field("places")?.decode<Vec<str>>()? == ["card", "page"] && after.str_or("ticket", "")? == d.s.plugins.links[0].installation
+        assert after.field("errors")?.decode<Vec<str>>()?.is_empty() && after.field("warnings")?.decode<Vec<str>>()?.is_empty()
+        assert d.watching && d.s.plugins.links[0].is_open(STATS) && d.s.plugins.links[0].watches() == [STATS]
+        d.hear([.Text { channel: STATS, payload: std.bytes.of_str("{\"title\":\"a\"}") }, .Binary { channel: STATS, payload: [1] }])
+        assert std.json.Cursor.new(d.snapshot(0)).field("stats")?.str_or("title", "")? == "a" && d.s.clients[0].out.len() == 0
+        d.hear([.Text { channel: STATS, payload: std.bytes.of_str("{") }])
+        assert std.json.Cursor.new(d.snapshot(0)).field("stats")?.str_or("why", "")? == "Invalid Stats JSON"
+        d.s.plugins.links[0].heard = .TooLarge { bytes: 5000 }
+        assert d.snapshot(0).contains("ABOUT is 5000 bytes. The limit is 4096 bytes.")
+        d.s.plugins.links[0].heard = .Said { payload: std.bytes.of_str("[]") }
+        assert d.snapshot(0).contains("Invalid ABOUT")
+        d.s.plugins.links[0].heard = .Said { payload: std.bytes.of_str(r#"{"page":"gone"}"#) }
+        assert d.snapshot(0).contains("ABOUT.page")
+        // Only once it has been started, and has had time.
+        d.s.plugins.links[0].heard = .Nothing
+        assert !d.snapshot(ABOUT_WITHIN).contains("No ABOUT")
+        d.s.plugins.links[0].starts = 1
+        assert !d.snapshot(ABOUT_WITHIN - 1).contains("No ABOUT") && d.snapshot(ABOUT_WITHIN).contains("No ABOUT after 3 seconds")
+        d.replace(false)?
+        assert d.stats == "null" && !d.watching
+    }
+}
+
+test "a page is served while its provider has one, and its socket ends with it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        assert answer_to(mut d, request(d, "GET", "/p/demo/", "")).starts_with("HTTP/1.1 404")
+        announce(mut d)
+        let page = answer_to(mut d, request(d, "GET", "/p/demo/", ""))
+        assert page.ends_with("first page") && page.contains("text/html") && page.contains("frame-ancestors 'self'") && page.contains("no-store")
+        for no in ["/p/other/", "/p/demo/../run", "/p/demo/.git", "/p/demo/missing.js"] { assert answer_to(mut d, request(d, "GET", no, "")).starts_with("HTTP/1.1 404") }
+        assert answer_to(mut d, request(d, "GET", "/api/frame/demo/file/abc", "")).starts_with("HTTP/1.1 404")
+        let ticket = d.s.plugins.links[0].installation.clone()
+        let open = request(d, "GET", "/api/frame/demo/ws?ticket=$ticket", "")
+        open.upgrade = true
+        open.key = "dGhlIHNhbXBsZSBub25jZQ=="
+        assert answer_to(mut d, open).starts_with("HTTP/1.1 403")
+        open.origin = "http://$AT"
+        open.query = "ticket=wrong"
+        assert answer_to(mut d, open).starts_with("HTTP/1.1 403")
+        open.query = ""
+        assert answer_to(mut d, open).starts_with("HTTP/1.1 403")
+        open.query = "ticket=$ticket"
+        assert answer_to(mut d, open).starts_with("HTTP/1.1 101") && d.s.clients[0].page == "demo" && d.s.plugins.links[0].is_open(2)
+        d.hear([.Text { channel: 2, payload: std.bytes.of_str("hi") }])
+        assert d.s.clients[0].out.view_of() == b"\x81\x02hi"
+        d.s.clients[0].out.clear()
+        d.replace(false)?
+        assert d.s.clients[0].closing && std.text.from_utf8_lossy(d.s.clients[0].out).contains("provider restarted")
+        // The ticket went with the run it was for.
+        d.s.clients[0] = peek.client.Client.new(-1, d.s.config.ip, 0)
+        announce(mut d)
+        assert answer_to(mut d, open).starts_with("HTTP/1.1 403")
+    }
+}
+
+test "a page edit reloads the page, another starts the provider again, and a bad manifest is said" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let temp = std.r#test.TempDir.with_prefix("peek-dev-")?
+        defer { temp.close_quiet() }
+        let d = preview_in(temp.path(), false)?
+        announce(mut d)
+        let ticket = d.s.plugins.links[0].installation.clone()
+        d.look()?
+        assert d.revision == 1 && d.page_revision == 1
+        std.sys.write_text("${d.root}/page/index.html", "second page")?
+        d.look()?
+        assert d.page_revision == 1
+        d.look()?
+        assert d.revision == 1 && d.page_revision == 2 && d.s.plugins.links[0].installation == ticket
+        assert answer_to(mut d, request(d, "GET", "/p/demo/", "")).ends_with("second page")
+        d.s.config.view_only = true
+        std.sys.write_text("${d.root}/helper.js", "new")?
+        d.look()?
+        d.look()?
+        assert d.revision == 2 && d.page_revision == 3 && d.s.config.view_only && d.s.plugins.links[0].installation != ticket
+        let manifest = "${d.root}/${peek.plugins.MANIFEST}"
+        let good = std.sys.Fs.read_text(manifest)?
+        std.sys.write_text(manifest, "{")?
+        d.look()?
+        d.look()?
+        assert d.revision == 3 && d.s.plugins.links.is_empty() && d.snapshot(0).contains(peek.plugins.MANIFEST)
+        assert answer_to(mut d, request(d, "POST", "/api/provider/demo", r#"{"t":"view","place":"card"}"#)).starts_with("HTTP/1.1 404")
+        std.sys.write_text(manifest, good)?
+        d.look()?
+        d.look()?
+        assert d.revision == 4 && d.s.plugins.links.len() == 1 && std.json.Cursor.new(d.snapshot(0)).field("errors")?.decode<Vec<str>>()?.is_empty()
+        assert std.sys.Fs.exists("${d.temp}/data/demo")?
+    }
+}
+
+test "a preview's data folder is new each time, and is removed" {
+    provide { std.sys.Host } {
+        let one = private_temp() ?? ""
+        let two = private_temp() ?? ""
+        assert one != "" && two != "" && one != two && one.contains("peek-dev-")
+        std.sys.write_text("$one/kept", "x")?
+        assert remove_temp(one) && remove_temp(two) && !std.sys.Fs.exists(one)? && !std.sys.Fs.exists(two)?
+    }
+}

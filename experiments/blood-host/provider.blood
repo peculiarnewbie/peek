@@ -51,8 +51,18 @@ pub enum Said {
     Binary { channel: u64, payload: Vec<u8> }
 }
 
+/// What it last announced, as it came: `about` has only what could be used.
+pub enum Heard {
+    Nothing
+    TooLarge { bytes: u64 }
+    Said { payload: Vec<u8> }
+}
+
 pub struct Link {
     name: str
+    heard: Heard = .Nothing
+    /// Every line of its stderr goes to the host's log: somebody works on it.
+    loud: bool = false
     /// Which installation it is of: a page's ticket and a watch are good for one only.
     installation: str
     priv program: Program
@@ -104,6 +114,11 @@ pub fn Link.running(l: Link) -> bool { l.pid != 0 || l.win_proc != 0 }
 
 /// Whether one of its descriptors is `fd`.
 pub fn Link.has(l: Link, fd: i32) -> bool { fd >= 0 && (fd == l.from || fd == l.to || fd == l.err || fd == l.ended_fd) }
+
+/// How long ago it was last started, if it has been.
+pub fn Link.started_for(l: Link, now: u64) -> Option<u64> {
+    if l.starts > 0 && now >= l.started_at { .Some(now - l.started_at) } else { .None }
+}
 
 /// When it is to be started, if it is not running.
 pub fn Link.due_at(l: Link) -> Option<u64> { if !l.running() { .Some(l.retry_at) } else { .None } }
@@ -211,6 +226,7 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
             return
         }
         l.win_proc = h
+        l.heard = .Nothing
         l.starts += 1
         l.replay()
         return
@@ -230,6 +246,7 @@ pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) n
             l.err = got.3
         },
     }
+    l.heard = .Nothing
     l.starts += 1
     if std.os.target() is .Linux {
         l.ended_fd = peek.sys.C.pidfd_open(l.pid, 0) ?? -1
@@ -410,8 +427,8 @@ fn Link.end_line(mut l: Link) needs { std.sys.Stdio } {
     l.line.clear()
     if text.len() == 0 { return }
     l.lines += 1
-    if l.lines == TO_LOG + 1 { std.sys.Stdio.eprintln("peek: ${l.name}: (more on stderr: see its Plugins page)") }
-    l.note(text, l.lines <= TO_LOG)
+    if l.lines == TO_LOG + 1 && !l.loud { std.sys.Stdio.eprintln("peek: ${l.name}: (more on stderr: see its Plugins page)") }
+    l.note(text, l.loud || l.lines <= TO_LOG)
 }
 
 // ------------------------------------------------------------------ messages
@@ -474,6 +491,7 @@ fn Link.receive(mut l: Link, m: peek.pipe.Message, watched: bool, now: u64, mut 
         },
         6 => l.note(std.text.from_utf8_lossy(m.payload), true),
         7 => {
+            l.heard = if m.payload.len() > MAX_ABOUT { .TooLarge { bytes: m.payload.len() } } else { .Said { payload: m.payload.clone() } }
             if m.payload.len() <= MAX_ABOUT {
                 let had = l.wants_screen
                 let said_of = std.json.Cursor.new(m.payload)
@@ -516,7 +534,8 @@ fn Link.describe(mut l: Link, mut m: std.json.Cursor) needs { std.sys.Stdio, std
                 if !std.path.is_abs_in(.Windows, page) { page = std.path.join_in(.Windows, l.program.dir, page) }
             } else { page = "${l.program.dir}/$page" }
         }
-        let st = try std.sys.Fs.stat(page)
+        // It may be a link to one.
+        let st = try std.sys.Fs.stat(std.sys.Fs.resolve(page) ?? page.clone())
         if !(st is .Ok(s) && s.kind == .Dir) {
             l.note("its page, $page, is not a folder, so it has none", true)
             page = ""

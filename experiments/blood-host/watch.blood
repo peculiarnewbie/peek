@@ -1,0 +1,213 @@
+/// Look for edits in a plugin's source folder, for `plugin dev`. As
+/// src/plugins/dev/watch.rs: compare file metadata, never follow directory
+/// links, and wait for a quiet poll after an editor's rename/write sequence.
+namespace peek.watch
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Page
+    /// Wins if one save changes both.
+    Provider
+}
+
+@derive(Copy, Eq)
+struct Stamp {
+    bytes: u64
+    modified: i64
+    mode: u16
+}
+
+pub struct Watch {
+    /// With no links in it, as paths under it are compared as text.
+    priv root: str
+    priv source: Map<str, Stamp>
+    priv pending: Option<Change> = .None
+}
+
+pub fn Watch.new(root: str) -> Watch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(root)?
+    let source: Map<str, Stamp> = Map.new()
+    walk(real, mut source)?
+    Watch { root: real, source: move source }
+}
+
+/// What changed, once it has stopped changing. `page`: the folder of the page
+/// that the host accepted, or empty.
+pub fn Watch.poll(mut w: Watch, page: str) -> Option<Change> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next: Map<str, Stamp> = Map.new()
+    walk(w.root, mut next)?
+    let paths = changed(w.source, next)
+    if paths.len() == 0 { return w.pending.take() }
+    // Only a page that the host accepted gets a frame-only reload. If its
+    // folder was missing at startup the provider must announce it again.
+    let flavor = std.path.host_flavor()
+    let page_only = false
+    if page != "" {
+        let dir = std.sys.Fs.resolve(page) ?? page.clone()
+        page_only = std.path.is_under_in(flavor, dir, w.root)
+        for p in paths { if p != dir && !std.path.is_under_in(flavor, p, dir) { page_only = false } }
+    }
+    if !page_only { w.pending = .Some(.Provider) } else if w.pending is .None { w.pending = .Some(.Page) }
+    w.source = move next
+    .None
+}
+
+/// Paths that are new, gone or different.
+fn changed(before: Map<str, Stamp>, after: Map<str, Stamp>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in after.keys_view() { if before.lookup_str(p) != after.lookup_str(p) { out.push(p.clone()) } }
+    for p in before.keys_view() { if !after.contains_str(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Build output and what editors leave while saving.
+fn ignored(name: str) -> bool {
+    for n in [".git", "node_modules", "target", "__pycache__", ".DS_Store"] { if name == n { return true } }
+    for end in ["~", ".swp", ".swo", ".tmp", ".temp", ".pyc"] { if name.ends_with(end) { return true } }
+    name.starts_with(".#")
+}
+
+fn walk(dir: str, mut out: Map<str, Stamp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if ignored(entry.name) { continue }
+        let path = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+        let seen = try {
+            let st = std.sys.Fs.stat(path)?
+            if st.kind == .Dir {
+                // Directory timestamps also change for ignored editor files.
+                walk(path, mut out)?
+            } else {
+                let _ = out.put(path.clone(), Stamp { bytes: st.len, modified: st.modified.ns, mode: st.mode })
+            }
+        }
+        // Atomic saves can remove an entry between listing and looking.
+        if seen is .Err(e) && e.kind != .NotFound { fail e }
+    }
+}
+
+struct Tree { dir: str, page: str }
+
+priv fn save(t: Tree, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${t.dir}/$name", text)? }
+
+/// A source folder in `base`, with a page and a provider.
+priv fn tree(base: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tree { dir: "$base/plugin", page: "$base/plugin/page" }
+    std.sys.Fs.make_dir_all(t.page)?
+    save(t, "page/index.html", "old")?
+    save(t, "provider.mjs", "old")?
+    t
+}
+
+test "the first poll and discovering a page are quiet" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        assert w.poll("")? is .None && w.poll(t.page)? is .None && w.poll(t.page)? is .None
+    }
+}
+
+test "page edits wait for quiet, and provider edits take precedence" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        save(t, "page/index.html", "replacement")?
+        assert w.poll(t.page)? is .None
+        save(t, "page/index.html", "another replacement")?
+        assert w.poll(t.page)? is .None
+        assert w.poll(t.page)? == .Some(.Page) && w.poll(t.page)? is .None
+        save(t, "page/app.js", "replacement")?
+        save(t, "provider.mjs", "replacement")?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Provider)
+        // The page is edited while a provider edit waits.
+        save(t, "provider.mjs", "once more")?
+        assert w.poll(t.page)? is .None
+        save(t, "page/app.js", "once more")?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Provider)
+        // Without a page that was accepted, its files are the provider's.
+        save(t, "page/app.js", "for the provider")?
+        assert w.poll("")? is .None && w.poll("")? == .Some(.Provider)
+    }
+}
+
+test "build output and editor files are ignored, and renames are seen" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        for dir in ["node_modules", "target", ".git", "page/__pycache__"] {
+            std.sys.Fs.make_dir_all("${t.dir}/$dir")?
+            save(t, "$dir/noise", "x")?
+        }
+        for name in ["editor.swp", "a.swo", "cache.pyc", "backup~", ".#lock", "page/x.tmp", "y.temp", ".DS_Store"] { save(t, name, "x")? }
+        assert w.poll(t.page)? is .None && w.poll(t.page)? is .None
+        std.sys.Fs.rename("${t.dir}/page/index.html", "${t.dir}/page/renamed.html")?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Page)
+        assert !ignored("targets") && !ignored("tmp") && !ignored("a.swpx")
+    }
+}
+
+test "a page outside the source folder is not watched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        // Its name begins as the source folder's does.
+        let outside = "${temp.path()}/plugin-page"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/index.html", "new")?
+        assert w.poll(outside)? is .None && w.poll(outside)? is .None
+        save(t, "page/index.html", "replacement")?
+        assert w.poll(outside)? is .None && w.poll(outside)? == .Some(.Provider)
+    }
+}
+
+test "a page folder may go, come back and move" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        std.sys.Fs.remove_tree(t.page)?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Page)
+        std.sys.Fs.make_dir_all(t.page)?
+        save(t, "page/index.html", "replacement")?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Page)
+        let other = "${t.dir}/other"
+        std.sys.Fs.make_dir_all(other)?
+        save(t, "other/index.html", "new")?
+        assert w.poll(t.page)? is .None && w.poll(t.page)? == .Some(.Provider)
+        assert w.poll(other)? is .None
+        save(t, "other/index.html", "changed")?
+        assert w.poll(other)? is .None && w.poll(other)? == .Some(.Page)
+    }
+}
+
+test "a page that is the source folder itself leaves provider edits what they are" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        let w = Watch.new(t.dir)?
+        save(t, "provider.mjs", "replacement")?
+        assert w.poll(t.dir)? is .None && w.poll(t.dir)? == .Some(.Provider)
+    }
+}
+
+test "permissions alone are a provider change" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, peek.sys.C } {
+        let temp = std.r#test.TempDir.with_prefix("peek-watch-")?
+        defer { temp.close_quiet() }
+        let t = tree(temp.path())?
+        peek.sys.chmod("${t.dir}/provider.mjs", 0o644)?
+        let w = Watch.new(t.dir)?
+        peek.sys.chmod("${t.dir}/provider.mjs", 0o755)?
+        assert w.poll("")? is .None && w.poll("")? == .Some(.Provider)
+    }
+}

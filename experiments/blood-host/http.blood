@@ -27,6 +27,10 @@ pub struct Request {
     content_type: str = ""
     peek_grant: str = ""
     peek_source: str = ""
+    /// Which state of a `plugin dev` preview a request is about.
+    peek_revision: str = ""
+    /// Where a browser says a request comes from: `same-origin`, `cross-site`...
+    fetch_site: str = ""
     /// A public page asks whether it may reach this private address.
     private_network: bool = false
     body: Vec<u8>
@@ -118,6 +122,8 @@ fn take(buf: [u8], rx: [u8], head: http.RequestHead, end: u64, host: str) -> Par
         content_type: value(rx, head, "content-type"),
         peek_grant: value(rx, head, "x-peek-grant"),
         peek_source: value(rx, head, "x-peek-source"),
+        peek_revision: value(rx, head, "x-peek-revision"),
+        fetch_site: value(rx, head, "sec-fetch-site"),
         private_network: values(rx, head, "access-control-request-private-network").len() > 0,
         body: [],
     }

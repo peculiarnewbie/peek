@@ -11,7 +11,9 @@ install, self-update).
 export BLOOD_JOBS=1
 cd experiments/blood-app/web
 nice python3 build.py
-cd ../../blood-host
+cd ../../../client
+bun install && nice bun run build:plugin-dev
+cd ../experiments/blood-host
 nice bun scripts/embed.ts
 nice blood build peek.main -o ./peek-blood --lto=thin
 
@@ -22,7 +24,8 @@ blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win
 Run the embed step before compiling or testing a fresh checkout. It bundles
 the plugin templates and SDKs for `plugin init` and writes
 the ignored `c/embedded_data.inc` with the machine page, its six modules,
-PWA files, page SDK, plugin manager, Files and Processes pages. Rebuild
+PWA files, page SDK, plugin manager, Files and Processes pages, and the `plugin dev` page
+from `client/dist-plugin-dev`. Rebuild
 the client, regenerate the include and relink after changes. Brotli and
 gzip are generated at build time where smaller. Identity requests inflate
 the stored gzip when needed. The six modules use a single content-hashed
@@ -67,6 +70,13 @@ restarts a running host in place.
 Use `plugin init NAME [--dir FOLDER] [--lang js|ts|py]` to create a sample
 plugin. `plugin check [FOLDER] [--about FILE] [--json]` checks its manifest
 and optional saved provider announcement without running it.
+`plugin dev [FOLDER] [--view-only]` runs one trusted plugin with a live
+preview of its card, page and Stats line, on `127.0.0.1` and any free port
+(or `--port PORT`). It prints the link to open. An edit to the page reloads the page; any
+other starts the provider again. Files in `.git`, `node_modules`,
+`__pycache__` and `target` are not watched. The plugin's data goes in a
+temporary folder, removed on Ctrl+C, and nothing installed is touched.
+`--view-only` (or `PEEK_VIEW_ONLY=1`) locks the preview to view-only.
 `plugin list|on|off|add|update|link|remove|remote-install` and
 `provider add NAME -- COMMAND…|remove` manage the programs beside it, as
 `peek`'s own commands do.
@@ -156,7 +166,9 @@ loaded via `dlopen` with live `link.bps` capping), `wayland` + `wire` (the compo
 user unit and binary copy), `update` (channel downloads, SHA-256 verification,
 atomic swap/rollback and `execve` restart), `http` (IPv4/IPv6 rules, Brotli,
 CORS), `chunks` and `ws` (all three over the parsers in Blood's `http`
-package, which touches no socket here), `plugins` (catalogue, fetching, staging, settings), `operations`
+package, which touches no socket here), `plugins` (catalogue, fetching, staging, settings),
+`check_plugin` and `scaffold` (`plugin check` and `plugin init`), `dev` and
+`watch` (`plugin dev`: its server, and what changed in the folder), `operations`
 (cross-machine grants and validation), `provider` (one running provider),
 `pipe` (framed IPC), `pages` (provider/operation HTTP & WebSocket routing),
 `vitals`, `power`, `files`, and `processes` (built-in providers), and `sys` (C syscalls).
@@ -164,7 +176,7 @@ package, which touches no socket here), `plugins` (catalogue, fetching, staging,
 ## Tests
 
 ```
-nice blood check && nice blood lint && nice blood test    # 98 tests
+nice blood check && nice blood lint && nice blood test    # 188 tests
 nice bun tests/start.ts [OLD_BINARY]  # ten interleaved starts per build
 nice bun tests/e2e.ts [PART...]       # serial, parts named at the end
 bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
@@ -172,6 +184,7 @@ bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin f
 bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
 bun tests/compare.ts          # beside target/release/peek, a minute
 python3 tests/twins.py        # vitals and power, beside Rust's
+bun ../../bench/plugin-dev.ts ./peek-blood  # plugin dev, the same test as Rust's
 ```
 
 `e2e.ts` uses the real client in headless Chromium and a socket of its own,

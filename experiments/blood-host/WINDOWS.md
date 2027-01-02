@@ -39,7 +39,10 @@ $env:PYTHONUTF8 = "1"
 $env:BLOOD_JOBS = "1"      # raise it if there is memory to spare
 cd experiments\blood-app\web
 python build.py            # clones blood-web; writes ..\.out\site
-cd ..\..\blood-host
+cd ..\..\..\client
+bun install
+bun run build:plugin-dev   # the page of `plugin dev`
+cd ..\experiments\blood-host
 bun scripts/embed.ts       # writes c\embedded_data.inc
 blood check
 blood test
