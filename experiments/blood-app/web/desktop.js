@@ -79,24 +79,41 @@ async function wakeLock() {
   } catch {} finally { pendingWake = false; }
 }
 const avc = 'avc1.42E01F';
-let audioOn = false, audioCtx = null, audioNode = null, audioDec = null;
+let audioOn = false, audioCtx = null, audioNode = null, audioDec = null, audioWait = null;
+// A saved choice turns audio on before any gesture, and the browser may
+// then hold the context suspended. Wait for input that lets it play. Not
+// every event does (Escape, or a finger going down rather than up), so
+// keep listening until the context runs.
+function unlockAudio(ctx) {
+  const wait = new AbortController(), options = { capture: true, passive: true, signal: wait.signal };
+  const resume = () => { ctx.resume().catch(() => {}); };
+  audioWait = wait;
+  ctx.addEventListener('statechange', () => { if (ctx.state === 'running') wait.abort(); }, { signal: wait.signal });
+  for (const type of ['pointerdown', 'pointerup', 'keydown']) document.addEventListener(type, resume, options);
+  resume();
+}
 async function setAudio(on) {
   if (on === audioOn) return;
   audioOn = on;
   if (!on) {
-    try { audioDec?.close(); } catch {}
-    try { audioNode?.disconnect(); } catch {}
-    try { await audioCtx?.close(); } catch {}
+    const ctx = audioCtx, node = audioNode, dec = audioDec;
+    // Clear these before waiting: audio may be turned on again meanwhile.
     audioDec = audioNode = audioCtx = null;
+    audioWait?.abort();
+    audioWait = null;
+    try { dec?.close(); } catch {}
+    try { node?.disconnect(); } catch {}
+    try { await ctx?.close(); } catch {}
     return;
   }
   if (typeof AudioDecoder !== 'function' || typeof AudioContext !== 'function') { audioOn = false; return; }
+  let ctx;
   try {
-    const ctx = audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-    await ctx.resume();
-    if (!audioOn || audioCtx !== ctx) { await ctx.close(); return; }
+    ctx = audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    // Do not await resume(): without a gesture it stays pending.
+    if (ctx.state !== 'running') unlockAudio(ctx);
     await ctx.audioWorklet.addModule(new URL("audio.js", import.meta.url));
-    if (!audioOn || audioCtx !== ctx) { await ctx.close(); return; }
+    if (audioCtx !== ctx) return;
     const node = audioNode = new AudioWorkletNode(ctx, 'peek-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
     node.connect(ctx.destination);
     const dec = audioDec = new AudioDecoder({
@@ -120,10 +137,11 @@ async function setAudio(on) {
       error() {},
     });
     dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-  } catch { void setAudio(false); }
+  } catch { if (!ctx || audioCtx === ctx) void setAudio(false); }
 }
 function playAudio(view) {
-  if (!audioOn || !audioDec || audioDec.state !== 'configured') return;
+  // While suspended, drop packets instead of queueing old sound.
+  if (!audioOn || audioCtx?.state !== 'running' || audioDec?.state !== 'configured') return;
   const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
   const ptsMs = dv.getUint32(5, true);
   try {

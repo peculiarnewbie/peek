@@ -194,6 +194,7 @@ priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
         for k in ["favorite", "shortcut-a", "shortcut-b"] {
             if s.pref(k).split("/")[0] == id { preference(mut s, k, "", mut out) }
         }
+        if has(s.prefs, audio_key(id)) { preference(mut s, audio_key(id), "", mut out) }
         if has(s.settings.machines, id) {
             remove_field(mut s.settings.machines, id)
             save(mut out, "settings", s.settings.saved())

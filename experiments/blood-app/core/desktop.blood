@@ -93,6 +93,10 @@ pub fn config(s: State) -> std.json.Value {
     cfg
 }
 
+/// Each machine keeps its own choice: unmuting one must not make another
+/// play. Muted is the default, so it is stored as no key at all.
+priv fn audio_key(id: str) -> str { "audio:$id" }
+
 pub fn active(s: State) -> bool { !s.hidden && !s.desktop.sleeping && s.page.is_empty() }
 
 priv fn visibility(s: State, mut out: Vec<Effect>) {
@@ -216,8 +220,8 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
             s.desktop.view_only = view_only
             s.desktop.clipboard = clipboard
             s.desktop.audio_available = audio
-            if !audio { s.desktop.audio = false }
-            else if s.desktop.audio { out.push(.Stream(s.desktop.session, .Audio(true))) }
+            s.desktop.audio = audio && s.pref(audio_key(s.current)) == "1"
+            if s.desktop.audio { out.push(.Stream(s.desktop.session, .Audio(true))) }
             if monitor < monitors.len() {
                 put(mut s.prefs,"mon",string("$monitor"))
                 remember_size(mut s,monitor,mut out)
@@ -290,6 +294,7 @@ priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
         .Audio => {
             if !s.desktop.audio_available { return }
             s.desktop.audio = !s.desktop.audio
+            preference(mut s, audio_key(s.current), if s.desktop.audio { "1" } else { "" }, mut out)
             out.push(.Stream(session, .Audio(s.desktop.audio)))
             out.push(.Focus)
         },

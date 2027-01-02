@@ -201,7 +201,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
     for k in keys_of(raw) {
-        if k.starts_with("peek-mon-size:") { put(mut s.prefs,k.strip_prefix("peek-") ?? "",field(raw,k)) }
+        if k.starts_with("peek-mon-size:") || k.starts_with("peek-audio:") { put(mut s.prefs,k.strip_prefix("peek-") ?? "",field(raw,k)) }
     }
     let pos = json(s.pref("stats-pos"))
     if field(pos,"x").as_f64() is .Some(x) && field(pos,"y").as_f64() is .Some(y) {
