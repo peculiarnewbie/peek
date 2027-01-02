@@ -1,4 +1,4 @@
-/// Stateful real-time VP8 (libvpx) and H.264 Constrained Baseline
+/// Stateful real-time VP8 (`peek.vp8_enc`) and H.264 Constrained Baseline
 /// inter-frame encoders for sustained moving hot regions. Static UI/text stays
 /// on tile cache, palette and lossless WebP; hot regions stream as tiny
 /// inter-frame P-frames with live link-adaptive bitrate capping and sharpen
@@ -17,20 +17,6 @@ pub const CODEC_H264: u8 = 1
 
 pub shareable extern service Codec {
     @target(os: "windows") fn win_ready(handle: u64, wait: u32) -> i32 = "peek_win_video_ready";
-    fn vp8_open(w: u32, h: u32, cq_level: u32, kbps: u32) -> u64 = "peek_vp8_open";
-    fn vp8_encode(
-        handle: u64,
-        px: [u8],
-        base: u64,
-        stride: u32,
-        swap_rb: u32,
-        cq_level: u32,
-        kbps: u32,
-        force_kf: u32,
-        mut out: [u8],
-    ) -> i64 = "peek_vp8_encode";
-    fn vp8_close(handle: u64) = "peek_vp8_close";
-
     fn h264_open(w: u32, h: u32, crf: u32, kbps: u32) -> u64 = "peek_h264_open";
     fn h264_encode(
         handle: u64,
@@ -46,14 +32,18 @@ pub shareable extern service Codec {
     fn h264_close(handle: u64) = "peek_h264_close";
 }
 
-/// Map peek's moving JPEG quality (20..=85) to libvpx VP8 CQ level (lower = sharper).
-pub fn cq_for_quality(jpeg_q: u32) -> u32 {
-    if jpeg_q <= 20 { 44 }
-    else if jpeg_q <= 30 { 38 }
-    else if jpeg_q <= 45 { 32 }
-    else if jpeg_q <= 70 { 24 }
-    else { 16 }
+/// Map peek's moving JPEG quality (20..=85) to the finest VP8 quantizer index to
+/// use, 0 to 127 (lower = sharper).
+pub fn index_for_quality(jpeg_q: u32) -> u32 {
+    if jpeg_q <= 20 { 70 }
+    else if jpeg_q <= 30 { 55 }
+    else if jpeg_q <= 45 { 43 }
+    else if jpeg_q <= 70 { 29 }
+    else { 20 }
 }
+
+/// Frames a second that a bitrate is shared between.
+const RATE: u64 = 60
 
 /// Map peek's moving JPEG quality (20..=85) to libx264 CRF (lower = sharper).
 pub fn crf_for_quality(jpeg_q: u32) -> u32 {
@@ -83,9 +73,12 @@ pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
 }
 
 pub struct Stream {
+    /// The H.264 encoder, or the one for VP8, which is none or one. At most one
+    /// of them is open.
     handle: u64 = 0
-    /// Send ordinary tiles while a Windows encoder opens, which takes 100 to
-    /// 300 ms. `Client.new` sets it for every viewer; only tests wait.
+    vp8: Vec<peek.vp8_enc.Video> = []
+    /// Send ordinary tiles while an H.264 encoder opens on Windows, which takes
+    /// 100 to 300 ms. `Client.new` sets it for every viewer; only tests wait.
     nonblocking_open: bool = false
     opening: bool = false
     requested: u8 = CODEC_VP8
@@ -117,21 +110,21 @@ const FACTOR_HOLD: u8 = 30
 
 pub fn Stream.new() -> Stream { Stream {} }
 
-pub fn Stream.active(s: Stream) -> bool { s.handle != 0 }
+pub fn Stream.active(s: Stream) -> bool { s.handle != 0 || s.vp8.len() > 0 }
 
 /// Release the underlying video encoder if open.
 pub fn Stream.stop(mut s: Stream) needs { Codec } {
-    if s.handle != 0 {
-        if s.codec == CODEC_H264 { Codec.h264_close(s.handle) } else { Codec.vp8_close(s.handle) }
-        s.handle = 0
-        s.frames = 0
-    }
+    if s.handle != 0 { Codec.h264_close(s.handle) }
+    s.handle = 0
+    s.vp8.clear()
+    s.opening = false
+    s.frames = 0
 }
 
 /// The resolution to encode `(x, y, w, h)` at when the frame wants `want`:
 /// that of the open stream, until enough frames in a row disagree.
 pub fn Stream.hold_factor(mut s: Stream, x: u64, y: u64, w: u64, h: u64, want: u64) -> u64 {
-    let same = s.handle != 0 && s.x == x && s.y == y && s.w == w && s.h == h
+    let same = s.active() && s.x == x && s.y == y && s.w == w && s.h == h
     if same && s.factor != want && s.factor_off < FACTOR_HOLD {
         s.factor_off += 1
         return s.factor
@@ -155,27 +148,22 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
         return false
     }
     let want_codec = if vid_pref >= 2 { CODEC_H264 } else { CODEC_VP8 }
-    if s.handle != 0 && s.requested == want_codec && s.x == x && s.y == y && s.w == w && s.h == h && s.coded_w == cw && s.coded_h == ch && s.factor == factor {
+    if s.active() && s.requested == want_codec && s.x == x && s.y == y && s.w == w && s.h == h && s.coded_w == cw && s.coded_h == ch && s.factor == factor {
         return true
     }
     s.stop()
-    let kbps = kbps_for(cw, ch, jpeg_q, link_bps)
-    let chosen = want_codec
-    let hdl: u64 = if want_codec == CODEC_H264 {
-        let h264 = Codec.h264_open(cw.to_u32(), ch.to_u32(), crf_for_quality(jpeg_q), kbps)
-        if h264 != 0 { h264 } else {
-            chosen = CODEC_VP8
-            Codec.vp8_open(cw.to_u32(), ch.to_u32(), cq_for_quality(jpeg_q), kbps)
-        }
-    } else {
-        Codec.vp8_open(cw.to_u32(), ch.to_u32(), cq_for_quality(jpeg_q), kbps)
+    if want_codec == CODEC_H264 {
+        s.handle = Codec.h264_open(cw.to_u32(), ch.to_u32(), crf_for_quality(jpeg_q), kbps_for(cw, ch, jpeg_q, link_bps))
+        s.codec = CODEC_H264
+        s.opening = s.handle != 0 && std.os.target() is .Windows
     }
-    if hdl == 0 { return false }
-    s.handle = hdl
+    if s.handle == 0 {
+        if peek.vp8_enc.Video.new(cw, ch) is .Some(encoder) { s.vp8.push(encoder) }
+        s.codec = CODEC_VP8
+    }
+    if !s.active() { return false }
     s.note_open()
-    s.opening = std.os.target() is .Windows
-    s.requested = if std.os.target() is .Windows { want_codec } else { chosen }
-    s.codec = chosen
+    s.requested = want_codec
     s.stream_id = s.stream_id.wrapping_add(1)
     s.x = x
     s.y = y
@@ -189,49 +177,50 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
     true
 }
 
-/// Never transmit a delta after losing a reference. Keep the requested
-/// preference so ensure() reuses a fallback until the region changes.
-fn Stream.failed_windows(mut s: Stream, jpeg_q: u32, kbps: u32) needs { Codec } {
+/// Never transmit a delta after losing a reference: start again, and with VP8
+/// if H.264 failed. Keep the requested preference so ensure() reuses a fallback
+/// until the region changes.
+fn Stream.failed(mut s: Stream) needs { Codec } {
+    let again = s.codec == CODEC_H264
     s.stop()
-    if s.codec == CODEC_H264 {
-        s.codec = CODEC_VP8
-        s.handle = Codec.vp8_open(s.coded_w.to_u32(), s.coded_h.to_u32(), cq_for_quality(jpeg_q), kbps)
-        s.opening = s.handle != 0
-        if s.opening { s.note_open() }
-        s.stream_id = s.stream_id.wrapping_add(1)
-        s.ts_us = 0
-    }
+    if !again { return }
+    if peek.vp8_enc.Video.new(s.coded_w, s.coded_h) is .Some(encoder) { s.vp8.push(encoder) }
+    s.codec = CODEC_VP8
+    if s.active() { s.note_open() }
+    s.stream_id = s.stream_id.wrapping_add(1)
+    s.ts_us = 0
 }
 
 /// Encode one frame from `px[base..]` (stride `stride`, dimensions `coded_w x coded_h`).
 /// Returns the 11-byte FMT_VIDEO header followed by the encoded bitstream bytes.
 pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red_first: bool, jpeg_q: u32, link_bps: Option<f64>, force_kf: bool) -> Option<Vec<u8>> needs { Codec } {
-    if s.handle == 0 || stride < s.coded_w * 4 { return .None }
+    if !s.active() || stride < s.coded_w * 4 { return .None }
     let kbps = kbps_for(s.coded_w, s.coded_h, jpeg_q, link_bps)
     if std.os.target() is .Windows && s.opening {
         let ready = Codec.win_ready(s.handle, if s.nonblocking_open { 0 } else { 1 })
         if ready == 0 { return .None }
         if ready < 0 {
-            s.failed_windows(jpeg_q, kbps)
+            s.failed()
             return .None
         }
         s.opening = false
     }
-    let cap = s.coded_w * s.coded_h + 65536
-    let raw: Vec<u8> = Vec.zeroed_u8(cap)
-    let kf = if force_kf || s.frames == 0 { 1u32 } else { 0u32 }
-    let swap = if red_first { 1u32 } else { 0u32 }
-    let res = if s.codec == CODEC_H264 {
-        Codec.h264_encode(s.handle, px, base, stride.to_u32(), swap, crf_for_quality(jpeg_q), kbps, kf, mut raw)
+    let want_key = force_kf || s.frames == 0
+    let (raw, n, is_kf) = if s.vp8.len() > 0 {
+        let .Some((made, is_key)) = s.vp8[0].encode(px, base, stride, red_first, index_for_quality(jpeg_q), kbps.to_u64() * 1000 / 8 / RATE, want_key) else {
+            s.failed()
+            return .None
+        }
+        (made, made.len(), is_key)
     } else {
-        Codec.vp8_encode(s.handle, px, base, stride.to_u32(), swap, cq_for_quality(jpeg_q), kbps, kf, mut raw)
+        let room: Vec<u8> = Vec.zeroed_u8(s.coded_w * s.coded_h + 65536)
+        let res = Codec.h264_encode(s.handle, px, base, stride.to_u32(), if red_first { 1 } else { 0 }, crf_for_quality(jpeg_q), kbps, if want_key { 1 } else { 0 }, mut room)
+        if res <= 0 {
+            if std.os.target() is .Windows { s.failed() }
+            return .None
+        }
+        (room, (res >> 1).to_u64(), res & 1 != 0)
     }
-    if res <= 0 {
-        if std.os.target() is .Windows { s.failed_windows(jpeg_q, kbps) }
-        return .None
-    }
-    let n = (res >> 1).to_u64()
-    let is_kf = (res & 1) != 0
     let out = std.bytes.Bytes.with_capacity(HEADER + n)
     let flags = (if is_kf { 1u8 } else { 0u8 }) | ((s.codec & 7) << 1)
     out.push_byte(flags)

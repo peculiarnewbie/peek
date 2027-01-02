@@ -38,7 +38,8 @@ app/desktop import cycle. The other client files revalidate with ETags.
 `../../client/dist`. Disk overrides have unversioned URLs, ETags and
 startup compression. The binary links only `libc.so.6` on Linux and loads
 optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
-for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`) — zero hard codec `.so` dependencies and zero GPL code. It
+for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, both for H.264 alone) — zero vendored C codec
+libraries, zero hard codec `.so` dependencies and zero GPL code. VP8 video, WebP, JPEG and Brotli are pure Blood. It
 listens on `0.0.0.0:9182`, as the Rust host does (or IPv6 such as `--bind ::1` / `--bind ::`),
 and answers only private, loopback and Tailscale addresses. It
 handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
@@ -94,7 +95,7 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
   the visible zoomed area first on slower links, and hybrid hot-region
   inter-frame video (`FMT_VIDEO = 4`: hardware VA-API `h264_vaapi` first with
   automatic BSD `libopenh264` fallback for H.264 Constrained Baseline `vid=2`,
-  or `libvpx` VP8 `vid=1` + browser WebCodecs / Android `MediaCodec`) with
+  or VP8 `vid=1` in pure Blood + browser WebCodecs / Android `MediaCodec`) with
   live `link.bps` bitrate capping and hot-box resize hysteresis while static
   UI stays lossless/cached.
 - Return visits: a browser set to keep tiles on disk gets back what it has of
@@ -199,8 +200,9 @@ quality), `cache` (tiles the viewer has, in memory and on disk), `film` (the
 capture buffers, mapped once and read in place), `screen` (changed tiles,
 rotated monitor orientation, 1D scrolls and 2D window-drag copies), `frame`
 (encoding on a thread pool, single-rect warm previews), `jpeg` (the encoder
-for motion), `webp` + `vp8_enc` + `vp8_tables` (lossy VP8 WebP for motion in pure Blood with SIMD, no `libwebp`), `video` (stateful H.264 VA-API / OpenH264 and VP8 `libvpx` inter-frame streams
-loaded via `dlopen` with live `link.bps` capping), `wayland` + `wire` (the compositor, with no libwayland),
+for motion), `webp` + `vp8_enc` + `vp8_tables` (lossy VP8 WebP for motion in pure Blood with SIMD, no `libwebp`), `vp8_video` (VP8 inter-frame video
+on the same parts: motion search, rate control and the decoder's own picture, no `libvpx`; `vp8_check` is the plain decoder its tests compare with),
+`video` (the streams: VP8 by `vp8_video`, H.264 by VA-API / OpenH264 loaded via `dlopen`, with live `link.bps` capping), `wayland` + `wire` (the compositor, with no libwayland),
 `seat` (its clipboard and virtual keyboard), `clipboard`, `keys` (uinput),
 `win` + `c/win_platform.c` (Windows DXGI/SendInput/clipboard/install layer),
 `pairing`, `tailscale` (Tailscale Serve and LAN discovery), `install` (systemd
@@ -275,7 +277,7 @@ each frame sent.
 On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
 - **JPEG (`webp=0, vid=0`)**: 520.0 KB/frame (11.2 ms CPU)
 - **Lossy WebP (`webp=1`)**: 278.5 KB/frame (64.0 ms CPU), measured with the former `libwebp` encoder
-- **Hybrid VP8 (`vid=1`, `libvpx`)**: 53.1 KB/frame (31.2 ms CPU) — 9.8× smaller than JPEG
+- **Hybrid VP8 (`vid=1`)**: 53.1 KB/frame (31.2 ms CPU) — 9.8× smaller than JPEG, measured with the former `libvpx` encoder
 - **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
 - **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors
 
@@ -313,10 +315,10 @@ alone. Providers and plugins also run as SYSTEM. Browser plugin installation
 defaults to off in service mode. Use only administrator-controlled programs
 and plugin directories. This experimental mode still needs live VM testing.
 
-Build the static VP8 encoder once with `python scripts/win-codecs.py` before
-running Blood on Windows. [WINDOWS.md](WINDOWS.md) covers the tools,
-notices and Media Foundation fallback. The first-run results below predate
-this change.
+There is nothing to build before running Blood on Windows: no C codec library
+is vendored or linked, and H.264 comes from Media Foundation.
+[WINDOWS.md](WINDOWS.md) covers the tools and the fallback. The first-run
+results below predate this.
 
 First run there, 2027-01-01, following [WINDOWS.md](WINDOWS.md): Windows 11 Pro
 10.0.26300, Ryzen 9 5950X, one 1920x1080 virtual display, Blood 0.0.28, LLVM

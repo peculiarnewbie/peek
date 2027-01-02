@@ -1,9 +1,7 @@
 // Thin C shims for Linux/Windows:
 // - signalfd & peer/local IP lookup
-// - Static Windows VP8 (scripts/win-codecs.py).
 // - Optional codec libraries loaded lazily at runtime via dlopen (Linux) so the
 //   binary has zero hard codec .so dependencies and zero GPL code:
-//   * libvpx (stateful real-time VP8 inter-frame video for hot regions)
 //   * libavcodec + libavutil h264_vaapi (hardware VA-API H.264 Constrained Baseline)
 //   * libopenh264 (BSD-2-Clause software H.264 Constrained Baseline fallback)
 #include <stdint.h>
@@ -18,8 +16,6 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
-#include <vpx/vpx_encoder.h>
-#include <vpx/vp8cx.h>
 #else
 #include <dlfcn.h>
 #include <sys/socket.h>
@@ -33,8 +29,6 @@
 
 // Headers are used only for ABI constants and struct layouts; all functions are
 // resolved dynamically via dlopen/dlsym so none of these libraries are linked.
-#include <vpx/vpx_encoder.h>
-#include <vpx/vp8cx.h>
 #include <wels/codec_api.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -218,6 +212,7 @@ static inline uint8_t clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+#ifndef _WIN32 // OpenH264 takes I420, the others NV12
 static void convert_to_i420_planes(
     const uint8_t *restrict src,
     uint32_t w,
@@ -268,6 +263,7 @@ static void convert_to_i420_planes(
         }
     }
 }
+#endif
 
 static void convert_to_nv12_planes(
     const uint8_t *restrict src,
@@ -315,220 +311,6 @@ static void convert_to_nv12_planes(
             uv[x + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
         }
     }
-}
-
-// ---- Stateful real-time VP8 inter-frame encoder (dlopen libvpx) ----
-
-typedef vpx_codec_iface_t *(*fn_vpx_codec_vp8_cx)(void);
-typedef vpx_codec_err_t (*fn_vpx_codec_enc_config_default)(vpx_codec_iface_t *, vpx_codec_enc_cfg_t *, unsigned int);
-typedef vpx_codec_err_t (*fn_vpx_codec_enc_init_ver)(vpx_codec_ctx_t *, vpx_codec_iface_t *, const vpx_codec_enc_cfg_t *, vpx_codec_flags_t, int);
-typedef vpx_codec_err_t (*fn_vpx_codec_enc_config_set)(vpx_codec_ctx_t *, const vpx_codec_enc_cfg_t *);
-typedef vpx_codec_err_t (*fn_vpx_codec_control_)(vpx_codec_ctx_t *, int, ...);
-typedef vpx_image_t *(*fn_vpx_img_alloc)(vpx_image_t *, vpx_img_fmt_t, unsigned int, unsigned int, unsigned int);
-typedef void (*fn_vpx_img_free)(vpx_image_t *);
-typedef vpx_codec_err_t (*fn_vpx_codec_encode)(vpx_codec_ctx_t *, const vpx_image_t *, vpx_codec_pts_t, unsigned long, vpx_enc_frame_flags_t, unsigned long);
-typedef const vpx_codec_cx_pkt_t *(*fn_vpx_codec_get_cx_data)(vpx_codec_ctx_t *, vpx_codec_iter_t *);
-typedef vpx_codec_err_t (*fn_vpx_codec_destroy)(vpx_codec_ctx_t *);
-
-typedef struct {
-    int tried;
-    int ok;
-    fn_vpx_codec_vp8_cx vp8_cx;
-    fn_vpx_codec_enc_config_default config_default;
-    fn_vpx_codec_enc_init_ver enc_init_ver;
-    fn_vpx_codec_enc_config_set config_set;
-    fn_vpx_codec_control_ control;
-    fn_vpx_img_alloc img_alloc;
-    fn_vpx_img_free img_free;
-    fn_vpx_codec_encode encode;
-    fn_vpx_codec_get_cx_data get_cx_data;
-    fn_vpx_codec_destroy destroy;
-} PeekVpxApi;
-#ifdef _WIN32
-static const PeekVpxApi g_vpx = {
-    .vp8_cx = vpx_codec_vp8_cx,
-    .config_default = vpx_codec_enc_config_default,
-    .enc_init_ver = vpx_codec_enc_init_ver,
-    .config_set = vpx_codec_enc_config_set,
-    .control = vpx_codec_control_,
-    .img_alloc = vpx_img_alloc,
-    .img_free = vpx_img_free,
-    .encode = vpx_codec_encode,
-    .get_cx_data = vpx_codec_get_cx_data,
-    .destroy = vpx_codec_destroy,
-};
-#else
-static PeekVpxApi g_vpx;
-
-static int load_vpx(void) {
-    if (g_vpx.tried) return g_vpx.ok;
-    g_vpx.tried = 1;
-    static const char *const names[] = {
-        "libvpx.so.12", "libvpx.so.11", "libvpx.so.10", "libvpx.so.9", "libvpx.so", NULL
-    };
-    void *h = try_dlopen(names);
-    if (!h) return 0;
-    g_vpx.vp8_cx         = (fn_vpx_codec_vp8_cx)dlsym(h, "vpx_codec_vp8_cx");
-    g_vpx.config_default = (fn_vpx_codec_enc_config_default)dlsym(h, "vpx_codec_enc_config_default");
-    g_vpx.enc_init_ver   = (fn_vpx_codec_enc_init_ver)dlsym(h, "vpx_codec_enc_init_ver");
-    g_vpx.config_set     = (fn_vpx_codec_enc_config_set)dlsym(h, "vpx_codec_enc_config_set");
-    g_vpx.control        = (fn_vpx_codec_control_)dlsym(h, "vpx_codec_control_");
-    g_vpx.img_alloc      = (fn_vpx_img_alloc)dlsym(h, "vpx_img_alloc");
-    g_vpx.img_free       = (fn_vpx_img_free)dlsym(h, "vpx_img_free");
-    g_vpx.encode         = (fn_vpx_codec_encode)dlsym(h, "vpx_codec_encode");
-    g_vpx.get_cx_data    = (fn_vpx_codec_get_cx_data)dlsym(h, "vpx_codec_get_cx_data");
-    g_vpx.destroy        = (fn_vpx_codec_destroy)dlsym(h, "vpx_codec_destroy");
-    g_vpx.ok = (g_vpx.vp8_cx && g_vpx.config_default && g_vpx.enc_init_ver &&
-                g_vpx.config_set && g_vpx.control && g_vpx.img_alloc &&
-                g_vpx.img_free && g_vpx.encode && g_vpx.get_cx_data && g_vpx.destroy);
-    return g_vpx.ok;
-}
-
-#endif
-
-#ifdef _WIN32
-// The Windows worker owns initialization, encoding and destruction.
-#define peek_vp8_open vp8_open
-#define peek_vp8_encode vp8_encode
-#define peek_vp8_close vp8_close
-#endif
-
-typedef struct {
-    vpx_codec_ctx_t ctx;
-    vpx_codec_enc_cfg_t cfg;
-    vpx_image_t img;
-    uint32_t w;
-    uint32_t h;
-    uint32_t cq;
-    uint32_t kbps;
-    uint64_t pts;
-    int initialized;
-} PeekVp8;
-
-uint64_t peek_vp8_open(uint32_t w, uint32_t h, uint32_t cq_level, uint32_t kbps) {
-    if (w < 16 || h < 16 || (w & 1) || (h & 1)) return 0;
-#ifndef _WIN32
-    if (!load_vpx()) return 0;
-#endif
-    PeekVp8 *s = (PeekVp8 *)calloc(1, sizeof(PeekVp8));
-    if (!s) return 0;
-
-    vpx_codec_iface_t *iface = g_vpx.vp8_cx();
-    if (g_vpx.config_default(iface, &s->cfg, 0) != VPX_CODEC_OK) {
-        free(s);
-        return 0;
-    }
-
-    uint32_t target = kbps > 0 ? kbps : 4000u;
-    s->cfg.g_w = w;
-    s->cfg.g_h = h;
-    s->cfg.g_timebase.num = 1;
-    s->cfg.g_timebase.den = 1000000;
-    s->cfg.g_pass = VPX_RC_ONE_PASS;
-    s->cfg.g_lag_in_frames = 0;
-    s->cfg.g_threads = ((uint64_t)w * h >= 640u * 360u) ? 4u : 2u;
-    s->cfg.g_error_resilient = 0;
-    s->cfg.rc_end_usage = VPX_CQ;
-    s->cfg.rc_target_bitrate = target;
-    s->cfg.rc_min_quantizer = 4;
-    s->cfg.rc_max_quantizer = 54;
-    s->cfg.rc_overshoot_pct = 100;
-    s->cfg.rc_undershoot_pct = 100;
-    s->cfg.kf_mode = VPX_KF_DISABLED;
-
-    if (g_vpx.enc_init_ver(&s->ctx, iface, &s->cfg, 0, VPX_ENCODER_ABI_VERSION) != VPX_CODEC_OK) {
-        free(s);
-        return 0;
-    }
-
-    g_vpx.control(&s->ctx, VP8E_SET_CPUUSED, 12);
-    g_vpx.control(&s->ctx, VP8E_SET_CQ_LEVEL, (int)cq_level);
-    g_vpx.control(&s->ctx, VP8E_SET_STATIC_THRESHOLD, 1);
-    g_vpx.control(&s->ctx, VP8E_SET_TOKEN_PARTITIONS, VP8_FOUR_TOKENPARTITION);
-    g_vpx.control(&s->ctx, VP8E_SET_NOISE_SENSITIVITY, 0);
-
-    if (!g_vpx.img_alloc(&s->img, VPX_IMG_FMT_I420, w, h, 16)) {
-        g_vpx.destroy(&s->ctx);
-        free(s);
-        return 0;
-    }
-
-    s->w = w;
-    s->h = h;
-    s->cq = cq_level;
-    s->kbps = target;
-    s->pts = 0;
-    s->initialized = 1;
-    return (uint64_t)(uintptr_t)s;
-}
-
-int64_t peek_vp8_encode(
-    uint64_t handle,
-    const uint8_t *px,
-    size_t px_len,
-    uint64_t base,
-    uint32_t stride,
-    uint32_t swap_rb,
-    uint32_t cq_level,
-    uint32_t kbps,
-    uint32_t force_kf,
-    uint8_t *out,
-    size_t out_cap
-) {
-    if (!handle || !px || !out) return -1;
-    PeekVp8 *s = (PeekVp8 *)(uintptr_t)handle;
-    if (stride < s->w * 4u) return -1;
-    uint64_t need = base + (uint64_t)(s->h - 1u) * (uint64_t)stride + (uint64_t)s->w * 4u;
-    if (need > px_len) return -1;
-
-    if (cq_level != s->cq) {
-        g_vpx.control(&s->ctx, VP8E_SET_CQ_LEVEL, (int)cq_level);
-        s->cq = cq_level;
-    }
-    if (kbps > 0) {
-        uint32_t diff = kbps > s->kbps ? (kbps - s->kbps) : (s->kbps - kbps);
-        if (diff * 5u >= s->kbps) {
-            s->cfg.rc_target_bitrate = kbps;
-            if (g_vpx.config_set(&s->ctx, &s->cfg) == VPX_CODEC_OK) {
-                s->kbps = kbps;
-            }
-        }
-    }
-
-    convert_to_i420_planes(
-        px + base, s->w, s->h, stride, swap_rb,
-        s->img.planes[VPX_PLANE_Y], s->img.stride[VPX_PLANE_Y],
-        s->img.planes[VPX_PLANE_U], s->img.stride[VPX_PLANE_U],
-        s->img.planes[VPX_PLANE_V], s->img.stride[VPX_PLANE_V]
-    );
-
-    vpx_enc_frame_flags_t flags = (force_kf || s->pts == 0) ? VPX_EFLAG_FORCE_KF : 0;
-    if (g_vpx.encode(&s->ctx, &s->img, (vpx_codec_pts_t)s->pts, 16667, flags, VPX_DL_REALTIME) != VPX_CODEC_OK) {
-        return -1;
-    }
-    s->pts += 16667;
-
-    vpx_codec_iter_t iter = NULL;
-    const vpx_codec_cx_pkt_t *pkt = NULL;
-    while ((pkt = g_vpx.get_cx_data(&s->ctx, &iter)) != NULL) {
-        if (pkt->kind == VPX_CODEC_CX_FRAME_PKT) {
-            if (pkt->data.frame.sz > out_cap) return -1;
-            memcpy(out, pkt->data.frame.buf, pkt->data.frame.sz);
-            int64_t kf = (pkt->data.frame.flags & VPX_FRAME_IS_KEY) ? 1 : 0;
-            return ((int64_t)pkt->data.frame.sz << 1) | kf;
-        }
-    }
-    return -1;
-}
-
-void peek_vp8_close(uint64_t handle) {
-    if (!handle) return;
-    PeekVp8 *s = (PeekVp8 *)(uintptr_t)handle;
-    if (s->initialized) {
-        g_vpx.img_free(&s->img);
-        g_vpx.destroy(&s->ctx);
-    }
-    free(s);
 }
 
 #ifdef _WIN32

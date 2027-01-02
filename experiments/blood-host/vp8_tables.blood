@@ -228,3 +228,32 @@ priv const MODE_PROBS: [u8; 900] = [
     97, 27, 20, 138, 45, 61, 62, 219, 1, 81, 188, 64, 32, 41, 20,
     117, 151, 142, 20, 21, 163, 112, 19, 12, 61, 195, 128, 48, 4, 24,
 ]
+
+/// The same where the two next to it do not count, in frames that build on others (16.1).
+priv const LOOSE_PROBS: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151]
+
+/// How likely zero, the nearest motion, the next nearest and a new one are, by
+/// how much of each there is around (16.3).
+priv const MOTION_PROBS: [[u8; 4]; 6] = [
+    [7, 1, 1, 143], [14, 18, 14, 107], [135, 64, 57, 68],
+    [60, 56, 128, 65], [159, 134, 128, 34], [234, 188, 128, 28],
+]
+
+/// Probabilities to start from for the parts of a motion, down and then across
+/// (17.2): if it is long, its sign, 7 nodes for short ones, 10 bits of long ones.
+priv const PATH_PROBS: [u8; 38] = [
+    162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254,
+    164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254,
+]
+
+/// How likely each of those is to stay as it is.
+priv const PATH_UPDATES: [u8; 38] = [
+    237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254,
+    231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254,
+]
+
+/// What each pixel between two counts for, by eighths of the way (18.3).
+priv const TAPS: [[i16; 6]; 8] = [
+    [0, 0, 128, 0, 0, 0], [0, -6, 123, 12, -1, 0], [2, -11, 108, 36, -8, 1], [0, -9, 93, 50, -6, 0],
+    [3, -16, 77, 77, -16, 3], [0, -6, 50, 93, -9, 0], [1, -8, 36, 108, -11, 2], [0, -1, 12, 123, -6, 0],
+]
