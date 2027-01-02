@@ -33,8 +33,8 @@ app/desktop import cycle. The other client files revalidate with ETags.
 `../../client/dist`. Disk overrides have unversioned URLs, ETags and
 startup compression. The binary links only `libc.so.6` on Linux and loads
 optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
-for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`, `libwebp`,
-`libbrotlienc`) — zero hard codec `.so` dependencies and zero GPL code. It
+for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`,
+`libwebp`) — zero hard codec `.so` dependencies and zero GPL code. It
 listens on `127.0.0.1:9320` (or IPv6 such as `--bind ::1` / `--bind ::`),
 handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
 all providers), and stores its token in `~/.config/peek-blood` or

@@ -1,9 +1,8 @@
 // Thin C shims for Linux/Windows:
 // - signalfd & peer/local IP lookup
-// - Static Windows WebP, VP8 and Brotli (scripts/win-codecs.py).
+// - Static Windows WebP and VP8 (scripts/win-codecs.py).
 // - Optional codec libraries loaded lazily at runtime via dlopen (Linux) so the
 //   binary has zero hard codec .so dependencies and zero GPL code:
-//   * libbrotlienc (static asset Brotli compression)
 //   * libwebp (lossy VP8 moving rectangles, matching src/webp_lossy.rs)
 //   * libvpx (stateful real-time VP8 inter-frame video for hot regions)
 //   * libavcodec + libavutil h264_vaapi (hardware VA-API H.264 Constrained Baseline)
@@ -23,7 +22,6 @@
 #include <webp/encode.h>
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
-#include <brotli/encode.h>
 #else
 #include <dlfcn.h>
 #include <sys/socket.h>
@@ -40,7 +38,6 @@
 #include <webp/encode.h>
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
-#include <brotli/encode.h>
 #include <wels/codec_api.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -321,63 +318,6 @@ static void convert_to_nv12_planes(
             uv[x + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
         }
     }
-}
-
-// ---- Brotli static compression (dlopen libbrotlienc) ----
-
-typedef BROTLI_BOOL (*fn_BrotliEncoderCompress)(
-    int, int, BrotliEncoderMode, size_t, const uint8_t *, size_t *, uint8_t *
-);
-
-typedef struct {
-    int tried;
-    int ok;
-    fn_BrotliEncoderCompress compress;
-} PeekBrotliApi;
-#ifdef _WIN32
-static const PeekBrotliApi g_brotli = {
-    .compress = BrotliEncoderCompress,
-};
-#else
-static PeekBrotliApi g_brotli;
-
-static int load_brotli(void) {
-    if (g_brotli.tried) return g_brotli.ok;
-    g_brotli.tried = 1;
-    static const char *const names[] = { "libbrotlienc.so.1", "libbrotlienc.so", NULL };
-    void *h = try_dlopen(names);
-    if (!h) return 0;
-    g_brotli.compress = (fn_BrotliEncoderCompress)dlsym(h, "BrotliEncoderCompress");
-    g_brotli.ok = (g_brotli.compress != NULL);
-    return g_brotli.ok;
-}
-
-#endif
-
-int64_t peek_brotli_compress(
-    const uint8_t *in,
-    size_t in_len,
-    uint32_t quality,
-    uint8_t *out,
-    size_t out_cap
-) {
-    if (!out || (!in && in_len > 0)) return -1;
-#ifndef _WIN32
-    if (!load_brotli()) return -1;
-#endif
-    size_t encoded = out_cap;
-    int q = (int)(quality > 11u ? 11u : quality);
-    BROTLI_BOOL ok = g_brotli.compress(
-        q,
-        BROTLI_DEFAULT_WINDOW,
-        BROTLI_MODE_GENERIC,
-        in_len,
-        in,
-        &encoded,
-        out
-    );
-    if (!ok) return -1;
-    return (int64_t)encoded;
 }
 
 // ---- Lossy WebP (dlopen libwebp) ----

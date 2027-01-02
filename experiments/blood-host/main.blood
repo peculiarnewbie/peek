@@ -422,7 +422,7 @@ fn disk_asset(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs
     .None
 }
 
-fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C, peek.server.Brotli } fails { Error } {
+fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.Fs, peek.sys.C } fails { Error } {
     let files: Vec<(str,str,str)> = [
         ("/", "index.html", "text/html; charset=utf-8"),
         ("/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json"),
@@ -466,7 +466,7 @@ fn assets(dir: str, from_disk: bool) -> Vec<peek.server.Asset> needs { std.sys.F
     found
 }
 
-fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     // Writing to a program that no longer reads must fail, not end this one.
     if std.os.target() is .Windows {
         peek.win.Win.init()
@@ -832,7 +832,7 @@ test "client dates show local time to the minute and reject overflowing timestam
 }
 
 /// `pair`, `clients`, `unpair`, `install`, `uninstall`, `update`, `restart`.
-fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { Error, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
     if f.command == "pair" {
         let ts = peek.tailscale.tailscale_cmd()
         let host = peek.tailscale.tailscale_name()
@@ -911,7 +911,7 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.server.Brotli, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
             if std.os.target() is .Windows && std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(dir) && dir != "" {

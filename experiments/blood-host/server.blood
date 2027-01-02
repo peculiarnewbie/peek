@@ -40,10 +40,6 @@ const MAX_MESSAGE: u64 = peek.clipboard.MAX_IMAGE + 4096
 const MAX_OUT: u64 = 1 << 20
 const TCP_NOTSENT_LOWAT: i32 = 25
 
-pub shareable extern service Brotli {
-    fn compress(src: [u8], quality: u32, mut out: [u8]) -> i64 = "peek_brotli_compress";
-}
-
 pub struct Asset {
     immutable: bool = false
     etag: str = ""
@@ -136,15 +132,36 @@ pub fn gzip(body: [u8]) -> std.bytes.Bytes {
 }
 
 /// `body` as a Brotli stream (quality 6, pre-compressed once at startup).
-pub fn brotli(body: [u8]) -> std.bytes.Bytes needs { Brotli } {
+pub fn brotli(body: [u8]) -> std.bytes.Bytes {
     if body.len() == 0 { return std.bytes.Bytes.new() }
-    let cap = body.len() + body.len() / 8 + 128
-    let buf: Vec<u8> = Vec.zeroed_u8(cap)
-    let n = Brotli.compress(body, 6, mut buf)
-    if n <= 0 { return std.bytes.Bytes.new() }
-    let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    out.push_bytes(buf.view_of()[..n.to_u64()])
-    out
+    let packed: Vec<u8> = []
+    // Quality and window are both in range, so this cannot fail.
+    let _ = brotli.compress_with_into(body, brotli.EncodeOptions { quality: 6, window_log: 22 }, mut packed) ?? 0
+    std.bytes.Bytes.from_vec(move packed)
+}
+
+test "Brotli bodies decompress to what went in" {
+    assert brotli(b"").len() == 0
+    let text = ""
+    for i in 0..5000 { text.push("<p class=\"row\">line $i</p>\n") }
+    let noise: Vec<u8> = []
+    let x = 1u32
+    for _ in 0..100_000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        noise.push((x & 255).to_u8())
+    }
+    let bodies: Vec<Vec<u8>> = [std.bytes.of_str("x"), std.bytes.of_str(text), move noise]
+    for body in bodies {
+        let packed = brotli(body)
+        assert packed.len() > 0
+        let back = brotli.decompress(packed, body.len()) ?? []
+        assert back.view_of() == body.view_of()
+    }
+    let page = std.bytes.Bytes.new()
+    for _ in 0..1000 { page.push_bytes(b"the same line again\n") }
+    assert brotli(page).len() * 20 < page.len()
 }
 
 priv fn close(fd: i32) needs { std.os.Libc } { std.os.close(std.os.from_raw(fd)) ?? () }
