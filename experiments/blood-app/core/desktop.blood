@@ -217,6 +217,7 @@ priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>
             s.desktop.clipboard = clipboard
             s.desktop.audio_available = audio
             if !audio { s.desktop.audio = false }
+            else if s.desktop.audio { out.push(.Stream(s.desktop.session, .Audio(true))) }
             if monitor < monitors.len() {
                 put(mut s.prefs,"mon",string("$monitor"))
                 remember_size(mut s,monitor,mut out)

@@ -145,7 +145,7 @@ function attach(ws,id) {
     if (reused) reused.then(bm=>bm.close(),()=>{});
     reused = previewPacket = previewImage = null;
   };
-  ws.onclose = e => { void setAudio(false); reply(id,3,e.code); };
+  ws.onclose = e => reply(id,3,e.code);
 }
 const browser = {
   peek_selection(p,cap) {
@@ -170,7 +170,6 @@ const browser = {
   peek_hide() { overlay?.remove(); overlay = null; },
   peek_close(id) {
     if (id !== generation || !socket) return;
-    void setAudio(false);
     socket.onmessage = socket.onclose = socket.onopen = null;
     socket.close(); socket = null;
   },
