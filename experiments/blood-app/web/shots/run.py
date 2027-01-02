@@ -14,7 +14,7 @@ for dest in (web,shipping,work/"screenshots"):
 for name in ("core","stream"):
     shutil.copytree(root/name,work/name,dirs_exist_ok=True,ignore=shutil.ignore_patterns(".*"))
 shutil.copy2(root/"package.lock",work)
-(work/"workspace.blood").write_text('Workspace { toolchain:"0.0.28", members:["core","stream","web"] }')
+(work/"workspace.blood").write_text('Workspace { toolchain:"0.0.30", members:["core","stream","web"] }')
 package = (here.parent/"package.blood").read_text().replace("    caps: []",'    entry: "peek_web.main"\n    caps: [.Stdio]')
 (web/"package.blood").write_text(package)
 shutil.copy2(here.parent/"kit.blood",web)

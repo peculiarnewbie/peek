@@ -1,6 +1,6 @@
 # Peek in a browser
 
-Blood 0.0.28, Bun and the pinned blood-web checkout. The build clones it
+Blood 0.0.30, Bun and the pinned blood-web checkout. The build clones it
 under `../.src`, or set `BLOOD_WEB`. Run these from this directory.
 
 ```sh

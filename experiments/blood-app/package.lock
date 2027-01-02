@@ -4,17 +4,17 @@ Lock {
       name: "motion"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:6fb0f5da531019b97c23129cc178972262011f2e20a328733b8b3fd3f49b716a"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:e0fbc2433a88a72735f1f34e0edc7455e286ec71bb3fa415cb9e18f02223f40e"
       path: "pkg/motion"
     }
     LockedDep {
       name: "web"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa"
-      hash: "blake3:32afd9a7388a1bdba52ff44e1be34ba3310185f3df7141938a686a1ad79b3972"
+      commit: "902671ab369fa9dabde4d755c5154a99b82f4a38"
+      hash: "blake3:e062f6e1dffabce12b27a1450286afe00e128e13a2762b3a1fb6b29f67453b87"
       path: "pkg/web"
       deps: ["motion"]
     }

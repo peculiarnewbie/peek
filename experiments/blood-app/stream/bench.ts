@@ -80,7 +80,7 @@ try {
   mkdirSync(work+'/stream');
   mkdirSync(work+'/runner');
   for (const path of readdirSync('.').filter(f=>f.endsWith('.blood'))) copyFileSync(path, work+'/stream/'+path);
-  writeFileSync(work+'/workspace.blood', 'Workspace { toolchain: "0.0.28", members: ["stream","runner"] }');
+  writeFileSync(work+'/workspace.blood', 'Workspace { toolchain: "0.0.30", members: ["stream","runner"] }');
   const write = (file:string, s:string) => writeFileSync(work+'/runner/'+file,s);
   write('package.blood','Package { name: "harness", src: ".", deps: [Dep { name: "peek_stream" }] }');
   const runner = `namespace harness

@@ -15,7 +15,7 @@ ROOT = HERE.parent
 OUT = ROOT / ".out"
 SITE = OUT / "site"
 WEB = Path(os.environ.get("BLOOD_WEB", ROOT / ".src/blood-web"))
-REV = "6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa"
+REV = "902671ab369fa9dabde4d755c5154a99b82f4a38"
 BLOOD = shutil.which("blood") or Path.home() / ".blood/bin/blood"
 os.environ["BLOOD_JOBS"] = "1"
 NICE = ["nice"] if shutil.which("nice") else [] # not on Windows
@@ -33,7 +33,7 @@ SITE.mkdir(exist_ok=True, parents=True)
 # test passes common flags to clang, so add it only in the wasm workspace.
 work = OUT / "wasm"
 work.mkdir(exist_ok=True)
-(work / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["core","stream","web"] }')
+(work / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["core","stream","web"] }')
 shutil.copy2(ROOT / "package.lock", work)
 for name in ["core", "stream", "web"]:
     (work / name).mkdir(exist_ok=True)
@@ -141,7 +141,7 @@ manual = OUT / "manual"
 manual.mkdir(exist_ok=True)
 docs = manual / "site"
 (docs / "input").mkdir(parents=True,exist_ok=True)
-(manual / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["web","web/build","web/runtime","site"] }')
+(manual / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["web","web/build","web/runtime","site"] }')
 for part in ["web","web/build","web/runtime","web/diff","web/internal"]:
     target = manual / part
     target.mkdir(exist_ok=True)

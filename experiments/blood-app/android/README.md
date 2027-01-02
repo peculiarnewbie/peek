@@ -1,6 +1,6 @@
 # Peek Blood for Android
 
-Arm64, Android 13+, Blood 0.0.28, JDK 17, SDK 37, build-tools 37.0.0, NDK and
+Arm64, Android 13+, Blood 0.0.30, JDK 17, SDK 37, build-tools 37.0.0, NDK and
 rsvg-convert. From this directory with Blood on PATH and BLOOD_JOBS=1, run the local checks and builds.
 
 ```sh

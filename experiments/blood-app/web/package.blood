@@ -9,6 +9,6 @@ Package {
     deps: [
         Dep { name: "peek_stream" }
         Dep { name: "peek_core" }
-        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa", path: "pkg/web" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "902671ab369fa9dabde4d755c5154a99b82f4a38", path: "pkg/web" } }
     ]
 }

@@ -1,7 +1,7 @@
 # peek_core
 
 Shared client state, decisions, wording and screen descriptions for Blood
-0.0.28. No capabilities, FFI or dependencies. Run `blood check`, `blood lint`
+0.0.30. No capabilities, FFI or dependencies. Run `blood check`, `blood lint`
 and `blood test .` here.
 
 ## Hosting

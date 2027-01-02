@@ -40,7 +40,7 @@ def check(packets):
 
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
-    (work / "workspace.blood").write_text('Workspace { toolchain: "0.0.28", members: ["stream","android","oracle"] }')
+    (work / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["stream","android","oracle"] }')
     for pkg in ["stream", "android"]:
         dst = work / pkg
         dst.mkdir()

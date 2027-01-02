@@ -1,6 +1,6 @@
 # peek_stream
 
-Blood 0.0.28, protocol 4, no capabilities, FFI or dependency on core.
+Blood 0.0.30, protocol 4, no capabilities, FFI or dependency on core.
 The two TypeScript files here are for measurement only.
 
 ## Hosting a stream

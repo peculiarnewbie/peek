@@ -82,7 +82,7 @@ shutil.copy2(ui / "mac/ui_types.h", package / "mac")
 
 env = {**os.environ, "ANDROID_NDK_HOME": str(NDK)}
 env["BLOOD_JOBS"] = "1"
-shutil.copy2(APP / "../../blood-android/package.lock", stage)
+shutil.copy2(APP / "app/package.lock", stage)
 if "--check" in sys.argv:
     for action in ("check", "lint"):
         run("nice", BLOOD, action, cwd=stage, env=env)

@@ -1,6 +1,6 @@
 # Peek, all in Blood
 
-The goal, on the branch `feat/blood-host`: every part of Peek written in Blood 0.0.28. Not for release. The Rust
+The goal, on the branch `feat/blood-host`: every part of Peek written in Blood 0.0.30. Not for release. The Rust
 host, the Solid client and the One app stay as they are and remain what ships; they are what this is
 compared with.
 
@@ -55,8 +55,8 @@ the web client's size (407 KB for a machine's page, against 89).
 ## Working here
 
 - The laptop has 7 GB of memory. Builds with `nice`, one heavy build at a time. Never an emulator or virtual machine.
-- Blood: `~/.blood/bin/blood` (0.0.28; `blood guide`). Source for reading: `git clone --depth 1 --branch v0.0.28
-  https://github.com/anomalyco/blood`, and `blood-web` at `6c5bf35a295272aa863b7b6f11ff21ebdbd56eaa`, into a folder that git ignores.
+- Blood: `~/.blood/bin/blood` (0.0.30; `blood guide`). Source for reading: `git clone --depth 1 --branch v0.0.30
+  https://github.com/anomalyco/blood`, and `blood-web` at `902671ab369fa9dabde4d755c5154a99b82f4a38`, into a folder that git ignores.
 - `blood check`, `blood lint` and `blood test` pass before a commit. Commit in small steps on your own branch. Never push,
   publish, deploy or open issues.
 - AGENTS.md at the root applies: test hosts have their own `PEEK_CONFIG_DIR` and port, `peek install`, `uninstall` and
