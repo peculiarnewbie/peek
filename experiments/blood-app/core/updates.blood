@@ -1,0 +1,338 @@
+namespace peek_core
+
+@derive(Copy,Eq)
+pub enum HostAction { Check, Upgrade, Restart }
+@derive(Copy,Eq)
+pub enum HostStep { Idle, Capability, Check, Upgrade, Restart, Waiting, Returning }
+
+pub struct HostUpdate {
+    pub step: HostStep = .Idle
+    pub message: str = ""
+    pub current: bool = false
+    pub error: str = ""
+    priv quiet: bool = false
+    priv request: u64 = 0
+    priv timer: u64 = 0
+    priv deadline: u64 = 0
+    priv version: str = ""
+    priv instance: str = ""
+}
+
+priv fn host_action(mut s: State, i: u64, action: HostAction, quiet: bool, mut out: Vec<Effect>) {
+    if s.machines[i].updating.step != .Idle || (s.direct && s.desktop.view_only) { return }
+    if !s.direct && (s.machines[i].reach != .Up || s.machines[i].probe != 0) { return }
+    let request = s.issue()
+    let state = HostUpdate { request,quiet }
+    match action {
+        .Check => {
+            state.step = .Capability
+            if !quiet { state.message = "Checking for updates…" }
+            about(mut out,request,s.machines[i].host,3000)
+        },
+        .Upgrade => {
+            state.step = .Upgrade
+            state.message = "Updating…"
+            post(mut out,request,s.machines[i],"/api/update",object([]),200000)
+        },
+        .Restart => {
+            state.step = .Restart
+            state.message = "Restarting…"
+            post(mut out,request,s.machines[i],"/api/restart",object([]),10000)
+        },
+    }
+    s.machines[i].updating = state
+}
+
+priv fn auto_check(mut s: State, now: u64, mut out: Vec<Effect>) {
+    if s.direct || s.hidden || !s.current.is_empty() { return }
+    let kept = object([])
+    for slot in s.slots {
+        if slot is .Unavailable(saved) && has(s.checks,saved.id) {
+            put(mut kept,saved.id,field(s.checks,saved.id))
+        }
+    }
+    let asked = false
+    for i in 0u64..s.machines.len() {
+        let id = s.machines[i].id.clone()
+        let last = field(s.checks,id).as_u64() ?? 0
+        if last != 0 { put(mut kept,id,number(last)) }
+        if s.machines[i].reach == .Up && s.machines[i].probe == 0 && s.machines[i].updating.step == .Idle &&
+            now >= last && now-last >= 3600000 {
+            host_action(mut s,i,.Check,true,mut out)
+            put(mut kept,id,number(now))
+            asked = true
+        }
+    }
+    if asked { s.checks = kept; save(mut out,"update-checks",s.checks.encode()) }
+}
+
+priv fn host_timer(mut s: State, i: u64, now: u64, mut out: Vec<Effect>) {
+    if now >= s.machines[i].updating.deadline {
+        s.machines[i].updating = HostUpdate { error:"The host has not come back yet." }
+        return
+    }
+    let id = s.issue()
+    s.machines[i].updating.timer = 0
+    s.machines[i].updating.request = id
+    s.machines[i].updating.step = .Returning
+    about(mut out,id,s.machines[i].host,3000)
+}
+
+priv fn host_reply(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
+    let state = s.machines[i].updating.clone()
+    let data = value(r)
+    let tag = text(data,"t")
+    let ok = r.ok() && tag != "error"
+    let own = valid_about(data) && (s.direct || text(data,"id") == s.machines[i].id)
+    if !s.direct && r.ok() && valid_about(data) && !own && (state.step == .Capability || state.step == .Returning) {
+        changed_identity(mut s,i,mut out)
+        reconcile_panels(mut s,i,mut out)
+        return
+    }
+    s.machines[i].updating = HostUpdate {}
+    match state.step {
+        .Capability if ok && own && yes(data,"update_check") => {
+            // Old hosts would install on a check. Never send the flag without explicit support.
+            let request = s.issue()
+            s.machines[i].updating = HostUpdate { request,step:.Check,..state }
+            post(mut out,request,s.machines[i],"/api/update",json(r#"{"check":true}"#),130000)
+        },
+        .Check if ok && tag == "checked" && field(data,"version").is_str() => {
+            s.machines[i].updating.current = text(data,"update").is_empty()
+            put(mut s.machines[i].data,"version",field(data,"version"))
+            put(mut s.machines[i].data,"update",field(data,"update"))
+            save_machines(s,mut out)
+        },
+        .Upgrade if ok && tag == "current" => {},
+        .Upgrade | .Restart if ok && ((state.step == .Upgrade && tag == "updated" && !text(data,"to").is_empty()) ||
+            (state.step == .Restart && tag == "restarting")) => {
+            let version = text(data,"to")
+            let message = if version.is_empty() { "Restarting…" } else { "Restarting on $version…" }
+            let timer = s.issue()
+            s.machines[i].updating = HostUpdate { step:.Waiting,message,timer,deadline:r.now+90000,
+                instance:text(data,"instance"),version }
+            out.push(.After(timer,2000))
+        },
+        .Returning => {
+            if ok && own && (state.instance.is_empty() || text(data,"instance") != state.instance) &&
+                (state.version.is_empty() || text(data,"version") == state.version) {
+                if s.direct && !state.version.is_empty() { out.push(.Reload) }
+                learn(mut s.machines[i],data)
+                save_machines(s,mut out)
+            } else if r.now >= state.deadline {
+                s.machines[i].updating.error = "The host has not come back yet."
+            } else {
+                let timer = s.issue()
+                s.machines[i].updating = HostUpdate { step:.Waiting,timer,request:0,..state }
+                out.push(.After(timer,2000))
+            }
+        },
+        _ => {
+            if !state.quiet {
+                s.machines[i].updating.error = if state.step == .Capability { "This host does not support checking for updates." }
+                    else { "The host refused the request." }
+            }
+        },
+    }
+}
+
+@derive(Copy,Eq)
+pub enum AppStatus { None, Available, Downloading, Ready, Permission, Installing, Installer }
+
+pub struct AppUpdate {
+    pub open: bool = false
+    pub status: AppStatus = .None
+    pub installed: str = ""
+    pub installed_build: u64 = 0
+    pub offer_notice: bool = false
+    pub version: str = ""
+    pub build: u64 = 0
+    pub size: u64 = 0
+    pub checking: bool = false
+    pub cancelling: bool = false
+    pub percent: u64 = 0
+    pub checked_at: u64 = 0
+    pub failure: str = ""
+    priv request: u64 = 0
+    priv look: u64 = 0
+    priv info: u64 = 0
+    priv timer: u64 = 0
+    priv returning: bool = false
+}
+
+pub enum AppMsg {
+    Open(bool)
+    Check
+    Download
+    Cancel
+    Install
+    Notify
+    Returned
+    StartOver
+    Progress(u64,u64)
+    Installer(u64,bool,bool)
+    Notice(bool)
+    Answer { id:u64, ok:bool, data:std.json.Value, now:u64 }
+}
+
+pub fn headline(app: AppUpdate) -> str {
+    if app.cancelling { return "Cancelling…" }
+    match app.status {
+        .None => if app.checking { "Checking for updates…" } else if !app.failure.is_empty() { "Could not check for updates" }
+            else if app.checked_at != 0 { "Peek is up to date" } else { "App updates" },
+        .Available => "Peek ${app.version} is available",
+        .Downloading => if app.percent < 100 { "Downloading Peek ${app.version} · ${app.percent}%" } else { "Checking the download…" },
+        .Permission => "Allow Peek to install updates",
+        .Installing => "Installing…",
+        .Ready | .Installer => "Peek ${app.version} is ready to install",
+    }
+}
+
+priv fn native_call(mut s: State, method: str, mut out: Vec<Effect>) {
+    let id = s.issue()
+    if method == "info" { s.app.info = id }
+    else if method != "cancel" && method != "notify" { s.app.request = id }
+    out.push(.App(id,method.clone()))
+}
+
+priv fn app_event(mut s: State, move msg: AppMsg, mut out: Vec<Effect>) {
+    if !s.android { return }
+    match msg {
+        .Open(open) => {
+            s.app.open = open
+            if open { native_call(mut s,"info",mut out) }
+        },
+        .Check if !s.app.checking && s.app.status is .None | .Available | .Ready => {
+            s.app.look = 0
+            s.app.checking = true
+            s.app.failure = ""
+            native_call(mut s,"check",mut out)
+        },
+        .Download if !s.app.checking && s.app.status == .Available => {
+            s.app.percent = 0
+            s.app.failure = ""
+            s.app.status = .Downloading
+            native_call(mut s,"download",mut out)
+        },
+        .Cancel if s.app.status == .Downloading && !s.app.cancelling => {
+            s.app.cancelling = true
+            native_call(mut s,"cancel",mut out)
+        },
+        .Install if !s.app.checking && s.app.status is .Ready | .Permission | .Installer => {
+            s.app.returning = s.app.status == .Permission
+            s.app.status = .Installing
+            s.app.failure = ""
+            native_call(mut s,"install",mut out)
+        },
+        .Notify => native_call(mut s,"notify",mut out),
+        .Returned => {
+            if s.app.status == .Permission { app_event(mut s,.Install,mut out) }
+            else if s.app.status == .Installer { s.app.status = .Ready }
+        },
+        .StartOver => {
+            s.app = AppUpdate { open:s.app.open }
+            app_event(mut s,.Check,mut out)
+        },
+        .Progress(id,v) if id != 0 && id == s.app.request && s.app.status == .Downloading => s.app.percent = std.num.min(v,100u64),
+        .Installer(id,asked,failed) if id != 0 && id == s.app.request && s.app.status is .Installing | .Installer => {
+            s.app.status = if asked { .Installer } else { .Ready }
+            if failed { s.app.failure = "Installation failed. Try again." }
+        },
+        .Notice(v) => s.app.offer_notice = v,
+        .Answer { id,ok,data,now } if id != 0 && id == s.app.info => {
+            s.app.info = 0
+            if ok {
+                s.app.installed = text(data,"version")
+                s.app.installed_build = field(data,"build").as_u64() ?? 0
+                s.app.offer_notice = yes(data,"offerNotice")
+            }
+        },
+        .Answer { id,ok,data,now } if id != 0 && id == s.app.request => {
+            if s.app.checking {
+                s.app.request = 0
+                s.app.checking = false
+                s.app.timer = s.issue()
+                out.push(.After(s.app.timer,if ok { 300000 } else { 30000 }))
+                if !ok { s.app.failure = "Could not check for updates."; return }
+                s.app.checked_at = now
+                s.app.version = text(data,"version")
+                s.app.build = field(data,"build").as_u64() ?? 0
+                s.app.size = field(data,"size").as_u64() ?? 0
+                s.app.status = if s.app.version.is_empty() { .None } else if yes(data,"ready") { .Ready } else { .Available }
+            } else if s.app.status == .Downloading {
+                s.app.request = 0
+                s.app.status = if ok { .Ready } else { .Available }
+                if !ok && !s.app.cancelling { s.app.failure = "Download failed. Try again." }
+                s.app.cancelling = false
+            } else if s.app.status == .Installing {
+                if !ok { s.app.status = .Available; s.app.failure = "Download the update again." }
+                else if data != boolean(true) {
+                    if s.app.returning {
+                        s.app.status = .Ready
+                        s.app.failure = "Allow Peek to install updates in Android’s settings, then try again."
+                    } else {
+                        s.app.status = .Permission
+                        native_call(mut s,"allow",mut out)
+                    }
+                }
+            } else if s.app.status == .Permission && ok && data == boolean(true) { app_event(mut s,.Install,mut out) }
+        },
+        _ => {},
+    }
+}
+
+test "older hosts can never mistake a check for an installation" {
+    let s = loaded("/")
+    s.machines[0].probe = 0
+    s.machines[0].reach = .Up
+    let check = update(mut s,.Host("first",.Check))
+    assert check.len() == 1 && check[0] is .Http(r) && r.post is .None
+    assert answer(mut s,s.machines[0].updating.request,JOBS).is_empty()
+    let _ = update(mut s,.Host("first",.Check))
+    let effects = answer(mut s,s.machines[0].updating.request,r#"{"id":"first","protocol":4,"update_check":true}"#)
+    assert effects[0] is .Http(req) && req.post is .Some(b) && yes(json(b.expose()),"check")
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"t":"checked","version":"1","update":"2"}"#)
+    assert text(s.machines[0].data,"update") == "2"
+}
+
+test "restart waits for a different instance running the requested version" {
+    let s = loaded("/")
+    s.machines[0].probe = 0
+    s.machines[0].reach = .Up
+    let _ = update(mut s,.Host("first",.Upgrade))
+    let _ = answer(mut s,s.machines[0].updating.request,r#"{"t":"updated","to":"2","instance":"a"}"#)
+    for instance in ["a","b"] {
+        let _ = update(mut s,.Timer(s.machines[0].updating.timer,12347678))
+        let info = json(r#"{"id":"first","protocol":4,"version":"2"}"#)
+        put(mut info,"instance",string(instance))
+        let _ = answer(mut s,s.machines[0].updating.request,info.encode())
+        assert (s.machines[0].updating.step == .Idle) == (instance == "b")
+    }
+}
+
+test "Android download, cancel, permission and installer callbacks belong to their request" {
+    let s = State { android:true }
+    let _ = update(mut s,.App(.Check))
+    let _ = update(mut s,.App(.Answer { id:s.app.request,ok:true,now:1,data:json(r#"{"version":"1.2","build":3,"size":1024}"#) }))
+    assert s.app.status == .Available
+    let _ = update(mut s,.App(.Download))
+    let first = s.app.request
+    let _ = update(mut s,.App(.Cancel))
+    let _ = update(mut s,.App(.Answer { id:first,ok:false,now:2,data:.Null }))
+    assert s.app.failure.is_empty() && s.app.status == .Available
+    let _ = update(mut s,.App(.Download))
+    let _ = update(mut s,.App(.Progress(first,70)))
+    assert s.app.percent == 0
+    let _ = update(mut s,.App(.Answer { id:s.app.request,ok:true,now:3,data:.Null }))
+    let _ = update(mut s,.App(.Install))
+    let _ = update(mut s,.App(.Answer { id:s.app.request,ok:true,now:4,data:boolean(false) }))
+    assert s.app.status == .Permission
+    let _ = update(mut s,.App(.Returned))
+    let _ = update(mut s,.App(.Answer { id:s.app.request,ok:true,now:5,data:boolean(false) }))
+    assert s.app.status == .Ready && !s.app.failure.is_empty()
+    let _ = update(mut s,.App(.Install))
+    let _ = update(mut s,.App(.Installer(s.app.request,true,false)))
+    assert s.app.status == .Installer
+    let _ = update(mut s,.App(.Returned))
+    assert s.app.status == .Ready
+}

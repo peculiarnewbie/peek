@@ -1,0 +1,233 @@
+/// Built-in files provider (`peek --provider files`), matching
+/// apps/files/src/lib.rs: browse shared folders and offer files for download.
+/// Read-only; symlinks leading outside a shared folder and hidden files are
+/// refused.
+namespace peek.files
+
+const MAX_LIST: u64 = 5000
+
+struct Root {
+    id: str
+    label: str
+    real: str
+}
+
+fn hidden_name(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    let low = std.text.ascii_lower_str(name)
+    low == "$$recycle.bin" || low == "system volume information" || low == "desktop.ini"
+        || low == "thumbs.db" || low == "pagefile.sys" || low == "hiberfil.sys" || low == "swapfile.sys"
+}
+
+fn bad_part(part: str) -> bool {
+    if part == "." || part == ".." || hidden_name(part) { return true }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b == 92 || b == 58 || b == 0 { return true } // '\', ':', '\0'
+    }
+    false
+}
+
+/// Strip Windows extended-length prefixes (`\\?\` / `\\?\UNC\`).
+fn clean_real(p: str) -> str {
+    if std.os.target() is .Windows {
+        if p.starts_with("\\\\?\\UNC\\") { return "\\\\${p[8..]}" }
+        if p.starts_with("\\\\?\\") { return p[4..].clone() }
+    }
+    p.clone()
+}
+
+/// `path` is `root` itself, or somewhere underneath it by whole path components.
+fn inside(path: str, root: str) -> bool {
+    if std.os.target() is .Windows {
+        let p = std.text.ascii_lower_str(path)
+        let r = std.text.ascii_lower_str(root)
+        while r.ends_with("\\") || r.ends_with("/") { r = r[..r.len() - 1].clone() }
+        return p == r || p.starts_with("$r\\") || p.starts_with("$r/")
+    }
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with("$root/")
+}
+
+fn basename(path: str) -> str {
+    if path == "/" { return "/" }
+    let norm = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+    let parts = norm.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.len() == 0 { path.clone() } else { last }
+}
+
+fn root_of(roots: Vec<Root>, id: str) -> Result<Root, str> {
+    for r in roots { if r.id == id { return .Ok(r.clone()) } }
+    .Err("no such shared folder")
+}
+
+/// Resolve `rel` inside shared root `id`, following symlinks and verifying
+/// the real target stays inside `root.real`.
+fn resolve(roots: Vec<Root>, id: str, rel: str) -> Result<str, str> needs { std.sys.Fs, peek.win.Win } {
+    let root = root_of(roots, id)?
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let path = root.real.clone()
+    for part in rel.split("/") {
+        if part.len() == 0 { continue }
+        if bad_part(part) { return .Err("not a path in this folder") }
+        path = if path == "/" { "/$part" } else { "$path$sep$part" }
+        if std.os.target() is .Windows && peek.win.Win.is_hidden_path(path) != 0 {
+            return .Err("not a path in this folder")
+        }
+    }
+    let found = clean_real(std.sys.Fs.resolve(path) ?? return .Err("it is not there"))
+    if !inside(found, root.real) { return .Err("that leads out of the shared folder") }
+    .Ok(found)
+}
+
+fn list_json(roots: Vec<Root>, id: str, rel: str) -> Result<str, str> needs { std.sys.Fs, peek.sys.C, peek.win.Win } {
+    let dir = resolve(roots, id, rel)?
+    let root = root_of(roots, id)?
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let items = (try std.sys.Fs.list(dir)).ok() ?? return .Err("not allowed to read it")
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let count: u64 = 0
+    for e in items {
+        if count >= MAX_LIST { break }
+        if hidden_name(e.name) { continue }
+        let full = if dir == "/" { "/${e.name}" } else { "$dir$sep${e.name}" }
+        let target = clean_real(std.sys.Fs.resolve(full) ?? continue)
+        if !inside(target, root.real) { continue }
+        if std.os.target() is .Windows && peek.win.Win.is_hidden_path(target) != 0 { continue }
+        let st = (try std.sys.Fs.stat(target)).ok() ?? continue
+        let is_dir = st.kind == .Dir
+        let mtime = peek.sys.C.path_mtime_ms(target)
+        w.begin_object()
+        w.field_str("name", e.name)
+        w.field_bool("dir", is_dir)
+        if is_dir { w.field_null("size") } else { w.field_u64("size", st.len) }
+        w.field_i64("mtime", mtime)
+        w.end_object()
+        count += 1
+    }
+    w.end_array()
+    .Ok(w.finish())
+}
+
+fn read_folders() -> Vec<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("PEEK_SETTINGS") ?? "{}"
+    let out: Vec<str> = []
+    let parsed = try {
+        let c = std.json.Cursor.new(raw)
+        if c.opt_field("folders")? is .Some(arr) {
+            let cur = arr
+            while cur.next_elem()? is .Some(e) {
+                if (try e.as_str()) is .Ok(s) && s.len() > 0 { out.push(s) }
+            }
+        }
+    }
+    let _ = parsed
+    out
+}
+
+fn raw_ref(c: std.json.Cursor) -> Option<str> {
+    if (try c.opt_field("ref")) is .Ok(.Some(r)) && (try r.raw()) is .Ok(bytes) {
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+    .None
+}
+
+fn with_ref(body: str, mark: Option<str>) -> str {
+    if mark is .Some(m) {
+        if body.ends_with("}") { return "${body[..body.len() - 1]},\"ref\":$m}" }
+    }
+    body.clone()
+}
+
+fn answer(roots: Vec<Root>, channel: u64, payload: [u8]) needs { std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.os.Errno } {
+    let c = std.json.Cursor.new(payload)
+    let t = (try c.str_or("t", "")).ok() ?? ""
+    let root = (try c.str_or("root", "")).ok() ?? ""
+    let path = (try c.str_or("path", "")).ok() ?? ""
+    let mark = raw_ref(c)
+    if t == "roots" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("t", "roots")
+        w.key("roots")
+        w.begin_array()
+        for r in roots {
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_str("label", r.label)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        peek.pipe.say(peek.pipe.TEXT, channel, with_ref(w.finish(), mark))?
+        return
+    }
+    if t == "list" {
+        let reply = match list_json(roots, root, path) {
+            .Ok(entries) => "{\"t\":\"list\",\"root\":${std.json.encode(root)},\"path\":${std.json.encode(path)},\"entries\":$entries}",
+            .Err(why) => "{\"t\":\"error\",\"why\":${std.json.encode(why)}}",
+        }
+        peek.pipe.say(peek.pipe.TEXT, channel, with_ref(reply, mark))?
+        return
+    }
+    if t == "get" {
+        match resolve(roots, root, path) {
+            .Ok(file) => {
+                if (try std.sys.Fs.stat(file)) is .Ok(st) && st.kind == .File {
+                    let name = basename(file)
+                    let m = mark ?? "null"
+                    let offer = "{\"path\":${std.json.encode(file)},\"name\":${std.json.encode(name)},\"ref\":$m}"
+                    peek.pipe.say(peek.pipe.OFFER, channel, offer)?
+                    return
+                }
+                peek.pipe.say(peek.pipe.TEXT, channel, with_ref("{\"t\":\"error\",\"why\":\"not a file\"}", mark))?
+            },
+            .Err(why) => peek.pipe.say(peek.pipe.TEXT, channel, with_ref("{\"t\":\"error\",\"why\":${std.json.encode(why)}}", mark))?,
+        }
+        return
+    }
+    peek.pipe.say(peek.pipe.TEXT, channel, with_ref("{\"t\":\"error\",\"why\":\"files does not know that\"}", mark))?
+}
+
+pub fn run() needs { std.sys.Env, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.os.Errno } {
+    let asked = read_folders()
+    let roots: Vec<Root> = []
+    for folder in asked {
+        if (try std.sys.Fs.resolve(folder)).ok() is .Some(raw_real) {
+            let real = clean_real(raw_real)
+            if (try std.sys.Fs.stat(real)) is .Ok(st) && st.kind == .Dir {
+                roots.push(Root { id: "${roots.len()}", label: basename(real), real })
+            } else {
+                peek.pipe.say(peek.pipe.LOG, 0, "files: not sharing $folder: not a folder")?
+            }
+        } else {
+            peek.pipe.say(peek.pipe.LOG, 0, "files: not sharing $folder: not found")?
+        }
+    }
+    peek.pipe.say(peek.pipe.ABOUT, 0, "{\"places\":[]}")?
+    let shared = ""
+    for r in roots {
+        if shared.len() > 0 { shared.push(", ") }
+        shared.push(r.real)
+    }
+    if shared.len() == 0 { shared = "nothing" }
+    peek.pipe.say(peek.pipe.LOG, 0, "files: sharing $shared")?
+
+    let host = peek.pipe.Host.new()
+    while true {
+        let .Some(m) = host.hear(-1)? else { continue }
+        if m.kind == peek.pipe.TEXT { answer(roots, m.channel, m.payload)? }
+    }
+}
+
+test "inside checks whole path components and hidden names are filtered" {
+    assert inside("/srv/shared", "/srv/shared")
+    assert inside("/srv/shared/a", "/srv/shared")
+    assert !inside("/srv/sharedx/a", "/srv/shared")
+    assert inside("/tmp", "/")
+    assert hidden_name(".env") && hidden_name("Thumbs.db") && !hidden_name("notes.txt")
+    assert bad_part("..") && bad_part(".") && bad_part(".git") && bad_part("a\\b") && bad_part("C:") && !bad_part("Docs")
+}

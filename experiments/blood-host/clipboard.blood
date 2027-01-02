@@ -1,0 +1,384 @@
+/// The clipboard, kept the same here and on the viewers: what to read, what
+/// to send on, and what is only an echo. The rules are src/screen.rs's.
+/// Its pipes go through the server's poller, so a slow program holds up nothing.
+namespace peek.clipboard
+
+pub const MAX_TEXT: u64 = 1 << 20
+pub const MAX_IMAGE: u64 = 8 << 20
+const SECOND: u64 = 1_000_000_000
+/// How long a program may take to hand over what it copied, or to take ours.
+const READ_WITHIN: u64 = SECOND
+const WRITE_WITHIN: u64 = 30 * SECOND
+/// How long an image waits to be fetched, and how many may.
+const IMAGE_WAITS: u64 = 60 * SECOND
+const IMAGES_MAX: u64 = 4
+
+struct Reading {
+    fd: i32
+    kind: peek.seat.Kind
+    /// Only to know what is there: nobody is sent it.
+    quiet: bool
+    data: std.bytes.Bytes
+    until: u64
+}
+
+struct Writing {
+    fd: i32
+    data: Vec<u8>
+    at: u64
+    until: u64
+}
+
+struct Waiting {
+    id: str
+    png: Vec<u8>
+    until: u64
+}
+
+pub struct Clipboard {
+    on: bool
+    /// The seat's count of changes, as far as they have been looked at.
+    seen: u64 = 0
+    priv attempts: u32 = 0
+    /// Something is there that was copied while nobody was connected.
+    unread: bool = false
+    priv reading: Option<Reading> = .None
+    priv writing: Vec<Writing>
+    /// The text it holds, as last read or set.
+    priv here: str = ""
+    /// What was last sent to viewers or taken from one.
+    priv last: str = ""
+    priv last_image: Option<u64> = .None
+    priv waiting: Vec<Waiting>
+}
+
+/// Something copied here, for the viewers.
+pub enum News {
+    Text(str)
+    Image(Vec<u8>)
+}
+
+pub fn Clipboard.new(on: bool) -> Clipboard { Clipboard { on, writing: [], waiting: [] } }
+
+priv fn close(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.os.Libc } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.os.close(std.os.from_raw(fd)) ?? ()
+}
+
+/// The same text, whichever line endings it was given.
+priv fn same(a: str, b: str) -> bool { a == b || std.text.replace(a, "\r\n", "\n") == std.text.replace(b, "\r\n", "\n") }
+
+/// The compositor went away, or came back: what it holds now is not news.
+pub fn Clipboard.start_over(mut c: Clipboard, mut poll: std.sys.Poller, changes: u64) needs { std.sys.Poll, std.os.Libc } {
+    c.stop_reading(mut poll)
+    c.seen = changes
+    c.unread = true
+    c.here = ""
+}
+
+fn Clipboard.stop_reading(mut c: Clipboard, mut poll: std.sys.Poller) needs { std.sys.Poll, std.os.Libc } {
+    if c.reading.take() is .Some(r) { close(mut poll, r.fd) }
+}
+
+/// It holds something not kept in step: whatever was last is no longer there.
+fn Clipboard.forget(mut c: Clipboard) {
+    c.here = ""
+    c.last = ""
+    c.last_image = .None
+}
+
+/// Start reading what changed, and hand over what programs asked of us.
+/// `token` tells the poller's events of a pipe from others.
+pub fn Clipboard.tend(mut c: Clipboard, mut w: peek.wayland.Wayland, mut poll: std.sys.Poller, token: u64, anyone: bool, images: bool, now: u64)
+    needs { std.sys.Poll, std.os.Libc, peek.sys.C } fails { peek.wayland.Error } {
+    if !c.on { return }
+    while w.seat.next_asked() is .Some(ask) {
+        if std.os.target() is .Linux { std.os.fcntl_nonblocking(ask.0, true) ?? () }
+        let slot = std.sys.Token { raw: token | ask.0.to_u64() }
+        if (try std.sys.Poll.register(mut poll, ask.0, slot, std.sys.Interest.of(.Writable))) is .Err(_) {
+            std.os.close(std.os.from_raw(ask.0)) ?? ()
+            continue
+        }
+        c.writing.push(Writing { fd: ask.0, data: ask.1.clone(), at: 0, until: now + WRITE_WITHIN })
+    }
+    if c.reading is .Some(r) && now >= r.until {
+        c.stop_reading(mut poll)
+        c.forget()
+    }
+    for i in 0..c.writing.len() {
+        if now >= c.writing[i].until {
+            close(mut poll, c.writing[i].fd)
+            c.writing[i].fd = -1
+        }
+    }
+    c.writing.retain({ p => p.fd >= 0 })
+    let quiet = w.seat.changes == c.seen
+    if quiet && !(c.unread && anyone) { return }
+    c.seen = w.seat.changes
+    c.unread = !anyone
+    c.stop_reading(mut poll)
+    if !anyone { return }
+    let Some(kind) = w.seat.holds(images && !quiet) else {
+        c.forget()
+        return
+    }
+    let got = try { peek.seat.read(mut w, kind)? } catch {
+        std.os.Errno { .. } => {
+            c.forget()
+            return
+        },
+        peek.wayland.Error.Lost { why } => fail peek.wayland.Error.Lost { why },
+    }
+    if std.os.target() is .Linux { std.os.fcntl_nonblocking(got, true) ?? () }
+    if (try std.sys.Poll.register(mut poll, got, std.sys.Token { raw: token | got.to_u64() }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.os.close(std.os.from_raw(got)) ?? ()
+        return
+    }
+    c.reading = .Some(Reading { fd: got, kind, quiet, data: std.bytes.Bytes.new(), until: now + READ_WITHIN })
+}
+
+/// A pipe has something, or room, or its other end is gone.
+pub fn Clipboard.moved(mut c: Clipboard, mut poll: std.sys.Poller, fd: i32) -> Option<News> needs { std.sys.Poll, std.os.Libc } {
+    for i in 0..c.writing.len() {
+        if c.writing[i].fd != fd { continue }
+        while c.writing[i].at < c.writing[i].data.len() {
+            let put = try std.os.Libc.write(fd, c.writing[i].data.view_of()[c.writing[i].at..])
+            match put {
+                .Ok(n) => { c.writing[i].at += n.to_u64() },
+                .Err(e) => {
+                    if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return .None }
+                    break
+                },
+            }
+        }
+        close(mut poll, fd)
+        c.writing.retain({ p => p.fd != fd })
+        return .None
+    }
+    let r = c.reading.take() ?? return .None
+    if r.fd != fd {
+        c.reading = .Some(move r)
+        return .None
+    }
+    let most = if r.kind == .Text { MAX_TEXT } else { MAX_IMAGE }
+    let whole = false
+    while r.data.len() <= most {
+        let old = r.data.len()
+        r.data.resize(old + 65536, 0)
+        let got = try std.os.Libc.read(fd, mut r.data.slice_mut(old, old + 65536))
+        let n: u64 = if got is .Ok(n) { n.to_u64() } else { 0 }
+        r.data.truncate(old + n)
+        if got is .Err(e) && (e.code == std.os.EAGAIN || e.code == std.os.EINTR) {
+            c.reading = .Some(move r)
+            return .None
+        }
+        if n == 0 {
+            whole = got is .Ok(_)
+            break
+        }
+    }
+    close(mut poll, fd)
+    if !whole || r.data.len() == 0 {
+        c.forget()
+        return .None
+    }
+    c.arrived(r.kind, r.quiet, r.data)
+}
+
+/// Decide what a clipboard just read means for the viewers.
+fn Clipboard.arrived(mut c: Clipboard, kind: peek.seat.Kind, quiet: bool, data: [u8]) -> Option<News> {
+    if kind == .Text {
+        let text = std.bytes.to_str(data) ?? {
+            c.forget()
+            return .None
+        }
+        c.here = text.clone()
+        if quiet || c.last == text { return .None }
+        c.last = text.clone()
+        c.last_image = .None
+        return .Some(.Text(text))
+    }
+    c.here = ""
+    let hash = std.hash.xxh64(data, 0)
+    if quiet || (c.last_image ?? 0) == hash { return .None }
+    c.last_image = .Some(hash)
+    c.last = ""
+    .Some(.Image(data.to_vec()))
+}
+
+/// Text from a viewer. True when it should be put on the clipboard.
+pub fn Clipboard.take_text(mut c: Clipboard, text: str) -> bool {
+    if !c.on || text.len() == 0 || text.len() > MAX_TEXT { return false }
+    // Already there, perhaps with formatting that the text alone would lose.
+    if same(c.here, text) { return false }
+    c.here = text.clone()
+    c.last = text.clone()
+    c.last_image = .None
+    true
+}
+
+/// An image from a viewer, as PNG. True when it should be put on the clipboard.
+pub fn Clipboard.take_image(mut c: Clipboard, png: [u8]) -> bool {
+    if !c.on || png.len() == 0 || png.len() > MAX_IMAGE { return false }
+    let hash = std.hash.xxh64(png, 0)
+    if (c.last_image ?? 0) == hash { return false }
+    c.last_image = .Some(hash)
+    c.last = ""
+    c.here = ""
+    true
+}
+
+/// Don't overwrite a viewer's clipboard when it joins, or treat an old
+/// image as still present after a local copy while nobody was connected.
+pub fn Clipboard.resume_win(mut c: Clipboard, seq: u64) {
+    if c.seen != seq { c.forget() }
+    c.seen = seq
+    c.attempts = 0
+}
+
+/// On Windows the writer and watcher share one event loop. Record only
+/// successful writes so a busy clipboard never suppresses the next paste.
+pub fn Clipboard.put_win(mut c: Clipboard, kind: peek.seat.Kind, bytes: [u8]) needs { peek.win.Win } {
+    if !(std.os.target() is .Windows) || !c.on || bytes.len() == 0 { return }
+    if kind == .Text {
+        if bytes.len() > MAX_TEXT { return }
+        let text = std.bytes.to_str(bytes) ?? return
+        // Check the current contents, even if no change has been polled yet.
+        let buf: Vec<u8> = Vec.zeroed_u8(MAX_TEXT)
+        let n = peek.win.Win.clip_read_utf8(mut buf)
+        if n > 0 && same(std.bytes.to_str(buf.view_of()[..n.to_u64()]) ?? "", text) { return }
+        if peek.win.Win.clip_write_utf8(bytes) == 0 { return }
+        c.last = text.clone()
+        c.last_image = .None
+    } else {
+        if bytes.len() > MAX_IMAGE { return }
+        let hash = std.hash.xxh64(bytes, 0)
+        if c.last_image is .Some(last) && last == hash { return }
+        let dib = peek.win_clip.dib(bytes) ?? []
+        if peek.win.Win.clip_write_png(bytes, dib) == 0 { return }
+        c.last_image = .Some(hash)
+        c.last = ""
+    }
+    c.seen = peek.win.Win.clip_seq().to_u64()
+    c.attempts = 0
+}
+
+fn Clipboard.missed(mut c: Clipboard, seq: u64) {
+    // The program that changed it may still have it open.
+    c.attempts += 1
+    if c.attempts >= 4 {
+        c.attempts = 0
+        c.seen = seq
+        c.forget()
+    }
+}
+
+fn Clipboard.changed(mut c: Clipboard, seq: u64, kind: peek.seat.Kind, data: [u8]) -> Option<News> {
+    c.attempts = 0
+    c.seen = seq
+    if data.len() == 0 || data.len() > (if kind == .Text { MAX_TEXT } else { MAX_IMAGE }) {
+        c.forget()
+        return .None
+    }
+    c.arrived(kind, false, data)
+}
+
+/// Text takes precedence over a picture of the same selection. Never
+/// request an image unless a visible viewer is subscribed to images.
+pub fn Clipboard.poll_win(mut c: Clipboard, images: bool) -> Option<News> needs { peek.win.Win } {
+    if !(std.os.target() is .Windows) || !c.on { return .None }
+    let seq = peek.win.Win.clip_seq().to_u64()
+    if seq == c.seen { return .None }
+    let buf: Vec<u8> = Vec.zeroed_u8(MAX_TEXT)
+    let n = peek.win.Win.clip_read_utf8(mut buf)
+    if n > 0 { return c.changed(seq, .Text, buf.view_of()[..n.to_u64()]) }
+    if n == -2 { return c.changed(seq, .Text, []) }
+    if n == 0 && images {
+        let dib: [u32; 1] = [0]
+        let empty: Vec<u8> = []
+        let size = peek.win.Win.clip_image(mut empty, mut dib)
+        // Leave room for the DIB header, masks and palette in addition to pixels.
+        let cap = if dib[0] == 0 { MAX_IMAGE } else { peek.win_clip.MAX_DECODED + MAX_TEXT }
+        if size > cap.to_i64() { return c.changed(seq, .Image, []) }
+        if size > 0 {
+            let raw: Vec<u8> = Vec.zeroed_u8(size.to_u64())
+            if peek.win.Win.clip_image(mut raw, mut dib) == size && peek.win.Win.clip_seq().to_u64() == seq {
+                if dib[0] == 0 { return c.changed(seq, .Image, raw) }
+                let png = peek.win_clip.png(raw) ?? []
+                return c.changed(seq, .Image, png)
+            }
+        }
+    }
+    c.missed(seq)
+    .None
+}
+
+/// Keep an image for one viewer to fetch, once, by this id.
+pub fn Clipboard.keep(mut c: Clipboard, id: str, png: Vec<u8>, now: u64) {
+    c.waiting.retain({ p => p.until > now })
+    if c.waiting.len() >= IMAGES_MAX { let _ = try c.waiting.remove(0) }
+    c.waiting.push(Waiting { id: id.clone(), png: png.clone(), until: now + IMAGE_WAITS })
+}
+
+pub fn Clipboard.fetch(mut c: Clipboard, id: str, now: u64) -> Option<Vec<u8>> {
+    c.waiting.retain({ p => p.until > now })
+    for i in 0..c.waiting.len() {
+        if c.waiting[i].id == id { return .Some((try c.waiting.remove(i)).ok()?.png.clone()) }
+    }
+    .None
+}
+
+/// When a pipe has taken too long.
+pub fn Clipboard.due_at(c: Clipboard) -> Option<u64> {
+    let first = std.u64.MAX
+    if c.reading is .Some(r) { first = r.until }
+    for p in c.writing { first = std.num.min(first, p.until) }
+    if first == std.u64.MAX { .None } else { .Some(first) }
+}
+
+test "an echo is not news, and a new copy is" {
+    let c = Clipboard.new(true)
+    assert c.arrived(.Text, true, b"old") is .None && !c.take_text("old")
+    // Read quietly, it was never sent: copied again, it is.
+    assert c.arrived(.Text, false, b"old") is .Some(.Text(t)) && t == "old"
+    assert c.arrived(.Text, false, b"old") is .None
+    assert c.take_text("from there\n") && !c.take_text("from there\r\n")
+    assert c.arrived(.Text, false, b"from there\n") is .None
+    assert c.take_image(b"png") && !c.take_image(b"png") && c.arrived(.Image, false, b"png") is .None
+    assert c.arrived(.Image, false, b"other") is .Some(.Image(_))
+    // The image took the text's place, so the same text is news again.
+    assert c.take_text("from there\n") && c.arrived(.Image, false, b"other") is .Some(_)
+    assert c.arrived(.Text, false, b"\xff") is .None && c.take_text("from there\n")
+    let off = Clipboard.new(false)
+    assert !off.take_text("x") && !c.take_text("")
+}
+
+test "Windows clipboard changes suppress echoes, retry busy reads and enforce limits" {
+    let c = Clipboard.new(true)
+    assert c.take_image(b"image") && c.changed(1, .Image, b"image") is .None
+    c.resume_win(1)
+    assert !c.take_image(b"image")
+    c.resume_win(2)
+    assert c.take_image(b"image")
+    assert c.changed(2, .Text, b"text") is .Some(.Text(_))
+    assert c.changed(3, .Text, b"text") is .None
+    for _ in 0..3 { c.missed(4) }
+    assert c.seen == 3 && c.last == "text"
+    c.missed(4)
+    assert c.seen == 4 && c.last == ""
+    let big: Vec<u8> = Vec.zeroed_u8(MAX_IMAGE + 1)
+    assert c.changed(5, .Image, big.view_of()[..MAX_IMAGE]) is .Some(.Image(_))
+    assert c.changed(6, .Image, big) is .None && c.last_image is .None
+    assert c.changed(7, .Text, big.view_of()[..MAX_TEXT+1]) is .None
+    assert !c.take_image(big)
+}
+
+test "an image is fetched once, in time, and few wait" {
+    let c = Clipboard.new(true)
+    c.keep("a", b"1", 0)
+    assert c.fetch("b", 0) is .None && c.fetch("a", 0) is .Some(_) && c.fetch("a", 0) is .None
+    c.keep("a", b"1", 0)
+    assert c.fetch("a", IMAGE_WAITS) is .None
+    for id in ["1", "2", "3", "4", "5"] { c.keep(id, b"1", 0) }
+    assert c.fetch("1", 0) is .None && c.fetch("2", 0) is .Some(_)
+}

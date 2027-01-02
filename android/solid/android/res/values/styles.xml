@@ -1,0 +1,9 @@
+<resources>
+    <style name="PeekTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0d0d0d</item>
+        <item name="android:windowSplashScreenBackground">#0d0d0d</item>
+        <item name="android:navigationBarColor">#0d0d0d</item>
+        <item name="android:statusBarColor">#0d0d0d</item>
+        <item name="android:colorAccent">#6fd79a</item>
+    </style>
+</resources>

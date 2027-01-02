@@ -40,9 +40,6 @@ add work per frame. A change a user will notice gets a line in
 
 ## Running peek for a test
 
-A peek may already be installed and running on this machine, on port 9182.
-Leave it alone: do not stop it, send it input, or point commands at it.
-
 - Give a test peek a config folder and a port of its own:
 
   ```

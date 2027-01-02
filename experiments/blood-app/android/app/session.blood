@@ -1,0 +1,141 @@
+namespace peek_phone
+
+priv fn configuration(cfg:std.json.Value) -> peek_stream.Config {
+    let quality = peek_stream.quality_of(peek_core.text(cfg,"quality"),peek_core.field(cfg,"quality").as_u64() ?? 0)
+    let resolution:u8 = match peek_core.field(cfg,"scale").as_u64() ?? 0 {
+        1 => 1, 2 => 2, _ => 0,
+    }
+    peek_stream.Config { quality,resolution,bw:peek_core.field(cfg,"bw").as_u64() ?? 0,
+        mon:peek_core.field(cfg,"mon").as_u64() ?? 0,
+        fps:peek_core.field(cfg,"fps").as_u64() ?? 60,
+        soft:peek_core.yes(cfg,"soft"), lossless:peek_core.yes(cfg,"lossless"),
+        images:peek_core.yes(cfg,"clipImages"),stats:peek_core.yes(cfg,"stats"),
+        record:peek_core.yes(cfg,"record") }
+}
+
+
+priv fn chord_value(c: std.json.Value) -> peek_stream.Combo {
+    let d = peek_core.Chord { key:peek_core.text(c,"key") }
+    for m in peek_core.elements(peek_core.field(c,"mods")) { d.mods.push(m.as_str() ?? "") }
+    combo(d)
+}
+
+priv fn key_rules(cfg: std.json.Value, fullscreen: bool) -> peek_stream.Rules {
+    let rules = peek_stream.Rules {}
+    for rule in peek_core.elements(peek_core.field(cfg,"keyMap")) {
+        rules.keys.push((peek_core.text(rule,"from"),peek_core.text(rule,"to")))
+    }
+    for rule in peek_core.elements(peek_core.field(cfg,"shortcuts")) {
+        rules.shortcuts.push(peek_stream.Shortcut { source:chord_value(peek_core.field(rule,"from")),
+            target:chord_value(peek_core.field(rule,"to")) })
+    }
+    let meta = peek_core.text(cfg,"metaKey")
+    if meta == "never" || (meta == "fullscreen" && !fullscreen) { rules.local_codes = ["MetaLeft","MetaRight"] }
+    rules
+}
+
+priv fn connect(mut s: Screen, session: u64, host: str, token: peek_core.Secret, cfg: std.json.Value, on: bool)
+    needs { Host, ui.WindowHost } {
+    let target = peek_stream.remote(host,token.expose(),"",true) ?? { post(mut s,.Desktop(session,.BadToken)); return }
+    let previous = s.stream.id
+    let mon = s.panel.shared.pref(peek_stream.monitor_key(target))
+    let mode = hint(s.owner,peek_stream.cache_key(target))
+    s.tiles = Tiles { url:peek_stream.address(target),enabled:mode!=0 }
+    s.stream = peek_stream.stream(move target,configuration(cfg),peek_stream.Features {
+        video:2, viewport:1, reload:false,storage:true,hint:mode })
+    s.stream.id = previous
+    s.stream.monitor = peek_stream.remembered(mon)
+    s.stream.active = on
+    s.session = session
+    s.panel.open = true
+    s.marked = false
+    s.view = peek_stream.View {}
+    s.keys.rules = key_rules(cfg,false)
+    s.pointer.direct = s.panel.shared.pref("touch") == "direct"
+    layout(mut s,peek_stream.Size {})
+    send(mut s,.Start)
+}
+
+priv fn disconnect(mut s: Screen) needs { Host, ui.WindowHost } {
+    reset(mut s)
+    send(mut s,.Stop)
+    if !s.panel.image.is_none() {
+        let _ = ui.WindowHost.release_image(s.handle,s.panel.image.raw.to_u64())
+        s.panel.image = ui.ImageId.none()
+    }
+    command(s,14,0)
+    s.panel.open = false
+    s.session = 0
+}
+
+priv fn control(mut s: Screen, c: peek_core.StreamCommand) needs { Host, ui.WindowHost } {
+    match c {
+        .Release => { reset(mut s); send(mut s,.Input(r#"{"t":"rel"}"#)) },
+        .Visible {active:on,awake} => send(mut s,.Visibility { active:on,awake }),
+        .Configure(cfg) => {
+            s.keys.rules = key_rules(cfg,s.panel.shared.desktop.fullscreen)
+            send(mut s,.Set(configuration(cfg)))
+        },
+        .Combo(key) => act(mut s,peek_stream.combo(chord_value(key))),
+        .Sas => dock(mut s,.Sas),
+        .Key(code,down) => {
+            if peek_stream.modifier(code) is .Some(_) {
+                if down { dock(mut s,.Latch(code.clone())) }
+            } else if down { dock(mut s,.Down(code.clone())) }
+            else { dock(mut s,.Up) }
+        },
+        .Type(t) => dock(mut s,.Draft(t.clone())),
+        .PairCode => send(mut s,.Input(r#"{"t":"paircode"}"#)),
+        .Watch(names) => {
+            for n in names { send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"view\",\"place\":\"page\"}}")) }
+        },
+        .Provider(n,data) => send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}")),
+        .Audio(on) => {
+            command(s,28,if on { 1 } else { 0 })
+            send(mut s,.Input("{\"t\":\"audio\",\"on\":$on}"))
+        },
+    }
+}
+
+priv fn host_message(mut s: Screen, body: str) needs { Host } {
+    let m = peek_core.json(body)
+    let id = s.session
+    match peek_core.text(m,"t") {
+        "hello" => {
+            let monitors: Vec<(u64,u64)> = []
+            for screen in peek_core.elements(peek_core.field(m,"monitors")) {
+                monitors.push((peek_core.field(screen,"w").as_u64() ?? 0,peek_core.field(screen,"h").as_u64() ?? 0))
+            }
+            post(mut s,.Desktop(id,.Welcome { monitor:peek_core.field(m,"mon").as_u64() ?? 0,monitors:move monitors,
+                view_only:s.stream.view_only,clipboard:s.stream.clipboard,audio:peek_core.yes(m,"audio") }))
+            post(mut s,.Stats(id,.Info(move m)))
+        },
+        "cur" => command(s,25,match peek_core.text(m,"c") { "text" => 1,"none" => 2,_ => 0 }),
+        "blocked" => post(mut s,.Desktop(id,.Blocked(s.stream.blocked))),
+        "paircode" => post(mut s,.Desktop(id,.PairOffer { data:move m,now:Host.wall() })),
+        "from" => post(mut s,.Desktop(id,.Page(peek_core.text(m,"p"),peek_core.field(m,"m")))),
+        "sas" => post(mut s,.Desktop(id,.Sas(peek_core.yes(m,"ok")))),
+        "stat" => post(mut s,.Stats(id,.Host(s.now.to_f64(),move m))),
+        _ => {},
+    }
+}
+
+priv fn report(mut s:Screen,t:peek_stream.Sample) {
+    s.panel.age = s.now-s.panel.opened
+    let tick = totals(t,s.client_us,s.now)
+    s.client_us = 0
+    post(mut s,.Stats(s.session,.Tick(move tick)))
+}
+
+priv fn record(mut s:Screen, done:u64) {
+    // Like StreamTransport, stop the decode clock before queuing paint.
+    // Keep arrival-to-publication separately in the downloadable log.
+    let h = s.frame.head
+    let decode = s.decoded-s.arrived
+    s.client_us += decode
+    peek_core.record_frame(mut s.panel.shared.stats,peek_core.FrameSample {
+        at:s.arrived.to_f64()/1000.0,seq:h.seq.to_u64(),bytes:s.received,w:h.width,h:h.height,
+        rects:h.count,q:h.quality.to_u64(),flags:h.flags.to_u64(),copies:s.frame.copies,stretch:0,
+        host:h.host_us.to_f64()/1000.0,decoded:decode.to_f64()/1000.0,drawn:(done-s.arrived).to_f64()/1000.0,
+        video:peek_stream.video_codec(s.frame),webp:s.frame.moving_webp })
+}

@@ -1,0 +1,134 @@
+namespace peek_stream
+
+priv fn down(mut k: Keyboard, code: str) -> Vec<str> {
+    key(mut k, Key { code: code.clone(), down: true }, 1).messages
+}
+
+priv fn up(mut k: Keyboard, code: str) -> Vec<str> {
+    key(mut k, Key { code: code.clone(), down: false }, 2).messages
+}
+
+priv fn kmsg(code: str, d: u8) -> str { "{\"t\":\"k\",\"c\":\"$code\",\"d\":$d}" }
+
+priv fn editing() -> Shortcut {
+    Shortcut { source: Combo { mods: [.Meta], key: "KeyV" }, target: Combo { mods: [.Ctrl], key: "KeyV" } }
+}
+
+test "all 138 names and both layouts use physical protocol codes" {
+    let k = Keyboard {}
+    let codes: Set<str> = Set.new()
+    for item in KEYS {
+        assert codes.insert(item.0.clone())
+        assert key_label(item.0, .Other) == item.2
+        assert down(mut k, item.0) == [kmsg(item.0, 1)]
+        assert up(mut k, item.0) == [kmsg(item.0, 0)]
+    }
+    for rows in [main_keys(), fn_keys()] {
+        assert rows.len() == 5
+        for row in rows { for cap in row { assert cap.code == "" || codes.contains(cap.code) } }
+    }
+    assert key_label("OSRight", .Apple) == "Right Cmd"
+    assert key_label("MetaLeft", .Windows) == "Left Win" && key_label("AltRight", .Apple) == "Right Option"
+    assert key_label("NotAKey", .Other) == "NotAKey" && key_label("ArrowLeft", .Other) == "←"
+    assert combo_label(Combo { key: "KeyZ", mods: [.Shift,.Ctrl,.Shift] }, .Other) == "Ctrl+Shift+Z"
+}
+
+test "remaps are one step, repeats use the held mapping, duplicate press recovers lost up" {
+    let k = Keyboard { rules: Rules { keys: [("KeyA","KeyB"),("KeyB","KeyC")] } }
+    assert down(mut k, "KeyA") == [kmsg("KeyB",1)]
+    assert key(mut k, Key { code: "KeyA", down: true, repeat: true }, 1).messages == [kmsg("KeyB",1)]
+    assert down(mut k, "KeyA") == [kmsg("KeyB",0), kmsg("KeyB",1)]
+    assert up(mut k, "KeyA") == [kmsg("KeyB",0)]
+    assert up(mut k, "KeyB") == [kmsg("KeyC",0)]
+}
+
+test "waiting modifiers tap alone, flush in order and release on lost flags without tapping" {
+    let k = Keyboard { rules: Rules { shortcuts: [editing()] } }
+    assert down(mut k, "MetaLeft").len() == 0
+    assert down(mut k, "MetaLeft").len() == 0
+    assert up(mut k, "MetaLeft") == [kmsg("MetaLeft",1),kmsg("MetaLeft",0)]
+    let _ = down(mut k, "MetaLeft")
+    assert down(mut k, "KeyA") == [kmsg("MetaLeft",1), kmsg("KeyA",1)]
+    let a = Actions {}
+    sync_keys(mut k, [], "", false, mut a)
+    assert a.messages == [kmsg("MetaLeft",0)]
+    let _ = down(mut k, "MetaLeft")
+    sync_keys(mut k, [], "", false, mut a)
+    assert a.messages.len() == 1
+}
+
+test "shortcut modifiers are distinct, release in reverse, and transfer to physical owners" {
+    let rule = Shortcut { source: Combo { key: "KeyX" }, target: Combo { key: "KeyY", mods: [.Alt,.Ctrl,.Alt] } }
+    let k = Keyboard { rules: Rules { shortcuts: [move rule] } }
+    assert down(mut k, "KeyX") == [kmsg("AltLeft",1), kmsg("ControlLeft",1), kmsg("KeyY",1)]
+    assert up(mut k, "KeyX") == [kmsg("KeyY",0), kmsg("ControlLeft",0), kmsg("AltLeft",0)]
+    let _ = down(mut k, "KeyX")
+    assert down(mut k, "AltLeft").len() == 0
+    assert up(mut k, "KeyX") == [kmsg("KeyY",0), kmsg("ControlLeft",0)]
+    assert up(mut k, "AltLeft") == [kmsg("AltLeft",0)]
+}
+
+test "local shortcuts, Cmd up releases keys, and remapped physical Cmd still cleans up" {
+    let k = Keyboard { rules: Rules { mac: true, local_codes: ["MetaLeft"], shortcuts: [editing()] } }
+    assert down(mut k, "MetaLeft").len() == 0
+    assert kept_here(k, "KeyR") && !kept_here(k, "KeyV") && !kept_here(k, "ShiftLeft")
+    assert key(mut k, Key { code: "KeyR", down: true }, 0).browser
+    assert down(mut k, "KeyV") == [kmsg("ControlLeft",1),kmsg("KeyV",1)]
+    assert up(mut k, "MetaLeft") == [kmsg("KeyV",0),kmsg("ControlLeft",0)]
+    k.rules.keys = [("MetaLeft","ControlLeft")]
+    assert down(mut k, "MetaLeft") == [kmsg("ControlLeft",1)]
+    let _ = down(mut k, "KeyX")
+    assert up(mut k, "MetaLeft") == [kmsg("ControlLeft",0), kmsg("KeyX",0)]
+}
+
+test "Windows AltGr filters the fake Ctrl and delayed repeats, real Ctrl settles before keys or click" {
+    let k = Keyboard { rules: Rules { altgr: true } }
+    assert down(mut k, "ControlLeft").len() == 0
+    assert key(mut k, Key { code: "AltRight", graph: true, down: true }, 20).messages == [kmsg("AltRight",1)]
+    assert key(mut k, Key { code: "ControlLeft", repeat: true, down: true }, 21).messages.len() == 0
+    assert up(mut k, "ControlLeft").len() == 0
+    assert up(mut k, "AltRight") == [kmsg("AltRight",0)]
+    let _ = down(mut k, "ControlLeft")
+    assert down(mut k, "KeyA") == [kmsg("ControlLeft",1), kmsg("KeyA",1)]
+    let _ = reset_keys(mut k)
+    let _ = down(mut k, "ControlLeft")
+    assert key_tick(mut k, 100).messages.len() == 0
+    assert key_tick(mut k, 101).messages == [kmsg("ControlLeft",1)]
+    let _ = reset_keys(mut k)
+    let _ = down(mut k, "ControlLeft")
+    assert up(mut k, "ControlLeft") == [kmsg("ControlLeft",1), kmsg("ControlLeft",0)]
+}
+
+test "Cmd paste kept here or remapped, held across pastes, custom remap wins" {
+    for remap in [false,true] {
+        let k = Keyboard { rules: Rules { mac: true, local_codes: ["MetaRight"] } }
+        if remap { k.rules.shortcuts.push(editing()) }
+        let _ = down(mut k, "MetaRight")
+        for _ in 0..2u64 {
+            assert key(mut k, Key { code: "KeyV", down: true, held: .Some([.Meta]), clipboard: true }, 3).browser
+            let a = paste(mut k, "hi")
+            assert a.messages == [r#"{"t":"clip","s":"hi"}"#, kmsg("ControlLeft",1),kmsg("KeyV",1),kmsg("KeyV",0),kmsg("ControlLeft",0)]
+            assert up(mut k, "KeyV").len() == 0
+        }
+        assert up(mut k, "MetaRight").len() == 0
+    }
+    let k = Keyboard { rules: Rules { mac: true, shortcuts: [editing()] } }
+    k.rules.shortcuts[0].target = Combo { key: "Insert", mods: [.Shift] }
+    let _ = down(mut k, "MetaLeft")
+    let _ = key(mut k, Key { code: "KeyV", down: true, held: .Some([.Meta]), clipboard: true }, 3)
+    assert key_tick(mut k, 303).messages == [kmsg("ShiftLeft",1),kmsg("Insert",1),kmsg("Insert",0),kmsg("ShiftLeft",0)]
+}
+
+test "dock modifiers, repeat, text and SAS" {
+    let k = Keyboard {}
+    let _ = dock(mut k, .Latch("ShiftLeft"), 0)
+    let _ = dock(mut k, .Lock("ControlRight"), 1)
+    let _ = dock(mut k, .Down("KeyA"), 2)
+    assert key_tick(mut k, 402).schedule == .Some(447)
+    assert dock(mut k, .Up, 450).messages == [kmsg("KeyA",0),kmsg("ShiftLeft",0)]
+    assert dock(mut k, .Release, 460).messages == [kmsg("ControlRight",0)]
+    assert dock(mut k, .Draft(""), 0).messages == [kmsg("Enter",1),kmsg("Enter",0)]
+    assert dock(mut k, .Draft("hi\""), 0).messages == [r#"{"t":"type","s":"hi\""}"#]
+    assert dock(mut k, .Sas, 0).messages == [r#"{"t":"sas"}"#]
+    assert built_in(true).len() == 7 && built_in(false).len() == 4
+}

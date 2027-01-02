@@ -1,0 +1,80 @@
+/// The browser's side: the saved list, requests and the address bar, around the shared state.
+namespace peek_shared
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props { pub nothing: bool = false }
+
+pub struct Page {
+    pub shared: State = State {}
+    asked: Vec<(web.RequestId, u64)> = []
+}
+
+@derive(Eq)
+struct Place { slug: str }
+
+impl web.Route for Place {
+    fn parse(path: str) -> Option<Self> {
+        .Some(Place { slug: path.strip_prefix("/screen/") ?? "" })
+    }
+    fn href(r: Self) -> str { if r.slug.is_empty() { "/" } else { "/screen/${r.slug}" } }
+}
+
+pub enum PageMsg {
+    Shared(Msg)
+    Reply(web.RequestId, bool)
+    Went(Place)
+}
+
+priv fn run(mut p: Page, move effects: Vec<Effect>, mut c: web.Cmds<PageMsg>) {
+    for e in effects {
+        match e {
+            .Probe { index } => {
+                let id = c.fetch(web.Request { url: "https://${p.shared.machines[index].host}/.well-known/peek", timeout_ms: 4000u32 })
+                p.asked.push((id, index))
+            },
+            // client/src/connection.ts would start here, on a canvas of its own.
+            .Desktop { index } => c.set_doc_attr("data-desktop", "${index}"),
+        }
+    }
+}
+
+priv fn on(mut p: Page, move m: PageMsg, mut c: web.Cmds<PageMsg>) {
+    let shared: Msg = match m {
+        .Shared(s) => s,
+        .Reply(id, up) => {
+            let found: Option<u64> = .None
+            for (asked, index) in p.asked { if asked == id { found = .Some(index) } }
+            if found is .Some(index) { .Answered { index, up } } else { .Nothing }
+        },
+        .Went(place) => {
+            let at = -1
+            for i in 0u64..p.shared.machines.len() { if slug(p.shared.machines[i]) == place.slug { at = i.to_i32() } }
+            if at >= 0 { .Open { index: at } } else { .Leave }
+        },
+    }
+    let effects = update(mut p.shared, move shared)
+    run(mut p, move effects, mut c)
+}
+
+priv fn draw(p: Page, mut v: web.View<PageMsg>) {
+    v.scope("list", |move m: Msg| -> PageMsg { .Shared(move m) }) { mut v =>
+        if p.shared.open < 0 { draw_machines(p.shared, mut v) } else {
+            v.cls("div", "panel") { v => v.link("/", class: "tb") { v => v.text(p.shared.machines[p.shared.open.to_u64()].name) } }
+        }
+    }
+}
+
+pub fn app() -> web.App<Page, PageMsg, Props> {
+    web.App.from("machines", |move _p: Props| Page {}, draw, on)
+        .on_mount(|mut _p, _env, mut c| c.storage_get("spike-machines"))
+        .listen(|_p, mut sub| {
+            sub.storage("spike-machines") { move found => .Shared(.Saved(found ?? "")) }
+            sub.responses { id, move r => .Reply(id, r is .Ok(ok) && ok.status == 200u16) }
+            sub.route<Place, PageMsg> { move r => .Went(move r) }
+        })
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out)
+}

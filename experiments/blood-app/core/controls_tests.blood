@@ -1,0 +1,156 @@
+namespace peek_core
+
+test "key capture only applies to the settings scope where it began" {
+    let s = loaded("/")
+    let _ = update(mut s,.Settings("keyboard","first"))
+    let _ = update(mut s,.Capture("keyMap"))
+    let old = s.recording
+    let _ = update(mut s,.Settings("keyboard","second"))
+    let rule = json(r#"{"from":"KeyA","to":"KeyB"}"#)
+    assert update(mut s,.Captured(old,rule.clone())).is_empty()
+    let _ = update(mut s,.Capture("keyMap"))
+    let _ = update(mut s,.Captured(s.recording,rule.clone()))
+    assert field(s.settings.resolve("first"),"keyMap").len() == 0
+    assert field(s.settings.resolve("second"),"keyMap").len() == 1
+}
+
+test "pair code expires, draft clears on send and provider refusals last until next view" {
+    let s = loaded("/screen/desk")
+    let id = s.desktop.session
+    let _ = update(mut s,.Desktop(id,.Live))
+    let qr = update(mut s,.Desktop(id,.PairOffer { data:json(r#"{"code":"1234-ABCD-5678","expires":10,"host":"desk.home.ts.net","own":"https://desk.home.ts.net/#code=1234-ABCD-5678"}"#),now:200 }))
+    assert qr[0] is .Qr(_,_) && s.desktop.offer_left == 10
+    let _ = update(mut s,.Timer(s.desktop.offer_timer,10200))
+    assert s.desktop.offer_code.is_empty()
+    let _ = update(mut s,changed(.Draft,"a line"))
+    let send = update(mut s,.Control(.SendDraft))
+    assert send[0] is .Stream(_, .Type("a line")) && s.desktop.draft.is_empty()
+    let _ = update(mut s,.Desktop(id,.Page("jobs",json(r#"{"t":"error","why":"view-only"}"#))))
+    assert field(s.desktop.pages,"jobs").encode().contains("error")
+    let _ = update(mut s,.Desktop(id,.Page("jobs",json(r#"{"t":"view","place":"page","view":{"items":[{"kind":"text","text":"ready"}]}}"#))))
+    assert field(s.desktop.pages,"jobs").encode().contains("ready")
+    let _ = update(mut s,.Desktop(id,.Lost(1)))
+    assert s.desktop.pages.is_null()
+}
+
+test "stale clipboard and scanner results cannot act on new forms" {
+    let s = State {}
+    let _ = update(mut s,.Copy)
+    let old = s.copy_id
+    let _ = update(mut s,.Copy)
+    let _ = update(mut s,.Copied(old,true))
+    assert !s.copied
+    let _ = update(mut s,.Copied(s.copy_id,true))
+    assert s.copied
+    let _ = update(mut s,.Timer(s.copy_id,0))
+    assert !s.copied
+    let _ = update(mut s,.Pair(.Scan))
+    let scan = s.pairing.scan
+    let _ = update(mut s,.Pair(.Cancel))
+    assert update(mut s,.Pair(.Scanned(scan,"https://x.test/?host=desk.test#code=123"))).is_empty()
+}
+
+test "a late confirmation cannot authorize a different question" {
+    let s = loaded("/")
+    let _ = update(mut s,.Forget("first"))
+    let first = s.confirm_id
+    let _ = update(mut s,.Back(""))
+    let _ = update(mut s,.Forget("second"))
+    assert first != s.confirm_id && first != 0
+    assert update(mut s,.Confirm(first,true)).is_empty()
+    assert s.machines.len() == 2 && !s.confirm.is_empty()
+    let _ = update(mut s,.Confirm(s.confirm_id,true))
+    assert s.machines.len() == 1 && s.machines[0].id == "first"
+}
+
+test "Android initial checks wait until the list stays visible and Back unwinds overlays first" {
+    let s = State.new(.Android,true,"https://peek.peculiarnewbie.com","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-machines",SAVED.clone())],path:"/",search:"",hash:"" })
+    let timer = s.app.look
+    assert timer != 0 && !s.app.checking
+    let _ = update(mut s,.External("https://peek.peculiarnewbie.com/screen/desk",false))
+    assert update(mut s,.Timer(timer,2500)).is_empty() && !s.app.checking
+    let _ = update(mut s,.Settings("general","first"))
+    let _ = update(mut s,.Back(""))
+    assert s.section.is_empty() && s.current == "first"
+    let _ = update(mut s,.Back(""))
+    assert s.current.is_empty() && !can_go_back(s)
+    let _ = update(mut s,.Timer(s.app.look,5000))
+    assert s.app.checking
+}
+
+test "Stats watches the current page providers only while active" {
+    let s = loaded("/screen/desk")
+    let _ = update(mut s,.Desktop(s.desktop.session,.Live))
+    let _ = update(mut s,.Preference("stats","open"))
+    assert s.desktop.watching == ["jobs"]
+    let _ = update(mut s,.Hidden(true))
+    assert s.desktop.watching.is_empty()
+    let _ = update(mut s,.Hidden(false))
+    assert s.desktop.watching == ["jobs"]
+    let _ = update(mut s,.Go("/screen/desk/files"))
+    assert s.desktop.watching.is_empty()
+}
+
+test "remember the active monitor size on its own socket and discard stale messages after a direct key change" {
+    let s = State.new(.Direct,false,"http://192.168.0.2:9182","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-token","old")],path:"/",search:"",hash:"" })
+    let session = s.desktop.session
+    let hello = update(mut s,.Desktop(session,.Welcome { monitor:1,monitors:[(800,600),(1920,1080)],view_only:true,clipboard:false,audio:false }))
+    assert hello[0] is .Save("peek-mon-size:ws://192.168.0.2:9182/ws",size) && size.expose() == "1920x1080"
+    let effects = update(mut s,.Fragment("#new"))
+    assert effects[0] is .Navigate("/",true) && effects[1] is .Disconnect(_) && effects[2] is .ClearTiles("")
+    assert update(mut s,.Desktop(session,.BadToken)).is_empty() && !s.pairing.open
+}
+
+test "scanning refuses foreign pairing origins, stays open and then accepts a local code" {
+    let s = State.new(.Hosted,false,"https://peek.example","")
+    let _ = update(mut s,.CanScan(true))
+    let _ = update(mut s,.Pair(.Scan))
+    let id = s.pairing.scan
+    assert update(mut s,.Pair(.Scanned(id,"https://other.example/pair?host=box.test#code=123"))).is_empty()
+    assert s.pairing.scan == id && s.pairing.request == 0
+    let effects = update(mut s,.Pair(.Scanned(id,"https://peek.example/pair?host=box.test#code=123")))
+    assert effects[0] is .StopScan && effects[1] is .Http(r) && r.host == "box.test"
+}
+
+test "pairing help distinguishes missing Serve, the machine page, the site and failure" {
+    let s = loaded("/screen/desk")
+    let id = s.desktop.session
+    let _ = update(mut s,.Desktop(id,.Live))
+    let data = json(r#"{"code":"1234-ABCD-5678","expires":90,"serve_unset":true}"#)
+    let result = update(mut s,.Desktop(id,.PairOffer { data:data.clone(),now:1000 }))
+    assert result.len() == 1 && result[0] is .After(_,_) && s.desktop.offer_help.contains("Serve is not set up on Desk")
+    let prior = s.desktop.offer_timer
+    put(mut data,"host",string("desk.home.ts.net"))
+    put(mut data,"own",string("https://desk.home.ts.net/#code=1234-ABCD-5678"))
+    put(mut data,"web",string("https://peek.example.test"))
+    put(mut data,"link",string("https://peek.example.test/pair?host=desk.home.ts.net&name=Desk#code=1234-ABCD-5678"))
+    let qr = update(mut s,.Desktop(id,.PairOffer { data:data.clone(),now:2000 }))
+    assert qr[0] is .Qr(_,link) && link.expose() == text(data,"link")
+    assert s.desktop.offer_help.contains("https://peek.example.test") && !s.desktop.offer_help.contains("#code")
+    assert update(mut s,.Timer(prior,91000)).is_empty() && s.desktop.offer_left == 90
+    let _ = update(mut s,.Desktop(id,.PairOffer { data:json(r#"{"error":"secret"}"#),now:92000 }))
+    assert s.desktop.offer_left == 0 && !s.desktop.offer_help.contains("secret")
+}
+
+test "the codec overlay is off by default, toggles from Stats and reaches the live page" {
+    let s = loaded("/screen/desk")
+    assert !yes(config(s),"codecs")
+    assert stats_view(s).codecs is .Some(off) && !off.selected
+    for on in [true,false] {
+        let b = stats_view(s).codecs ?? { assert false; return }
+        let out = update(mut s,b.msg)
+        let sent = false
+        for e in out { if e is .Stream(id,.Configure(cfg)) && id == s.desktop.session { sent = yes(cfg,"codecs") == on && has(cfg,"codecs") } }
+        assert sent && saved_value(out,"codec-overlay") == (if on { "1" } else { "0" })
+        assert yes(config(s),"codecs") == on
+        assert stats_view(s).codecs is .Some(now) && now.selected == on
+    }
+    assert yes(config(restored([("peek-codec-overlay","1")])),"codecs")
+    s.android = true
+    let _ = update(mut s,.Preference("codec-overlay","1"))
+    assert !yes(config(s),"codecs") && stats_view(s).codecs is .None
+}

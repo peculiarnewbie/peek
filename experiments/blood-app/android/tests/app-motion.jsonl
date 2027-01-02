@@ -1,0 +1,12 @@
+{"mode": "scroll", "run": 0, "name": "peek", "frames": 105, "mean": 42.3, "median": 44.51, "cpu": 38.38, "pss": 265547, "buffers": 106, "interval": 41.96}
+{"mode": "scroll", "run": 0, "name": "blood", "frames": 105, "mean": 11.15, "median": 7.22, "cpu": 13.52, "pss": 253833, "buffers": 54, "interval": 20.69}
+{"mode": "scroll", "run": 1, "name": "blood", "frames": 105, "mean": 10.9, "median": 7.55, "cpu": 12.57, "pss": 276346, "buffers": 55, "interval": 20.0}
+{"mode": "scroll", "run": 1, "name": "peek", "frames": 105, "mean": 40.16, "median": 39.71, "cpu": 36.95, "pss": 266005, "buffers": 106, "interval": 40.49}
+{"mode": "scroll", "run": 2, "name": "peek", "frames": 105, "mean": 38.21, "median": 38.16, "cpu": 34.95, "pss": 265442, "buffers": 106, "interval": 37.97}
+{"mode": "scroll", "run": 2, "name": "blood", "frames": 105, "mean": 10.69, "median": 7.75, "cpu": 12.48, "pss": 295231, "buffers": 56, "interval": 18.72}
+{"mode": "video", "run": 0, "name": "peek", "frames": 104, "mean": 73.61, "median": 75.28, "cpu": 68.65, "pss": 252895, "buffers": 129, "interval": 60.14}
+{"mode": "video", "run": 0, "name": "blood", "frames": 104, "mean": 26.69, "median": 24.32, "cpu": 24.62, "pss": 287818, "buffers": 104, "interval": 25.82}
+{"mode": "video", "run": 1, "name": "blood", "frames": 104, "mean": 42.24, "median": 41.2, "cpu": 34.62, "pss": 232597, "buffers": 104, "interval": 41.8}
+{"mode": "video", "run": 1, "name": "peek", "frames": 104, "mean": 72.09, "median": 75.97, "cpu": 67.12, "pss": 253014, "buffers": 129, "interval": 59.33}
+{"mode": "video", "run": 2, "name": "peek", "frames": 104, "mean": 72.37, "median": 75.29, "cpu": 67.6, "pss": 252599, "buffers": 129, "interval": 58.94}
+{"mode": "video", "run": 2, "name": "blood", "frames": 104, "mean": 43.76, "median": 41.56, "cpu": 36.83, "pss": 232968, "buffers": 104, "interval": 43.26}

@@ -1,0 +1,132 @@
+/// WebSocket framing (RFC 6455), the server's half: frames in are masked,
+/// frames out are not. Blood's http package reads and writes them.
+namespace peek.ws
+
+/// The next piece of a message.
+pub const MORE: u8 = http.WS_OPCODE_CONTINUATION
+pub const TEXT: u8 = http.WS_OPCODE_TEXT
+pub const BINARY: u8 = http.WS_OPCODE_BINARY
+pub const CLOSE: u8 = http.WS_OPCODE_CLOSE
+pub const PING: u8 = http.WS_OPCODE_PING
+pub const PONG: u8 = http.WS_OPCODE_PONG
+
+/// `Sec-WebSocket-Accept` for a client's key, or "" if it is not 16 bytes in base64.
+pub fn accept(key: str) -> str { http.websocket_accept_key(key) }
+
+/// Append the head of an unfragmented message of `len` bytes, for a payload
+/// that follows in parts: the package only writes one it is given whole.
+pub fn push_head(mut out: std.bytes.Bytes, opcode: u8, len: u64) {
+    out.push_byte(0x80 | opcode)
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+}
+
+pub fn push_message(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut out, true, opcode, payload, .None)
+}
+
+pub fn push_close(mut out: std.bytes.Bytes, code: u16, why: str) {
+    push_head(mut out, CLOSE, why.len() + 2)
+    out.push_u16_be(code)
+    out.push_str(why)
+}
+
+pub struct Frame {
+    fin: bool
+    opcode: u8
+    payload: Vec<u8>
+    /// Bytes of the buffer it took.
+    size: u64
+}
+
+pub enum Next {
+    Frame(Frame)
+    Partial
+    /// Not a frame a client may send: close the connection.
+    Bad
+}
+
+/// The frame at the start of `buf`, with its mask taken off.
+pub fn next(buf: [u8], max: u64) -> Next {
+    // The package leaves the mask to its caller. Two bytes show that it is
+    // missing, or that a control frame is too long: wait for no more.
+    if buf.len() >= 2 && (buf[1] & 0x80 == 0 || (buf[0] & 15 >= CLOSE && buf[1] & 0x7f > 125)) { return .Bad }
+    match http.ws_decode_frame(buf, max) {
+        .Incomplete => .Partial,
+        .Frame { frame, consumed } => .Frame(Frame { fin: frame.fin, opcode: frame.opcode, payload: move frame.payload, size: consumed }),
+        .TooLarge { .. } | .Malformed => .Bad,
+    }
+}
+
+test "the accept key matches the RFC's example" {
+    assert accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert accept("") == "" && accept("a") == ""
+}
+
+test "a masked frame is read, and an unmasked one refused" {
+    // RFC 6455 5.7: a single-frame masked text message, "Hello".
+    let hello: Vec<u8> = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"
+    match next(hello, 100) {
+        .Frame(f) => {
+            assert f.fin && f.opcode == TEXT && f.size == 11
+            assert std.text.from_utf8_lossy(f.payload) == "Hello"
+        },
+        _ => assert false,
+    }
+    assert next(hello.view_of()[..10], 100) is .Partial
+    assert next(hello, 4) is .Bad
+    let plain: Vec<u8> = b"\x81\x05Hello"
+    assert next(plain, 100) is .Bad
+}
+
+test "heads use the shortest length" {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, BINARY, 125)
+    push_head(mut out, BINARY, 126)
+    push_head(mut out, BINARY, 65536)
+    assert out.len() == 2 + 4 + 10
+    assert out.byte(1) == 125 && out.byte(3) == 126 && out.byte(7) == 127
+}
+
+test "frames no browser sends are refused, from as few bytes as show it" {
+    let none: Vec<Vec<u8>> = [
+        b"\x81\x05", // unmasked, before its payload
+        b"\x82\x7f",
+        b"\xc1\x80\0\0\0\0", // a reserved bit
+        b"\x83\x80\0\0\0\0", // an unknown opcode
+        b"\x09\x80\0\0\0\0", // a fragmented ping
+        b"\x89\xfe", // a ping over 125 bytes
+        b"\x82\xfe\0\x05", // 5 in the 16-bit length
+        b"\x82\xff\0\0\0\0\0\0\xff\xff", // 65535 in the 64-bit one
+        b"\x82\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+        b"\x88\x81\0\0\0\0\x03", // half a close code
+        b"\x88\x82\0\0\0\0\x03\xed", // 1005, never on the wire
+        b"\x81\x81\0\0\0\0\xff", // text that is not UTF-8
+    ]
+    for bytes in none { assert next(bytes, 1000) is .Bad }
+}
+
+test "every payload length survives the trip, whatever its mask" {
+    for len in [0u64, 1, 31, 32, 125, 126, 255, 257, 65535, 65536] {
+        let sent: Vec<u8> = Vec.zeroed_u8(len)
+        for i in 0..len { sent[i] = (i * 7 % 251).to_u8() }
+        let wire = http.ws_encode_frame(true, BINARY, sent, .Some([1, 0x80, 0xff, 0]))
+        assert next(wire, len) is .Frame(f) && f.fin && f.opcode == BINARY && f.size == wire.len() && f.payload == sent
+        assert next(wire.view_range(0, wire.len() - 1), len) is .Partial
+        if len > 0 { assert next(wire, len - 1) is .Bad }
+        // What goes out whole has the same head as what goes out in parts.
+        let whole = std.bytes.Bytes.new()
+        let parts = std.bytes.Bytes.new()
+        push_message(mut whole, BINARY, sent)
+        push_head(mut parts, BINARY, len)
+        parts.push_bytes(sent)
+        assert whole.view_of() == parts.view_of()
+    }
+}

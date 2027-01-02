@@ -1,0 +1,7 @@
+Package {
+    name: "peek_core"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

@@ -1,0 +1,13 @@
+mode,process,list_ms,second_tap_ms,dispatch_ms,socket_ms,draw_ms,desktop_ms,resolution
+direct,cold,,,374,444,552,670,960x540
+direct,return,,,92,144,255,472,960x540
+direct,cold,,,348,400,502,580,960x540
+direct,return,,,96,169,233,464,960x540
+direct,cold,,,350,409,554,625,960x540
+direct,return,,,93,153,220,463,960x540
+normal,cold,574,1048,69,107,182,202,960x540
+normal,return,460,1050,69,100,135,154,960x540
+normal,cold,645,1049,58,107,137,157,960x540
+normal,return,431,1050,58,82,123,142,960x540
+normal,cold,601,1049,63,108,143,163,960x540
+normal,return,439,1054,62,88,127,146,960x540

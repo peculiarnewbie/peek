@@ -1,0 +1,15 @@
+namespace peek_shared
+
+test "a tap on a machine opens its desktop" {
+    let s = Phone {}
+    let _ = update(mut s.shared, .Saved("A\ta.ts.net\nB\tb.ts.net\n"))
+    let scene = ui.Scene.open<Msg>(128, 400.0, 800.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step(s, mut shell, ui.OutlineText {})
+    let .Some(r) = scene.rect_of(ui.key("page").child("body").child("cards").index(1u64).child("open")) else { assert false; return }
+    assert std.f32.abs(r.w - 368.0) < 0.01
+    scene.input(mut s, .Down { x: r.x + 20.0, y: r.y + 20.0 })
+    scene.input(mut s, .Up { x: r.x + 20.0, y: r.y + 20.0 })
+    assert s.shared.open == 1 && s.effects == [Effect.Desktop { index: 1 }]
+}

@@ -22,7 +22,7 @@ import { createSignal } from 'solid-js';
 //   machine that sent it.
 import { createStore, reconcile } from 'solid-js';
 import { machines, reach, updateMachine, type Machine } from './hosted';
-import { store } from './util';
+import { askConfirm, store } from './util';
 import { ask, type Answer } from './provider-request';
 import { clean, type Item, type View } from './view-model';
 export type { ButtonItem, Item, MetersItem, OpenItem, TextItem, ThumbnailItem, TilesItem, View } from './view-model';
@@ -317,7 +317,8 @@ export async function press(on: Machine, shown: Shown) {
   if (item.kind !== 'button' || item.disabled) return;
   const key = `${from.id}/${provider}`;
   const pending = requests.get(key);
-  if (pressing[on.id] || (pending && !pending.read) || (item.confirm && !confirm(item.confirm))) return;
+  if (pressing[on.id] || (pending && !pending.read)) return;
+  if (item.confirm && !(await askConfirm(item.confirm))) return;
   cancel(key);
   const request = {};
   requests.set(key, request);

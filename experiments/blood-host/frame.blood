@@ -1,0 +1,1023 @@
+/// Frame messages, as the client's `decodeFrame` reads them. The layout is
+/// described at `frame_message` in src/engine.rs.
+namespace peek.frame
+
+const TILE: u64 = 64
+/// Bytes before the first rectangle.
+pub const HEADER: u64 = 17
+/// Where the host's own time goes, filled in when the message is sent.
+pub const TIME_AT: u64 = 11
+
+const FULL_CHROMA: u8 = 1
+const REFINE: u8 = 2
+/// Encoded smaller than the canvas, to be stretched.
+const SOFT: u8 = 4
+/// Each rectangle says its format.
+const FORMATS: u8 = 8
+/// Copies within the canvas come first,
+const COPIES: u8 = 16
+/// then recalls from the tile atlas and what to keep in it.
+const RECALLS: u8 = 32
+const FMT_JPEG: u8 = 0
+const FMT_WEBP: u8 = 1
+const FMT_STRIPPED: u8 = 2
+const FMT_PALETTE: u8 = 3
+pub const FMT_VIDEO: u8 = 4
+
+/// Rows of screen pixels in one JPEG, so a big change is encoded in parallel.
+const CHUNK_TILES: u64 = 4
+const MAX_PALETTE: u64 = 16
+
+/// A rectangle of whole tiles, in tiles.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+/// What a frame draws, besides how (`peek.link.Params`).
+pub struct Work {
+    /// Copies within the picture, done first.
+    moves: Vec<peek.screen.Move>
+    /// Tiles to recall from the viewer's atlas.
+    hits: Vec<peek.cache.Op>
+    /// Tiles to encode.
+    tiles: Vec<bool>
+    /// `peek.cache.hash` of those where it is known, else 0.
+    hashes: Vec<u64>
+    /// Optional sustained moving hot region to encode as inter-frame video.
+    /// Its changed tiles stay in `tiles`, and go as such if no video does.
+    video_rect: Option<Span> = .None
+    /// Measured link throughput in bytes/sec for video bitrate capping.
+    video_bps: Option<f64> = .None
+}
+
+/// What a viewer already has that later frames can lean on.
+pub struct Shared {
+    /// Of the atlas in its page's memory, and once it has said what that holds,
+    /// of the browser's file, which takes the atlas's place at full size.
+    caches: Vec<peek.cache.Cache>
+    /// JPEG tables sent whole once: quality, doubled, plus full chroma.
+    tables: Vec<u32>
+    /// Those to encode what moves with, one for each quality used so far.
+    fast: Vec<peek.jpeg.Tables>
+}
+
+pub fn Shared.new() -> Shared { Shared { caches: [peek.cache.Cache.new(peek.cache.ATLAS, 1)], tables: [], fast: [] } }
+
+/// Which cache a frame uses.
+pub fn Shared.which(s: Shared, v: peek.link.View) -> u64 { if s.caches.len() == 2 && v.scale == 1 { 1 } else { 0 } }
+
+/// Where in `fast` the tables of a quality are.
+fn Shared.for_quality(mut s: Shared, quality: u32) -> Option<u64> {
+    for i in 0..s.fast.len() { if s.fast[i].quality == quality { return .Some(i) } }
+    s.fast.push(peek.jpeg.Tables.new(quality) ?? return .None)
+    .Some(s.fast.len() - 1)
+}
+
+pub struct Built {
+    bytes: std.bytes.Bytes
+    /// Tiles drawn with loss, which owe a sharp pass.
+    lossy: Vec<bool>
+    /// The inter-frame packet it carries over `Work.video_rect`.
+    video: Option<Packet> = .None
+    /// It carries moving tiles as lossy WebP.
+    webp: bool = false
+}
+
+/// What the stats count of an inter-frame packet.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    codec: u8
+    key: bool
+    bytes: u64
+}
+
+pub fn Span.has(r: Span, t: u64, cols: u64) -> bool {
+    let (x, y) = (t % cols, t / cols)
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+@derive(Copy)
+struct Job {
+    at: Span
+    exact: bool
+    /// A JPEG that brings its tables.
+    whole: bool = true
+}
+
+struct Part {
+    fmt: u8
+    data: Vec<u8>
+}
+
+/// Maximum uncoalesced rectangles before falling back to one coarse span per row,
+/// matching `MAX_RECTS` in src/engine.rs.
+const MAX_RECTS: u64 = 48
+
+fn span_union(a: Span, b: Span) -> Span {
+    let x0 = std.num.min(a.x, b.x)
+    let y0 = std.num.min(a.y, b.y)
+    let x1 = std.num.max(a.x + a.w, b.x + b.w)
+    let y1 = std.num.max(a.y + a.h, b.y + b.h)
+    Span { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+fn span_overlap(a: Span, b: Span) -> u64 {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min(a.y + a.h, b.y + b.h)
+    if x1 > x0 && y1 > y0 { (x1 - x0) * (y1 - y0) } else { 0 }
+}
+
+fn span_extra(a: Span, b: Span) -> u64 {
+    let u = span_union(a, b)
+    u.w * u.h - (a.w * a.h + b.w * b.h - span_overlap(a, b))
+}
+
+/// Stack runs of set tiles vertically (`coarse`: one run from first to last set
+/// tile per row, matching `stack_tiles` in src/engine.rs).
+fn stack_spans(on: Vec<bool>, cols: u64, rows: u64, tall: u64, coarse: bool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let open: Vec<Span> = []
+    for y in 0..rows {
+        let next: Vec<Span> = []
+        if coarse {
+            let first = cols
+            let last: u64 = 0
+            for x in 0..cols {
+                if on[y * cols + x] {
+                    if first == cols { first = x }
+                    last = x + 1
+                }
+            }
+            if first < last {
+                let run = Span { x: first, y, w: last - first, h: 1 }
+                for i in 0..open.len() {
+                    if open[i].x == run.x && open[i].w == run.w && open[i].h > 0 && open[i].h < tall {
+                        run.y = open[i].y
+                        run.h = open[i].h + 1
+                        open[i].h = 0
+                    }
+                }
+                next.push(run)
+            }
+        } else {
+            let x: u64 = 0
+            while x < cols {
+                if !on[y * cols + x] {
+                    x += 1
+                    continue
+                }
+                let from = x
+                while x < cols && on[y * cols + x] { x += 1 }
+                let run = Span { x: from, y, w: x - from, h: 1 }
+                for i in 0..open.len() {
+                    if open[i].x == run.x && open[i].w == run.w && open[i].h > 0 && open[i].h < tall {
+                        run.y = open[i].y
+                        run.h = open[i].h + 1
+                        open[i].h = 0
+                    }
+                }
+                next.push(run)
+            }
+        }
+        for s in open { if s.h > 0 { out.push(s) } }
+        open = move next
+    }
+    for s in open { out.push(s) }
+    out
+}
+
+/// Merge nearby tile rectangles when dropping an extra JPEG/WebP header and
+/// decode call costs less than encoding a few unchanged tiles (matching
+/// `coalesce` in src/engine.rs).
+fn coalesce_spans(mut rects: Vec<Span>) {
+    loop {
+        let found = false
+        let best_extra = std.u64.MAX
+        let best_i: u64 = 0
+        let best_j: u64 = 0
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let u = span_union(rects[i], rects[j])
+                let extra = span_extra(rects[i], rects[j])
+                if extra <= 4 || (extra <= 24 && extra * 5 <= u.w * u.h) {
+                    if !found || extra < best_extra {
+                        found = true
+                        best_extra = extra
+                        best_i = i
+                        best_j = j
+                        if extra == 0 { break }
+                    }
+                }
+            }
+            if found && best_extra == 0 { break }
+        }
+        if !found { break }
+        rects[best_i] = span_union(rects[best_i], rects[best_j])
+        let last = rects.len() - 1
+        if best_j != last { rects[best_j] = rects[last] }
+        let _ = try rects.pop()
+    }
+}
+
+/// The tiles set in `on` as rectangles: runs along each row, stacked while
+/// the row below has the same run, `tall` rows at most.
+pub fn spans(on: Vec<bool>, cols: u64, rows: u64, tall: u64) -> Vec<Span> {
+    let rects = stack_spans(on, cols, rows, tall, false)
+    if rects.len() > MAX_RECTS { return stack_spans(on, cols, rows, tall, true) }
+    rects
+}
+
+/// Like `spans`, also coalescing nearby fragmented rectangles (matching
+/// `merge_with_coalesce` in src/engine.rs). When `split_tall > 0`, tall
+/// merged rectangles are sliced vertically for parallel encoding.
+pub fn merge_spans(on: Vec<bool>, cols: u64, rows: u64, do_coalesce: bool, split_tall: u64) -> Vec<Span> {
+    let rects = stack_spans(on, cols, rows, rows, false)
+    if rects.len() > MAX_RECTS { rects = stack_spans(on, cols, rows, rows, true) }
+    if do_coalesce && rects.len() > 1 { coalesce_spans(mut rects) }
+    if split_tall == 0 { return rects }
+    let out: Vec<Span> = []
+    for r in rects {
+        let y = r.y
+        while y < r.y + r.h {
+            let h = std.num.min(split_tall, r.y + r.h - y)
+            out.push(Span { x: r.x, y, w: r.w, h })
+            y += h
+        }
+    }
+    out
+}
+
+/// Build the message that does `work`.
+pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v: peek.link.View, mut shared: Shared, mut video: peek.video.Stream, seq: u32) -> Built needs { std.tasks.Tasks, peek.video.Codec } {
+    let whole = p.factor == v.scale
+    let lossy = work.tiles.clone()
+    let video_part: Option<(u64, u64, u64, u64, Vec<u8>)> = .None
+    let sent: Option<Packet> = .None
+    if work.video_rect is .Some(vr) && !p.refine {
+        let (vx, vy, vw_raw, vh_raw) = pixels(s, vr)
+        let vw = vw_raw & ~1u64
+        let vh = vh_raw & ~1u64
+        let factor = video.hold_factor(vx, vy, vw, vh, p.factor)
+        if vw >= 16 && vh >= 16 && video.ensure(vx, vy, vw, vh, factor, p.quality, v.video, work.video_bps) {
+            let encoded: Option<Vec<u8>> = if factor == 1 {
+                video.encode_pixels(px, vy * s.stride + vx * 4, s.stride, s.swap_rb, p.quality, work.video_bps, false)
+            } else {
+                let small = if factor == 2 { halved(s, px, vx, vy, vw, vh) } else { quartered(s, px, vx, vy, vw, vh) }
+                let sw = small.w.to_u64()
+                video.encode_pixels(small.pixels, 0, sw * 4, true, p.quality, work.video_bps, false)
+            }
+            // Otherwise, while the encoder opens or after it refused this
+            // frame, what changed goes as ordinary tiles.
+            if encoded is .Some(vbytes) {
+                sent = .Some(Packet { codec: video.codec, key: (vbytes[0] & 1) != 0, bytes: vbytes.len() })
+                video_part = .Some((vx, vy, vw, vh, move vbytes))
+                for ty in vr.y..vr.y + vr.h {
+                    for tx in vr.x..vr.x + vr.w { lossy[ty * s.cols + tx] = false }
+                }
+            }
+        }
+    }
+    let flat: Vec<bool> = Vec.filled(lossy.len(), false)
+    let batch: Vec<u8> = []
+    if p.lossless && whole {
+        let wanted: Vec<u64> = []
+        for t in 0..lossy.len() { if lossy[t] { wanted.push(t) } }
+        let packed = std.tasks.par_map_dynamic(wanted, 16, { t => exact_tile(s, px, t, v) })
+        let raw: Vec<u8> = []
+        for i in 0..wanted.len() {
+            if packed[i].len() == 0 { continue }
+            lossy[wanted[i]] = false
+            // One byte says that it is flat enough for WebP.
+            if packed[i].len() == 1 { flat[wanted[i]] = true } else { raw.push_bytes(packed[i]) }
+        }
+        if raw.len() > 0 { batch = std.compress.deflate.deflate_level(raw, 4) }
+    }
+    let jobs: Vec<Job> = []
+    // What is to stay gets the slower encoder, for its better rounding.
+    let quick = if p.refine || p.webp_lossy { Option<u64>.None } else { shared.for_quality(p.quality) }
+    let tables = table_key(p)
+    // Split large WebP rectangles across the pool.
+    // Each rectangle is encoded on one thread, even a screen-sized one.
+    let do_coalesce = !v.strip || p.webp_lossy || !flat.contains(true)
+    let parallel = p.webp_lossy || v.strip
+    let split_tall: u64 = if parallel { CHUNK_TILES * ((p.factor + 1) / 2) } else { 0 }
+    let lossy_spans = merge_spans(lossy, s.cols, s.rows, do_coalesce, split_tall)
+    for r in lossy_spans {
+        if !p.refine && do_coalesce {
+            for ty in r.y..r.y + r.h {
+                for tx in r.x..r.x + r.w {
+                    let t = ty * s.cols + tx
+                    if !flat[t] { lossy[t] = true }
+                }
+            }
+        }
+        jobs.push(Job { at: r, exact: false, whole: !v.strip || !shared.tables.contains(tables) })
+        if v.strip && quick is .Some(_) && !shared.tables.contains(tables) { shared.tables.push(tables) }
+    }
+    // Paint lossless WebP spans after lossy spans so coalesced lossy rects
+    // never overwrite sharp flat tiles.
+    for r in spans(flat, s.cols, s.rows, CHUNK_TILES) { jobs.push(Job { at: r, exact: true }) }
+    let parts = std.tasks.par_map_dynamic(jobs, 1, { j => piece(s, px, j, p, v, shared.fast, quick) })
+    if v.strip && quick is .None && !p.webp_lossy { strip(mut parts, tables, mut shared.tables) }
+
+    let puts: Vec<peek.cache.Op> = []
+    let which = shared.which(v)
+    if v.cache {
+        // The in-memory atlas can reuse a refined JPEG at matching quality.
+        // The persistent file holds only exact pixels, across all settings.
+        let allow_jpeg = which == 0 && p.refine
+        let keep: Vec<u64> = []
+        let under: Option<Span> = if sent is .Some(_) { work.video_rect } else { .None }
+        for t in 0..work.tiles.len() {
+            if under is .Some(vr) && vr.has(t, s.cols) { continue }
+            if work.tiles[t] && (!lossy[t] || allow_jpeg) { keep.push(t) }
+        }
+        let hashes = std.tasks.par_map_dynamic(keep, 32, { t => if work.hashes[t] != 0 { work.hashes[t] } else { peek.cache.hash(s, px, t) } })
+        for i in 0..keep.len() {
+            let key = if lossy[keep[i]] { peek.cache.as_jpeg(hashes[i], p.quality, p.full_chroma) } else { hashes[i] }
+            if shared.caches[which].put(key) is .Some(slot) { puts.push(peek.cache.Op { tile: keep[i], slot, key }) }
+        }
+    }
+    let recalls = v.cache && (work.hits.len() > 0 || puts.len() > 0)
+
+    let formats = batch.len() > 0 || video_part is .Some(_)
+    let v_len: u64 = match video_part { .Some(vp) => vp.4.len() + 13, .None => 0 }
+    let size = HEADER + batch.len() + v_len + (work.hits.len() + puts.len() * 3) * 4 + work.moves.len() * 12 + 32
+    for part in parts {
+        if part.fmt != FMT_JPEG { formats = true }
+        size += part.data.len() + 13
+    }
+    let flags: u8 = 0
+    if p.full_chroma { flags |= FULL_CHROMA }
+    if p.refine { flags |= REFINE }
+    if p.soft { flags |= SOFT }
+    if formats { flags |= FORMATS }
+    if work.moves.len() > 0 { flags |= COPIES }
+    if recalls { flags |= RECALLS }
+    let w = up(s.w, v.scale)
+    let h = up(s.h, v.scale)
+    let rect_count = parts.len() + (if batch.len() > 0 { 1u64 } else { 0u64 }) + (if video_part is .Some(_) { 1u64 } else { 0u64 })
+    let out = begin(size, seq, w, h, rect_count, p.quality, flags)
+    if work.moves.len() > 0 {
+        out.push_u16_le(work.moves.len().to_u16())
+        for m in work.moves {
+            for at in [m.sx, m.sy, m.x, m.y] { out.push_u16_le((at / v.scale).to_u16()) }
+            out.push_u16_le(up(m.w, v.scale).to_u16())
+            out.push_u16_le(up(m.h, v.scale).to_u16())
+        }
+    }
+    if recalls {
+        let how = if which == 1 { peek.cache.FILE } else { (if shared.caches[0].stale { peek.cache.EMPTY } else { 0u8 }) | (if v.scale == 2 { peek.cache.HALF } else { 0u8 }) }
+        peek.cache.write(mut out, how, work.hits, puts)
+        if which == 0 { shared.caches[0].stale = false }
+    }
+    for i in 0..parts.len() {
+        let (x, y, rw, rh) = pixels(s, jobs[i].at)
+        out.push_u16_le((x / v.scale).to_u16())
+        out.push_u16_le((y / v.scale).to_u16())
+        out.push_u16_le(up(rw, v.scale).to_u16())
+        out.push_u16_le(up(rh, v.scale).to_u16())
+        if formats { out.push_byte(parts[i].fmt) }
+        out.push_u32_le(parts[i].data.len().to_u32())
+        out.push_bytes(parts[i].data)
+    }
+    if video_part is .Some(vp) {
+        out.push_u16_le((vp.0 / v.scale).to_u16())
+        out.push_u16_le((vp.1 / v.scale).to_u16())
+        out.push_u16_le(up(vp.2, v.scale).to_u16())
+        out.push_u16_le(up(vp.3, v.scale).to_u16())
+        out.push_byte(FMT_VIDEO)
+        out.push_u32_le(vp.4.len().to_u32())
+        out.push_bytes(vp.4)
+        if work.video_rect is .Some(vr) {
+            for ty in vr.y..vr.y + vr.h {
+                for tx in vr.x..vr.x + vr.w { lossy[ty * s.cols + tx] = true }
+            }
+        }
+    }
+    if batch.len() > 0 {
+        out.push_u32_le(0)
+        out.push_u16_le(w.to_u16())
+        out.push_u16_le(h.to_u16())
+        out.push_byte(FMT_PALETTE)
+        out.push_u32_le(batch.len().to_u32())
+        out.push_bytes(batch)
+    }
+    let webp = false
+    if p.webp_lossy { for i in 0..parts.len() { if !jobs[i].exact && parts[i].fmt == FMT_WEBP { webp = true } } }
+    Built { bytes: move out, lossy: move lossy, video: sent, webp }
+}
+
+/// A message with its header written.
+fn begin(size: u64, seq: u32, w: u64, h: u64, rects: u64, quality: u32, flags: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte(1)
+    out.push_u32_le(seq)
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_u16_le(rects.to_u16())
+    out.push_u32_le(0)
+    out.push_byte(quality.to_u8())
+    out.push_byte(flags)
+    out
+}
+
+/// A message that draws nothing: the browser is to file tiles its canvas shows.
+pub fn keep(s: peek.screen.Screen, puts: Vec<peek.cache.Op>, seq: u32) -> std.bytes.Bytes {
+    let out = begin(HEADER + 5 + puts.len() * 12, seq, s.w, s.h, 0, 0, RECALLS)
+    peek.cache.write(mut out, peek.cache.FILE, [], puts)
+    out
+}
+
+/// Build a single-rectangle JPEG preview frame (`seq = 1, hostUs = 0, n = 1,
+/// flags = SOFT`) suitable both for caching across warm reconnects and for
+/// the browser's speculative instant-boot `previewPacket` fast path.
+pub fn build_preview(s: peek.screen.Screen, px: [u8], factor: u64, quality: u32, mut fast: Vec<peek.jpeg.Tables>) -> Vec<u8> {
+    let small = if factor == 2 { halved(s, px, 0, 0, s.w, s.h) } else { quartered(s, px, 0, 0, s.w, s.h) }
+    let idx: Option<u64> = .None
+    for i in 0..fast.len() { if fast[i].quality == quality { idx = .Some(i); break } }
+    if idx is .None {
+        if peek.jpeg.Tables.new(quality) is .Some(t) {
+            fast.push(move t)
+            idx = .Some(fast.len() - 1)
+        }
+    }
+    let sw = small.w.to_u64()
+    let sh = small.h.to_u64()
+    let jpeg: Vec<u8> = match idx {
+        .Some(i) => peek.jpeg.encode(fast[i], small.pixels, 0, sw * 4, sw, sh, true, true),
+        .None => image.jpeg_encode_420(small, quality) ?? [],
+    }
+    let out = begin(HEADER + 12 + jpeg.len(), 1, s.w, s.h, 1, quality, SOFT)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(s.w.to_u16())
+    out.push_u16_le(s.h.to_u16())
+    out.push_u32_le(jpeg.len().to_u32())
+    out.push_bytes(jpeg)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn up(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+
+/// What a viewer knows a JPEG's tables by.
+fn table_key(p: peek.link.Params) -> u32 { p.quality * 2 + (if p.full_chroma { 1u32 } else { 0 }) }
+
+/// Leave out the tables of every JPEG whose like went out before.
+fn strip(mut parts: Vec<Part>, key: u32, mut tables: Vec<u32>) {
+    for part in mut parts {
+        if part.fmt != FMT_JPEG || !peek.jpeg.arrange(mut part.data) { continue }
+        if !tables.contains(key) {
+            tables.push(key)
+            continue
+        }
+        let short: Vec<u8> = Vec.with_capacity(part.data.len())
+        short.push_bytes(part.data.view_of()[peek.jpeg.SIZE_AT..peek.jpeg.SIZE_AT + 4])
+        short.push_bytes(part.data.view_of()[peek.jpeg.HEAD..part.data.len() - 2])
+        part.data = move short
+        part.fmt = FMT_STRIPPED
+    }
+}
+
+/// A tile without loss: packed as a palette, or one byte when WebP suits it
+/// better, or nothing when it looks like a photo.
+fn exact_tile(s: peek.screen.Screen, px: [u8], t: u64, v: peek.link.View) -> Vec<u8> {
+    let packed: Vec<u8> = if v.palette { palette_tile(s, px, t, v.scale) } else { [] }
+    if packed.len() > 0 { packed } else if looks_flat(s, px, t) { [1] } else { [] }
+}
+
+/// Whether three quarters of a tile's pixels repeat the one to their left or
+/// above, by every other pixel of every other row.
+@overflow(wrap)
+pub fn looks_flat(s: peek.screen.Screen, px: [u8], t: u64) -> bool {
+    let (x, y, w, h) = s.tile(t)
+    let total: u64 = 0
+    let misses: u64 = 0
+    let row: u64 = 0
+    while row < h {
+        let at = (y + row) * s.stride + x * 4
+        let col: u64 = 0
+        while col < w {
+            let c = std.bytes.load_u32_le(px, at + col * 4) & 0xff_ffff
+            let left = col > 0 && c == std.bytes.load_u32_le(px, at + col * 4 - 4) & 0xff_ffff
+            if !left && !(row > 0 && c == std.bytes.load_u32_le(px, at + col * 4 - s.stride) & 0xff_ffff) { misses += 1 }
+            total += 1
+            col += 2
+        }
+        row += 2
+    }
+    misses * 4 <= total
+}
+
+/// A span in screen pixels.
+priv fn pixels(s: peek.screen.Screen, r: Span) -> (u64, u64, u64, u64) {
+    let x = r.x * TILE
+    let y = r.y * TILE
+    (x, y, std.num.min(r.w * TILE, s.w - x), std.num.min(r.h * TILE, s.h - y))
+}
+
+fn piece(s: peek.screen.Screen, px: [u8], j: Job, p: peek.link.Params, v: peek.link.View, fast: Vec<peek.jpeg.Tables>, quick: Option<u64>) -> Part {
+    let (x, y, w, h) = pixels(s, j.at)
+    let factor = if j.exact { v.scale } else { p.factor }
+    if !j.exact && p.webp_lossy {
+        if factor == 1 {
+            if peek.webp.encode_moving(px, y * s.stride + x * 4, s.stride, w, h, s.swap_rb, p.quality) is .Some(data) {
+                return Part { fmt: FMT_WEBP, data: move data }
+            }
+        } else {
+            let small = if factor == 2 { halved(s, px, x, y, w, h) } else { quartered(s, px, x, y, w, h) }
+            let (sw, sh) = (small.w.to_u64(), small.h.to_u64())
+            if peek.webp.encode_moving(small.pixels, 0, sw * 4, sw, sh, true, p.quality) is .Some(data) {
+                return Part { fmt: FMT_WEBP, data: move data }
+            }
+        }
+    }
+    if !j.exact && quick is .Some(i) {
+        let fmt = if j.whole { FMT_JPEG } else { FMT_STRIPPED }
+        if factor == 1 { return Part { fmt, data: peek.jpeg.encode(fast[i], px, y * s.stride + x * 4, s.stride, w, h, s.swap_rb, j.whole) } }
+        let small = if factor == 2 { halved(s, px, x, y, w, h) } else { quartered(s, px, x, y, w, h) }
+        let (sw, sh) = (small.w.to_u64(), small.h.to_u64())
+        return Part { fmt, data: peek.jpeg.encode(fast[i], small.pixels, 0, sw * 4, sw, sh, true, j.whole) }
+    }
+    let picture = if factor == 1 { rgba(s, px, x, y, w, h) } else if factor == 2 { halved(s, px, x, y, w, h) } else { quartered(s, px, x, y, w, h) }
+    // The sizes come from a real screen, so none of these can fail.
+    if j.exact {
+        let i: u64 = 3
+        while i < picture.pixels.len() {
+            picture.pixels[i] = 255
+            i += 4
+        }
+        return Part { fmt: FMT_WEBP, data: image.webp_encode(picture) ?? [] }
+    }
+    Part { fmt: FMT_JPEG, data: if p.full_chroma { image.jpeg_encode(picture, p.quality) ?? [] } else { image.jpeg_encode_420(picture, p.quality) ?? [] } }
+}
+
+/// Byte order within each pixel, to R, G, B, X. `swizzle` counts from the start
+/// of each 16 bytes, not of all 32.
+priv fn order(swap_rb: bool) -> simd<u8, 32> {
+    let idx: [u8; 32] = [0; 32]
+    for i in 0..8u64 {
+        let p = (i % 4 * 4).to_u8()
+        idx[i * 4] = if swap_rb { p } else { p + 2 }
+        idx[i * 4 + 1] = p + 1
+        idx[i * 4 + 2] = if swap_rb { p + 2 } else { p }
+        idx[i * 4 + 3] = p + 3
+    }
+    std.simd.u8x32.from_array(idx)
+}
+
+@overflow(wrap)
+priv fn rgba(s: peek.screen.Screen, px: [u8], x: u64, y: u64, w: u64, h: u64) -> image.Image {
+    let out = Vec.zeroed_u8(w * h * 4)
+    let idx = order(s.swap_rb)
+    let red: u64 = if s.swap_rb { 0 } else { 2 }
+    for row in 0..h {
+        let from = (y + row) * s.stride + x * 4
+        let src = px[from..from + w * 4]
+        let dst = out.slice_mut(row * w * 4, (row + 1) * w * 4)
+        let at: u64 = 0
+        while at + 32 <= w * 4 {
+            std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(src, at), idx), mut dst, at)
+            at += 32
+        }
+        while at < w * 4 {
+            dst[at] = src[at + red]
+            dst[at + 1] = src[at + 1]
+            dst[at + 2] = src[at + 2 - red]
+            at += 4
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+/// Every other byte, from the first or (`shift` 8) the second, of the means of
+/// 8 squares of 4 pixels, in two rows of 16.
+@inline(always) @overflow(wrap)
+priv fn quarter(a: [u8], b: [u8], shift: i16) -> simd<i16, 16> {
+    let n = std.simd.i16x16.splat(shift)
+    let low = std.simd.i16x16.splat(255)
+    let l = ((std.simd.i16x16.load(a, 0) >> n) & low) + ((std.simd.i16x16.load(b, 0) >> n) & low)
+    let r = ((std.simd.i16x16.load(a, 32) >> n) & low) + ((std.simd.i16x16.load(b, 32) >> n) & low)
+    (peek.jpeg.joined(l, r) + std.simd.i16x16.splat(2)) >> std.simd.i16x16.splat(2)
+}
+
+/// Half size: each pixel the mean of the four it covers.
+@overflow(wrap)
+priv fn halved(s: peek.screen.Screen, src: [u8], x: u64, y: u64, w: u64, h: u64) -> image.Image {
+    let ow = (w + 1) / 2
+    let oh = (h + 1) / 2
+    let out = Vec.zeroed_u8(ow * oh * 4)
+    let red: u64 = if s.swap_rb { 0 } else { 2 }
+    let idx = order(s.swap_rb)
+    for oy in 0..oh {
+        let a = (y + oy * 2) * s.stride + x * 4
+        let b = if oy * 2 + 1 < h { a + s.stride } else { a }
+        let done: u64 = 0
+        while done + 8 <= w / 2 {
+            let at = done * 8
+            let (up, down) = (src[a + at..a + at + 64], src[b + at..b + at + 64])
+            let mean = std.simd.i16x16.to_array(quarter(up, down, 0))
+            let green = std.simd.i16x16.to_array(quarter(up, down, 8))
+            let both: [i16; 16] = [0; 16]
+            for i in 0..16u64 { both[i] = mean[i] | green[i] << 8 }
+            let bytes: [u8; 32] = [0; 32]
+            std.simd.i16x16.store(std.simd.i16x16.from_array(both), mut bytes, 0)
+            std.simd.u8x32.store_slice(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(bytes, 0), idx), mut out, (oy * ow + done) * 4)
+            done += 8
+        }
+        for ox in done..ow {
+            let l = ox * 8
+            let r = if ox * 2 + 1 < w { l + 4 } else { l }
+            let to = (oy * ow + ox) * 4
+            for c in 0..3u64 {
+                let from = if c == 1 { 1u64 } else if c == 0 { red } else { 2 - red }
+                let sum = src[a + l + from].to_u32() + src[a + r + from].to_u32() + src[b + l + from].to_u32() + src[b + r + from].to_u32()
+                out[to + c] = ((sum + 2) / 4).to_u8()
+            }
+        }
+    }
+    image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: move out }
+}
+
+/// A quarter of the size: halved twice.
+priv fn quartered(s: peek.screen.Screen, px: [u8], x: u64, y: u64, w: u64, h: u64) -> image.Image {
+    let half = peek.screen.Screen.new()
+    let once = halved(s, px, x, y, w, h)
+    half.w = once.w.to_u64()
+    half.h = once.h.to_u64()
+    half.stride = half.w * 4
+    half.swap_rb = true
+    halved(half, once.pixels, 0, 0, half.w, half.h)
+}
+
+/// One tile as a palette and packed indices, exact to the bit, or empty when
+/// it has more than 16 colours. The layout is src/palette.rs's.
+@overflow(wrap)
+priv fn palette_tile(s: peek.screen.Screen, px: [u8], t: u64, scale: u64) -> Vec<u8> {
+    let (x, y, w, h) = pixels(s, Span { x: t % s.cols, y: t / s.cols, w: 1, h: 1 })
+    if scale != 1 {
+        let small = halved(s, px, x, y, w, h)
+        return pack(small.pixels, 0, small.w.to_u64() * 4, 0, x / scale, y / scale, small.w.to_u64(), small.h.to_u64())
+    }
+    pack(px, y * s.stride + x * 4, s.stride, if s.swap_rb { 0u64 } else { 2u64 }, x, y, w, h)
+}
+
+@overflow(wrap)
+priv fn pack(px: [u8], origin: u64, stride: u64, red: u64, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> {
+    let colours: [u32; 16] = [0; 16]
+    let n: u64 = 0
+    let index: [u8; 4096] = [0; 4096]
+    let last: u32 = 0xffff_ffff
+    let last_at: u8 = 0
+    for row in 0..h {
+        let line = px[origin + row * stride..origin + row * stride + w * 4]
+        let col: u64 = 0
+        while col < w {
+            // Eight pixels like the one before them: most of any text.
+            if col > 0 && col + 8 <= w {
+                let eq = std.simd.u8x32.load_slice(line, col * 4) == std.simd.u8x32.load_slice(line, col * 4 - 4)
+                if std.simd.boolx32.bitmask(eq) == 0xffff_ffff {
+                    std.bytes.store_u64_le_slice(mut index, row * w + col, last_at.to_u64() * 0x0101_0101_0101_0101)
+                    col += 8
+                    continue
+                }
+            }
+            let c = std.bytes.load_u32_le(line, col * 4) & 0xff_ffff
+            if c != last {
+                let i: u64 = 0
+                while i < n && colours[i] != c { i += 1 }
+                if i == n {
+                    if n == MAX_PALETTE { return [] }
+                    colours[n] = c
+                    n += 1
+                }
+                last = c
+                last_at = i.to_u8()
+            }
+            index[row * w + col] = last_at
+            col += 1
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(7 + n * 3 + w * h / 2 + 1)
+    out.push_u16_le(x.to_u16())
+    out.push_u16_le(y.to_u16())
+    out.push(w.to_u8())
+    out.push(h.to_u8())
+    out.push(n.to_u8())
+    for i in 0..n {
+        out.push((colours[i] >> (red.to_u32() * 8)).to_u8())
+        out.push((colours[i] >> 8).to_u8())
+        out.push((colours[i] >> ((2 - red).to_u32() * 8)).to_u8())
+    }
+    if n <= 1 { return out }
+    let bits: u64 = if n <= 2 { 1 } else if n <= 4 { 2 } else { 4 }
+    let each = 8 / bits
+    let at: u64 = 0
+    while at + 8 <= w * h {
+        let v = std.bytes.load_u64_le(index, at)
+        if bits == 1 {
+            // Each product puts one index's bit in its place in the top byte.
+            out.push((v * 0x0102_0408_1020_4080 >> 56).to_u8())
+        } else if bits == 2 {
+            out.push((((v & 0xffff_ffff) * 0x0104_1040) >> 24 & 255).to_u8())
+            out.push((((v >> 32) * 0x0104_1040) >> 24 & 255).to_u8())
+        } else {
+            let p = (v | v >> 4) & 0x00ff_00ff_00ff_00ff
+            p = (p | p >> 8) & 0x0000_ffff_0000_ffff
+            out.push_u32_le(((p | p >> 16) & 0xffff_ffff).to_u32())
+        }
+        at += 8
+    }
+    while at < w * h {
+        let byte: u8 = 0
+        for i in 0..each {
+            if at + i < w * h { byte |= index[at + i] << (i * bits).to_u8() }
+        }
+        out.push(byte)
+        at += each
+    }
+    out
+}
+
+test "tiles merge along rows, then down, up to a chunk" {
+    let on: Vec<bool> = [true, true, false, true, true, false, false, false, true]
+    assert spans(on, 3, 3, 4) == [Span { x: 0, y: 0, w: 2, h: 2 }, Span { x: 2, y: 2, w: 1, h: 1 }]
+    let all: Vec<bool> = Vec.filled(9, true)
+    let tall = spans(all, 1, 9, 4)
+    assert tall.len() == 3 && tall[0].h == 4 && tall[1].y == 4 && tall[2].h == 1
+}
+
+test "a two-colour tile packs to one bit a pixel, red first" {
+    let s = peek.screen.Screen.new(70, 3)
+    s.own[0] = 1 // blue
+    s.own[2] = 9 // red
+    let t = palette_tile(s, s.own, 0, 1)
+    assert t.len() == 7 + 6 + 64 * 3 / 8
+    assert t.view_of()[..13] == [0, 0, 0, 0, 64, 3, 2, 9, 0, 1, 0, 0, 0]
+    assert t[13] == 0xfe
+    // The narrow last tile is one colour, so has no indices.
+    assert palette_tile(s, s.own, 1, 1) == [64, 0, 0, 0, 6, 3, 1, 0, 0, 0]
+}
+
+test "indices are packed first pixel lowest, at every width" {
+    for n in [2u64, 3, 4, 5, 16] {
+        let s = peek.screen.Screen.new(61, 7)
+        let want: Vec<u64> = []
+        for i in 0..61 * 7u64 {
+            // Runs and single pixels, in an order that shows every colour early.
+            let c = if i < n { i } else if i % 23 < 12 { 0 } else { i * i % n }
+            s.own[i * 4] = c.to_u8()
+            want.push(c)
+        }
+        let t = palette_tile(s, s.own, 0, 1)
+        let bits: u64 = if n == 2 { 1 } else if n <= 4 { 2 } else { 4 }
+        assert t[6].to_u64() == n && t.len() == 7 + n * 3 + (61 * 7 * bits + 7) / 8
+        for i in 0..61 * 7u64 {
+            let got = t[7 + n * 3 + i * bits / 8].to_u64() >> (i * bits % 8) & ((1u64 << bits) - 1)
+            assert got == want[i]
+        }
+    }
+}
+
+test "a tile of many colours is left to JPEG" {
+    let s = peek.screen.Screen.new(64, 64)
+    for i in 0..17u64 { s.own[i * 4] = i.to_u8() }
+    assert palette_tile(s, s.own, 0, 1).len() == 0
+}
+
+priv fn plain(s: peek.screen.Screen) -> Work {
+    Work { moves: [], hits: [], tiles: s.changed.clone(), hashes: Vec.filled(s.changed.len(), 0u64) }
+}
+
+/// 130 by 70, with one tile of 64 colours and a photo beside it.
+priv fn sample() -> peek.screen.Screen {
+    let s = peek.screen.Screen.new(130, 70)
+    for y in 0..70u64 {
+        for x in 64..128u64 {
+            s.own[(y * 130 + x) * 4] = (x * 5 + y * 3 & 255).to_u8()
+            s.own[(y * 130 + x) * 4 + 1] = (x * y & 255).to_u8()
+        }
+    }
+    for i in 0..64u64 { s.own[i * 4] = i.to_u8() }
+    s
+}
+
+const LOSSLESS: peek.link.Params = peek.link.Params { quality: 70, full_chroma: false, refine: false, soft: false, lossless: true, factor: 1 }
+
+test "text goes without loss, photos as JPEG, and each says which it is" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let s = sample()
+        let shared = Shared.new()
+        let video = peek.video.Stream.new()
+        let b = build(s, s.own, plain(s), LOSSLESS, peek.link.View { palette: true, lossless: true }, mut shared, mut video, 7)
+        assert b.lossy == [false, true, false, false, true, false]
+        let m = b.bytes.view_of()
+        assert m[0] == 1 && std.bytes.load_u32_le(m, 1) == 7
+        assert std.bytes.load_u16_le(m, 5) == 130 && std.bytes.load_u16_le(m, 7) == 70
+        assert std.bytes.load_u16_le(m, 9) == 3 && m[15] == 70 && m[16] == FORMATS
+        // Both photo tiles in one piece, then the lossless tile of 64 colours on top, then palette.
+        assert m[17 + 8] == FMT_JPEG && std.bytes.load_u16_le(m, 17 + 6) == 70 && m[17 + 13] == 0xff
+        let at = 17 + 13 + std.bytes.load_u32_le(m, 17 + 9).to_u64()
+        assert m[at + 8] == FMT_WEBP && m[at + 13..at + 17] == b"RIFF"
+        at += 13 + std.bytes.load_u32_le(m, at + 9).to_u64()
+        assert m[at + 8] == FMT_PALETTE
+        assert at + 13 + std.bytes.load_u32_le(m, at + 9).to_u64() == m.len()
+        let raw = std.compress.deflate.inflate_raw(m[at + 13..], 100000)?
+        assert raw.len() == 3 * 10
+    }
+}
+
+test "a second JPEG goes without its tables, and they fit back on" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let s = sample()
+        let shared = Shared.new()
+        let video = peek.video.Stream.new()
+        let p = LOSSLESS
+        p.lossless = false
+        let v = peek.link.View { strip: true }
+        let first = build(s, s.own, plain(s), p, v, mut shared, mut video, 1)
+        let second = build(s, s.own, plain(s), p, v, mut shared, mut video, 2)
+        let whole = first.bytes.view_of()[17 + 12..]
+        assert first.bytes.byte(16) == 0 && std.bytes.load_u16_be(whole, 20) == 0xffc0 && std.bytes.load_u16_be(whole, 39) == 0xffdb
+        assert second.bytes.byte(16) == FORMATS && second.bytes.byte(17 + 8) == FMT_STRIPPED
+        let short = second.bytes.view_of()[17 + 13..]
+        let again: Vec<u8> = []
+        again.push_bytes(whole[..25])
+        again.push_bytes(short[..4])
+        again.push_bytes(whole[29..623])
+        again.push_bytes(short[4..])
+        again.push_bytes(b"\xff\xd9")
+        assert again.view_of() == whole
+        // Still a JPEG, with its parts in the new order.
+        assert (try image.jpeg_decode(again, image.Caps {}, 8)) is .Ok(_)
+    }
+}
+
+test "copies and recalls come before what is drawn" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let s = sample()
+        let shared = Shared.new()
+        let video = peek.video.Stream.new()
+        let v = peek.link.View { palette: true, lossless: true, cache: true, copy: true }
+        let first = build(s, s.own, plain(s), LOSSLESS, v, mut shared, mut video, 1)
+        // The four exact tiles are kept; two are alike.
+        assert first.bytes.byte(16) == FORMATS | RECALLS
+        assert std.bytes.load_u16_le(first.bytes, 18) == 0 && std.bytes.load_u16_le(first.bytes, 20) == 4
+        let work = plain(s)
+        work.tiles = Vec.filled(6, false)
+        work.moves.push(peek.screen.Move { sx: 0, sy: 6, x: 64, y: 0, w: 66, h: 64 })
+        work.hits.push(peek.cache.Op { tile: 5, slot: 2 })
+        let m = build(s, s.own, work, LOSSLESS, v, mut shared, mut video, 2)
+        assert m.bytes.byte(16) == COPIES | RECALLS && std.bytes.load_u16_le(m.bytes, 9) == 0
+        assert m.bytes.view_of()[17..] == [1, 0, 0, 0, 6, 0, 64, 0, 0, 0, 66, 0, 64, 0, 0, 1, 0, 5, 0, 2, 0, 0, 0]
+    }
+}
+
+test "a reduced frame says so, and covers the same canvas" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let s = sample()
+        let shared = Shared.new()
+        let video = peek.video.Stream.new()
+        let p = LOSSLESS
+        p.lossless = false
+        p.soft = true
+        for factor in [2u64, 4] {
+            p.factor = factor
+            let m = build(s, s.own, plain(s), p, peek.link.View {}, mut shared, mut video, 1).bytes
+            assert m.byte(16) == SOFT && std.bytes.load_u16_le(m, 5) == 130 && std.bytes.load_u16_le(m, 17 + 4) == 130
+            let small = image.jpeg_decode(m.view_of()[17 + 12..], image.Caps {}, 8)?
+            assert small.w.to_u64() == (130 + factor - 1) / factor && small.h.to_u64() == (70 + factor - 1) / factor
+        }
+    }
+}
+
+test "moving photos use lossy WebP when the viewer asks for it" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let s = sample()
+        let shared = Shared.new()
+        let video = peek.video.Stream.new()
+        let p = peek.link.Params { quality: 70, full_chroma: false, refine: false, soft: false, lossless: false, webp_lossy: true, factor: 1 }
+        let b = build(s, s.own, plain(s), p, peek.link.View { webp: true }, mut shared, mut video, 3)
+        let m = b.bytes.view_of()
+        assert m[16] == FORMATS && m[17 + 8] == FMT_WEBP && m[17 + 13..17 + 17] == b"RIFF"
+        assert (try image.decode(m[17 + 13..17 + 13 + std.bytes.load_u32_le(m, 17 + 9).to_u64()], image.Caps {})) is .Ok(_)
+    }
+}
+
+test "a tall moving photo is split into lossy WebP pieces that cover it" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let (w, h) = (130u64, 1100u64)
+        let s = peek.screen.Screen.new(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                s.own[at] = (20 + y / 5).to_u8()
+                s.own[at + 1] = (30 + x).to_u8()
+                s.own[at + 2] = (240 - y / 5).to_u8()
+            }
+        }
+        // Heights in tiles: four rows a piece, and eight at quarter size.
+        for (factor, tall) in [(1u64, 256u64), (2, 256), (4, 512)] {
+            let shared = Shared.new()
+            let video = peek.video.Stream.new()
+            let p = peek.link.Params { quality: 70, full_chroma: false, refine: false, soft: factor > 1, lossless: false, webp_lossy: true, factor }
+            let b = build(s, s.own, plain(s), p, peek.link.View { webp: true }, mut shared, mut video, 1)
+            let m = b.bytes.view_of()
+            let pieces = up(h, tall)
+            assert std.bytes.load_u16_le(m, 9).to_u64() == pieces
+            let at = HEADER
+            for i in 0..pieces {
+                let high = std.num.min(tall, h - i * tall)
+                assert std.bytes.load_u16_le(m, at) == 0 && std.bytes.load_u16_le(m, at + 2).to_u64() == i * tall
+                assert std.bytes.load_u16_le(m, at + 4).to_u64() == w && std.bytes.load_u16_le(m, at + 6).to_u64() == high
+                assert m[at + 8] == FMT_WEBP
+                let size = std.bytes.load_u32_le(m, at + 9).to_u64()
+                let back = image.decode(m[at + 13..at + 13 + size], image.Caps {})?
+                let (bw, bh) = (back.w.to_u64(), back.h.to_u64())
+                assert bw == up(w, factor) && bh == up(high, factor)
+                // Each piece holds its own part of the picture.
+                let blue = back.pixels[(bh / 2 * bw + bw / 2) * 4 + 2].to_i64()
+                let want = (20 + (i * tall + high / 2) / 5).to_i64()
+                assert blue - want <= 8 && want - blue <= 8
+                at += 13 + size
+            }
+            assert at == m.len()
+        }
+    }
+}
+
+test "half size is the same however wide" {
+    let s = sample()
+    for swap in [false, true] {
+        s.swap_rb = swap
+        // The same pixels, a few at a time and all at once.
+        let whole = halved(s, s.own, 0, 0, 130, 70)
+        assert whole.pixels.len() == 65 * 35 * 4
+        for x in 0..13u64 {
+            let part = halved(s, s.own, x * 10, 0, 10, 70)
+            for y in 0..35u64 { for i in 0..5 * 4u64 { if i % 4 != 3 { assert part.pixels[y * 20 + i] == whole.pixels[(y * 65 + x * 5) * 4 + i] } } }
+        }
+    }
+}
+
+test "half size averages and rounds sizes up" {
+    let s = peek.screen.Screen.new(3, 1)
+    s.own[2] = 100
+    s.own[6] = 50
+    s.own[10] = 8
+    let p = halved(s, s.own, 0, 0, 3, 1)
+    assert p.w == 2 && p.h == 1 && p.pixels[0] == 75 && p.pixels[4] == 8
+}
+
+test "pixels become red, green, blue at every width" {
+    let s = peek.screen.Screen.new(21, 2)
+    for i in 0..42u64 {
+        s.own[i * 4] = i.to_u8()
+        s.own[i * 4 + 1] = 100 + i.to_u8()
+        s.own[i * 4 + 2] = 200 + i.to_u8()
+    }
+    for swap in [false, true] {
+        s.swap_rb = swap
+        let out = rgba(s, s.own, 1, 0, 20, 2)
+        for y in 0..2u64 {
+            for x in 0..20u64 {
+                let i = (y * 21 + x + 1).to_u8()
+                let at = (y * 20 + x) * 4
+                assert out.pixels[at + 1] == 100 + i
+                assert out.pixels[at] == (if swap { i } else { 200 + i })
+                assert out.pixels[at + 2] == (if swap { 200 + i } else { i })
+            }
+        }
+    }
+}
+
+test "scattered tiles fall back to coarse spans and nearby patches coalesce" {
+    // 30x17 checkerboard (255 separate tiles) -> coarse fallback stays <= MAX_RECTS.
+    let (cols, rows) = (30u64, 17u64)
+    let board: Vec<bool> = Vec.filled(cols * rows, false)
+    for y in 0..rows {
+        for x in 0..cols {
+            if (x + y) % 2 == 0 { board[y * cols + x] = true }
+        }
+    }
+    let coarse = merge_spans(board, cols, rows, false, 0)
+    assert coarse.len() <= MAX_RECTS
+    let coalesced = merge_spans(board, cols, rows, true, 0)
+    assert coalesced.len() == 1 && coalesced[0] == Span { x: 0, y: 0, w: cols, h: rows }
+
+    // Two nearby 3x3 blocks separated by a 1-tile gap merge; a far-away tile stays separate.
+    let patches: Vec<bool> = Vec.filled(cols * rows, false)
+    for y in 2..5u64 {
+        for x in 2..5u64 { patches[y * cols + x] = true }
+        for x in 6..9u64 { patches[y * cols + x] = true }
+    }
+    patches[16 * cols + 29] = true
+    let merged = merge_spans(patches, cols, rows, true, 0)
+    assert merged.len() == 2
+}

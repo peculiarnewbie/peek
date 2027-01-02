@@ -1,0 +1,7 @@
+Package {
+    name: "peek_android"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "peek_stream" }]
+}

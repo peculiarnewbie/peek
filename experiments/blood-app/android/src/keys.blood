@@ -1,0 +1,32 @@
+namespace peek_android
+
+/// Android KeyEvent codes to the physical names used by peek_stream.
+pub fn code(n: u32) -> str {
+    if n >= 29 && n <= 54 {
+        let i = (n - 29).to_u64()
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        return "Key${alphabet[i..i+1]}"
+    }
+    if n >= 7 && n <= 16 { return "Digit${n-7}" }
+    if n >= 131 && n <= 142 { return "F${n-130}" }
+    if n >= 144 && n <= 153 { return "Numpad${n-144}" }
+    match n {
+        19 => "ArrowUp", 20 => "ArrowDown", 21 => "ArrowLeft", 22 => "ArrowRight",
+        55 => "Comma", 56 => "Period", 57 => "AltLeft", 58 => "AltRight",
+        59 => "ShiftLeft", 60 => "ShiftRight", 61 => "Tab", 62 => "Space",
+        66 => "Enter", 67 => "Backspace", 68 => "Backquote", 69 => "Minus",
+        70 => "Equal", 71 => "BracketLeft", 72 => "BracketRight", 73 => "Backslash",
+        74 => "Semicolon", 75 => "Quote", 76 => "Slash", 92 => "PageUp", 93 => "PageDown",
+        111 => "Escape", 112 => "Delete", 113 => "ControlLeft", 114 => "ControlRight",
+        115 => "CapsLock", 116 => "ScrollLock", 117 => "MetaLeft", 118 => "MetaRight",
+        120 => "PrintScreen", 121 => "Pause", 122 => "Home", 123 => "End", 124 => "Insert",
+        143 => "NumLock", 154 => "NumpadDivide", 155 => "NumpadMultiply", 156 => "NumpadSubtract",
+        157 => "NumpadAdd", 158 => "NumpadDecimal", 160 => "NumpadEnter", _ => "",
+    }
+}
+
+test "physical keys retain side and keypad" {
+    assert code(29) == "KeyA" && code(54) == "KeyZ" && code(142) == "F12"
+    assert code(7) == "Digit0" && code(144) == "Numpad0"
+    assert code(114) == "ControlRight" && code(4) == ""
+}

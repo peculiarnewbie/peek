@@ -1,0 +1,98 @@
+/// The list of machines without its looks: state, what changes it, and what that asks of the platform.
+/// The same file for the web (blood-web) and Android (pkg/ui).
+namespace peek_shared
+
+@derive(Copy, Eq)
+pub enum Reach { Checking, Up, Down }
+
+pub struct Machine {
+    pub name: str
+    pub host: str
+    pub reach: Reach = .Checking
+}
+
+pub struct State {
+    pub machines: Vec<Machine> = []
+    /// The machine whose desktop is open, or -1.
+    pub open: i32 = -1
+    pub checking: bool = false
+}
+
+pub enum Msg {
+    Saved(str)
+    Answered { index: u64, up: bool }
+    CheckAll
+    Open { index: i32 }
+    Leave
+    Nothing
+}
+
+/// Done by the platform, after `update`.
+@derive(Copy, Eq)
+pub enum Effect { Probe { index: u64 }, Desktop { index: i32 } }
+
+/// Each line: name, tab, host.
+priv fn parse(text: str) -> Vec<Machine> {
+    let list: Vec<Machine> = []
+    for line in text.split("\n") {
+        let part = line.split("\t")
+        if part.len() == 2u64 { list.push(Machine { name: part[0].clone(), host: part[1].clone() }) }
+    }
+    list
+}
+
+priv fn probe_all(s: State) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for index in 0u64..s.machines.len() { out.push(.Probe { index }) }
+    out
+}
+
+pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
+    match m {
+        .Saved(text) => {
+            s.machines = parse(text)
+            probe_all(s)
+        },
+        .Answered { index, up } => {
+            if index < s.machines.len() { s.machines[index].reach = if up { .Up } else { .Down } }
+            s.checking = false
+            for i in 0u64..s.machines.len() { if s.machines[i].reach == .Checking { s.checking = true } }
+            []
+        },
+        .CheckAll => {
+            for i in 0u64..s.machines.len() { s.machines[i].reach = .Checking }
+            s.checking = true
+            probe_all(s)
+        },
+        .Open { index } => {
+            s.open = index
+            [.Desktop { index }]
+        },
+        .Leave => {
+            s.open = -1
+            [.Desktop { index: -1 }]
+        },
+        .Nothing => [],
+    }
+}
+
+pub fn said(r: Reach) -> str {
+    match r { .Checking => "Checking…", .Up => "Online", .Down => "Offline" }
+}
+
+/// First part of the name, as the page's address has it.
+pub fn slug(m: Machine) -> str {
+    let parts = m.host.split(".")
+    parts[0].clone()
+}
+
+test "machines come, answer and open" {
+    let s = State {}
+    assert update(mut s, .Saved("A\ta.ts.net\nB\tb.ts.net\n")).len() == 2u64
+    let _ = update(mut s, .Answered { index: 1u64, up: true })
+    assert s.machines[1].reach == .Up && s.machines[0].reach == .Checking && s.checking
+    let _ = update(mut s, .Answered { index: 0u64, up: false })
+    assert !s.checking && said(s.machines[0].reach) == "Offline"
+    assert update(mut s, .Open { index: 1 }) == [Effect.Desktop { index: 1 }]
+    assert s.open == 1 && slug(s.machines[1]) == "b"
+}

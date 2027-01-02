@@ -1,0 +1,76 @@
+/// The parts as HTML with Peek's own classes (client/src/styles.css), and the effects in a browser.
+namespace peek_shared
+
+priv fn icon(mut v: web.View<Msg>, i: Icon) {
+    let d = match i {
+        .Plus => "M12 5v14M5 12h14",
+        .Sliders => "M4 7h9M17 7h3M4 17h3M11 17h9",
+        .Star => "M12 4l2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6z",
+        .Close => "M6.5 6.5l11 11M17.5 6.5l-11 11",
+    }
+    glyph(mut v, d)
+}
+
+priv fn glyph(mut v: web.View<Msg>, d: str) {
+    v.el("svg", class: "i") { v =>
+        v.attr("viewBox", "0 0 24 24")
+        v.el("path") { v => v.attr("d", d) }
+    }
+}
+
+impl Kit for web.View<Msg> {
+    fn page(mut v: Self, body: |mut Self| -> ()) {
+        v.main(id: "devices") { v => body(mut v) }
+    }
+    fn header(mut v: Self, title: str, actions: [(Icon, str)]) {
+        v.cls("div", "dhead") { v =>
+            v.cls_text("h1", "", title)
+            for (i, name) in actions {
+                v.el("button", class: "tb icon", label: name) { v => icon(mut v, i) }
+            }
+        }
+    }
+    fn tabs(mut v: Self, names: [str], on: u64) {
+        v.cls("div", "dtabs-row") { v =>
+            v.cls("div", "dtabs") { v =>
+                for i in 0u64..names.len() {
+                    v.el("button", class: "tb") { v =>
+                        v.attr("aria-pressed", if i == on { "true" } else { "false" })
+                        v.text(names[i])
+                    }
+                }
+            }
+        }
+    }
+    fn action(mut v: Self, key: str, label: str, move msg: Msg) {
+        v.cls("div", "fleet-updates") { v =>
+            v.cls("div", "vrow") { v => v.button(key, label, msg.clone(), class: "btn small alt") }
+        }
+    }
+    fn cards(mut v: Self, body: |mut Self| -> ()) {
+        v.cls("div", "dgrid") { v => body(mut v) }
+    }
+    fn card(mut v: Self, index: u64, m: Machine, state: str) {
+        v.el("div", key: m.host, class: if m.reach == .Down { "dcard down" } else { "dcard" }) { v =>
+            v.cls("div", "dtop") { v =>
+                v.link("/screen/${slug(m)}", class: "dopen") { v =>
+                    v.cls("span", "dicon") { v => glyph(mut v, "M5 4.5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM9 20h6M12 16.5V20") }
+                    v.cls_text("span", "dname", m.name)
+                    v.cls_text("span", "dhost", m.host)
+                    v.cls("span", "dstate") { v =>
+                        v.cls_text("span", if m.reach == .Up { "mdot up" } else if m.reach == .Down { "mdot down" } else { "mdot" }, "")
+                        v.text(state)
+                    }
+                }
+                let forget = "Forget ${m.name}"
+                v.cls("div", "dacts") { v =>
+                    v.el("button", class: "dfav tb icon", label: "Make favorite") { v => icon(mut v, .Star) }
+                    v.el("button", class: "dforget tb icon", label: forget) { v => icon(mut v, .Close) }
+                }
+            }
+        }
+    }
+    fn note(mut v: Self, text: str) {
+        v.cls("div", "foot") { v => v.cls_text("p", "hint small", text) }
+    }
+}

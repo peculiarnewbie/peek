@@ -3,7 +3,7 @@ import { STREAM_PRESETS } from './screen-protocol';
 // then what is set for one machine (the hosted site only: a machine's own
 // page knows of no other). Each layer holds only what was set in it, so a
 // setting shows where its value comes from and can be put back.
-import { createSignal, createStore, snapshot } from 'solid-js';
+import { createSignal, createStore, flush, snapshot } from 'solid-js';
 import type { Combo, KeyRule, ShortcutRule } from './keymap';
 import { MOD_OF, MODS, type Mod } from './keynames';
 import { store } from './util';
@@ -126,7 +126,17 @@ function load(): Saved {
 export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 const [saved, setSaved] = createStore<Saved>(load());
-const save = () => store.set('settings', JSON.stringify(snapshot(saved)));
+let saving = false;
+/** Once what was set can be read: right after a set the store still answers with the old value. */
+function save() {
+  if (saving) return;
+  saving = true;
+  queueMicrotask(() => {
+    saving = false;
+    flush();
+    store.set('settings', JSON.stringify(snapshot(saved)));
+  });
+}
 
 /** The layer `scope` writes to. */
 const layerOf = (scope: Scope): Layer => scope === null ? saved.all : saved.machines[scope] ?? {};

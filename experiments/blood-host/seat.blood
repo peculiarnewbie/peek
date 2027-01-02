@@ -1,0 +1,301 @@
+/// What belongs to the seat rather than a monitor: the clipboard, through
+/// wlr-data-control, and typing text, through a virtual keyboard whose layout
+/// is made up for the text.
+namespace peek.seat
+
+/// Text types, most preferred first.
+const TEXT_TYPES: [str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"]
+const PNG: str = "image/png"
+/// Characters in one made-up layout: xkb has keycodes 9 to 255.
+const LAYOUT_KEYS: u64 = 240
+/// Names our layouts, to tell them from the seat's own when they come back.
+const LAYOUT: str = "peek-text"
+const MAX_KEYMAP: u64 = 1 << 20
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Image
+}
+
+struct Offer {
+    id: u32
+    types: Vec<str>
+}
+
+/// Bytes we put on the clipboard, until something replaces them.
+struct Source {
+    id: u32
+    kind: Kind
+    bytes: Vec<u8>
+}
+
+pub struct Seat {
+    seat: u32 = 0
+    manager: u32 = 0
+    device: u32 = 0
+    keyboard: u32 = 0
+    typist: u32 = 0
+    /// What the clipboard holds and what is about to be described.
+    offers: Vec<Offer>
+    selection: u32 = 0
+    /// Goes up each time the clipboard changes.
+    changes: u64 = 0
+    sources: Vec<Source>
+    /// Programs waiting for what we put there: which source, and the pipe.
+    asked: Vec<(u32, i32)>
+    /// The seat's own layout.
+    keymap: Vec<u8>
+}
+
+pub fn Seat.new() -> Seat { Seat { offers: [], sources: [], asked: [], keymap: [] } }
+
+/// Bind the seat, and the clipboard when that is wanted and there is one.
+pub fn start(mut w: peek.wayland.Wayland, clipboard: bool) {
+    let .Some(seat) = w.find("wl_seat", 5) else { return }
+    w.seat.seat = w.bind(seat.0, "wl_seat", seat.1)
+    if !clipboard { return }
+    let .Some(g) = w.find("zwlr_data_control_manager_v1", 2) else { return }
+    w.seat.manager = w.bind(g.0, "zwlr_data_control_manager_v1", g.1)
+    w.seat.device = w.id()
+    peek.wire.request(mut w.out, w.seat.manager, 1, [w.seat.device, w.seat.seat])
+}
+
+/// Take in an event if it is the seat's. A descriptor that came with it is
+/// the first of `w.fds`.
+pub fn event(mut w: peek.wayland.Wayland, e: peek.wire.Event) -> bool needs { std.os.Libc, peek.sys.C } {
+    let a = e.args()
+    if e.object == 0 { return false }
+    if e.object == w.seat.seat {
+        // capabilities: a keyboard may only be had once the seat has one.
+        if e.opcode == 0 && a.u32(w.rx) & 2 != 0 && w.seat.keyboard == 0 {
+            w.seat.keyboard = w.id()
+            peek.wire.request(mut w.out, w.seat.seat, 1, [w.seat.keyboard])
+        }
+        return true
+    }
+    if e.object == w.seat.keyboard {
+        if e.opcode == 0 {
+            let format = a.u32(w.rx)
+            let len = std.num.min(a.u32(w.rx).to_u64(), MAX_KEYMAP)
+            let fd = w.take_fd()
+            if fd >= 0 {
+                let map: Vec<u8> = Vec.zeroed_u8(len)
+                let read = try peek.sys.read_exact(fd, mut map, 0)
+                std.os.close(std.os.from_raw(fd)) ?? ()
+                while map.len() > 0 && map[map.len() - 1] == 0 { map.truncate(map.len() - 1) }
+                let ours = std.bytes.find(map, 0, map.len(), LAYOUT) < map.len()
+                if format == 1 && read is .Ok(_) && !ours { w.seat.keymap = move map }
+            }
+        }
+        return true
+    }
+    if e.object == w.seat.device {
+        if e.opcode == 0 {
+            w.seat.offers.push(Offer { id: a.u32(w.rx), types: [] })
+        } else if e.opcode == 1 {
+            let now = a.u32(w.rx)
+            drop_offer(mut w, w.seat.selection)
+            w.seat.selection = now
+            w.seat.changes += 1
+        } else if e.opcode == 3 {
+            // The primary selection, which peek leaves alone.
+            drop_offer(mut w, a.u32(w.rx))
+        } else if e.opcode == 2 {
+            w.seat.device = 0
+        }
+        return true
+    }
+    for o in mut w.seat.offers {
+        if o.id == e.object {
+            if e.opcode == 0 && o.types.len() < 64 { o.types.push(a.string(w.rx)) }
+            return true
+        }
+    }
+    for i in 0..w.seat.sources.len() {
+        let id = w.seat.sources[i].id
+        if id != e.object { continue }
+        if e.opcode == 0 {
+            let fd = w.take_fd()
+            if fd >= 0 { w.seat.asked.push((id, fd)) }
+        } else if e.opcode == 1 {
+            peek.wire.request(mut w.out, id, 1, [])
+            w.seat.sources.retain({ s => s.id != id })
+        }
+        return true
+    }
+    false
+}
+
+fn drop_offer(mut w: peek.wayland.Wayland, id: u32) {
+    if id == 0 { return }
+    peek.wire.request(mut w.out, id, 1, [])
+    w.seat.offers.retain({ o => o.id != id })
+}
+
+/// The first of the types it can be had in that suits `kind`.
+fn Seat.type_for(s: Seat, kind: Kind) -> Option<str> {
+    for o in s.offers {
+        if o.id != s.selection { continue }
+        if kind == .Image { return if o.types.contains(PNG) { .Some(PNG.clone()) } else { .None } }
+        for t in TEXT_TYPES { if o.types.contains(t) { return .Some(t.clone()) } }
+    }
+    .None
+}
+
+/// What the clipboard holds that peek can carry: text rather than an image,
+/// since copied cells come with a picture of themselves.
+pub fn Seat.holds(s: Seat, images: bool) -> Option<Kind> {
+    if s.type_for(.Text) is .Some(_) { return .Some(.Text) }
+    if images && s.type_for(.Image) is .Some(_) { return .Some(.Image) }
+    .None
+}
+
+/// Ask for the clipboard. It arrives through the descriptor this gives.
+pub fn read(mut w: peek.wayland.Wayland, kind: Kind) -> i32 needs { std.os.Libc, peek.sys.C } fails { peek.wayland.Error, std.os.Errno } {
+    let .Some(kept) = w.seat.type_for(kind) else { fail std.os.Errno { code: std.os.ENOENT } }
+    w.flush()?
+    let (ours, theirs) = peek.sys.pipe()?
+    let message = std.bytes.Bytes.new()
+    let at = peek.wire.begin(mut message, w.seat.selection, 0)
+    peek.wire.push_string(mut message, kept)
+    peek.wire.end(mut message, at)
+    let sent = try peek.sys.send_with_fd(w.fd, message, theirs, w.scratch)
+    std.os.close(std.os.from_raw(theirs)) ?? ()
+    if sent is .Err(e) {
+        std.os.close(std.os.from_raw(ours)) ?? ()
+        fail e
+    }
+    ours
+}
+
+/// Put these bytes on the clipboard.
+pub fn offer(mut w: peek.wayland.Wayland, kind: Kind, move bytes: Vec<u8>) needs { std.os.Libc } fails { peek.wayland.Error } {
+    if w.seat.device == 0 { return }
+    let id = w.id()
+    peek.wire.request(mut w.out, w.seat.manager, 0, [id])
+    if kind == .Image { offer_type(mut w.out, id, PNG) } else { for t in TEXT_TYPES { offer_type(mut w.out, id, t) } }
+    peek.wire.request(mut w.out, w.seat.device, 0, [id])
+    w.seat.sources.push(Source { id, kind, bytes: move bytes })
+    w.flush()?
+}
+
+fn offer_type(mut out: std.bytes.Bytes, source: u32, name: str) {
+    let at = peek.wire.begin(mut out, source, 0)
+    peek.wire.push_string(mut out, name)
+    peek.wire.end(mut out, at)
+}
+
+/// What a program asked us for, and where it wants it.
+pub fn Seat.next_asked(mut s: Seat) -> Option<(i32, Vec<u8>)> {
+    let (id, fd) = (try s.asked.pop()).ok() ?? return .None
+    for source in s.sources { if source.id == id { return .Some((fd, source.bytes.clone())) } }
+    .Some((fd, []))
+}
+
+/// The characters to press: line breaks as one kind, and no other controls.
+fn typed(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let after_cr = false
+    for c: u32 in text.chars() {
+        if c == 13 || (c == 10 && !after_cr) { out.push(10) }
+        if c == 9 || (c >= 32 && c != 127 && !(c >= 128 && c < 160)) { out.push(c) }
+        after_cr = c == 13
+    }
+    out
+}
+
+/// A layout with one key for each of `chars`, from keycode 9 up.
+fn layout(chars: Vec<u32>) -> str {
+    let codes = ""
+    let symbols = ""
+    for n in 0..chars.len() {
+        let c = chars[n]
+        let name = if c == 10 { "Return" } else if c == 9 { "Tab" } else { hex_symbol(c) }
+        codes = "$codes<K$n> = ${n + 9};\n"
+        symbols = "${symbols}key <K$n> { [ $name ] };\n"
+    }
+    "xkb_keymap {\nxkb_keycodes \"$LAYOUT\" {\nminimum = 8;\nmaximum = 255;\n$codes};\nxkb_types \"$LAYOUT\" { include \"complete\" };\nxkb_compatibility \"$LAYOUT\" { include \"complete\" };\nxkb_symbols \"$LAYOUT\" {\n$symbols};\n};\n"
+}
+
+/// `U` and at least four hexadecimal digits.
+fn hex_symbol(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "U"
+    let shift: u32 = if c > 0xffff { 20 } else { 12 }
+    loop {
+        out.push_scalar(digits.byte((c >> shift & 15).to_u64()).to_u32())
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
+/// Type text as characters, whatever the seat's layout. False when the
+/// compositor offers no way to.
+pub fn write(mut w: peek.wayland.Wayland, text: str, ms: u32) -> bool needs { std.os.Libc, peek.sys.C } fails { peek.wayland.Error, std.os.Errno } {
+    // Without the seat's own layout there is nothing to put back.
+    if w.seat.keymap.len() == 0 { return false }
+    if w.seat.typist == 0 {
+        let .Some(g) = w.find("zwp_virtual_keyboard_manager_v1", 1) else { return false }
+        let manager = w.bind(g.0, "zwp_virtual_keyboard_manager_v1", 1)
+        w.seat.typist = w.id()
+        peek.wire.request(mut w.out, manager, 0, [w.seat.seat, w.seat.typist])
+    }
+    let chars = typed(text)
+    let at: u64 = 0
+    while at < chars.len() {
+        // The longest run that fits one layout.
+        let keys: Vec<u32> = []
+        let codes: Vec<u32> = []
+        while at < chars.len() {
+            let k: u64 = 0
+            while k < keys.len() && keys[k] != chars[at] { k += 1 }
+            if k == keys.len() {
+                if k == LAYOUT_KEYS { break }
+                keys.push(chars[at])
+            }
+            codes.push(k.to_u32() + 1) // an xkb keycode less 8
+            at += 1
+        }
+        send_layout(mut w, layout(keys))?
+        for c in codes {
+            peek.wire.request(mut w.out, w.seat.typist, 1, [ms, c, 1])
+            peek.wire.request(mut w.out, w.seat.typist, 1, [ms, c, 0])
+        }
+    }
+    // The modifiers request makes the compositor tell programs of the change.
+    let own = w.seat.keymap.clone()
+    send_layout(mut w, own)?
+    peek.wire.request(mut w.out, w.seat.typist, 2, [0, 0, 0, 0])
+    w.flush()?
+    true
+}
+
+fn send_layout(mut w: peek.wayland.Wayland, map: [u8]) needs { std.os.Libc, peek.sys.C } fails { peek.wayland.Error, std.os.Errno } {
+    w.flush()?
+    let fd = peek.sys.memfd_with(map)?
+    let message = std.bytes.Bytes.new()
+    peek.wire.request(mut message, w.seat.typist, 0, [1, map.len().to_u32() + 1])
+    let sent = try peek.sys.send_with_fd(w.fd, message, fd, w.scratch)
+    std.os.close(std.os.from_raw(fd)) ?? ()
+    if sent is .Err(e) { fail e }
+}
+
+test "text becomes keys of a layout of its own" {
+    assert typed("a\r\nb\rc\nd\t\x01€") == [97, 10, 98, 10, 99, 10, 100, 9, 0x20ac]
+    let map = layout([97, 0x20ac, 10, 0x1f600])
+    assert map.contains("<K0> = 9;") && map.contains("key <K1> { [ U20AC ] };") && map.contains("key <K2> { [ Return ] };")
+    assert map.contains("key <K0> { [ U0061 ] };") && map.contains("key <K3> { [ U01F600 ] };") && map.contains(LAYOUT)
+}
+
+test "text is preferred to a picture of it" {
+    let s = Seat.new()
+    s.selection = 7
+    assert s.holds(true) is .None
+    s.offers.push(Offer { id: 7, types: ["image/png", "STRING", "text/plain"] })
+    assert s.holds(true) is .Some(k) && k == .Text
+    assert (s.type_for(.Text) ?? "") == "text/plain"
+    s.offers[0].types = ["image/png"]
+    assert s.holds(true) is .Some(k) && k == .Image
+    assert s.holds(false) is .None
+}

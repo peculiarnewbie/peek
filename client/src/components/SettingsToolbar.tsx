@@ -2,6 +2,7 @@
 import { createMemo, For, Show } from 'solid-js';
 import { favorite, favoritePath, machines, setShortcut, shortcut, shortcutApps, shortcutSlots, type Machine } from '../hosted';
 import { isToolbarPinned, loadToolbar, setToolbarPinned, toolbarProviders, toolbarView } from '../toolbar';
+import { NATIVE } from '../util';
 import { Group, ON_OFF, Row, scope, Segmented } from './SettingsRow';
 
 function AppIcon() {
@@ -22,7 +23,7 @@ function AppIcon() {
   };
   return (
     <div class="app-icon-settings">
-      <Group title="App icon" note="this browser" />
+      <Group title="App icon" note={NATIVE ? 'this app' : 'this browser'} />
       <p class="srow-desc">Tap the installed app icon for Machines. Long-press it for shortcuts.</p>
       <Row title="Favorite" value={favoriteLabel()} desc="Tap the star on a machine or app page to set or clear it." />
       <For each={shortcutSlots}>{slot => {
@@ -83,7 +84,7 @@ export function ToolbarSection() {
       <AppIcon />
       <Group title="Toolbar shortcuts" note="off by default, per machine" />
       <p class="srow-desc toolbar-settings-intro">
-        Pin an action to the desktop toolbar in this browser. Only pin actions from providers you trust.
+        Pin an action to the desktop toolbar in this {NATIVE ? 'app' : 'browser'}. Only pin actions from providers you trust.
       </p>
       <For each={targets()} fallback={<p class="vtext quiet">Pair a machine to manage its shortcuts.</p>}>
         {machine => <ToolbarMachine machine={machine} />}

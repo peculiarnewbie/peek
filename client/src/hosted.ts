@@ -12,7 +12,7 @@ import { isProvider, isRoute, screenParts } from './app-navigation';
 import { forgetToolbar } from './toolbar';
 import { forgetMachine } from './settings';
 import { siteRouter } from './site-router';
-import { store } from './util';
+import { NATIVE, store } from './util';
 import { clearTiles } from './opfs-cache';
 
 export const HOSTED = import.meta.env.MODE === 'hosted';
@@ -328,7 +328,7 @@ export function deviceLabel() {
     : /Mac OS/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'unknown';
   const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome'
     : /Safari\//.test(ua) ? 'Safari' : 'browser';
-  return `${browser} on ${os}`;
+  return NATIVE ? 'Peek app on Android' : `${browser} on ${os}`;
 }
 
 /** Trade a one-time code for this browser's own token, and add the machine. */

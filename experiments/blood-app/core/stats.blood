@@ -1,0 +1,302 @@
+namespace peek_core
+
+@derive(std.Json)
+pub struct FrameSample {
+    pub at: f64
+    pub seq: u64
+    pub bytes: u64
+    pub w: u64
+    pub h: u64
+    pub rects: u64
+    pub q: u64
+    pub flags: u64
+    pub copies: u64
+    pub stretch: u64
+    pub host: f64
+    pub decoded: f64
+    pub drawn: f64
+    /// 0 none, 1 VP8, 2 H.264.
+    pub video: u8 = 0
+    /// Carries moving (lossy) WebP.
+    pub webp: bool = false
+}
+
+pub struct Ring<T> {
+    priv items: Vec<T> = []
+    priv start: u64 = 0
+    priv limit: u64
+}
+
+priv fn append<T>(mut ring: Ring<T>, move v: T) {
+    if ring.items.len() < ring.limit { ring.items.push(move v) }
+    else {
+        ring.items[ring.start] = move v
+        ring.start = (ring.start+1) % ring.limit
+    }
+}
+
+priv fn ordered<T: std.Clone>(ring: Ring<T>) -> Vec<T> {
+    let list: Vec<T> = []
+    for i in 0u64..ring.items.len() { list.push(ring.items[(ring.start+i)%ring.items.len()].clone()) }
+    list
+}
+
+pub struct Tick {
+    pub at: u64
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+    pub frames: u64 = 0
+    pub rects: u64 = 0
+    pub host: f64 = 0.0
+    pub client: f64 = 0.0
+    pub rtt: f64 = 0.0
+    pub pongs: u64 = 0
+}
+
+pub struct Stats {
+    pub recording: bool = true
+    pub host_info: std.json.Value = .Null
+    pub latest: std.json.Value = .Null
+    pub step: std.json.Value = .Null
+    pub moving: Option<FrameSample> = .None
+    /// The last frame that carried video or moving WebP.
+    pub coded: Option<FrameSample> = .None
+    pub shown: Tick = Tick { at:0 }
+    pub opened_at: Option<u64> = .None
+    pub total_in: u64 = 0
+    pub total_out: u64 = 0
+    pub host: Option<f64> = .None
+    pub client: Option<f64> = .None
+    pub rtt: Option<f64> = .None
+    pub first: Option<f64> = .None
+    pub rate: Vec<f64> = []
+    priv frames: Ring<FrameSample> = Ring { limit:7200 }
+    priv hosts: Ring<std.json.Value> = Ring { limit:900 }
+    priv seconds: Ring<std.json.Value> = Ring { limit:900 }
+    priv events: Ring<std.json.Value> = Ring { limit:500 }
+    priv export_id: u64 = 0
+}
+
+pub enum StatMsg {
+    Tick(Tick)
+    Host(f64,std.json.Value)
+    Event(f64,str,std.json.Value)
+    Info(std.json.Value)
+    First { started:f64, live:f64, boot:Option<f64> }
+    Download
+    Context { id:u64, saved:str, origin:str, stamp:str, browser:std.json.Value, w:u64, h:u64, scale:u64 }
+}
+
+/// Called directly from stream's recording hook, without rebuilding the UI.
+pub fn record_frame(mut stats: Stats, move sample: FrameSample) {
+    if sample.flags & 2 == 0 { stats.moving = .Some(sample.clone()) }
+    if sample.video != 0 || sample.webp { stats.coded = .Some(sample.clone()) }
+    if stats.recording { append(mut stats.frames,move sample) }
+}
+
+pub fn set_recording(mut stats: Stats, on: bool) {
+    stats.recording = on
+    if !on {
+        stats.frames = Ring { limit:7200 }
+        stats.seconds = Ring { limit:900 }
+        stats.events = Ring { limit:500 }
+        stats.export_id = 0
+    }
+}
+
+priv fn rounded(n: f64) -> std.json.Value { std.json.Value.from_f64(std.f64.round(n*10.0)/10.0) }
+
+pub fn latency(stats: Stats) -> Option<f64> {
+    let host = stats.host ?? return .None
+    let client = stats.client ?? return .None
+    let rtt = stats.rtt ?? return .None
+    .Some(host+client+rtt/2.0)
+}
+
+priv fn tick(mut stats: Stats, t: Tick) {
+    if stats.opened_at is .None { stats.opened_at = .Some(t.at) }
+    let kb = t.bytes_in.to_f64()/1024.0
+    stats.total_in += t.bytes_in
+    stats.total_out += t.bytes_out
+    stats.rate.push(kb)
+    if stats.rate.len() > 60 { let _ = stats.rate.remove(0) ?? return }
+    stats.shown = t.clone()
+    let second = object([("at",number(t.at)),("fps",number(t.frames)),("kbIn",rounded(kb)),
+        ("kbOut",rounded(t.bytes_out.to_f64()/1024.0)),("rtt",std.json.Value.Null),("host",std.json.Value.Null),("client",std.json.Value.Null)])
+    if t.frames != 0 {
+        let host = t.host/t.frames.to_f64()
+        let client = t.client/t.frames.to_f64()
+        stats.host = .Some(host)
+        stats.client = .Some(client)
+        put(mut second,"host",rounded(host))
+        put(mut second,"client",rounded(client))
+    }
+    if t.pongs != 0 {
+        let rtt = t.rtt/t.pongs.to_f64()
+        stats.rtt = .Some(rtt)
+        put(mut second,"rtt",rounded(rtt))
+    }
+    if stats.recording { append(mut stats.seconds,move second) }
+}
+
+priv fn selected_fields(data: std.json.Value, keys: [str]) -> std.json.Value {
+    let obj = std.json.object()
+    for k in keys { if has(data,k) { obj.push(k,field(data,k)) } }
+    obj.finish()
+}
+
+pub fn host_since(stats: Stats, from_ms: f64) -> Vec<std.json.Value> {
+    let records: Vec<std.json.Value> = []
+    let n = stats.hosts.items.len()
+    for i in 0u64..n {
+        let idx = (stats.hosts.start+i)%n
+        if (field(stats.hosts.items[idx],"at").as_f64() ?? 0.0) >= from_ms {
+            records.push(stats.hosts.items[idx].clone())
+        }
+    }
+    records
+}
+
+priv fn record_host(mut stats: Stats, at: f64, data: std.json.Value) {
+    let host = selected_fields(data,["bo","max","why","cong","bw","rtt0","hold","inflight","budget","tile","acks","xmax","frames","bytes","scroll","view","video"])
+    put(mut host,"at",rounded(at))
+    if !text(host,"why").is_empty() { stats.step = host.clone() }
+    stats.latest = host.clone()
+    append(mut stats.hosts,move host)
+}
+
+pub fn snapshot(stats: Stats, name: str, cfg: std.json.Value, canvas: std.json.Value, browser: std.json.Value, saved: str, origin: str) -> str {
+    let legend = json(r#"{"at": "ms since the page opened (see origin)", "frames": "one per frame drawn: bytes, canvas w×h, rects, JPEG q, flags (1 full colour, 2 sharp, 4 half size, 8 lossless text, 16 copy), copies, stretch (1 none, 2 half, 4 quarter of the canvas), host ms (capture to send), decoded and drawn ms after arriving, video (0 none, 1 VP8, 2 H.264), webp (true when it carries moving lossy WebP)", "hostStats": "the host's figures, about once a second while frames flow and at once when motion quality steps: bo/max steps down and why; bw bytes/s and rtt0 ms as it measures the link; acks by delay beyond rtt0 (≤50, ≤100, ≤250, more ms) and xmax the longest; frames and bytes (moving, sharpening, whole); scroll: found, copied, sent as tiles by why (off, superseded, behind, pending, scale), dropped, missed (large change, no scroll matched), small (a copy would save too little); video, from hosts that send it: codec, frames, keys (key frames), reopens (encoder opened again), bytes, and webp (moving lossy WebP)", "seconds": "each second while connected and active: fps, KB in and out, ping rtt, host and browser ms per frame"}"#)
+    let head = object([("peek",string("stats")),("format",number(1)),("saved",string(saved)),("origin",string(origin)),
+        ("machine",string(name)),("host",stats.host_info.clone()),("browser",browser.clone()),("settings",cfg.clone()),
+        ("canvas",canvas.clone()),("legend",legend),("events",array(ordered(stats.events).view_of())),
+        ("seconds",array(ordered(stats.seconds).view_of())),("hostStats",array(ordered(stats.hosts).view_of()))]).encode()
+    let out = head.strip_suffix("}") ?? return "{}"
+    out.push(",\"frames\":[")
+    for i in 0u64..stats.frames.items.len() {
+        if i != 0 { out.push(",") }
+        out.push(std.json.encode(stats.frames.items[(stats.frames.start+i)%stats.frames.items.len()]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn export_name(name: str) -> str {
+    let bytes: [u8] = name
+    let out = ""
+    let dash = false
+    for c in bytes {
+        if letter(c) || digit(c) || c == '_' || c == '.' || c == '-' {
+            if dash && !out.is_empty() { out.push("-") }
+            dash = false
+            if c < 128 { out.push_byte(c) }
+        } else { dash = true }
+    }
+    if out.is_empty() { "host" } else { out }
+}
+
+priv fn stats_event(mut s: State, move event: StatMsg, mut out: Vec<Effect>) {
+    match event {
+        .Tick(t) => tick(mut s.stats,t),
+        .Host(at,data) => record_host(mut s.stats,at,data),
+        .Info(info) => s.stats.host_info = selected_fields(info,["version","monitors","mon","viewOnly"]),
+        .First { started,live,boot } => s.stats.first = .Some((boot ?? live)-started),
+        .Event(at,name,data) => {
+            if !s.stats.recording || !one_of(name,["cfg","recover","connect","open","close","hello","active","inactive"]) { return }
+            let rec = selected_fields(data,["q","bw","scale","auto","fps","soft","lossless","why","detail","delay","to","code","version","mon","monitor"])
+            put(mut rec,"at",rounded(at))
+            put(mut rec,"e",string(name))
+            append(mut s.stats.events,move rec)
+        },
+        .Download => {
+            if s.stats.recording { s.stats.export_id = s.issue(); out.push(.StatsContext(s.stats.export_id)) }
+        },
+        .Context { id,saved,origin,stamp,browser,w,h,scale } => {
+            if id == 0 || id != s.stats.export_id || !identifier(stamp,32,"-") { return }
+            s.stats.export_id = 0
+            let i = s.index(s.current) ?? return
+            let name = s.machines[i].name.clone()
+            let cfg = config(s)
+            remove_field(mut cfg,"keyMap")
+            remove_field(mut cfg,"shortcuts")
+            put(mut cfg,"sentScale",number(scale))
+            let canvas = object([("w",number(w)),("h",number(h))])
+            let data = snapshot(s.stats,name,cfg,canvas,browser,saved,origin)
+            out.push(.Download("peek-stats-${export_name(name)}-$stamp.json",data))
+        },
+    }
+}
+
+priv fn sample(seq: u64, flags: u64) -> FrameSample {
+    FrameSample { at:seq.to_f64(),seq,flags,bytes:1000,w:1920,h:1080,rects:1,q:70,copies:0,stretch:1,host:2.0,decoded:3.0,drawn:4.0 }
+}
+
+test "latest 7200 frames oldest first, and last moving frame" {
+    let stats = Stats {}
+    for i in 1u64..=7300u64 { record_frame(mut stats,sample(i,if i == 7299 { 0 } else { 2 })) }
+    let frames = ordered(stats.frames)
+    assert frames.len() == 7200 && frames[0].seq == 101 && frames[7199].seq == 7300
+    assert stats.moving is .Some(f) && f.seq == 7299
+}
+
+test "snapshot round trip, host figures and last quality step" {
+    let s = loaded("/screen/desk")
+    let session = s.desktop.session
+    let _ = update(mut s,.Stats(session,.Info(json(r#"{"version":"0.4.7","mon":0,"monitors":[],"viewOnly":false}"#))))
+    let _ = update(mut s,.Stats(session,.Event(0.1,"cfg",json(r#"{"q":"low","token":"private"}"#))))
+    let _ = update(mut s,.Stats(session,.Event(0.2,"recover",json(r#"{"why":"video","delay":0,"detail":"EncodingError: bad"}"#))))
+    record_host(mut s.stats,1.0,json(r#"{"t":"stat","bo":1,"why":"moderate","bw":2000000}"#))
+    record_host(mut s.stats,2.0,json(r#"{"t":"stat","bo":1,"why":null,"bw":2000000}"#))
+    assert !has(s.stats.latest,"t") && text(s.stats.step,"why") == "moderate"
+    assert host_since(s.stats,0.0).len() == 2 && host_since(s.stats,3.0).is_empty()
+    record_frame(mut s.stats,sample(1,0))
+    let raw = snapshot(s.stats,"desk",config(s),.Null,.Null,"now","then")
+    let snap = json(raw)
+    assert !raw.contains("private") && text(snap,"peek") == "stats" && field(snap,"browser").is_null()
+    assert text(field(snap,"host"),"version") == "0.4.7" && field(snap,"frames").len() == 1
+    assert text(field(snap,"events").at(0)?,"q") == "low" && text(field(snap,"events").at(1)?,"detail") == "EncodingError: bad"
+    assert field(field(snap,"hostStats").at(1)?,"bw") == number(2000000)
+}
+
+test "video and moving WebP reach the snapshot, per frame and from the host" {
+    let stats = Stats {}
+    record_frame(mut stats,FrameSample { video:2,..sample(1,0) })
+    record_frame(mut stats,FrameSample { webp:true,..sample(2,0) })
+    record_frame(mut stats,sample(3,0))
+    assert stats.coded is .Some(f) && f.seq == 2 && f.webp
+    record_host(mut stats,1.0,json(r#"{"t":"stat","video":{"codec":"h264","frames":30,"keys":1,"reopens":2,"bytes":9000,"webp":4}}"#))
+    record_host(mut stats,2.0,json(r#"{"t":"stat","bo":0}"#))
+    let snap = json(snapshot(stats,"desk",.Null,.Null,.Null,"now","then"))
+    let frames = field(snap,"frames")
+    assert field(frames.at(0)?,"video") == number(2) && !yes(frames.at(0)?,"webp")
+    assert field(frames.at(1)?,"video") == number(0) && yes(frames.at(1)?,"webp")
+    assert field(frames.at(2)?,"video") == number(0) && !yes(frames.at(2)?,"webp")
+    let hosts = field(snap,"hostStats")
+    let video = field(hosts.at(0)?,"video")
+    assert text(video,"codec") == "h264" && field(video,"frames") == number(30) && field(video,"keys") == number(1)
+    assert field(video,"reopens") == number(2) && field(video,"bytes") == number(9000) && field(video,"webp") == number(4)
+    assert !has(hosts.at(1)?,"video")
+    assert text(field(snap,"legend"),"frames").contains("2 H.264")
+}
+
+test "frames from a page without codec fields still decode" {
+    let old = r#"{"at":1,"seq":1,"bytes":1,"w":1,"h":1,"rects":1,"q":70,"flags":0,"copies":0,"stretch":1,"host":1,"decoded":1,"drawn":1}"#
+    let f = std.json.decode<FrameSample>(old)?
+    assert f.video == 0 && !f.webp
+}
+
+test "recording off forgets frames, seconds and events but retains visible figures" {
+    let stats = Stats {}
+    record_frame(mut stats,sample(1,2))
+    set_recording(mut stats,false)
+    record_frame(mut stats,sample(9001,0))
+    record_frame(mut stats,sample(9002,2))
+    tick(mut stats,Tick { at:1,frames:2,host:4.0,client:6.0,rtt:20.0,pongs:1 })
+    tick(mut stats,Tick { at:2 })
+    assert latency(stats) == .Some(15.0)
+    assert stats.moving is .Some(f) && f.seq == 9001
+    assert stats.frames.items.is_empty() && stats.seconds.items.is_empty()
+    set_recording(mut stats,true)
+    record_frame(mut stats,sample(9003,0))
+    assert stats.frames.items.len() == 1 && stats.frames.items[0].seq == 9003
+}

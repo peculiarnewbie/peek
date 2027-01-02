@@ -1,0 +1,979 @@
+/// A plain decoder of H.264 (ITU-T Rec. H.264), only for tests: every frame that
+/// `h264_enc` makes has to come out of it as the encoder itself has it. It is
+/// written from the specification, pixel by pixel, and shares nothing with the
+/// encoder but the tables. What the encoder never uses it turns down.
+namespace peek.h264_enc
+
+/// The units of a stream, without start codes, each with its first byte.
+fn units(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let n = data.len()
+    for i in 0..n {
+        if i + 4 <= n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            if i > 0 { out.push(data[from..i].to_vec()) }
+            from = i + 4
+        }
+    }
+    if from > 0 { out.push(data[from..].to_vec()) }
+    out
+}
+
+/// What is in a unit, without the threes that keep start codes out of it. None
+/// if something in there looks like one.
+fn plain(u: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    for i in 1..u.len() {
+        if zeros >= 2 && u[i] < 3 { return .None }
+        if zeros >= 2 && u[i] == 3 {
+            if i + 1 < u.len() && u[i + 1] > 3 { return .None }
+            zeros = 0
+            continue
+        }
+        zeros = if u[i] == 0 { zeros + 1 } else { 0 }
+        out.push(u[i])
+    }
+    .Some(out)
+}
+
+/// Bits from the first on. `bad` once it ran out, or something made no sense.
+struct Reader {
+    p: Vec<u8>
+    at: u64 = 0
+    bad: bool = false
+}
+
+fn Reader.bit(mut r: Reader) -> u32 {
+    if r.at >= r.p.len() * 8 {
+        r.bad = true
+        return 0
+    }
+    let v = r.p[r.at / 8].to_u32() >> (7 - (r.at % 8).to_u32()) & 1
+    r.at += 1
+    v
+}
+
+fn Reader.bits(mut r: Reader, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v << 1 | r.bit() }
+    v
+}
+
+/// Section 9.1.
+fn Reader.number(mut r: Reader) -> u32 {
+    let n: u32 = 0
+    while !r.bad && n < 31 && r.bit() == 0 { n += 1 }
+    (1u32 << n) - 1 + r.bits(n)
+}
+
+fn Reader.signed(mut r: Reader) -> i32 {
+    let v = r.number().to_i32()
+    if v % 2 == 1 { v / 2 + 1 } else { -(v / 2) }
+}
+
+fn Reader.want(mut r: Reader, n: u32, v: u32) { if r.bits(n) != v { r.bad = true } }
+
+fn Reader.want_number(mut r: Reader, v: u32) { if r.number() != v { r.bad = true } }
+
+/// Whether there is more than the one and the zeros that end it all.
+fn Reader.more(r: Reader) -> bool {
+    let last = r.p.len() * 8
+    while last > 0 && r.p[(last - 1) / 8] >> (7 - ((last - 1) % 8).to_u8()) & 1 == 0 { last -= 1 }
+    r.at + 1 < last
+}
+
+/// The end: a one, zeros up to a whole byte, and nothing after it.
+fn Reader.ended(mut r: Reader) -> bool {
+    r.want(1, 1)
+    while r.at % 8 != 0 { r.want(1, 0) }
+    !r.bad && r.at == r.p.len() * 8
+}
+
+/// Which of these codes comes next.
+fn Reader.code(mut r: Reader, lengths: [u8], codes: [u8]) -> u64 {
+    let v: u32 = 0
+    for n in 1..17u8 {
+        v = v << 1 | r.bit()
+        for i in 0..lengths.len() { if lengths[i] == n && codes[i].to_u32() == v { return i } }
+    }
+    r.bad = true
+    0
+}
+
+/// A block (7.3.5.3.2 and 9.2) of `most` at most, in the order of the scan, and
+/// how many levels it has. `around` is how many those around it have, -1 for the
+/// first coefficients of colour.
+fn Reader.block(mut r: Reader, most: u64, around: i32) -> ([i32; 16], u64) {
+    let c: [i32; 16] = [0; 16]
+    let kind: u64 = if around < 0 { 4 } else if around < 2 { 0 } else if around < 4 { 1 } else if around < 8 { 2 } else { 3 }
+    let (ones, count) = (99u64, 0u64)
+    let v: u32 = 0
+    for n in 1..17u32 {
+        v = v << 1 | r.bit()
+        for i in 0..68u64 { if ones == 99 && TOKENS[kind * 68 + i].to_u32() == (n << 8 | v) {
+            ones = i / 17
+            count = i % 17
+        } }
+        if ones != 99 { break }
+    }
+    if ones == 99 || count > most || r.bad {
+        r.bad = true
+        return (c, 0)
+    }
+    if count == 0 { return (c, 0) }
+    let levels: [i32; 16] = [0; 16]
+    let size: u32 = if count > 10 && ones < 3 { 1 } else { 0 }
+    for i in 0..count {
+        if i < ones {
+            levels[i] = 1 - 2 * r.bit().to_i32()
+            continue
+        }
+        let prefix: u32 = 0
+        while !r.bad && prefix < 20 && r.bit() == 0 { prefix += 1 }
+        let code = std.num.min(prefix, 15) << size
+        code += r.bits(if prefix == 14 && size == 0 { 4 } else if prefix >= 15 { prefix - 3 } else { size })
+        if prefix >= 15 && size == 0 { code += 15 }
+        if prefix > 15 { r.bad = true } // no such thing in this profile
+        if i == ones && ones < 3 { code += 2 }
+        levels[i] = if code % 2 == 0 { (code.to_i32() + 2) / 2 } else { -(code.to_i32() + 1) / 2 }
+        if size == 0 { size = 1 }
+        if std.num.max(levels[i], -levels[i]) > 3i32 << (size - 1).to_i32() && size < 6 { size += 1 }
+    }
+    let zeros: u64 = 0
+    if count < most {
+        zeros = if kind == 4 { r.code(TINT_ZERO_LENGTHS[count - 1], TINT_ZERO_BITS[count - 1]) } else { r.code(ZERO_LENGTHS[count - 1], ZERO_BITS[count - 1]) }
+    }
+    if count + zeros > most {
+        r.bad = true
+        return (c, 0)
+    }
+    let at = count + zeros - 1
+    for i in 0..count {
+        c[at] = levels[i]
+        if i + 1 == count { break }
+        let run: u64 = 0
+        if zeros > 0 {
+            let k = std.num.min(zeros, 7) - 1
+            run = r.code(RUN_LENGTHS[k], RUN_BITS[k])
+        }
+        if run > zeros {
+            r.bad = true
+            return (c, 0)
+        }
+        zeros -= run
+        at -= run + 1
+    }
+    (c, count)
+}
+
+/// One square as it was sent.
+struct Sent {
+    kind: u8 = MOVED
+    mode: u64 = 0
+    tint: u64 = 0
+    /// The modes of 4 by 4 blocks, and how many levels each block has, by rows:
+    /// luma, then 4 of each colour difference.
+    modes: [u8; 16] = [2; 16]
+    counts: [u8; 24] = [0; 24]
+    motion: peek.vp8_enc.Motion = peek.vp8_enc.Motion {}
+}
+
+struct Decoder {
+    /// What is shown, and what there is.
+    w: u64 = 0
+    h: u64 = 0
+    across: i32 = 0
+    down: i32 = 0
+    level: u32 = 0
+    planes: Vec<peek.vp8_enc.Plane> = []
+    squares: Vec<Sent> = []
+    number: u32 = 0
+    key: u32 = 99
+    qp: u32 = 0
+}
+
+/// What goes ahead of a key frame (7.3.2.1 and annex E).
+fn Decoder.sequence(mut d: Decoder, move p: Vec<u8>) -> bool {
+    let r = Reader { p }
+    r.want(8, 66)
+    if r.bits(8) & 0x43 != 0x40 { return false }
+    d.level = r.bits(8)
+    r.want_number(0)
+    r.want_number(4)
+    r.want_number(0)
+    r.want_number(5)
+    r.want_number(1)
+    r.want(1, 0)
+    d.across = r.number().to_i32() + 1
+    d.down = r.number().to_i32() + 1
+    r.want(2, 3)
+    let cut: [u64; 4] = [0; 4]
+    if r.bit() == 1 { for i in 0..4u64 { cut[i] = r.number().to_u64() * 2 } }
+    if r.bad || d.across > 1024 || d.down > 1024 { return false }
+    d.w = d.across.to_u64() * 16 - cut[0] - cut[1]
+    d.h = d.down.to_u64() * 16 - cut[2] - cut[3]
+    r.want(1, 1)
+    r.want(2, 0)
+    r.want(1, 1)
+    r.want(3, 5)
+    r.want(2, 1) // from 16 to 235, and what the colours are
+    r.want(8, 1)
+    r.want(8, 13)
+    r.want(8, 6)
+    r.want(5, 0)
+    r.want(2, 3)
+    for v in [0u32, 0, 11, 11, 0, 1] { r.want_number(v) }
+    r.ended()
+}
+
+/// Section 7.3.2.2.
+fn Decoder.picture(move p: Vec<u8>) -> bool {
+    let r = Reader { p }
+    r.want_number(0)
+    r.want_number(0)
+    r.want(2, 0)
+    for _ in 0..3u64 { r.want_number(0) }
+    r.want(3, 0)
+    for _ in 0..3u64 { r.want_number(0) }
+    r.want(3, 0b100)
+    r.ended()
+}
+
+/// Decode one frame. Returns whether it is a key frame, or nothing if it is not
+/// one that this can decode.
+fn Decoder.frame(mut d: Decoder, data: [u8]) -> Option<bool> {
+    let all_units = units(data)
+    let key = all_units.len() == 3
+    if !key && (all_units.len() != 1 || d.w == 0) { return .None }
+    for i in 0..all_units.len() {
+        let .Some(p) = plain(all_units[i]) else { return .None }
+        let first = all_units[i][0]
+        if i + 1 == all_units.len() {
+            if first != (if key { 0x65u8 } else { 0x41 }) { return .None }
+            return if d.slice(move p, key) { .Some(key) } else { .None }
+        }
+        if first != [0x67u8, 0x68][i] { return .None }
+        if !(if i == 0 { d.sequence(move p) } else { Decoder.picture(move p) }) { return .None }
+    }
+    .None
+}
+
+fn Decoder.slice(mut d: Decoder, move p: Vec<u8>, key: bool) -> bool {
+    let r = Reader { p }
+    r.want_number(0)
+    r.want_number(if key { 7 } else { 5 })
+    r.want_number(0)
+    // Each follows the one before, and two key frames in a row differ.
+    let number = r.bits(8)
+    if number != (if key { 0 } else { (d.number + 1) % 256 }) { return false }
+    d.number = number
+    if key {
+        let n = r.number()
+        if n == d.key { return false }
+        d.key = n
+    }
+    r.want(9, number * 2)
+    r.want(if key { 2 } else { 3 }, 0)
+    d.qp = (26 + r.signed()).to_u32()
+    let smoothed = r.number() == 0
+    if smoothed {
+        r.want_number(0)
+        r.want_number(0)
+    }
+    if r.bad || d.qp > 51 { return false }
+    let (w, h) = (d.across * 16, d.down * 16)
+    let last = d.planes.clone()
+    if key { last = [] }
+    d.planes = [peek.vp8_enc.Plane.new(w, h), peek.vp8_enc.Plane.new(w / 2, h / 2), peek.vp8_enc.Plane.new(w / 2, h / 2)]
+    d.squares = []
+    let all_of = (d.across * d.down).to_u64()
+    while d.squares.len() < all_of {
+        if !key {
+            let run = r.number().to_u64()
+            if r.bad || run > all_of - d.squares.len() { return false }
+            for _ in 0..run {
+                let (x, y) = d.place()
+                let q = Sent { motion: d.skipped(x, y) }
+                d.fetch(last, q.motion, x, y)
+                d.squares.push(q)
+            }
+            if !r.more() { break }
+            if d.squares.len() == all_of { return false }
+        }
+        d.square(mut r, last, key)
+        if r.bad { return false }
+    }
+    if d.squares.len() != all_of || !r.ended() { return false }
+    if smoothed { d.smoothen() }
+    true
+}
+
+/// Where the next square is.
+fn Decoder.place(d: Decoder) -> (i32, i32) { (d.squares.len().to_i32() % d.across, d.squares.len().to_i32() / d.across) }
+
+/// The square at `x`, `y`, if it was before the one at hand.
+fn Decoder.at(d: Decoder, x: i32, y: i32) -> Option<Sent> {
+    if x < 0 || y < 0 || x >= d.across || (y * d.across + x).to_u64() >= d.squares.len() { return .None }
+    .Some(d.squares[(y * d.across + x).to_u64()])
+}
+
+fn middle_of(a: i32, b: i32, c: i32) -> i32 { a + b + c - std.num.min(a, std.num.min(b, c)) - std.num.max(a, std.num.max(b, c)) }
+
+/// Section 8.4.1.3, for whole squares.
+fn Decoder.told(d: Decoder, x: i32, y: i32) -> (i32, i32) {
+    let (a, b) = (d.at(x - 1, y), d.at(x, y - 1))
+    let c = d.at(x + 1, y - 1)
+    if c is .None { c = d.at(x - 1, y - 1) }
+    if b is .None && c is .None {
+        b = a
+        c = a
+    }
+    let m = [a, b, c].map(|s| if s is .Some(s) { s.motion } else { peek.vp8_enc.Motion {} })
+    let some: u64 = 0
+    for v in m { if v.inter { some += 1 } }
+    if some == 1 { for v in m { if v.inter { return (v.x, v.y) } } }
+    (middle_of(m[0].x, m[1].x, m[2].x), middle_of(m[0].y, m[1].y, m[2].y))
+}
+
+/// Section 8.4.1.1.
+fn Decoder.skipped(d: Decoder, x: i32, y: i32) -> peek.vp8_enc.Motion {
+    let none = peek.vp8_enc.Motion { inter: true }
+    let (.Some(a), .Some(b)) = (d.at(x - 1, y), d.at(x, y - 1)) else { return none }
+    if a.motion == none || b.motion == none { return none }
+    let (mx, my) = d.told(x, y)
+    peek.vp8_enc.Motion { x: mx, y: my, inter: true }
+}
+
+/// How many levels the blocks beside and above have, as 9.2.1 makes it one
+/// number. `part` is 0 for luma, 1 and 2 for colour.
+fn Decoder.around(d: Decoder, q: Sent, part: u64, x: i32, y: i32, u: u64, v: u64) -> i32 {
+    let side: u64 = if part == 0 { 4 } else { 2 }
+    let from: u64 = if part == 0 { 0 } else { 12 + part * 4 }
+    let left: Option<Sent> = if u > 0 { .Some(q.clone()) } else { d.at(x - 1, y) }
+    let top: Option<Sent> = if v > 0 { .Some(q.clone()) } else { d.at(x, y - 1) }
+    let a = if left is .Some(s) { s.counts[from + v * side + (u + side - 1) % side].to_i32() } else { -1 }
+    let b = if top is .Some(s) { s.counts[from + (v + side - 1) % side * side + u].to_i32() } else { -1 }
+    if a >= 0 && b >= 0 { (a + b + 1) / 2 } else { std.num.max(std.num.max(a, b), 0) }
+}
+
+/// Coefficients of a block from its levels (8.5.12.1), but for the first if that
+/// comes from elsewhere.
+fn worth_of(c: [i32; 16], from: u64, qp: u32, first: Option<i32>) -> [i32; 16] {
+    let out: [i32; 16] = [0; 16]
+    for i in from..16u64 {
+        let at = SCAN[i].to_u64()
+        let class: u64 = if at % 4 % 2 == 0 && at / 4 % 2 == 0 { 0 } else if at % 4 % 2 == 1 && at / 4 % 2 == 1 { 1 } else { 2 }
+        out[at] = c[i - from] * WORTH[(qp % 6).to_u64()][class].to_i32() << (qp / 6).to_i32()
+    }
+    if first is .Some(v) { out[0] = v }
+    out
+}
+
+/// Add the differences that come from coefficients (8.5.12.2): rows first.
+fn add(mut p: peek.vp8_enc.Plane, x: i32, y: i32, c: [i32; 16]) {
+    let t = c
+    for pass in 0..2u64 {
+        let (along, over) = if pass == 0 { (1u64, 4u64) } else { (4u64, 1u64) }
+        for i in 0..4u64 {
+            let k = i * over
+            let (a, b) = (t[k] + t[k + 2 * along], t[k] - t[k + 2 * along])
+            let e = (t[k + along] >> 1) - t[k + 3 * along]
+            let f = t[k + along] + (t[k + 3 * along] >> 1)
+            t[k] = a + f
+            t[k + along] = b + e
+            t[k + 2 * along] = b - e
+            t[k + 3 * along] = a - f
+        }
+    }
+    for i in 0..16i32 { p.set(x + i % 4, y + i / 4, p.get(x + i % 4, y + i / 4) + (t[i.to_u64()] + 32 >> 6)) }
+}
+
+/// Read a square and make it, but for the smoothing.
+fn Decoder.square(mut d: Decoder, mut r: Reader, last: Vec<peek.vp8_enc.Plane>, key: bool) {
+    let (x, y) = d.place()
+    let (px, py) = (x * 16, y * 16)
+    let (has_left, has_top) = (x > 0, y > 0)
+    let q = Sent {}
+    let kind = r.number()
+    let parts: u32 = 0
+    if !key && kind == 0 {
+        let (mx, my) = d.told(x, y)
+        q.motion = peek.vp8_enc.Motion { x: mx + r.signed(), y: my + r.signed(), inter: true }
+        let code = r.number()
+        if code > 47 { r.bad = true } else { parts = PARTS_MOVED[code.to_u64()].to_u32() }
+    } else {
+        if !key && kind < 5 || kind > (if key { 24 } else { 29 }) {
+            r.bad = true
+            return
+        }
+        let kind = if key { kind } else { kind - 5 }
+        if kind == 0 {
+            q.kind = PIECES
+            for i in ORDER {
+                let (u, v) = ((i % 4).to_u64(), (i / 4).to_u64())
+                let left: Option<Sent> = if u > 0 { .Some(q.clone()) } else { d.at(x - 1, y) }
+                let top: Option<Sent> = if v > 0 { .Some(q.clone()) } else { d.at(x, y - 1) }
+                let likely: u8 = 2
+                if left is .Some(a) && top is .Some(b) {
+                    // Of other kinds of squares it is 2, and so they have it.
+                    likely = std.num.min(a.modes[v * 4 + (u + 3) % 4], b.modes[(v + 3) % 4 * 4 + u])
+                }
+                if r.bit() == 0 {
+                    let m = r.bits(3).to_u8()
+                    likely = if m < likely { m } else { m + 1 }
+                }
+                q.modes[i.to_u64()] = likely
+            }
+        } else {
+            q.kind = WHOLE
+            q.mode = ((kind - 1) % 4).to_u64()
+            parts = (kind - 1) / 4 % 3 << 4 | (if kind > 12 { 15 } else { 0 })
+        }
+        q.tint = r.number().to_u64()
+        if q.tint > 3 { r.bad = true }
+        if q.kind == PIECES {
+            let code = r.number()
+            if code > 47 { r.bad = true } else { parts = PARTS_ANEW[code.to_u64()].to_u32() }
+        }
+    }
+    if r.bad { return }
+    // One quantizer for all.
+    if parts != 0 || q.kind == WHOLE { r.want_number(0) }
+
+    // First coefficients of their own (8.5.10).
+    let firsts: [i32; 16] = [0; 16]
+    let (sixth, worth) = ((d.qp / 6).to_i32(), WORTH[(d.qp % 6).to_u64()][0].to_i32())
+    if q.kind == WHOLE {
+        let (c, _) = r.block(16, d.around(q, 0, x, y, 0, 0))
+        let m: [i32; 16] = [0; 16]
+        for i in 0..16u64 { m[SCAN[i].to_u64()] = c[i] }
+        // Each is all of them, with signs by how often either has changed.
+        let signs: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]]
+        for i in 0..16u64 {
+            let f: i32 = 0
+            for k in 0..16u64 { f += m[k] * signs[k / 4][i / 4] * signs[k % 4][i % 4] }
+            firsts[i] = if sixth >= 6 { f * worth * 16 << (sixth - 6) } else { f * worth * 16 + (1i32 << (5 - sixth)) >> (6 - sixth) }
+        }
+    }
+    if q.kind == MOVED { d.fetch(last, q.motion, x, y) }
+    if q.kind == WHOLE && !d.whole_from(0, q.mode, px, py, 16, has_left, has_top) { r.bad = true }
+    for k in 0..16u64 {
+        let i = ORDER[k].to_u64()
+        let (u, v) = (i % 4, i / 4)
+        let (bx, by) = (px + u.to_i32() * 4, py + v.to_i32() * 4)
+        if q.kind == PIECES {
+            // Above and to the right: known if it was sent before this.
+            let beyond = if v == 0 { has_top && (u < 3 || x + 1 < d.across) } else if u == 3 { false } else {
+                let (here, there) = (0u64, 0u64)
+                for j in 0..16u64 {
+                    if ORDER[j].to_u64() == i { here = j }
+                    if ORDER[j].to_u64() == i - 3 { there = j }
+                }
+                there < here
+            }
+            if !piece_from(mut d.planes[0], q.modes[i], bx, by, has_left || u > 0, has_top || v > 0, beyond) { r.bad = true }
+        }
+        let c: [i32; 16] = [0; 16]
+        if parts >> (k / 4).to_u32() & 1 == 1 {
+            let (read, n) = r.block(if q.kind == WHOLE { 15 } else { 16 }, d.around(q, 0, x, y, u, v))
+            c = read
+            q.counts[i] = n.to_u8()
+        }
+        if q.kind == WHOLE { add(mut d.planes[0], bx, by, worth_of(c, 1, d.qp, .Some(firsts[i]))) } else { add(mut d.planes[0], bx, by, worth_of(c, 0, d.qp, .None)) }
+    }
+
+    let qp = if d.qp < 30 { d.qp } else { TINTS[(d.qp - 30).to_u64()].to_u32() }
+    let heads: [[i32; 4]; 2] = [[0; 4]; 2]
+    for k in 0..2u64 {
+        if q.kind != MOVED && !d.whole_from(k + 1, [2u64, 1, 0, 3][q.tint], px / 2, py / 2, 8, has_left, has_top) { r.bad = true }
+        if parts >> 4 == 0 { continue }
+        let (c, _) = r.block(4, -1)
+        let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]]
+        for i in 0..4u64 { heads[k][i] = (f[i] * WORTH[(qp % 6).to_u64()][0].to_i32() * 16 << (qp / 6).to_i32()) >> 5 }
+    }
+    for k in 0..2u64 {
+        for i in 0..4u64 {
+            let c: [i32; 16] = [0; 16]
+            if parts >> 4 == 2 {
+                let (read, n) = r.block(15, d.around(q, k + 1, x, y, i % 2, i / 2))
+                c = read
+                q.counts[16 + k * 4 + i] = n.to_u8()
+            }
+            add(mut d.planes[k + 1], px / 2 + (i % 2).to_i32() * 4, py / 2 + (i / 2).to_i32() * 4, worth_of(c, 1, qp, .Some(heads[k][i])))
+        }
+    }
+    d.squares.push(q)
+}
+
+/// Predict a block of `n` by `n` whole: from above, from the left, evenly or
+/// slanted (8.3.3 and 8.3.4). Returns false if it takes what is not there.
+fn Decoder.whole_from(mut d: Decoder, plane: u64, mode: u64, x: i32, y: i32, n: i32, has_left: bool, has_top: bool) -> bool {
+    if mode == 0 && !has_top || mode == 1 && !has_left || mode == 3 && !(has_top && has_left) { return false }
+    let p = d.planes[plane].clone()
+    // Evenly goes by four for colour.
+    let size = if n == 16 { 16 } else { 4 }
+    let half = n / 2
+    let (across, down) = (0i32, 0i32)
+    if mode == 3 {
+        for i in 0..half {
+            across += (i + 1) * (p.get(x + half + i, y - 1) - p.get(x + half - 2 - i, y - 1))
+            down += (i + 1) * (p.get(x - 1, y + half + i) - p.get(x - 1, y + half - 2 - i))
+        }
+        let by = if n == 16 { 5 } else { 34 }
+        across = by * across + 32 >> 6
+        down = by * down + 32 >> 6
+    }
+    for v in 0..n {
+        for u in 0..n {
+            let to = if mode == 0 { p.get(x + u, y - 1) } else if mode == 1 { p.get(x - 1, y + v) } else if mode == 3 {
+                16 * (p.get(x - 1, y + n - 1) + p.get(x + n - 1, y - 1)) + across * (u - half + 1) + down * (v - half + 1) + 16 >> 5
+            } else {
+                let (bu, bv) = (u / size, v / size)
+                let (top, left) = (0i32, 0i32)
+                for i in 0..size {
+                    top += p.get(x + bu * size + i, y - 1)
+                    left += p.get(x - 1, y + bv * size + i)
+                }
+                // Off the diagonal only what is next to it counts.
+                let (use_top, use_left) = if has_top && has_left && bu != bv { (bu > bv, bv > bu) } else { (has_top, has_left) }
+                if use_top && use_left { (top + left + size) / (2 * size) } else if use_top { (top + size / 2) / size } else if use_left { (left + size / 2) / size } else { 128 }
+            }
+            d.planes[plane].set(x + u, y + v, to)
+        }
+    }
+    true
+}
+
+/// Between two of an edge that has its corner at 4, and around one.
+fn two(e: [i32; 13], i: i32) -> i32 { (e[(4 + i).to_u64()] + e[(5 + i).to_u64()] + 1) / 2 }
+
+fn three(e: [i32; 13], i: i32) -> i32 { (e[(3 + i).to_u64()] + 2 * e[(4 + i).to_u64()] + e[(5 + i).to_u64()] + 2) / 4 }
+
+/// Predict a block of 4 by 4 (8.3.1.2).
+fn piece_from(mut p: peek.vp8_enc.Plane, mode: u8, x: i32, y: i32, has_left: bool, has_top: bool, beyond: bool) -> bool {
+    if (mode == 0 || mode == 3 || mode == 7) && !has_top || (mode == 1 || mode == 8) && !has_left { return false }
+    if mode >= 4 && mode <= 6 && !(has_left && has_top) || mode > 8 { return false }
+    // The edge: the corner at 4, to its right what is above, before it the left.
+    let e: [i32; 13] = [0; 13]
+    for i in 0..4i32 { e[(3 - i).to_u64()] = p.get(x - 1, y + i) }
+    for i in 0..9i32 { e[(4 + i).to_u64()] = p.get(x - 1 + (if beyond { i } else { std.num.min(i, 4) }), y - 1) }
+    for v in 0..4i32 {
+        for u in 0..4i32 {
+            let to = if mode == 0 { e[(5 + u).to_u64()] } else if mode == 1 { e[(3 - v).to_u64()] } else if mode == 2 {
+                let (top, left) = (e[5] + e[6] + e[7] + e[8], e[0] + e[1] + e[2] + e[3])
+                if has_top && has_left { (top + left + 4) / 8 } else if has_top { (top + 2) / 4 } else if has_left { (left + 2) / 4 } else { 128 }
+            } else if mode == 3 {
+                if u + v == 6 { (e[11] + 3 * e[12] + 2) / 4 } else { three(e, u + v + 2) }
+            } else if mode == 4 {
+                three(e, u - v)
+            } else if mode == 5 {
+                let k = u - v / 2
+                if 2 * u - v < -1 { three(e, 1 - v) } else if v % 2 == 0 { two(e, k) } else { three(e, k) }
+            } else if mode == 6 {
+                let k = v - u / 2
+                if 2 * v - u < -1 { three(e, u - 1) } else if u % 2 == 0 { two(e, -k - 1) } else { three(e, -k) }
+            } else if mode == 7 {
+                if v % 2 == 0 { two(e, 1 + u + v / 2) } else { three(e, 2 + u + v / 2) }
+            } else {
+                let k = v + u / 2
+                if u + 2 * v > 5 { e[0] } else if u + 2 * v == 5 { (e[1] + 3 * e[0] + 2) / 4 } else if u % 2 == 0 { two(e, -k - 2) } else { three(e, -k - 2) }
+            }
+            p.set(x + u, y + v, to)
+        }
+    }
+    true
+}
+
+/// A whole square from the last frame (8.4.2.2).
+fn Decoder.fetch(mut d: Decoder, last: Vec<peek.vp8_enc.Plane>, m: peek.vp8_enc.Motion, x: i32, y: i32) {
+    for v in 0..16i32 { for u in 0..16i32 { d.planes[0].set(x * 16 + u, y * 16 + v, luma_at(last[0], x * 16 + u + (m.x >> 2), y * 16 + v + (m.y >> 2), m.x & 3, m.y & 3)) } }
+    let (fx, fy) = (m.x & 7, m.y & 7)
+    for k in 1..3u64 {
+        for v in 0..8i32 {
+            for u in 0..8i32 {
+                let (i, j) = (x * 8 + u + (m.x >> 3), y * 8 + v + (m.y >> 3))
+                let top = (8 - fx) * last[k].get(i, j) + fx * last[k].get(i + 1, j)
+                let bottom = (8 - fx) * last[k].get(i, j + 1) + fx * last[k].get(i + 1, j + 1)
+                d.planes[k].set(x * 8 + u, y * 8 + v, (8 - fy) * top + fy * bottom + 32 >> 6)
+            }
+        }
+    }
+}
+
+fn six(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { a - 5 * b + 20 * c + 20 * d - 5 * e + f }
+
+fn rounded(v: i32) -> i32 { std.num.clamp(v + 16 >> 5, 0, 255) }
+
+fn mean(a: i32, b: i32) -> i32 { (a + b + 1) / 2 }
+
+/// Halfway to the right, and halfway down, before rounding.
+fn right_of(p: peek.vp8_enc.Plane, x: i32, y: i32) -> i32 { six(p.get(x - 2, y), p.get(x - 1, y), p.get(x, y), p.get(x + 1, y), p.get(x + 2, y), p.get(x + 3, y)) }
+
+fn under(p: peek.vp8_enc.Plane, x: i32, y: i32) -> i32 { six(p.get(x, y - 2), p.get(x, y - 1), p.get(x, y), p.get(x, y + 1), p.get(x, y + 2), p.get(x, y + 3)) }
+
+/// Table 8-12.
+fn luma_at(p: peek.vp8_enc.Plane, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
+    if fx == 0 && fy == 0 { return p.get(x, y) }
+    if fy == 0 {
+        let b = rounded(right_of(p, x, y))
+        return if fx == 2 { b } else { mean(b, p.get(x + fx / 2, y)) }
+    }
+    if fx == 0 {
+        let b = rounded(under(p, x, y))
+        return if fy == 2 { b } else { mean(b, p.get(x, y + fy / 2)) }
+    }
+    if fx % 2 == 1 && fy % 2 == 1 { return mean(rounded(right_of(p, x, y + fy / 2)), rounded(under(p, x + fx / 2, y))) }
+    let j = six(right_of(p, x, y - 2), right_of(p, x, y - 1), right_of(p, x, y), right_of(p, x, y + 1), right_of(p, x, y + 2), right_of(p, x, y + 3))
+    let centre = std.num.clamp(j + 512 >> 10, 0, 255)
+    if fx == 2 && fy == 2 { return centre }
+    if fx == 2 { mean(centre, rounded(right_of(p, x, y + fy / 2))) } else { mean(centre, rounded(under(p, x + fx / 2, y))) }
+}
+
+/// Section 8.7.
+fn Decoder.smoothen(mut d: Decoder) {
+    for n in 0..d.squares.len() {
+        let (x, y) = (n.to_i32() % d.across, n.to_i32() / d.across)
+        let q = d.squares[n]
+        for upright in [true, false] {
+            for edge in 0..4i32 {
+                if edge == 0 && (if upright { x } else { y }) == 0 { continue }
+                let other = if edge > 0 { q } else { d.squares[if upright { n - 1 } else { n - d.across.to_u64() }] }
+                for i in 0..16i32 {
+                    let (e, k) = (edge.to_u64(), (i / 4).to_u64())
+                    let (here, there) = if upright { (k * 4 + e, k * 4 + (e + 3) % 4) } else { (e * 4 + k, (e + 3) % 4 * 4 + k) }
+                    let strength: u64 = if q.kind != MOVED || other.kind != MOVED { if edge == 0 { 4 } else { 3 } }
+                        else if q.counts[here] != 0 || other.counts[there] != 0 { 2 }
+                        else if std.num.max(q.motion.x - other.motion.x, other.motion.x - q.motion.x) >= 4 || std.num.max(q.motion.y - other.motion.y, other.motion.y - q.motion.y) >= 4 { 1 }
+                        else { 0 }
+                    if strength == 0 { continue }
+                    let (a, b) = if upright { (edge * 4, i) } else { (i, edge * 4) }
+                    smooth_at(mut d.planes[0], x * 16 + a, y * 16 + b, upright, strength, d.qp, true)
+                    if edge % 2 == 0 && i % 2 == 0 {
+                        let qp = if d.qp < 30 { d.qp } else { TINTS[(d.qp - 30).to_u64()].to_u32() }
+                        for c in 1..3u64 { smooth_at(mut d.planes[c], x * 8 + a / 2, y * 8 + b / 2, upright, strength, qp, false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn size(v: i32) -> i32 { std.num.max(v, -v) }
+
+fn smooth_at(mut a: peek.vp8_enc.Plane, x: i32, y: i32, upright: bool, strength: u64, qp: u32, is_luma: bool) {
+    let (dx, dy) = if upright { (1i32, 0i32) } else { (0i32, 1i32) }
+    let v: [i32; 8] = [0; 8]
+    for i in 0..8i32 { v[i.to_u64()] = a.get(x + dx * (i - 4), y + dy * (i - 4)) }
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+    let (step, slope) = (STEPS_SEEN[qp.to_u64()].to_i32(), SLOPES_SEEN[qp.to_u64()].to_i32())
+    if size(p0 - q0) >= step || size(p1 - p0) >= slope || size(q1 - q0) >= slope { return }
+    let (flat_p, flat_q) = (size(p2 - p0) < slope, size(q2 - q0) < slope)
+    let out = v
+    if strength < 4 {
+        let most = MOVES[strength - 1][qp.to_u64()].to_i32()
+        let by = if is_luma { most + (if flat_p { 1 } else { 0 }) + (if flat_q { 1 } else { 0 }) } else { most + 1 }
+        let move_by = std.num.clamp((q0 - p0) * 4 + (p1 - q1) + 4 >> 3, -by, by)
+        out[3] = p0 + move_by
+        out[4] = q0 - move_by
+        if is_luma && flat_p { out[2] = p1 + std.num.clamp(p2 + (p0 + q0 + 1 >> 1) - p1 * 2 >> 1, -most, most) }
+        if is_luma && flat_q { out[5] = q1 + std.num.clamp(q2 + (p0 + q0 + 1 >> 1) - q1 * 2 >> 1, -most, most) }
+    } else {
+        let near = is_luma && size(p0 - q0) < step / 4 + 2
+        if near && flat_p {
+            out[3] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) / 8
+            out[2] = (p2 + p1 + p0 + q0 + 2) / 4
+            out[1] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) / 8
+        } else {
+            out[3] = (2 * p1 + p0 + q1 + 2) / 4
+        }
+        if near && flat_q {
+            out[4] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) / 8
+            out[5] = (p0 + q0 + q1 + q2 + 2) / 4
+            out[6] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) / 8
+        } else {
+            out[4] = (2 * q1 + q0 + p1 + 2) / 4
+        }
+    }
+    for i in 1..7i32 { if out[i.to_u64()] != v[i.to_u64()] { a.set(x + dx * (i - 4), y + dy * (i - 4), out[i.to_u64()]) } }
+}
+
+// ----------------------------------------------------------------------- tests
+
+/// No frame, one that does not decode, or one that decodes to something else.
+enum Wrong { NoVideo, Undecodable { frame: u64 }, Drift { frame: u64, plane: u64, x: u64, y: u64 } }
+
+/// Encode and decode frame after frame.
+struct Check {
+    v: Video
+    d: Decoder
+    w: u64
+    h: u64
+    frames: u64 = 0
+}
+
+priv fn Check.new(w: u64, h: u64) -> Check fails { Wrong } {
+    let .Some(v) = Video.new(w, h) else { fail Wrong.NoVideo }
+    Check { v, d: Decoder {}, w, h }
+}
+
+/// Encode `px`; see that it decodes to what the encoder builds on, all that is
+/// cut off included. Returns the size, if it is a key frame, and the mean
+/// squared error of luma.
+priv fn Check.frame(mut c: Check, px: Vec<u8>, finest: u32, most: u64, key: bool) -> (u64, bool, u64) fails { Wrong } {
+    c.frames += 1
+    let .Some((data, is_key)) = c.v.encode(px, 0, c.w * 4, false, finest, most, key) else { fail Wrong.NoVideo }
+    if c.d.frame(data) != .Some(is_key) || c.d.w != c.w || c.d.h != c.h { fail Wrong.Undecodable { frame: c.frames } }
+    for k in 0..3u64 {
+        let p = c.d.planes[k]
+        let margin = if k == 0 { MARGIN } else { MARGIN / 2 }
+        let from = if k == 2 { c.v.row / 2 } else { 0 }
+        let own = if k == 0 { c.v.last.luma.view_of() } else { c.v.last.chroma.view_of() }
+        for y in 0..p.h.to_u64() {
+            let at = (y + margin) * c.v.row + margin + from
+            let row = y * p.w.to_u64()
+            for x in 0..p.w.to_u64() { if own[at + x] != p.p[row + x] { fail Wrong.Drift { frame: c.frames, plane: k, x, y } } }
+        }
+    }
+    let off: u64 = 0
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let i = (y * c.w + x) * 4
+            let want = (66 * px[i + 2].to_i64() + 129 * px[i + 1].to_i64() + 25 * px[i].to_i64() + 128 >> 8) + 16
+            let e = want - c.d.planes[0].get(x.to_i32(), y.to_i32()).to_i64()
+            off += (e * e).to_u64()
+        }
+    }
+    (data.len(), is_key, off / (c.w * c.h))
+}
+
+priv fn view(w: u64, h: u64, x: u64, y: u64, grain: bool) -> Vec<u8> { peek.vp8_enc.view(w, h, x, y, grain) }
+
+test "H.264: a still picture costs a key frame, then next to nothing" {
+    let c = Check.new(160, 112)?
+    let px = view(160, 112, 0, 0, true)
+    let (size, key, off) = c.frame(px, 27, 100_000, false)?
+    assert key && size > 2000 && off < 20
+    for _ in 0..4u64 {
+        let (size, key, again) = c.frame(px, 27, 100_000, false)?
+        assert !key && size < 40 && again <= off + 1
+    }
+    // One letter typed.
+    for y in 40..50u64 { for x in 70..76u64 { px[(y * 160 + x) * 4 + 1] = 250 } }
+    let (size, key, _) = c.frame(px, 27, 100_000, false)?
+    assert !key && size < 300
+    // Another key frame when asked for, and two in a row, and on from there.
+    let (again, third, next) = (c.frame(px, 27, 100_000, true)?, c.frame(px, 27, 100_000, true)?, c.frame(px, 27, 100_000, false)?)
+    assert again.1 && third.1 && !next.1
+}
+
+test "H.264: a key frame has what a decoder needs ahead of it, and all start as they must" {
+    let .Some(v) = Video.new(64, 48) else { assert false; return }
+    let px = view(64, 48, 0, 0, true)
+    for step in 0..3u64 {
+        let .Some((data, key)) = v.encode(px, 0, 256, false, 27, 100_000, step == 2) else { assert false; return }
+        assert key == (step != 1) && data.view_of()[..4] == b"\0\0\0\x01"
+        let all_units = units(data)
+        if key {
+            // 42 e0 1e or the like: what `avc1.42E01F` says.
+            assert all_units.len() == 3 && all_units[0].view_of()[..4] == b"\x67\x42\xe0\x1f"
+            assert all_units[1][0] == 0x68 && all_units[2][0] == 0x65
+        } else {
+            assert all_units.len() == 1 && all_units[0][0] == 0x41
+        }
+    }
+    // The level goes by the size.
+    for (w, h, level) in [(1280u64, 720u64, 31u32), (1920, 1080, 40), (2560, 1440, 50), (3840, 2160, 51), (7680, 4320, 60)] {
+        assert level_for((w + 15) / 16, (h + 15) / 16) == .Some(level)
+    }
+}
+
+test "H.264: nothing within a unit looks like the start of one" {
+    let seed: u64 = 7
+    for size in 1..200u64 {
+        let b = Bits.new(size + 8)
+        for _ in 0..size {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11)
+            // Mostly zeros, and nothing above 4.
+            b.put((if seed >> 40 & 3 == 0 { seed >> 50 & 7 } else { 0 }).to_u32() % 5, 8)
+        }
+        b.finish()
+        let out: Vec<u8> = []
+        unit(mut out, 0x65, b)
+        let all_units = units(out)
+        assert all_units.len() == 1 && all_units[0][0] == 0x65
+        let .Some(p) = plain(all_units[0]) else { assert false; return }
+        assert p.view_of() == b.out.view_of()[..b.at]
+    }
+}
+
+/// Whether none of these codes starts like another.
+priv fn apart_all(lengths: [u8], codes: [u8]) -> bool {
+    for i in 0..lengths.len() {
+        for j in 0..lengths.len() {
+            if i == j || lengths[i] == 0 || lengths[j] < lengths[i] { continue }
+            if codes[j].to_u32() >> (lengths[j] - lengths[i]).to_u32() == codes[i].to_u32() { return false }
+        }
+    }
+    true
+}
+
+test "H.264: no code starts like another, and every level can be told" {
+    for i in 0..15u64 { assert apart_all(ZERO_LENGTHS[i], ZERO_BITS[i]) }
+    for i in 0..3u64 { assert apart_all(TINT_ZERO_LENGTHS[i], TINT_ZERO_BITS[i]) }
+    for i in 0..7u64 { assert apart_all(RUN_LENGTHS[i], RUN_BITS[i]) }
+    for kind in 0..5u64 {
+        let lengths: [u8; 68] = [0; 68]
+        let codes: [u8; 68] = [0; 68]
+        for i in 0..68u64 {
+            lengths[i] = (TOKENS[kind * 68 + i] >> 8).to_u8()
+            codes[i] = (TOKENS[kind * 68 + i] & 255).to_u8()
+        }
+        assert apart_all(lengths, codes)
+    }
+    // Blocks of all kinds there and back, with any number of levels of any size.
+    let seed: u64 = 3
+    for turn in 0..3000u64 {
+        let most = [16u64, 15, 4][turn % 3]
+        let around = if most == 4 { -1 } else { (turn / 3 % 17).to_i32() }
+        let c: [i16; 16] = [0; 16]
+        let some: u32 = 0
+        for i in 0..most {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11)
+            if seed >> 33 & 15 > turn / 50 % 16 { continue }
+            let size = (seed >> 40 & [1u64, 3, 31, 2047][turn % 4]).to_i16() + 1
+            c[i] = if seed >> 60 & 1 == 1 { -size } else { size }
+            some = some | 1u32 << i.to_u32()
+        }
+        let b = Bits.new(64)
+        let kind: u64 = if around < 0 { 4 } else { kind_for(around.to_u8(), around.to_u8()) }
+        b.block(c, 0, some, most.to_u32(), kind)
+        b.finish()
+        b.out.truncate(b.at)
+        let r = Reader { p: b.out.clone() }
+        let (back, count) = r.block(most, around)
+        assert !r.bad && count == some.popcount().to_u64() && r.ended()
+        for i in 0..16u64 { assert back[i] == c[i].to_i32() }
+    }
+}
+
+test "H.264: what moves is taken from where it was, between pixels too" {
+    for (dx, dy) in [(0u64, 20u64), (12, 4), (2, 6), (5, 3), (90, 0)] {
+        let c = Check.new(192, 128)?
+        let (key, _, _) = c.frame(view(192, 128, 400, 400, false), 27, 100_000, false)?
+        let moved: u64 = 0
+        for step in 1..5u64 {
+            let (size, is_key, off) = c.frame(view(192, 128, 400 + step * dx, 400 + step * dy, false), 27, 100_000, false)?
+            assert !is_key && size < key * 2 / 3 && off < 25
+            for m in c.v.motions { if m.inter && !m.still() { moved += 1 } }
+        }
+        assert moved > 100
+    }
+}
+
+test "H.264: a page that scrolls costs little more than what comes into view" {
+    let c = Check.new(256, 160)?
+    let (key, _, _) = c.frame(view(256, 160, 0, 0, true), 27, 100_000, false)?
+    for step in 1..6u64 {
+        let (size, is_key, off) = c.frame(view(256, 160, 0, step * 32, true), 27, 100_000, false)?
+        assert !is_key && size * 5 < key && off < 20
+    }
+}
+
+test "H.264: another scene is made anew in an ordinary frame" {
+    let c = Check.new(160, 96)?
+    let (_, first, _) = c.frame(view(160, 96, 0, 0, false), 27, 100_000, false)?
+    assert first
+    let (_, key, off) = c.frame(view(160, 96, 1700, 900, true), 27, 100_000, false)?
+    assert !key && off < 40
+    let anew: u64 = 0
+    for kind in c.v.kinds { if kind != MOVED { anew += 1 } }
+    assert anew > 10
+    // And back, which has to do with neither.
+    let (_, _, off) = c.frame(view(160, 96, 0, 0, false), 27, 100_000, false)?
+    assert off < 40
+}
+
+test "H.264: video keeps to its rate, and gets sharp again when it can" {
+    let (w, h) = (128u64, 96u64)
+    let free = Check.new(w, h)?
+    let held = Check.new(w, h)?
+    let total = [0u64, 0]
+    for step in 0..16u64 {
+        // Grain that comes with the motion, so that there is much to send.
+        let px = view(w, h, step * 7, step * 3, true)
+        let a = free.frame(px, 27, 1_000_000, false)?
+        let b = held.frame(px, 27, 200, false)?
+        if step >= 8 { total = [total[0] + a.0, total[1] + b.0] }
+        if step == 0 { assert b.0 < 200 * 40 && b.0 <= a.0 }
+    }
+    assert held.v.qp > free.v.qp + 5 && held.v.qp <= COARSEST
+    assert total[1] * 2 < total[0]
+    // It stands still: a little better with each frame, within the rate.
+    let px = view(w, h, 15 * 7, 15 * 3, true)
+    let first = (held.frame(px, 27, 200, false)?).2
+    let off = first
+    let sent: u64 = 0
+    for _ in 0..40u64 {
+        let (size, _, now) = held.frame(px, 27, 200, false)?
+        sent += size
+        off = now
+    }
+    assert off * 4 < first * 3 && sent < 40 * 200 && held.v.qp == 27
+}
+
+test "H.264: black and white dots, the largest levels there are" {
+    let c = Check.new(66, 50)?
+    let seed: u64 = 5
+    for finest in [12u32, 20, 34, 48] {
+        let px: Vec<u8> = []
+        for _ in 0..66 * 50u64 {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11)
+            for _ in 0..4u64 { px.push(if seed >> 45 & 1 == 1 { 255 } else { 0 }) }
+        }
+        let (_, _, off) = c.frame(px, finest, 1_000_000, finest == 20)?
+        assert finest > 20 || off < 10
+    }
+}
+
+/// A first frame of 66 by 50.
+priv fn made(px: Vec<u8>, stride: u64, red_first: bool) -> Vec<u8> {
+    let .Some(v) = Video.new(66, 50) else { return [] }
+    let .Some((data, _)) = v.encode(px, 0, stride, red_first, 27, 100_000, false) else { return [] }
+    data
+}
+
+test "H.264: any even size will do, and either order of colours" {
+    for (w, h) in [(2u64, 2u64), (16, 16), (18, 34), (62, 34), (130, 98), (34, 14)] {
+        let c = Check.new(w, h)?
+        for step in 0..4u64 {
+            let (_, key, _) = c.frame(view(w, h, step * 6, step * 10, step % 2 == 1), 15 + step.to_u32() * 11, 100_000, false)?
+            assert key == (step == 0)
+        }
+    }
+    // Red first gives the same, and so does a part of a larger picture.
+    let px = view(66, 50, 0, 0, true)
+    let wide = view(80, 60, 0, 0, true)
+    let other = px.clone()
+    for i in 0..66 * 50u64 {
+        other[i * 4] = px[i * 4 + 2]
+        other[i * 4 + 2] = px[i * 4]
+    }
+    let a = made(px, 264, false)
+    assert a.len() > 100 && made(other, 264, true) == a && made(wide, 320, false) == a
+}
+
+test "H.264: no video without an even size, or from fewer pixels than it takes" {
+    assert Video.new(0, 16) is .None && Video.new(17, 16) is .None && Video.new(16, 15) is .None && Video.new(16, 16386) is .None
+    let .Some(v) = Video.new(32, 16) else { assert false; return }
+    let px = view(32, 16, 0, 0, false)
+    assert v.encode(px, 4, 128, false, 27, 1000, false) is .None
+    assert v.encode(px, 0, 127, false, 27, 1000, false) is .None
+    assert v.encode(px, 0, 128, false, 11, 1000, false) is .None
+    assert v.encode(px, 0, 128, false, 49, 1000, false) is .None
+    assert v.encode(px, 0, 128, false, 27, 0, false) is .None
+    assert v.encode(px, std.u64.MAX, 128, false, 27, 1000, false) is .None
+    // None of that counts as the first frame.
+    let .Some((_, key)) = v.encode(px, 0, 128, false, 27, 1000, false) else { assert false; return }
+    assert key
+}

@@ -1,0 +1,6 @@
+<resources>
+    <string name="favorite">Favorite</string>
+    <string name="shortcut_a">Shortcut A</string>
+    <string name="shortcut_b">Shortcut B</string>
+    <string name="updates">Check for updates</string>
+</resources>

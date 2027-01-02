@@ -1,0 +1,274 @@
+/// Keys identify siblings. The platform chooses appearance from typed fields only.
+namespace peek_core
+
+@derive(Copy,Eq)
+pub enum Icon {
+    None, Pause, Play, Sliders, Chart, Expand, Shrink, Pin, X, Chev, Shield,
+    Trackpad, Hand, Keyboard, Backspace, Enter, Monitor, Back, Plus, Qr, Copy,
+    Check, Star, Undo, Picture, Gear, Puzzle, Keys, Download, Out, Grid, List,
+    Volume, Mute
+}
+
+@derive(Copy,Eq)
+pub enum Tone { Normal, Quiet, Good, Warning, Error, Busy }
+
+@derive(Copy,Eq)
+pub enum ButtonKind { Primary, Secondary, Quiet, Icon, Tag, Link }
+
+@derive(Copy,Eq)
+pub enum Input { Host, Code, Preset, Draft, PluginSource }
+
+pub struct Button {
+    pub key: str
+    pub label: str
+    pub msg: Msg
+    pub enabled: bool = true
+    pub selected: bool = false
+    pub href: str = ""
+    pub title: str = ""
+    pub tone: Tone = .Normal
+    pub kind: ButtonKind = .Secondary
+    pub icon: Icon = .None
+}
+
+pub struct Editor {
+    pub input: Input
+    pub label: str
+    pub value: str
+    pub enabled: bool = true
+}
+
+pub struct Note { pub text: str, pub tone: Tone = .Normal }
+pub struct Figure { pub label: str, pub value: str }
+pub struct Meter { pub label: str, pub text: str, pub fraction: f64 }
+
+pub enum Item {
+    Text(Note)
+    Action(Button,str)
+    Open(Button)
+    Tiles(Vec<Figure>)
+    Meters(Vec<Meter>)
+    Thumbnail { jpeg:str, alt:str }
+}
+
+pub struct ProviderView {
+    pub name: str
+    pub title: str = ""
+    pub aside: str = ""
+    pub items: Vec<Item> = []
+    pub stale: bool = false
+    pub timestamp: u64 = 0
+    pub report: str = ""
+    pub error: str = ""
+}
+
+pub struct Header {
+    pub title: str = "peek"
+    pub actions: Vec<Button> = []
+    pub links: Vec<Button> = []
+    pub tabs: Vec<Button> = []
+    pub layout: Vec<Button> = []
+    pub banner: str = ""
+    pub footer: str
+}
+
+pub enum Inline { Text(str), Code(str), Link(Button), Strong(str) }
+pub struct Paragraph { pub parts:Vec<Inline> }
+
+pub struct PairForm {
+    pub title: str
+    pub help: Paragraph
+    pub machine: Option<Editor> = .None
+    pub code: Editor
+    pub submit: Button
+    pub scan: Option<Button> = .None
+    pub cancel: Option<Button> = .None
+    pub error: str
+}
+
+pub struct Welcome {
+    pub header: Header
+    pub intro: Vec<Paragraph>
+    pub command: str
+    pub copy: Button
+    pub figures: Vec<Figure>
+    pub measured: Button
+    pub form: PairForm
+}
+
+pub struct Dialog { pub title:str, pub question:str, pub cancel:Button, pub accept:Button }
+pub struct Scanner { pub id:u64, pub title:str, pub note:Note, pub cancel:Button, pub settings:Option<Button> = .None }
+pub struct Destination { pub name:str, pub host:str, pub operation:str, pub action:Button }
+pub struct Picker {
+    pub brand:str
+    pub icon:Icon
+    pub operation:str
+    pub contract:str
+    pub help:str
+    pub empty:str = ""
+    pub title:str
+    pub from:str
+    pub to:str = ""
+    pub arguments:str = ""
+    pub file:str = ""
+    pub choices:Vec<Destination> = []
+    pub approve:Option<Button> = .None
+    pub cancel:Button
+}
+
+pub trait Kit<V> {
+    fn welcome(kit:Self, mut v:V, page:Welcome)
+    fn machines(kit:Self, mut v:V, page:MachineList)
+    fn plugins(kit:Self, mut v:V, page:Plugins)
+    fn pair(kit:Self, mut v:V, form:PairForm)
+    fn settings(kit:Self, mut v:V, page:SettingsPage)
+    fn toolbar(kit:Self, mut v:V, bar:Toolbar)
+    fn status(kit:Self, mut v:V, card:StatusCard)
+    fn stats(kit:Self, mut v:V, view:StatsView)
+    fn send_keys(kit:Self, mut v:V, menu:SendMenu)
+    fn keyboard(kit:Self, mut v:V, view:KeyboardView)
+    fn provider(kit:Self, mut v:V, page:ProviderPage)
+    fn picker(kit:Self, mut v:V, view:Picker)
+    fn dialog(kit:Self, mut v:V, view:Dialog)
+    fn scanner(kit:Self, mut v:V, view:Scanner)
+    fn app_updates(kit:Self, mut v:V, view:AppUpdates)
+}
+
+priv fn button(key:str, label:str, move msg:Msg) -> Button {
+    Button { key:key.clone(),label:label.clone(),msg }
+}
+
+priv fn icon_button(key:str, label:str, icon:Icon, move msg:Msg) -> Button {
+    Button { kind:.Icon,icon,title:label.clone(),..button(key,label,move msg) }
+}
+
+priv fn destination(path:str, label:str, selected:bool) -> Button {
+    Button { key:path.clone(),label:label.clone(),kind:.Link,href:path.clone(),selected,msg:.Go(path.clone()) }
+}
+
+priv fn link(path:str, label:str) -> Button {
+    Button { msg:.Nothing,..destination(path,label,false) }
+}
+
+pub fn changed(input:Input, move raw:str) -> Msg {
+    match input {
+        .Host => .Pair(.Host(move raw)),
+        .Code => .Pair(.Code(move raw)),
+        _ => .Edit(input,move raw),
+    }
+}
+
+priv fn header(s:State, empty:bool) -> Header {
+    let h = Header { footer:if s.android { "The list of machines and their keys stay in this app." }
+        else { "The list of machines and their keys stay in this browser. Nothing about them is stored on this site." } }
+    if !s.android {
+        h.links = [link("/docs/","Docs"),link("/changelog/","Changelog"),link("https://github.com/peculiarnewbie/peek","GitHub")]
+    }
+    if empty { return h }
+    if !s.pairing.open { h.actions.push(Button { kind:.Quiet,icon:.Plus,..button("add","Add a machine",.Pair(.Add)) }) }
+    h.actions.push(Button { kind:.Quiet,icon:.Sliders,..button("settings","Settings",.Settings("stream","")) })
+    let plugins = s.path.starts_with("/plugins")
+    h.tabs = [Button { kind:.Quiet,selected:!plugins,..button("machines","Machines",.Go("/")) },
+        Button { kind:.Quiet,selected:plugins,..button("plugins","Plugins",.Go("/plugins")) }]
+    if !plugins {
+        let list = s.pref("machines-view") == "list"
+        h.layout = [Button { selected:!list,..icon_button("grid","Grid",.Grid,.Preference("machines-view","grid")) },
+            Button { selected:list,..icon_button("list","List",.List,.Preference("machines-view","list")) }]
+    }
+    if s.denied { h.banner = BLOCKED_HELP.clone() }
+    h
+}
+
+pub fn pair_form(s:State) -> PairForm {
+    let busy = s.pairing.request != 0
+    let ready = !busy && !s.pairing.code.trim().is_empty() && (s.direct || !clean_host(s.pairing.host).is_empty())
+    let form = PairForm { title:"Add a machine",
+        help:Paragraph { parts:[.Text("On the machine, run "),.Code("peek pair"),.Text(" (or, without installing peek, "),
+            .Code(COMMAND.clone()),.Text("). Open the link it shows on this device (or scan its QR code), or enter its name and code here.")] },
+        code:Editor { input:.Code,label:"Code",value:s.pairing.code.clone(),enabled:!busy },
+        submit:Button { kind:.Primary,enabled:ready,..button("submit",if busy { "Pairing…" } else { "Pair" },.Pair(.Submit)) },
+        error:s.pairing.error.clone() }
+    if s.direct {
+        let name = if s.machines.is_empty() { "this machine" } else { s.machines[0].name.clone() }
+        form.title = "Pair this browser"
+        form.help = Paragraph { parts:[.Text("Run "),.Code("peek pair"),.Text(" on "),.Strong(name),
+            .Text(", the machine this page comes from, and enter the code it shows. A browser already paired with it can show one too, under Settings.")] }
+    } else {
+        form.machine = .Some(Editor { input:.Host,label:"my-pc.tail1234.ts.net or pairing link",value:s.pairing.host.clone(),enabled:!busy })
+        if s.can_scan { form.scan = .Some(Button { icon:.Qr,..button("scan","Scan QR code",.Pair(.Scan)) }) }
+        if !s.machines.is_empty() || !s.slots.is_empty() { form.cancel = .Some(Button { kind:.Quiet,..button("cancel","Cancel",.Pair(.Cancel)) }) }
+    }
+    form
+}
+
+pub fn welcome_view(s:State) -> Welcome {
+    Welcome { header:header(s,true),form:pair_form(s),command:COMMAND.clone(),
+        intro:[
+            Paragraph { parts:[.Text("peek is a small, fast remote desktop, tailored for short sessions.")] },
+            Paragraph { parts:[.Text("It also lets a machine show its vitals, sleep and wake, share folders, and run "),
+                .Link(link("/docs/#apps","plugins")),.Text(": programs on the machine that show up in your browser through peek.")] },
+            Paragraph { parts:[.Text("Run it on a computer (Windows, or Linux on Wayland) on your "),.Link(link("https://tailscale.com","Tailscale")),
+                .Text(" network and pair this browser with it once. Its screen is then a click away, with mouse, keyboard and clipboard.")] },
+            Paragraph { parts:[.Text("This site only serves the page: your browser connects straight to each machine over Tailscale.")] }],
+        copy:icon_button("copy","Copy commands",if s.copied { .Check } else { .Copy },.Copy),
+        figures:[Figure { value:"140 ms",label:"to a whole full-screen frame over Tailscale, from idle" },
+            Figure { value:"22 ms",label:"the same on the machine itself" },
+            Figure { value:"0.02%",label:"of a CPU core while nobody looks" },
+            Figure { value:"18 MB",label:"of memory, in a 4.6 MB program" }],
+        measured:link("/docs/#numbers","How these were measured") }
+}
+
+priv fn picker_view(s:State) -> Picker {
+    let op = s.op
+    let choosing = op.step == .Choose
+    let writing = op.mode == "write"
+    let view = Picker { brand:"peek · ${s.page}",icon:if choosing { .Monitor } else { .Shield },
+        title:if choosing { "Choose a machine" } else if writing { "Allow this change?" } else { "Send these arguments?" },
+        operation:op.label.clone(),contract:"${op.contract} · ${op.name}",from:"Requested by ${s.page}",help:"",
+        cancel:button("cancel","Cancel",.Operation(.Cancel(op.id))) }
+    if s.index(s.current) is .Some(i) { view.from.push(" on ${s.machines[i].name} (${s.machines[i].host})") }
+    if choosing {
+        view.help = if writing { "Choose where to make the change. You’ll review it before it runs." }
+            else { "Choose where to read once. This app will receive the result." }
+        for c in op.choices {
+            let i = s.index(c.machine) ?? continue
+            let enabled = c.reason.is_empty()
+            let label = if !enabled { c.reason.clone() } else if writing { "Choose" } else { "Read once" }
+            view.choices.push(Destination { name:s.machines[i].name.clone(),host:s.machines[i].host.clone(),
+                operation:if enabled { c.label.clone() } else { "" },
+                action:Button { enabled,..button(c.machine,label,.Operation(.Choose(op.id,c.machine.clone()))) } })
+        }
+        if view.choices.is_empty() { view.empty = "Pair another machine with this app to continue." }
+    } else if s.index(op.target) is .Some(i) {
+        view.to = "on ${s.machines[i].name} (${s.machines[i].host})"
+        if writing { view.help = "This can change the destination. " }
+        view.help.push("The requesting app will receive the result.")
+        if !op.args.is_null() { view.arguments = op.args.encode() }
+        if op.file is .Some(f) { view.file = "Send ${f.name} (${f.size} bytes) to this machine." }
+        view.approve = .Some(Button { kind:.Primary,..button("approve","Allow once",.Approve(op.id)) })
+    }
+    view
+}
+
+pub fn draw<V,K: Kit<V>>(s:State, kit:K, mut v:V) {
+    if s.index(s.current) is .Some(i) { draw_desktop(s,s.machines[i],kit,mut v) }
+    else if s.direct { return }
+    else if s.machines.is_empty() && s.slots.is_empty() { kit.welcome(mut v,welcome_view(s)) }
+    else if s.path.starts_with("/plugins") { kit.plugins(mut v,plugins_view(s)) }
+    else { kit.machines(mut v,machines_view(s)) }
+    if !s.section.is_empty() { kit.settings(mut v,settings_view(s)) }
+    if !s.direct && s.pairing.scan != 0 {
+        let scan = Scanner { id:s.pairing.scan,title:"Scan a pairing QR code",
+            note:Note { text:s.pairing.scan_note.clone(),tone:if s.pairing.refused { .Error } else { .Normal } },
+            cancel:button("cancel","Cancel",.Pair(.Cancel)) }
+        if s.android && s.pairing.refused { scan.settings = .Some(button("settings","Open Android’s settings",.Pair(.CameraSettings))) }
+        kit.scanner(mut v,scan)
+    }
+    if !s.confirm.is_empty() {
+        kit.dialog(mut v,Dialog { title:"Confirm",question:s.confirm.clone(),
+            cancel:button("no","Cancel",.Confirm(s.confirm_id,false)),
+            accept:Button { kind:.Primary,..button("yes","Continue",.Confirm(s.confirm_id,true)) } })
+    }
+    if !s.direct && s.op.step is .Choose | .Approve { kit.picker(mut v,picker_view(s)) }
+    if s.android && s.current.is_empty() && s.section.is_empty() { kit.app_updates(mut v,app_view(s)) }
+}

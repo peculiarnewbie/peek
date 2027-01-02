@@ -1,0 +1,74 @@
+namespace peek_phone
+
+// One provider decode at a time. Reconcile with the visible list on completion
+// so an old reply can never attach a thumbnail to a different machine.
+@derive(Default)
+struct CardJob {
+    worker:u64 = 0
+    key:str = ""
+    w:u64 = 0
+    h:u64 = 0
+}
+
+priv fn time_label(owner:u64,at:u64) -> str needs { Host } {
+    let buf = Vec.filled(128,0u8)
+    let n = Host.read(owner,":date:$at",mut buf)
+    if n > buf.len() { return "" }
+    (std.bytes.to_str(buf.view_of()[0..n]) ?? "").clone()
+}
+
+priv fn cards(mut s:Screen) needs { Host,ui.WindowHost } {
+    if s.panel.open { return }
+    let list = peek_core.machines_view(s.panel.shared)
+    let stamps:Vec<(u64,str)> = []
+    let keep:Vec<Thumb> = []
+    for card in list.cards {
+        for p in card.providers {
+            if p.timestamp != 0 { stamps.push((p.timestamp,time_label(s.owner,p.timestamp))) }
+            for item in p.items {
+                if keep.len() >= 12 { break }
+                let .Thumbnail { jpeg,.. } = item else { continue }
+                let key = thumb_key(jpeg)
+                let found = for t in s.panel.images {
+                    if key == t.key { keep.push(t.clone()); break true }
+                } else { false }
+                if found || s.card.worker != 0 { continue }
+                let b = std.enc.base64_decode_vec(jpeg,.Standard) ?? continue
+                let dimensions = Host.size(b)
+                let w = dimensions >> 32
+                let h = dimensions & 4294967295u64
+                if w == 0 || h == 0 || w > 320 || h > 200 { continue }
+                let worker = Host.worker(s.owner,0)
+                if worker == 0 { continue }
+                if !Host.queue(worker,b,w,h,false,false,0,0,false,0) || !Host.dispatch(worker) {
+                    Host.cancel(worker)
+                    continue
+                }
+                s.card = CardJob { worker,key:move key,w,h }
+            }
+        }
+    }
+    for old in s.panel.images {
+        let found = for t in keep { if t.key == old.key { break true } } else { false }
+        if !found && !old.id.is_none() { let _ = ui.WindowHost.release_image(s.handle,old.id.raw.to_u64()) }
+    }
+    s.panel.stamps = move stamps
+    s.panel.images = move keep
+}
+
+priv fn thumbnail(mut s:Screen,ok:bool) needs { Host,ui.WindowHost } {
+    let job = std.mem.take(mut s.card)
+    if job.worker == 0 { return }
+    let id = ui.ImageId.none()
+    if ok && !s.panel.open {
+        let buf = Vec.filled(job.w*job.h*4,0u8)
+        let _ = Host.result(job.worker,mut buf[..])
+        id = ui.ImageId { raw:ui.WindowHost.image(s.handle,0,buf,job.w,job.h).to_u32() }
+    }
+    Host.cancel(job.worker)
+    if !s.panel.open {
+        s.panel.images.push(Thumb { key:job.key.clone(),id,w:job.w.to_f32(),h:job.h.to_f32() })
+        cards(mut s)
+        s.surface.inner.window.invalidate()
+    }
+}

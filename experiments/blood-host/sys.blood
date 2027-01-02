@@ -1,0 +1,259 @@
+/// The few libc calls `std` has no service for. The one that needs care is
+/// `send_with_fd`, which hands the compositor a shared-memory file: C reads
+/// addresses out of a block laid out here.
+namespace peek.sys
+
+pub shareable extern service C {
+    @target(os: "linux") fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    @target(os: "linux") fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    @target(os: "linux") fn pread(fd: i32, mut buf: [u8], at: i64) -> i64 fails { std.os.Errno } = "pread";
+    @target(os: "linux") fn recvmsg(fd: i32, msg: std.ffi.MutPtr<u8>, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    @target(os: "linux") fn pipe2(mut fds: std.sys.PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    @target(os: "linux") fn sendmsg(fd: i32, msg: std.ffi.Ptr<u8>, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    @target(os: "linux") fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux") fn statvfs(path: std.ffi.CStr, mut into: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+    @target(os: "linux") fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
+    @target(os: "linux") fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn peer_ip(socket: u64, mut out: [u8]) -> i32 = "peek_peer_ip";
+    fn local_ip(socket: u64, mut out: [u8]) -> i32 = "peek_local_ip";
+    fn signal_fd() -> i32 = "peek_signal_fd";
+    fn proc_info(mut out: [u32]) = "peek_proc_info";
+    fn path_uid(path: [u8]) -> i64 = "peek_path_uid";
+    fn path_mtime_ms(path: [u8]) -> i64 = "peek_path_mtime_ms";
+    fn signal_process(pidfd: i32, pid: u32, force: u32) -> i32 = "peek_signal_process";
+    fn embedded_size(name: [u8]) -> i64 = "peek_embedded_size";
+    fn embedded_copy(name: [u8], mut out: [u8]) -> i64 = "peek_embedded_copy";
+    fn malloc(n: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc";
+    /// `(dst, src, n)`: a slice crosses as its pointer and length.
+    fn memcpy(to: std.ffi.MutPtr<u8>, from: [u8]) -> Option<std.ffi.MutPtr<u8>> = "memcpy";
+    /// `(src, dst, n)`, the order that lets C memory be read into a slice.
+    fn bcopy(from: std.ffi.Ptr<u8>, mut to: [u8]) = "bcopy";
+}
+
+const MSG_DONTWAIT: i32 = 0x40
+const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000
+const MSG_NOSIGNAL: i32 = 0x4000
+const MFD_CLOEXEC: u32 = 1
+
+/// Bytes a message with a descriptor may hold.
+pub const FD_MESSAGE_MAX: u64 = 128
+
+/// Offsets in the block `send_with_fd` lays out: `struct msghdr` (56 bytes),
+/// `struct iovec` (16), one `cmsghdr` with a descriptor (24), the payload.
+const IOV: u64 = 56
+const CONTROL: u64 = 72
+const PAYLOAD: u64 = 96
+const BLOCK: u64 = 224
+/// Room for descriptors beside one read, and for its bytes.
+const RECV_CONTROL: u64 = 152
+const RECV_DATA: u64 = 65536
+
+/// Open a non-blocking signalfd for SIGINT and SIGTERM (returns -1 if unavailable).
+pub fn signal_fd() -> i32 needs { C } { C.signal_fd() }
+
+/// Read a bundled static asset embedded in the binary by `scripts/embed.ts`.
+pub fn embedded_asset(name: str) -> Option<std.bytes.Bytes> needs { C } {
+    let sz = C.embedded_size(name)
+    if sz < 0 { return .None }
+    let n = sz.to_u64()
+    let buf: Vec<u8> = Vec.zeroed_u8(n)
+    if n > 0 && C.embedded_copy(name, mut buf) != sz { return .None }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf)
+    .Some(move out)
+}
+
+/// Blood's Windows descriptors index a table. Only use the borrowed SOCKET
+/// inside the callback, and leave the original descriptor with the caller.
+fn address(fd: i32, peer: bool) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } {
+    let buf: [u8; 16] = [0; 16]
+    let fam = if std.os.target() is .Windows {
+        let f = std.os.from_raw(fd)
+        let result = std.os.with_win32_socket(f.borrow(), { socket =>
+            if peer { C.peer_ip(socket, mut buf) } else { C.local_ip(socket, mut buf) }
+        })
+        let _ = std.os.into_raw(move f)
+        result ?? 0
+    } else if peer { C.peer_ip(fd.to_u64(), mut buf) } else { C.local_ip(fd.to_u64(), mut buf) }
+    if fam == 4 {
+        .Some(.V4(std.sys.Ipv4Addr.from_octets([buf[0], buf[1], buf[2], buf[3]])))
+    } else if fam == 6 {
+        .Some(.V6(std.sys.Ipv6Addr.from_octets(buf)))
+    } else {
+        .None
+    }
+}
+
+pub fn peer_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } { address(fd, true) }
+pub fn local_addr(fd: i32) -> Option<std.sys.IpAddr> needs { C, std.os.Libc } { address(fd, false) }
+
+/// Two blocks of C memory, for headers and for data, kept for the program's life.
+@derive(Copy)
+pub struct Scratch {
+    priv at: std.ffi.MutPtr<u8>
+    priv data: std.ffi.MutPtr<u8>
+}
+
+pub fn Scratch.new() -> Scratch needs { C } fails { std.os.Errno } {
+    let at = C.malloc(std.ffi.CSize.from_u64(BLOCK)) ?? fail std.os.Errno { code: std.os.ENOMEM }
+    let data = C.malloc(std.ffi.CSize.from_u64(RECV_DATA)) ?? fail std.os.Errno { code: std.os.ENOMEM }
+    Scratch { at, data }
+}
+
+/// Append what a socket has, without waiting, and the descriptors sent with it.
+/// 0 at the end.
+pub fn recv_with_fds(sock: i32, mut buf: std.bytes.Bytes, mut fds: Vec<i32>, scratch: Scratch) -> u64 needs { C } fails { std.os.Errno } {
+    let base = scratch.at.raw()
+    let head = std.bytes.Bytes.with_capacity(BLOCK)
+    head.push_u64_le(0) // msg_name
+    head.push_u64_le(0) // msg_namelen
+    head.push_u64_le(base + IOV)
+    head.push_u64_le(1)
+    head.push_u64_le(base + CONTROL)
+    head.push_u64_le(RECV_CONTROL)
+    head.push_u64_le(0) // msg_flags
+    head.push_u64_le(scratch.data.raw())
+    head.push_u64_le(RECV_DATA)
+    let _ = C.memcpy(scratch.at, head)
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let got = C.recvmsg(sock, scratch.at, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)?.to_u64()
+    if got == 0 { return 0 }
+    let old = buf.len()
+    buf.resize(old + got, 0)
+    C.bcopy(std.ffi.Ptr.as_const(scratch.data), mut buf.slice_mut(old, old + got))
+    let block: Vec<u8> = Vec.zeroed_u8(BLOCK)
+    C.bcopy(std.ffi.Ptr.as_const(scratch.at), mut block)
+    sent_fds(block.view_of()[CONTROL..], std.bytes.load_u64_le(block, 40), mut fds)
+    got
+}
+
+/// The descriptors in a control block: each `cmsghdr` is a length, a level
+/// and a type, then its data, and the next starts on a multiple of 8.
+fn sent_fds(control: [u8], len: u64, mut fds: Vec<i32>) {
+    let at: u64 = 0
+    while at + 16 <= len && len <= control.len() {
+        let size = std.bytes.load_u64_le(control, at)
+        if size < 16 || size > len - at { return }
+        if std.bytes.load_u32_le(control, at + 8) == 1 && std.bytes.load_u32_le(control, at + 12) == 1 {
+            let i = at + 16
+            while i + 4 <= at + size {
+                fds.push(std.bytes.load_u32_le(control, i).to_i32())
+                i += 4
+            }
+        }
+        at += (size + 7) / 8 * 8
+    }
+}
+
+/// A pipe's ends, to read and to write.
+pub fn pipe() -> (i32, i32) needs { C } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = C.pipe2(mut ends, 0x80000)? // O_CLOEXEC
+    (ends.read, ends.write)
+}
+
+/// Send `bytes` with `fd` beside them (`SCM_RIGHTS`).
+pub fn send_with_fd(sock: i32, bytes: [u8], fd: i32, scratch: Scratch) needs { C } fails { std.os.Errno }
+    requires bytes.len <= FD_MESSAGE_MAX {
+    let base = scratch.at.raw()
+    let head = std.bytes.Bytes.with_capacity(BLOCK)
+    head.push_u64_le(0) // msg_name
+    head.push_u64_le(0) // msg_namelen
+    head.push_u64_le(base + IOV)
+    head.push_u64_le(1)
+    head.push_u64_le(base + CONTROL)
+    head.push_u64_le(24) // CMSG_SPACE(4)
+    head.push_u64_le(0) // msg_flags
+    head.push_u64_le(base + PAYLOAD)
+    head.push_u64_le(bytes.len())
+    head.push_u64_le(20) // CMSG_LEN(4)
+    head.push_u32_le(1) // SOL_SOCKET
+    head.push_u32_le(1) // SCM_RIGHTS
+    head.push_u32_le(fd.to_u32())
+    head.push_u32_le(0)
+    head.push_bytes(bytes)
+    let _ = C.memcpy(scratch.at, head)
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let sent = C.sendmsg(sock, std.ffi.Ptr.as_const(scratch.at), MSG_NOSIGNAL)?
+    // The socket is blocking and the message tiny: it goes whole or not at all.
+    if sent.to_u64() != bytes.len() { fail std.os.Errno { code: 5 } }
+}
+
+/// Set Unix permission bits on an existing file.
+pub fn chmod(path: str, mode: u32) needs { C, std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return }
+    let fd = std.os.Libc.open(path, 0, 0)?
+    let res = try C.fchmod(fd, mode)
+    let _ = try std.os.close(std.os.from_raw(fd))
+    let _ = res?
+}
+
+/// A shared-memory file of `len` bytes.
+pub fn memfd(len: u64) -> i32 needs { C } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let fd = C.memfd_create(c"peek", MFD_CLOEXEC)?
+    let _ = C.ftruncate(fd, len.to_i64())?
+    fd
+}
+
+/// Fill `buf` from `fd` at `at`.
+pub fn read_exact(fd: i32, mut buf: [u8], at: u64) needs { C } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let done: u64 = 0
+    while done < buf.len() {
+        let n = C.pread(fd, mut buf[done..], (at + done).to_i64())?
+        if n <= 0 { fail std.os.Errno { code: 5 } }
+        done += n.to_u64()
+    }
+}
+
+/// A shared-memory file of these bytes and a NUL, as a keymap is passed.
+pub fn memfd_with(text: [u8]) -> i32 needs { C, std.os.Libc } fails { std.os.Errno } {
+    let fd = memfd(text.len() + 1)?
+    errdefer { let _ = try std.os.close(std.os.from_raw(fd)) }
+    let at: u64 = 0
+    while at < text.len() { at += std.os.Libc.write(fd, text[at..])?.to_u64() }
+    fd
+}
+
+test "descriptors are found in a control block" {
+    let c = std.bytes.Bytes.new()
+    c.push_u64_le(24)
+    c.push_u32_le(1)
+    c.push_u32_le(1)
+    c.push_u32_le(7)
+    c.push_u32_le(9)
+    c.push_u64_le(20)
+    c.push_u32_le(1)
+    c.push_u32_le(1)
+    c.push_u32_le(11)
+    c.push_u32_le(0)
+    let fds: Vec<i32> = []
+    sent_fds(c, 48, mut fds)
+    assert fds == [7, 9, 11]
+    sent_fds(c, 0, mut fds)
+    sent_fds(c, 1000, mut fds)
+    c.put_u64_le(0, 99)
+    sent_fds(c, 48, mut fds)
+    assert fds.len() == 3
+}
+
+test "a message arrives with its descriptor" {
+    // SCM_RIGHTS is only used to share Wayland buffers on Linux.
+    if !(std.os.target() is .Linux) { return }
+    provide { C, std.os.Libc } {
+        let (r, w) = pipe()?
+        let scratch = Scratch.new()?
+        let (a, b) = std.os.unix_pair()?
+        let (from, to) = (std.os.into_raw(move a), std.os.into_raw(move b))
+        send_with_fd(from, b"hello", w, scratch)?
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("> ")
+        let fds: Vec<i32> = []
+        assert recv_with_fds(to, mut buf, mut fds, scratch)? == 5
+        assert buf.view_of() == b"> hello" && fds.len() == 1 && fds[0] != w
+        assert std.os.Libc.write(fds[0], b"x")? == 1
+        for fd in [r, w, from, to, fds[0]] { std.os.close(std.os.from_raw(fd))? }
+    }
+}

@@ -1,0 +1,39 @@
+/// peek's host, written in Blood: an experiment. See README.md.
+Package {
+    name: "peek_blood"
+    version: "0.1.0"
+    entry: "peek.main"
+    toolchain: "0.0.30"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "brotli", source: .Blood }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    // http is used only for its pure parsing and framing functions. It and its
+    // dependencies do not load without these grants.
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "memfd_create", "ftruncate", "pread", "sendmsg", "recvmsg", "bcopy",
+            "pipe2", "ioctl", "malloc", "memcpy", "statvfs", "pidfd_open", "fchmod",
+            "peek_signal_fd", "peek_embedded_size", "peek_embedded_copy",
+            "peek_proc_info", "peek_path_uid", "peek_path_mtime_ms", "peek_signal_process",
+            "peek_peer_ip", "peek_local_ip",
+            "peek_h264_open", "peek_h264_encode", "peek_h264_close",
+            "peek_audio_available", "peek_audio_open", "peek_audio_fd", "peek_audio_read", "peek_audio_close",
+            "peek_win_*",
+        ]
+        linux: Link {
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c"]
+            c_flags: ["-O3"]
+            libs: []
+        }
+        windows: Link {
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
+            c_flags: ["-O3", "-DPEEK_HAVE_OPUS"]
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["peek_opus", "ole32", "mfuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+        }
+    }
+}

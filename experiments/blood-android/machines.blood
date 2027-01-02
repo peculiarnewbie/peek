@@ -1,0 +1,162 @@
+/// The list of paired machines and the bar over a desktop: client/src/components/Devices.tsx
+/// and Toolbar.tsx, for one column.
+namespace peek_android
+
+pub struct Machine {
+    pub name: str
+    pub host: str
+    /// 0 checking, 1 online, 2 offline.
+    pub reach: u8 = 0u8
+}
+
+/// What a message asks of Android, done once the event is over: `App.on` can't call it.
+@derive(Copy, Eq)
+pub enum Ask { Nothing, Desktop { index: i32 } }
+
+const GOOD: u32 = 0x0ca30cu32
+const LEAF: u32 = 0x4a4a47u32
+
+priv fn icon(mut v: ui.View<Msg>, key: str, size: f32, color: u32, which: u8) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let k = size / 24.0
+        let st = stroke(color, 1.75 * k)
+        if which == 0u8 {
+            outline(mut c, 3.0 * k, 4.5 * k, 18.0 * k, 12.0 * k, 2.0 * k, st)
+            c.line(at(9.0 * k, 20.0 * k), at(15.0 * k, 20.0 * k), st)
+            c.line(at(12.0 * k, 16.5 * k), at(12.0 * k, 20.0 * k), st)
+        } else if which == 1u8 {
+            c.line(at(12.0 * k, 5.0 * k), at(12.0 * k, 19.0 * k), st)
+            c.line(at(5.0 * k, 12.0 * k), at(19.0 * k, 12.0 * k), st)
+        } else if which == 2u8 {
+            c.line(at(4.0 * k, 7.0 * k), at(13.0 * k, 7.0 * k), st)
+            c.line(at(17.0 * k, 7.0 * k), at(20.0 * k, 7.0 * k), st)
+            c.line(at(4.0 * k, 17.0 * k), at(7.0 * k, 17.0 * k), st)
+            c.line(at(11.0 * k, 17.0 * k), at(20.0 * k, 17.0 * k), st)
+            outline(mut c, 13.0 * k, 5.0 * k, 4.0 * k, 4.0 * k, 2.0 * k, st)
+            outline(mut c, 7.0 * k, 15.0 * k, 4.0 * k, 4.0 * k, 2.0 * k, st)
+        } else if which == 3u8 {
+            c.line(at(6.5 * k, 6.5 * k), at(17.5 * k, 17.5 * k), st)
+            c.line(at(17.5 * k, 6.5 * k), at(6.5 * k, 17.5 * k), st)
+        } else if which == 4u8 {
+            c.line(at(14.5 * k, 6.0 * k), at(8.5 * k, 12.0 * k), st)
+            c.line(at(8.5 * k, 12.0 * k), at(14.5 * k, 18.0 * k), st)
+        } else {
+            let xs = [12.0f32, 14.4, 19.8, 15.8, 16.9, 12.0, 7.1, 8.2, 4.2, 9.6]
+            let ys = [4.0f32, 9.0, 9.6, 13.3, 18.7, 16.0, 18.7, 13.3, 9.6, 9.0]
+            for i in 0u64..10u64 {
+                let j = (i + 1u64) % 10u64
+                c.line(at(xs[i] * k, ys[i] * k), at(xs[j] * k, ys[j] * k), st)
+            }
+        }
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, color: u32) {
+    v.canvas_static("dot", ui.Size { w: 8.0, h: 8.0 }) { mut c =>
+        c.line(at(4.0, 4.0), at(4.01, 4.0), stroke(color, 8.0))
+    }
+}
+
+priv fn holder(mut v: ui.View<Msg>, key: str, which: u8) {
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, "i", 16.0, INK_2, which)
+    }
+}
+
+priv fn card(m: Machine, ix: u64, mut v: ui.View<Msg>) {
+    v.stack_ix(ix, ui.Box { h: .Fixed { pt: 101.0 } }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(rgb(PANEL)), pressed_bg: .Some(rgb(0x20201fu32)), border_w: 1.0, border: .Some(line_ink()), radius: 12.0 })
+        v.button_box("open", "", .Fill, .Fill, panel, .Open { index: ix.to_i32() })
+        v.row("in", ui.Box { pad: ui.Insets.xy(17.0, 17.0), gap: 12.0 }) { mut v =>
+            let tile = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 10.0 })
+            v.row("tile", ui.Box { style: tile, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                icon(mut v, "i", 20.0, if m.reach == 2u8 { MUTED } else { INK_2 }, 0u8)
+            }
+            v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("name", m.name, v.style(ink(15.0, ui.FACE_SEMIBOLD, 21.0, INK)))
+                v.text("host", m.host, v.style(ink(12.0, ui.FACE_REGULAR, 17.0, MUTED)))
+                v.row("state", ui.Box { h: .Fixed { pt: 21.0 }, align: .End, gap: 6.0 }) { mut v =>
+                    v.row("d", ui.Box { w: .Hug, h: .Fixed { pt: 13.0 } }) { mut v =>
+                        dot(mut v, if m.reach == 1u8 { GOOD } else { LEAF })
+                    }
+                    let said = if m.reach == 0u8 { "Checking…" } else if m.reach == 1u8 { "Online" } else { "Offline" }
+                    v.text("t", said, v.style(ink(12.0, ui.FACE_REGULAR, 17.0, INK_2)))
+                }
+            }
+            v.col("acts", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("r", ui.Box { w: .Hug }) { mut v =>
+                    holder(mut v, "star", 5u8)
+                    holder(mut v, "x", 3u8)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_list(s: Peek, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(rgb(PAGE)) })
+    let side = std.num.max<f32>(16.0, (v.width() - 760.0) / 2.0)
+    v.scroll("page", ui.Box { h: .Fill, style: page }) { mut v =>
+        let edge = ui.Insets { left: side + s.insets.left, top: s.insets.top + 28.0, right: side + s.insets.right, bottom: 28.0 + s.insets.bottom }
+        v.col("body", ui.Box { pad: edge }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                logo(mut v)
+                v.spacer("s", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+                v.text("name", "peek", v.style(ink(22.0, ui.FACE_SEMIBOLD, 30.0, INK)))
+                v.space()
+                holder(mut v, "add", 1u8)
+                holder(mut v, "settings", 2u8)
+                let nav = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0), ..ink(13.0, ui.FACE_REGULAR, 18.0, INK_2) })
+                v.text("docs", "Docs", nav)
+                v.text("changelog", "Changelog", nav)
+                v.text("github", "GitHub", nav)
+            }
+            v.spacer("a", .Fill, .Fixed { pt: 18.0 })
+            let tabs = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(line_ink()), radius: 19.0, pad: ui.Insets.xy(4.0, 4.0) })
+            v.row("tabs", ui.Box { style: tabs, w: .Hug, gap: 2.0 }) { mut v =>
+                let on = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 15.0, pad: ui.Insets.xy(10.0, 6.0) })
+                let off = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), ..ink(13.0, ui.FACE_REGULAR, 18.0, INK_2) })
+                v.row("m", ui.Box { style: on, w: .Hug }) { mut v => v.text("t", "Machines", v.style(ink(13.0, ui.FACE_REGULAR, 18.0, INK))) }
+                v.text("p", "Plugins", off)
+            }
+            v.spacer("b", .Fill, .Fixed { pt: 14.0 })
+            let check = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 8.0, pad: ui.Insets.xy(12.0, 5.0) })
+            v.row("check", ui.Box { style: check, w: .Hug }) { mut v => v.text("t", "Check for updates", v.style(ink(13.0, ui.FACE_SEMIBOLD, 18.0, INK))) }
+            v.spacer("c", .Fill, .Fixed { pt: 14.0 })
+            v.col("cards", ui.Box { gap: 12.0 }) { mut v =>
+                for i in 0u64..s.machines.len() { card(s.machines[i], i, mut v) }
+            }
+            v.spacer("f", .Fill, .Fixed { pt: 22.0 })
+            v.text_box("foot", "The list of machines and their keys stay in this app.", .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, 18.0, MUTED)))
+            v.spacer("g", .Fill, .Fixed { pt: 12.0 })
+            v.text("updates", "App updates", v.style(ink(13.0, ui.FACE_REGULAR, 18.0, INK_2)))
+        }
+    }
+}
+
+/// Nothing but the bar: what is not drawn shows Android's view of the desktop.
+pub fn draw_desktop(s: Peek, name: str, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Leave)
+    v.col("desk", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, top: s.insets.top + 8.0, right: 8.0, bottom: s.insets.bottom } }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PANEL, 0.92)), border_w: 1.0, border: .Some(line_ink()), radius: 19.0, pad: ui.Insets.xy(10.0, 4.0) })
+        v.row("bar", ui.Box { style: bar, w: .Hug, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            dot(mut v, if s.live { GOOD } else { LEAF })
+            icon(mut v, "back", 16.0, INK_2, 4u8)
+            v.button_box("machines", name, .Hug, .Fixed { pt: 30.0 }, v.style(ui.Style { pad: ui.Insets.xy(4.0, 6.0), ..ink(13.0, ui.FACE_REGULAR, 18.0, INK_2) }), .Leave)
+        }
+        if s.lost {
+            v.spacer("a", .Fill, .Fixed { pt: 40.0 })
+            v.text("lost", "The connection was lost.", v.style(ink(14.0, ui.FACE_REGULAR, 21.0, INK)))
+        }
+        v.space()
+        v.row("dock", ui.Box { h: .Fixed { pt: 51.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            holder(mut v, "keys", 0u8)
+            let field = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(line_ink()), radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+            v.row("send", ui.Box { style: field, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                v.text("t", "Send text", v.style(ink(14.0, ui.FACE_REGULAR, 20.0, 0x757575u32)))
+            }
+            holder(mut v, "erase", 3u8)
+            holder(mut v, "enter", 4u8)
+        }
+    }
+}

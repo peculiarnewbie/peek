@@ -1,0 +1,341 @@
+/// Cross-machine browser-mediated operations, matching src/operations.rs.
+///
+/// Operations are a separate surface from ordinary provider RPC: they require
+/// a paired browser, the exact hosted Origin, and a one-use grant issued by
+/// the destination host for the exact installation, contract, operation,
+/// effect, arguments, and optional file metadata.
+namespace peek.operations
+
+const SECOND: u64 = 1_000_000_000
+pub const GRANT_LIFETIME_NS: u64 = 60 * SECOND
+pub const MAX_GRANTS: u64 = 256
+pub const MAX_OPERATIONS: u64 = 32
+pub const MAX_ARGS: u64 = 4 * 1024
+pub const MAX_RESPONSE: u64 = 16 * 1024
+pub const MAX_FILE_SIZE: u64 = 64u64 << 20
+pub const MAX_FILE_NAME: u64 = 255
+pub const MAX_CONTRACT: u64 = 96
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Read
+    Write
+}
+
+pub fn Effect.as_str(e: Effect) -> str {
+    match e {
+        .Read => "read",
+        .Write => "write",
+    }
+}
+
+pub fn Effect.parse(s: str) -> Option<Effect> {
+    if s == "read" { .Some(.Read) } else if s == "write" { .Some(.Write) } else { .None }
+}
+
+@derive(Eq, Show)
+pub struct Operation {
+    name: str
+    label: str
+    effect: Effect
+    file: bool
+}
+
+@derive(Eq, Show)
+pub struct RemoteSpec {
+    installation: str
+    contract: str
+    operations: Vec<Operation>
+}
+
+fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn valid_name(s: str, contract: bool) -> bool {
+    let limit = if contract { MAX_CONTRACT } else { 48u64 }
+    if s.is_empty() || s.len() > limit { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if letter(b) || ((contract || i > 0) && b >= 48 && b <= 57) { continue }
+        if i == 0 || !(b == 95 || b == 45 || (contract && b == 46)) { return false }
+    }
+    true
+}
+
+pub fn source_ok(source: str, host_id: str) -> bool {
+    if source == host_id || source.len() == 0 || source.len() > 128 { return false }
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse a provider's `"remote"` declaration from its announcement JSON.
+pub fn RemoteSpec.parse(installation: str, value: std.json.Cursor) -> Option<RemoteSpec> {
+    let parsed = try {
+        let contract = value.str_or("contract", "")?
+        if !valid_name(contract, true) { return .None }
+        let ops_cur = value.field("operations")?
+        let ops: Vec<Operation> = []
+        while ops_cur.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            if !valid_name(name, false) || ops.len() >= MAX_OPERATIONS { return .None }
+            let label = f.value.str_or("label","")?
+            if label.trim().is_empty() { return .None }
+            let count = 0u64
+            for c:u32 in label.chars() {
+                count += 1
+                if count > 80 || c < 32 || (c >= 127 && c <= 159) { return .None }
+            }
+            let eff_s = f.value.str_or("effect", "")?
+            let effect = Effect.parse(eff_s) ?? return .None
+            let file = f.value.bool_or("file", false)?
+            if file && effect == .Read { return .None }
+            ops.push(Operation { name, label, effect, file })
+        }
+        if ops.len() == 0 { return .None }
+        RemoteSpec { installation: installation.clone(), contract, operations: move ops }
+    }
+    parsed.ok()
+}
+
+pub fn RemoteSpec.find(s: RemoteSpec, name: str) -> Option<Operation> {
+    for op in s.operations {
+        if op.name == name { return .Some(op.clone()) }
+    }
+    .None
+}
+
+pub fn RemoteSpec.same(a: RemoteSpec, b: RemoteSpec) -> bool {
+    a.installation == b.installation && a.contract == b.contract && a.operations == b.operations
+}
+
+pub fn RemoteSpec.operations_json(s: RemoteSpec) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for op in s.operations {
+        w.key(op.name)
+        w.begin_object()
+        w.field_str("label", op.label)
+        w.field_str("effect", op.effect.as_str())
+        w.field_bool("file", op.file)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub struct FileMeta {
+    name: str
+    size: u64
+}
+
+pub fn FileMeta.validate(f: FileMeta) -> Result<(), str> {
+    if f.name.len() == 0 || f.name.len() > MAX_FILE_NAME { return .Err("file name") }
+    if f.name == "." || f.name == ".." { return .Err("file name") }
+    for b: u32 in f.name.chars() {
+        if b < 32 || (b >= 127 && b <= 159) || b == 47 || b == 92 || b == 58 { return .Err("file name") }
+    }
+    if f.size > MAX_FILE_SIZE { return .Err("file too large") }
+    .Ok(())
+}
+
+pub enum Request {
+    Describe { ticket: Option<str> }
+    Grant { source: str, inst: str, contract: str, op_name: str, effect: Effect, args_json: str, file: Option<FileMeta> }
+    Invoke { grant_tok: str, source: str }
+}
+
+/// Check the complete object, including fields that a cursor lookup would skip.
+fn only_fields(value: std.json.Cursor, allowed: Vec<str>) -> bool fails { std.json.Bad } {
+    let fields = value
+    let seen: Vec<str> = []
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if !allowed.contains(name) || seen.contains(name) { return false }
+        seen.push(name)
+    }
+    true
+}
+
+pub fn Request.parse(body: [u8]) -> Option<Request> {
+    let parsed = try {
+        let docs = std.json.Cursor.new(body)
+        let c = docs.next_doc()? ?? return .None
+        if !docs.at_end() { return .None }
+        let t = c.field("t")?.as_str()?
+        if t == "describe" && only_fields(c, ["t", "ticket"])? {
+            let ticket = if c.opt_field("ticket")? is .Some(v) { v.decode<Option<str>>()? } else { Option<str>.None }
+            return .Some(.Describe { ticket })
+        }
+        let source = c.field("source")?.as_str()?
+        if t == "invoke" && only_fields(c, ["t","source","grant"])? {
+            return .Some(.Invoke { grant_tok: c.field("grant")?.as_str()?, source })
+        }
+        if t != "grant" || !only_fields(c, ["t","source","installation","contract","operation","effect","args","file"])? { return .None }
+        let effect = Effect.parse(c.field("effect")?.as_str()?) ?? return .None
+        let raw = c.field("args")?.raw()?
+        if raw.len() > MAX_ARGS { return .None }
+        let args_json = std.bytes.to_str(raw) ?? return .None
+        let file: Option<FileMeta> = .None
+        if c.opt_field("file")? is .Some(f) && !(f.kind()? is .Null) {
+            if !only_fields(f, ["name", "size"])? { return .None }
+            file = .Some(FileMeta { name: f.field("name")?.as_str()?, size: f.field("size")?.as_u64()? })
+        }
+        Request.Grant {
+            source, inst: c.field("installation")?.as_str()?, contract: c.field("contract")?.as_str()?,
+            op_name: c.field("operation")?.as_str()?, effect, args_json: args_json.clone(), file: move file,
+        }
+    }
+    parsed.ok()
+}
+
+pub struct Grant {
+    token: str = ""
+    spec: RemoteSpec
+    client: str
+    source: str
+    operation: str
+    args_json: str
+    file: Option<FileMeta>
+    expires_at: u64 = 0
+}
+
+pub struct Grants {
+    list: Vec<Grant>
+}
+
+pub fn Grants.new() -> Grants { Grants { list: [] } }
+
+pub fn Grants.issue(mut g: Grants, move grant: Grant, now: u64) -> Option<str> needs { std.sys.Random } {
+    g.list.retain({ x => x.expires_at > now })
+    if g.list.len() >= MAX_GRANTS { return .None }
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return .None)
+    if token.len() == 0 { return .None }
+    let entry = move grant
+    entry.token = token.clone()
+    entry.expires_at = now + GRANT_LIFETIME_NS
+    g.list.push(move entry)
+    .Some(token)
+}
+
+pub fn Grants.take(mut g: Grants, token: str, client: str, source: str, spec: RemoteSpec, want_file: bool, now: u64) -> Option<Grant> {
+    g.list.retain({ x => x.expires_at > now })
+    let found: Option<u64> = .None
+    for i in 0..g.list.len() {
+        if std.crypto.ct_eq(g.list[i].token, token) {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx = found ?? return .None
+    let item = g.list[idx].clone()
+    let has_file = item.file is .Some(_)
+    if item.client != client || item.source != source || !item.spec.same(spec) || has_file != want_file {
+        return .None
+    }
+    let _ = try g.list.remove(idx)
+    .Some(item)
+}
+
+test "RemoteSpec parses valid declarations and rejects invalid ones" {
+    let ok = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files.v1\",\"operations\":{\"put\":{\"label\":\"Put\",\"effect\":\"write\",\"file\":true},\"stat\":{\"label\":\"Stat\",\"effect\":\"read\"}}}"))
+    assert ok is .Some(_)
+    let spec = ok ?? { assert false; return }
+    assert spec.contract == "peek.files.v1" && spec.operations.len() == 2
+    assert spec.find("put") == .Some(Operation { name: "put", label: "Put", effect: .Write, file: true })
+    assert spec.find("stat") == .Some(Operation { name: "stat", label: "Stat", effect: .Read, file: false })
+    assert spec.operations_json().contains("\"effect\":\"write\"")
+    // Read operation cannot accept a file.
+    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files.v1\",\"operations\":{\"get\":{\"label\":\"Get\",\"effect\":\"read\",\"file\":true}}}")) is .None
+    // Empty operations rejected.
+    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"peek.files.v1\",\"operations\":{}}")) is .None
+    // Bad contract chars rejected.
+    assert RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"bad space\",\"operations\":{\"a\":{\"label\":\"A\",\"effect\":\"read\"}}}")) is .None
+}
+
+test "FileMeta rejects traversal and control chars" {
+    assert (FileMeta { name: "hello.txt", size: 100 }).validate() is .Ok(())
+    assert (FileMeta { name: "../etc/passwd", size: 10 }).validate() is .Err(_)
+    assert (FileMeta { name: "a\\b", size: 10 }).validate() is .Err(_)
+    assert (FileMeta { name: "..", size: 10 }).validate() is .Err(_)
+    assert (FileMeta { name: "", size: 10 }).validate() is .Err(_)
+    assert (FileMeta { name: "huge.bin", size: MAX_FILE_SIZE + 1 }).validate() is .Err(_)
+}
+
+test "Grants are one-use, client/source/spec bound, and expire" {
+    provide { std.sys.Random.Live } {
+        let spec = RemoteSpec.parse("inst1", std.json.Cursor.new("{\"contract\":\"c.1\",\"operations\":{\"put\":{\"label\":\"Put\",\"effect\":\"write\",\"file\":true},\"ping\":{\"label\":\"Ping\",\"effect\":\"read\"}}}")) ?? { assert false; return }
+        let grants = Grants.new()
+        let tok = grants.issue(move Grant {
+            spec: spec.clone(), client: "br1", source: "host-a", operation: "ping", args_json: "{}", file: .None,
+        }, 1000) ?? { assert false; return }
+        // Wrong client, source, or file mode does not spend it.
+        assert grants.take(tok, "br2", "host-a", spec, false, 2000) is .None
+        assert grants.take(tok, "br1", "host-b", spec, false, 2000) is .None
+        assert grants.take(tok, "br1", "host-a", spec, true, 2000) is .None
+        // Correct take succeeds once and cannot be replayed.
+        assert grants.take(tok, "br1", "host-a", spec, false, 2000) is .Some(_)
+        assert grants.take(tok, "br1", "host-a", spec, false, 2000) is .None
+        // Expiry drops grants after 60s.
+        let tok2 = grants.issue(move Grant {
+            spec: spec.clone(), client: "br1", source: "host-a", operation: "ping", args_json: "{}", file: .None,
+        }, 1000) ?? { assert false; return }
+        assert grants.take(tok2, "br1", "host-a", spec, false, 1000 + GRANT_LIFETIME_NS + 1) is .None
+    }
+}
+
+test "operation labels survive discovery and must be safe to display" {
+    let raw = r#"{"contract":"jobs.v1","operations":{"next":{"label":"Run next","effect":"write"}}}"#
+    let spec = RemoteSpec.parse("test",std.json.Cursor.new(raw)) ?? { assert false; return }
+    assert spec.operations_json().contains(r#""label":"Run next""#)
+    for label in ["", "  ", "line\nbreak"] {
+        let bad = "{\"contract\":\"jobs.v1\",\"operations\":{\"next\":{\"label\":${std.json.encode(label)},\"effect\":\"write\"}}}"
+        assert RemoteSpec.parse("test",std.json.Cursor.new(bad)) is .None
+    }
+}
+
+test "operation names and contracts use distinct alphabets and lengths" {
+    for bad in ["", "a.b", "-a", "1st", "_a", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw"] {
+        assert !valid_name(bad, false)
+    }
+    for bad in [".abc", "x/y", "urn:a", "-a", "_a"] { assert !valid_name(bad, true) }
+    assert valid_name("0.a-b_c", true) && valid_name("A0_b-c", false)
+    let name = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv"
+    assert valid_name(name, false) && valid_name("$name$name", true) && !valid_name("$name${name}a", true)
+    assert (FileMeta { name: "foo:stream", size: 0 }).validate() is .Err(_)
+    assert (FileMeta { name: "a\u{0085}b", size: 0 }).validate() is .Err(_)
+    assert (FileMeta { name: "ok", size: 67108864 }).validate() is .Ok(())
+    assert (FileMeta { name: "ok", size: 67108865 }).validate() is .Err(_)
+}
+
+test "up to 32 operations may be announced" {
+    let fields = ""
+    for i in 0..33u64 {
+        if i > 0 { fields.push(",") }
+        fields.push("\"op$i\":{\"label\":\"Ping\",\"effect\":\"read\"}")
+        let body = "{\"contract\":\"jobs.v1\",\"operations\":{$fields}}"
+        assert (RemoteSpec.parse("test", std.json.Cursor.new(body)) is .Some(_)) == (i < 32)
+    }
+}
+
+test "operation requests reject extra, repeated, missing and mistyped fields" {
+    assert Request.parse(r#"{"t":"describe"}"#) is .Some(.Describe { .. })
+    assert Request.parse(r#"{"t":"invoke","grant":"g","source":"s"}"#) is .Some(.Invoke { .. })
+    for bad in [r#"{"t":"describe","extra":0}"#, r#"{"t":"describe","t":"describe"}"#,
+        r#"{"t":"describe","ticket":1}"#, r#"{"t":"invoke","grant":"g"}"#, r#"{"t":"describe"} {}"#] {
+        assert Request.parse(bad) is .None
+    }
+    let start = r#"{"t":"grant","source":"s","installation":"i","contract":"c","operation":"op","effect":"write","#
+    assert Request.parse("$start\"args\":{},\"file\":{\"name\":\"a\",\"size\":1}}") is .Some(.Grant { .. })
+    for bad in [r#"{"name":"a","size":1,"extra":0}"#, r#"{"name":"a","size":-1}"#, r#"{"name":"a"}"#] {
+        assert Request.parse("$start\"args\":{},\"file\":$bad}") is .None
+    }
+    assert Request.parse("$start\"file\":null}") is .None
+    let arg = ""
+    for _ in 0..4094u64 { arg.push("a") }
+    assert Request.parse("$start\"args\":\"$arg\"}") is .Some(_)
+    assert Request.parse("$start\"args\":\"$arg!\"}") is .None
+}

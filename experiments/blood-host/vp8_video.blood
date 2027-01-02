@@ -1,0 +1,1162 @@
+/// VP8 video (RFC 6386): a key frame, then frames that build on the one before.
+/// A square that is as it was costs next to nothing; others take what moved
+/// from where it was, or are coded anew. What a decoder will show is made here
+/// too, to the last bit, so that no error adds up.
+namespace peek.vp8_enc
+
+/// How far a picture goes on past its edges. Motion may reach 16 pixels out,
+/// and what lies between two pixels needs 3 more.
+const MARGIN: u64 = 32
+
+/// The coarsest quantizer that the rate may ask for.
+const COARSEST: u32 = 100
+
+/// How much finer a key frame is: all that follows builds on it.
+const KEY_FINER: u32 = 8
+
+/// A picture as a decoder has it, with its margins. A row of `chroma` is one of
+/// the blue difference, then one of the red, which makes it as long as one of
+/// luma.
+struct Picture {
+    luma: Vec<u8>
+    chroma: Vec<u8>
+}
+
+/// Where a square came from, in quarters of a pixel, unless it was made anew.
+@derive(Copy, Eq)
+struct Motion {
+    x: i32 = 0
+    y: i32 = 0
+    inter: bool = false
+}
+
+@inline(always)
+fn Motion.still(m: Motion) -> bool { m.x | m.y == 0 }
+
+// What is known of a square before its tokens, in the same bits as for a key
+// frame: its luma mode or 4, its colour mode times 8, 32 when it has no tokens.
+const EMPTY: u8 = 32
+const INTER: u8 = 64
+
+pub struct Video {
+    w: u64
+    h: u64
+    /// Squares across and down, and pixels from one row to the next.
+    across: u64
+    down: u64
+    row: u64
+    /// What a decoder shows, and the one in the making.
+    last: Picture
+    next: Picture
+    /// By square, with one more above and to the left of all.
+    motions: Vec<Motion>
+    kinds: Vec<u8>
+    inner: Vec<u8>
+    tokens: Vec<i16>
+    /// Probabilities that a decoder has: of tokens, and of the parts of a motion.
+    probs: [u8; 2048]
+    paths: [u8; 38]
+    /// What each square was made from, and how finely, as `mark` has it: what
+    /// is so again needs no second look. And the same of the frame in the making.
+    seen: Vec<u64>
+    fresh: Vec<u64>
+    turn: [u8; 16] = TURN
+    started: bool = false
+    /// The quantizer of the last frame.
+    index: u32 = 0
+    /// Bytes of a frame times the step it was coded with, and bytes sent beyond
+    /// what the rate allows.
+    weight: f64 = 0.0
+    debt: f64 = 0.0
+    /// How many tokens went into a byte.
+    dense: f64 = 8.0
+}
+
+/// Video of `w` by `h` pixels, if that is a size it can have.
+pub fn Video.new(w: u64, h: u64) -> Option<Video> {
+    if w == 0 || h == 0 || w > MOST || h > MOST { return .None }
+    let across = (w + 15) / 16
+    let down = (h + 15) / 16
+    let row = across * 16 + 2 * MARGIN
+    let luma = row * (down * 16 + 2 * MARGIN)
+    .Some(Video {
+        w, h, across, down, row,
+        last: Picture { luma: Vec.zeroed_u8(luma), chroma: Vec.zeroed_u8(luma / 2) },
+        next: Picture { luma: Vec.zeroed_u8(luma), chroma: Vec.zeroed_u8(luma / 2) },
+        motions: Vec.filled((across + 1) * (down + 1), Motion {}),
+        kinds: Vec.with_capacity(across * down), inner: [],
+        tokens: Vec.filled(across * down * 50 + SQUARE_MOST, 0i16),
+        seen: Vec.filled(across * down, 0u64), fresh: Vec.filled(across * down, 0u64),
+        probs: [0; 2048], paths: [0; 38],
+    })
+}
+
+// --------------------------------------------------------------------- squares
+
+/// Where the square `x`, `y` begins in luma, and in chroma.
+@inline(always) @overflow(wrap)
+priv fn Video.places(v: Video, x: u64, y: u64) -> (u64, u64) {
+    ((y * 16 + MARGIN) * v.row + x * 16 + MARGIN, (y * 8 + MARGIN / 2) * v.row + x * 8 + MARGIN / 2)
+}
+
+/// 16 pixels of luma, or 8 of each colour difference.
+@inline(always)
+priv fn wide(p: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(p, at)) }
+
+@inline(always) @overflow(wrap)
+fn both(p: [u8], at: u64, row: u64) -> simd<i16, 16> {
+    std.simd.i16x16.widen_u8(std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([std.bytes.load_u64_le(p, at), std.bytes.load_u64_le(p, at + row / 2)])))
+}
+
+@inline(always) @overflow(wrap)
+fn put_both(v: simd<u8, 16>, mut p: [u8], at: u64, row: u64) {
+    let halves = std.simd.u64x2.from_u8_bits(v).to_array()
+    std.bytes.store_u64_le_slice(mut p, at, halves[0])
+    std.bytes.store_u64_le_slice(mut p, at + row / 2, halves[1])
+}
+
+/// The squared error of taking a square as it was, of luma and of chroma.
+@overflow(wrap)
+fn change(s: Source, p: Picture, at: u64, tint_at: u64, row: u64) -> (u32, u32) {
+    let luma: simd<i32, 8> = std.simd.i32x8.splat(0)
+    let chroma = luma
+    for y in 0..16u64 { luma = luma + squares(std.simd.i16x16.load_slice(s.luma, y * 16) - wide(p.luma, at + y * row)) }
+    for y in 0..8u64 { chroma = chroma + squares(std.simd.i16x16.load_slice(s.chroma, y * 16) - both(p.chroma, tint_at + y * row, row)) }
+    (sum(luma), sum(chroma))
+}
+
+@overflow(wrap)
+fn luma_error(s: Source, g: Source) -> u32 {
+    let e: simd<i32, 8> = std.simd.i32x8.splat(0)
+    for y in 0..16u64 { e = e + squares(std.simd.i16x16.load_slice(s.luma, y * 16) - std.simd.i16x16.load_slice(g.luma, y * 16)) }
+    sum(e)
+}
+
+@overflow(wrap)
+fn chroma_error(s: Source, g: Source) -> u32 {
+    let e: simd<i32, 8> = std.simd.i32x8.splat(0)
+    for y in 0..8u64 { e = e + squares(std.simd.i16x16.load_slice(s.chroma, y * 16) - std.simd.i16x16.load_slice(g.chroma, y * 16)) }
+    sum(e)
+}
+
+/// Keep a square as it was.
+@overflow(wrap)
+fn keep(from: Picture, mut to: Picture, at: u64, tint_at: u64, row: u64) {
+    for y in 0..16u64 { std.simd.u8x16.store(std.simd.u8x16.load(from.luma, at + y * row), mut to.luma, at + y * row) }
+    for y in 0..16u64 {
+        let i = tint_at + y * (row / 2)
+        std.bytes.store_u64_le_slice(mut to.chroma, i, std.bytes.load_u64_le(from.chroma, i))
+    }
+}
+
+@overflow(wrap)
+fn store_luma(g: Source, mut to: Picture, at: u64, row: u64) {
+    for y in 0..16u64 { std.simd.u8x16.store(bytes(std.simd.i16x16.load_slice(g.luma, y * 16)), mut to.luma, at + y * row) }
+}
+
+@overflow(wrap)
+fn store_chroma(g: Source, mut to: Picture, tint_at: u64, row: u64) {
+    for y in 0..8u64 { put_both(bytes(std.simd.i16x16.load_slice(g.chroma, y * 16)), mut to.chroma, tint_at + y * row, row) }
+}
+
+// ------------------------------------------------------------------- what moved
+
+@inline(always) @overflow(wrap)
+fn moved(at: u64, row: u64, x: i32, y: i32) -> u64 { (at.to_i64() + y.to_i64() * row.to_i64() + x.to_i64()).to_u64() }
+
+/// What lies between six pixels. The sums take 16 bits, but not signed ones:
+/// 128 times 128 less makes them so.
+@inline(always) @overflow(wrap)
+priv fn between(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>, t: [i16; 6]) -> simd<i16, 16> {
+    let all6 = a * all(t[0]) + b * all(t[1]) + c * all(t[2]) + d * all(t[3]) + e * all(t[4]) + f * all(t[5])
+    clip((all6 - all(16384 - 64) >> all(7)) + all(128))
+}
+
+/// `rows` rows from `at` and `fx`, `fy` eighths further on, as section 18 has
+/// it: across first, and then down.
+@inline(always) @overflow(wrap)
+priv fn shifted(p: [u8], row: u64, at: u64, fx: u64, fy: u64, is_luma: bool, rows: u64, mut out: [i16]) {
+    let across = TAPS[fx & 7]
+    let down = TAPS[fy & 7]
+    let mid: [simd<i16, 16>; 21] = [all(0); 21]
+    let first: u64 = if fy == 0 { 2 } else { 0 }
+    let end = if fy == 0 { rows + 2 } else { rows + 5 }
+    let from = at - 2 * row
+    for y in first..end {
+        let i = from + y * row
+        mid[y] = if fx == 0 {
+            if is_luma { wide(p, i) } else { both(p, i, row) }
+        } else if is_luma {
+            between(wide(p, i - 2), wide(p, i - 1), wide(p, i), wide(p, i + 1), wide(p, i + 2), wide(p, i + 3), across)
+        } else {
+            between(both(p, i - 2, row), both(p, i - 1, row), both(p, i, row), both(p, i + 1, row), both(p, i + 2, row), both(p, i + 3, row), across)
+        }
+    }
+    for y in 0..rows {
+        let v = if fy == 0 { mid[y + 2] } else { between(mid[y], mid[y + 1], mid[y + 2], mid[y + 3], mid[y + 4], mid[y + 5], down) }
+        std.simd.i16x16.store_slice(v, mut out, y * 16)
+    }
+}
+
+/// The luma `x`, `y` quarters of a pixel away from `at`.
+@overflow(wrap)
+fn luma_from(p: Picture, row: u64, at: u64, x: i32, y: i32, mut out: Source) {
+    shifted(p.luma, row, moved(at, row, x >> 2, y >> 2), (x & 3).to_u64() * 2, (y & 3).to_u64() * 2, true, 16, mut out.luma)
+}
+
+/// The same for chroma, where that is as many eighths.
+@overflow(wrap)
+fn chroma_from(p: Picture, row: u64, at: u64, x: i32, y: i32, mut out: Source) {
+    shifted(p.chroma, row, moved(at, row, x >> 3, y >> 3), (x & 7).to_u64(), (y & 7).to_u64(), false, 8, mut out.chroma)
+}
+
+/// The motions around a square, the one that a new one is told from, and how
+/// much there is of each kind (section 18.3).
+struct Near {
+    nearest: Motion
+    near: Motion
+    best: Motion
+    much: [u64; 4]
+}
+
+@inline(always) @overflow(wrap)
+priv fn Near.add(mut xs: [i32; 4], mut ys: [i32; 4], mut much: [u64; 4], n: u64, m: Motion, by: u64) -> u64 {
+    if !m.inter { return n }
+    if m.still() {
+        much[0] += by
+        return n
+    }
+    let i = if n > 0 && m.x == xs[n & 3] && m.y == ys[n & 3] { n } else { n + 1 }
+    xs[i & 3] = m.x
+    ys[i & 3] = m.y
+    much[i & 3] += by
+    i
+}
+
+/// How far the square `x`, `y` of `across` by `down` may be from where it is, in
+/// quarters of a pixel: left, right, up and down.
+@inline(always) @overflow(wrap)
+fn reach(across: u64, down: u64, x: u64, y: u64) -> [i32; 4] {
+    [-(x.to_i32() * 64) - 64, (across - x).to_i32() * 64, -(y.to_i32() * 64) - 64, (down - y).to_i32() * 64]
+}
+
+@inline(always)
+priv fn within(x: i32, y: i32, reach: [i32; 4]) -> Motion {
+    Motion { x: std.num.clamp(x, reach[0], reach[1]), y: std.num.clamp(y, reach[2], reach[3]), inter: true }
+}
+
+@overflow(wrap)
+fn Video.near(v: Video, x: u64, y: u64) -> Near {
+    let i = (y + 1) * (v.across + 1) + x + 1
+    let over = i - v.across - 1
+    let xs: [i32; 4] = [0; 4]
+    let ys: [i32; 4] = [0; 4]
+    let much: [u64; 4] = [0; 4]
+    let n = Near.add(mut xs, mut ys, mut much, 0, v.motions[over], 2)
+    n = Near.add(mut xs, mut ys, mut much, n, v.motions[i - 1], 2)
+    n = Near.add(mut xs, mut ys, mut much, n, v.motions[over - 1], 1)
+    // Three of them, the last like the first.
+    if n == 3 && xs[3] == xs[1] && ys[3] == ys[1] { much[1] += 1 }
+    much[3] = 0 // no square is split
+    let (a, b) = (1u64, 2u64)
+    if much[2] > much[1] {
+        a = 2
+        b = 1
+        let more = much[2]
+        much[2] = much[1]
+        much[1] = more
+    }
+    let reach = reach(v.across, v.down, x, y)
+    let best = if much[1] >= much[0] { a } else { 0 }
+    Near { nearest: within(xs[a], ys[a], reach), near: within(xs[b], ys[b], reach), best: within(xs[best], ys[best], reach), much }
+}
+
+/// About how many bits it takes to tell a motion.
+@inline(always) @overflow(wrap)
+fn bits_for(x: i32, y: i32) -> u32 {
+    let a = (if x < 0 { -x } else { x }).to_u32()
+    let b = (if y < 0 { -y } else { y }).to_u32()
+    (64 - a.leading_zeros() - b.leading_zeros()) * 2 + 4
+}
+
+/// The search for where a square came from.
+struct Search {
+    /// The square itself, in bytes.
+    own: [u8; 256]
+    /// Where it is in luma, and how far it may have come.
+    at: u64
+    row: u64
+    reach: [i32; 4]
+    /// What its motion is told from, and what a bit of that is worth.
+    from: Motion
+    rate: u32
+    x: i32
+    y: i32
+    cost: u32
+}
+
+/// The sum of differences from the 16 by 16 pixels at `at`.
+@overflow(wrap)
+fn apart(own: [u8; 256], p: [u8], at: u64, row: u64) -> u32 {
+    let d = all(0)
+    for y in 0..16u64 {
+        let a = std.simd.u8x16.load(own, y * 16)
+        let b = std.simd.u8x16.load(p, at + y * row)
+        d = d + std.simd.i16x16.widen_u8(std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a))
+    }
+    sum(std.simd.i16x16.madd(d, all(1)))
+}
+
+/// Look `x`, `y` away, both whole pixels, with `free` bits for what is cheaply
+/// told.
+@inline(always) @overflow(wrap)
+fn Search.look(mut s: Search, p: [u8], x: i32, y: i32, free: u32) {
+    if !s.may(x, y) { return }
+    let bits = if free > 0 { free } else { bits_for(x - s.from.x, y - s.from.y) }
+    let cost = apart(s.own, p, moved(s.at, s.row, x >> 2, y >> 2), s.row) + s.rate * bits
+    if cost < s.cost {
+        s.x = x
+        s.y = y
+        s.cost = cost
+    }
+}
+
+/// A motion has to fit into 10 bits however it is told.
+@inline(always)
+fn Search.may(s: Search, x: i32, y: i32) -> bool {
+    x >= s.reach[0] && x <= s.reach[1] && y >= s.reach[2] && y <= s.reach[3] && x <= 504 && x >= -504 && y <= 504 && y >= -504
+}
+
+/// Go where it gets better, in steps from `step` down to one pixel.
+@overflow(wrap)
+fn Search.walk(mut s: Search, p: [u8], step: i32) {
+    let d = step * 4
+    while d >= 4 {
+        for _ in 0..8 {
+            let (x, y) = (s.x + 2 & ~3, s.y + 2 & ~3)
+            s.look(p, x - d, y, 0)
+            s.look(p, x + d, y, 0)
+            s.look(p, x, y - d, 0)
+            s.look(p, x, y + d, 0)
+            if s.x == x && s.y == y || (s.x | s.y) & 3 != 0 { break }
+        }
+        d = d >> 1
+    }
+}
+
+/// The same between pixels.
+@overflow(wrap)
+fn Search.between(mut f: Search, s: Source, p: [u8], x: i32, y: i32, free: u32) {
+    if !f.may(x, y) { return }
+    let bits = if free > 0 { free } else { bits_for(x - f.from.x, y - f.from.y) }
+    let cost = apart_between(s, p, moved(f.at, f.row, x >> 2, y >> 2), f.row, (x & 3).to_u64(), (y & 3).to_u64()) + f.rate * bits
+    if cost < f.cost {
+        f.cost = cost
+        f.x = x
+        f.y = y
+    }
+}
+
+/// Find where a square came from.
+@overflow(wrap)
+fn Search.find(mut f: Search, s: Source, p: Picture, near: Near, others: [Motion; 3]) -> Motion {
+    f.look(p.luma, 0, 0, 1)
+    let enough = f.rate * 128
+    if f.cost > enough && !near.nearest.still() { f.between(s, p.luma, near.nearest.x, near.nearest.y, 2) }
+    if f.cost > enough && !near.near.still() { f.between(s, p.luma, near.near.x, near.near.y, 4) }
+    if f.cost > enough {
+        for m in others { if m.inter { f.look(p.luma, m.x + 2 & ~3, m.y + 2 & ~3, 0) } }
+        if f.cost > enough { f.walk(p.luma, 4) }
+        if f.cost > enough {
+            for step in [2i32, 1] {
+                let (x, y) = (f.x, f.y)
+                f.between(s, p.luma, x - step, y, 0)
+                f.between(s, p.luma, x + step, y, 0)
+                f.between(s, p.luma, x, y - step, 0)
+                f.between(s, p.luma, x, y + step, 0)
+            }
+        }
+    }
+    Motion { x: f.x, y: f.y, inter: true }
+}
+
+@overflow(wrap)
+fn Search.new(s: Source, at: u64, row: u64, reach: [i32; 4], from: Motion, rate: u32) -> Search {
+    let f = Search { own: [0; 256], at, row, reach, from, rate, x: 0, y: 0, cost: std.u32.MAX }
+    for y in 0..16u64 { std.simd.u8x16.store(bytes(std.simd.i16x16.load_slice(s.luma, y * 16)), mut f.own, y * 16) }
+    f
+}
+
+/// About the same for a place `fx`, `fy` quarters of a pixel further on.
+@overflow(wrap)
+fn apart_between(s: Source, p: [u8], at: u64, row: u64, fx: u64, fy: u64) -> u32 {
+    let (a, b) = (all(4 - fx.to_i16()), all(fx.to_i16()))
+    let (c, e) = (all(4 - fy.to_i16()), all(fy.to_i16()))
+    let d = all(0)
+    let before = wide(p, at) * a + wide(p, at + 1) * b
+    for y in 0..16u64 {
+        let i = at + (y + 1) * row
+        let after = wide(p, i) * a + wide(p, i + 1) * b
+        let off = std.simd.i16x16.load_slice(s.luma, y * 16) - (before * c + after * e + all(8) >> all(4))
+        d = d + std.simd.i16x16.max(off, all(0) - off)
+        before = after
+    }
+    sum(std.simd.i16x16.madd(d, all(1)))
+}
+
+/// How far most of a picture of `w` by `h` moved since `p`, if it did: up to two
+/// guesses, from a few squares all over it.
+@overflow(wrap)
+fn drift(p: [u8], row: u64, w: u64, h: u64, px: [u8], base: u64, stride: u64, colours: Colours, rate: u32) -> [Motion; 2] {
+    let (across, down) = ((w + 15) / 16, (h + 15) / 16)
+    let s = Source { luma: [0; 256], chroma: [0; 128] }
+    let found: [Motion; 16] = [Motion {}; 16]
+    let n: u64 = 0
+    let hard: u64 = 0
+    for k in 0..16u64 {
+        let x = (k % 4 * 2 + 1) * across / 8
+        let y = (k / 4 * 2 + 1) * down / 8
+        if (x + 1) * 16 > w || (y + 1) * 16 > h { continue }
+        s.take(px, base, stride, w, h, x, y, colours)
+        let f = Search.new(s, (y * 16 + MARGIN) * row + x * 16 + MARGIN, row, reach(across, down, x, y), Motion {}, rate)
+        f.look(p, 0, 0, 1)
+        let was = f.cost
+        if was < 1024 { continue }
+        for d in 1..=126i32 {
+            f.look(p, 0, d * 4, 1)
+            f.look(p, 0, -d * 4, 1)
+            f.look(p, d * 4, 0, 1)
+            f.look(p, -d * 4, 0, 1)
+        }
+        f.walk(p, 4)
+        if f.cost > was / 3 && hard < 3 {
+            // Across and down at once.
+            hard += 1
+            for dy in -20..=20i32 { for dx in -20..=20i32 { f.look(p, dx * 4, dy * 4, 1) } }
+        }
+        if f.cost < was / 2 && (f.x | f.y) != 0 {
+            found[n] = Motion { x: f.x, y: f.y, inter: true }
+            n += 1
+        }
+    }
+    let out: [Motion; 2] = [Motion {}; 2]
+    for r in 0..2u64 {
+        let most: u64 = 0
+        for i in 0..n {
+            if found[i] == out[0] { continue }
+            let same: u64 = 0
+            for j in 0..n { if found[j] == found[i] { same += 1 } }
+            if same > most {
+                most = same
+                out[r] = found[i]
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- differences
+
+/// Code luma beyond the prediction `g` with the second transform, and make of
+/// `g` what a decoder gets.
+@overflow(wrap)
+fn code_luma(s: Source, p: Plan, mut g: Source, mut l: Levels) {
+    let rest = std.simd.i16x16.from_array([0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1])
+    let firsts: [i32; 16] = [0; 16]
+    let kept: [simd<i16, 16>; 16] = [all(0); 16]
+    for b in 0..4u64 {
+        let at = b * 64
+        let c = forward([
+            std.simd.i16x16.load_slice(s.luma, at) - std.simd.i16x16.load_slice(g.luma, at),
+            std.simd.i16x16.load_slice(s.luma, at + 16) - std.simd.i16x16.load_slice(g.luma, at + 16),
+            std.simd.i16x16.load_slice(s.luma, at + 32) - std.simd.i16x16.load_slice(g.luma, at + 32),
+            std.simd.i16x16.load_slice(s.luma, at + 48) - std.simd.i16x16.load_slice(g.luma, at + 48),
+        ])
+        let f = c[0].to_array()
+        for i in 0..4u64 { firsts[b * 4 + i] = f[i * 4].to_i32() }
+        let n = [p.luma.levels(c[0], 16) & rest, p.luma.levels(c[1], 32), p.luma.levels(c[2], 48), p.luma.levels(c[3], 64)]
+        let blocks = regroup(n)
+        for i in 0..4u64 {
+            kept[b * 4 + i] = n[i]
+            l.keep(b * 4 + i, blocks[i])
+        }
+    }
+    let seconds = p.second.levels(std.simd.i16x16.from_array(gather(firsts)), 0)
+    l.keep(24, seconds)
+    let back = if l.some[24] == 0 { [0i16; 16] } else { scatter(p.second.values(seconds, 0).to_array()) }
+    for b in 0..4u64 {
+        let quiet = l.some[b * 4] | l.some[b * 4 + 1] | l.some[b * 4 + 2] | l.some[b * 4 + 3] == 0
+        if quiet && l.some[24] == 0 { continue }
+        let d = rebuilt(p, [kept[b * 4], kept[b * 4 + 1], kept[b * 4 + 2], kept[b * 4 + 3]], [back[b * 4], back[b * 4 + 1], back[b * 4 + 2], back[b * 4 + 3]], quiet)
+        for i in 0..4u64 {
+            let at = b * 64 + i * 16
+            std.simd.i16x16.store_slice(clip(std.simd.i16x16.load_slice(g.luma, at) + d[i]), mut g.luma, at)
+        }
+    }
+}
+
+/// The same for both colour differences, without one.
+@overflow(wrap)
+fn code_chroma(s: Source, p: Plan, mut g: Source, mut l: Levels) {
+    for b in 0..2u64 {
+        let at = b * 64
+        let c = forward([
+            std.simd.i16x16.load_slice(s.chroma, at) - std.simd.i16x16.load_slice(g.chroma, at),
+            std.simd.i16x16.load_slice(s.chroma, at + 16) - std.simd.i16x16.load_slice(g.chroma, at + 16),
+            std.simd.i16x16.load_slice(s.chroma, at + 32) - std.simd.i16x16.load_slice(g.chroma, at + 32),
+            std.simd.i16x16.load_slice(s.chroma, at + 48) - std.simd.i16x16.load_slice(g.chroma, at + 48),
+        ])
+        let n = [p.chroma.levels(c[0], 16), p.chroma.levels(c[1], 32), p.chroma.levels(c[2], 48), p.chroma.levels(c[3], 64)]
+        let blocks = regroup(n)
+        let i = 16 + b * 2
+        l.keep(i, blocks[0])
+        l.keep(i + 1, blocks[1])
+        l.keep(i + 4, blocks[2])
+        l.keep(i + 5, blocks[3])
+        if l.some[i] | l.some[i + 1] | l.some[i + 4] | l.some[i + 5] == 0 { continue }
+        let d = inverse([p.chroma.values(n[0], 16), p.chroma.values(n[1], 32), p.chroma.values(n[2], 48), p.chroma.values(n[3], 64)])
+        for k in 0..4u64 {
+            let to = at + k * 16
+            std.simd.i16x16.store_slice(clip(std.simd.i16x16.load_slice(g.chroma, to) + d[k]), mut g.chroma, to)
+        }
+    }
+}
+
+/// How many levels there are in all.
+@inline(always)
+priv fn Levels.count(l: Levels) -> u32 {
+    let n: u32 = 0
+    for i in 0..25u64 { n += l.some[i].popcount() }
+    n
+}
+
+// ----------------------------------------------------------------------- frame
+
+/// What a frame leaves to be written.
+struct Made {
+    /// Where its tokens end, and how many squares have none.
+    end: u64
+    empty: u64
+    /// Nothing at all is new.
+    same: bool
+}
+
+/// Around the square `x`, `y`, before smoothing, as `a` has it.
+@overflow(wrap)
+fn Around.look(mut a: Around, p: Picture, row: u64, at: u64, tint_at: u64, x: u64, y: u64) {
+    a.has_top = y > 0
+    a.has_left = x > 0
+    if y > 0 {
+        std.simd.u8x16.store(std.simd.u8x16.load(p.luma, at - row), mut a.luma, x * 16)
+        if x * 16 + 16 < a.luma.len() { std.bytes.store_u32_le_slice(mut a.luma, x * 16 + 16, std.bytes.load_u32_le(p.luma, at - row + 16)) }
+        std.bytes.store_u64_le_slice(mut a.blue, x * 8, std.bytes.load_u64_le(p.chroma, tint_at - row))
+        std.bytes.store_u64_le_slice(mut a.red, x * 8, std.bytes.load_u64_le(p.chroma, tint_at - row / 2))
+    }
+    if x > 0 {
+        for i in 0..16u64 { a.left[i] = p.luma[at + i * row - 1] }
+        for i in 0..8u64 {
+            a.left[16 + i] = p.chroma[tint_at + i * row - 1]
+            a.left[24 + i] = p.chroma[tint_at + i * row + row / 2 - 1]
+        }
+    } else {
+        a.left = [129; 32]
+    }
+    a.corner = if y == 0 { [127; 3] } else if x == 0 { [129; 3] } else {
+        [p.luma[at - row - 1], p.chroma[tint_at - row - 1], p.chroma[tint_at - row / 2 - 1]]
+    }
+}
+
+/// A number for what is in a square, but for the last 7 bits.
+@overflow(wrap)
+fn mark(s: Source) -> u64 {
+    let a: simd<i32, 8> = std.simd.i32x8.splat(0)
+    let by = 0x9e37_79b1u32
+    for y in 0..16u64 {
+        a = a + std.simd.i32x8.from_u8_bits(std.simd.i16x16.to_u8_bits(std.simd.i16x16.load_slice(s.luma, y * 16))) * std.simd.i32x8.splat(by.to_i32())
+        by = by * 0x85eb_ca75
+    }
+    for y in 0..8u64 {
+        a = a + std.simd.i32x8.from_u8_bits(std.simd.i16x16.to_u8_bits(std.simd.i16x16.load_slice(s.chroma, y * 16))) * std.simd.i32x8.splat(by.to_i32())
+        by = by * 0x85eb_ca75
+    }
+    let sum: u64 = 0
+    for x in a.to_array() {
+        sum = (sum ^ x.to_u32().to_u64()) * 0x9e37_79b9_7f4a_7c15
+        sum = sum ^ sum >> 29
+    }
+    sum & ~127u64
+}
+
+/// Load a row of squares into `line`. Two rows of pixels at a time, all the way
+/// across, are what memory is fastest at.
+@overflow(wrap)
+fn Video.load(v: Video, px: [u8], base: u64, stride: u64, y: u64, c: Colours, mut line: [Source]) {
+    let full = if y * 16 + 16 <= v.h { v.w / 16 } else { 0 }
+    for two in 0..8u64 {
+        let at = base + (y * 16 + two * 2) * stride
+        for x in 0..full { line[x].load_two(px, at + x * 64, stride, c, two) }
+    }
+    for x in full..v.across { line[x].load_edge(px, base, stride, v.w, v.h, x, y, c) }
+}
+
+/// Code all squares of a frame into `v.next`, `v.kinds` and `v.tokens`. Those
+/// that did not change, but were made coarser than they now would be, are made
+/// again while that takes no more than `spare` tokens.
+@overflow(wrap)
+fn Video.squares(mut v: Video, px: [u8], base: u64, stride: u64, colours: Colours, p: Plan, key: bool, spare: u64) -> Made {
+    let (across, down, row) = (v.across, v.down, v.row)
+    let line: Vec<Source> = []
+    for _ in 0..across { line.push(Source { luma: [0; 256], chroma: [0; 128] }) }
+    let g = Source { luma: [0; 256], chroma: [0; 128] }
+    let a = Around {
+        luma: Vec.filled(across * 16, 127u8), blue: Vec.filled(across * 8, 127u8), red: Vec.filled(across * 8, 127u8),
+        left: [129; 32], corner: [127; 3], has_top: false, has_left: false,
+    }
+    let l = Levels { c: [0; 512], some: [0; 25] }
+    let m = Modes { top: Vec.zeroed_u8(across * 4), left: [0; 4], here: [0; 16] }
+    let pieced: [u8; 576] = [0; 576]
+    let had: Vec<u32> = Vec.filled(across, 0u32)
+    let rate = std.num.max(AC_STEPS[p.index.to_u64()].to_u32() / 8, 1)
+    let drift = if key { [Motion {}; 2] } else { drift(v.last.luma, row, v.w, v.h, px, base, stride, colours, rate) }
+    // What a square may be off by and still count as it was.
+    let still = p.smooth / 2
+    let calm = p.smooth / 3
+    let again: u64 = 0
+    let made = Made { end: 0, empty: 0, same: !key }
+    v.kinds.clear()
+    v.inner.clear()
+    for y in 0..down {
+        m.left = [0; 4]
+        let before: u32 = 0
+        v.load(px, base, stride, y, colours, mut line)
+        for x in 0..across {
+            let s = line[x]
+            let code = mark(s)
+            v.fresh[y * across + x] = code | p.index.to_u64()
+            let (at, tint_at) = v.places(x, y)
+            let i = (y + 1) * (across + 1) + x + 1
+            let motion = Motion { inter: true }
+            let error: u32 = 0
+            let kind = INTER
+            let is_again = false
+            if !key {
+                let was = v.seen[y * across + x]
+                let is_same = was & ~127u64 == code
+                let settled = is_same && (was & 127 <= p.index.to_u64() || again >= spare)
+                if settled { v.fresh[y * across + x] = was }
+                let (luma, chroma) = if settled { (0u32, 0u32) } else { change(s, v.last, at, tint_at, row) }
+                if settled || luma < still && chroma < calm {
+                    keep(v.last, mut v.next, at, tint_at, row)
+                    v.motions[i] = motion
+                    v.kinds.push(INTER | EMPTY)
+                    made.empty += 1
+                    before = 0
+                    had[x] = 0
+                    continue
+                }
+                made.same = false
+                is_again = is_same
+                let near = v.near(x, y)
+                let f = Search.new(s, at, row, reach(across, down, x, y), near.best, rate)
+                motion = f.find(s, v.last, near, [v.motions[i], drift[0], drift[1]])
+                luma_from(v.last, row, at, motion.x, motion.y, mut g)
+                error = luma_error(s, g)
+            }
+            let in_pieces = false
+            if key || error > p.smooth {
+                // Is it better made from what is around it?
+                a.look(v.next, row, at, tint_at, x, y)
+                let top = std.simd.i16x16.widen_u8(std.simd.u8x16.load(a.luma, x * 16))
+                let side: u32 = 0
+                for k in 0..16u64 { side += a.left[k].to_u32() }
+                let dc = average(std.simd.i16x16.reduce_add(top).to_u32(), side, a, 4)
+                let (mode, alone, cost) = whole_mode(s, top, a.left, a.corner[0], dc, p.bit)
+                let most = if key { cost } else { std.num.min(cost, error) }
+                let is_whole = key || cost < error
+                let corner = a.corner[0].to_i16()
+                if (if key { alone >= p.smooth } else { most > p.smooth * 4 && cost < error * 2 }) && pieces(s, p, most, !key, mut a, x, x + 1 == across, mut m, mut l, mut pieced) {
+                    in_pieces = true
+                    kind = 4
+                    v.inner.push_bytes(m.here)
+                    for k in 0..16u64 { std.simd.u8x16.store(std.simd.u8x16.load(pieced, (k + 1) * WIDE + 8), mut v.next.luma, at + k * row) }
+                } else if is_whole {
+                    kind = mode.to_u8()
+                    for k in 0..16u64 { std.simd.i16x16.store_slice(whole_row(mode, top, a.left[k].to_i16(), corner, dc), mut g.luma, k * 16) }
+                    m.left = [kind; 4]
+                    for k in 0..4u64 { m.top[x * 4 + k] = kind }
+                }
+                if kind != INTER {
+                    motion = Motion {}
+                    let t = tint(s, a, x, p.bit)
+                    for k in 0..8u64 { std.simd.i16x16.store_slice(t.row(beside(a.left[16 + k].to_i16(), a.left[24 + k].to_i16())), mut g.chroma, k * 16) }
+                    kind = kind | t.mode.to_u8() << 3
+                }
+            }
+            v.motions[i] = motion
+            if motion.inter { chroma_from(v.last, row, tint_at, motion.x, motion.y, mut g) }
+            let guess = g
+            if !in_pieces { code_luma(s, p, mut g, mut l) }
+            code_chroma(s, p, mut g, mut l)
+            let count = l.count()
+            if !in_pieces && count > 0 && count <= 12 {
+                // A few levels may not be worth their bits.
+                let gain = (luma_error(s, guess) + chroma_error(s, guess)).to_i64() - (luma_error(s, g) + chroma_error(s, g)).to_i64()
+                if gain < (p.bit * (count * 9 + 6)).to_i64() {
+                    g = guess
+                    l.some = [0; 25]
+                    count = 0
+                }
+            }
+            if !in_pieces { store_luma(g, mut v.next, at, row) }
+            store_chroma(g, mut v.next, tint_at, row)
+            if count == 0 {
+                made.empty += 1
+                v.kinds.push(kind | EMPTY)
+                let stays: u32 = if in_pieces { 256 } else { 0 }
+                before &= stays
+                had[x] &= stays
+            } else {
+                v.kinds.push(kind)
+                if made.end + SQUARE_MOST > v.tokens.len() {
+                    let more: Vec<i16> = Vec.filled(v.tokens.len(), 0i16)
+                    v.tokens.append_copy(more)
+                }
+                let end = square(mut v.tokens, made.end, l, !in_pieces, mut had[x], mut before)
+                if is_again { again += end - made.end }
+                made.end = end
+            }
+        }
+    }
+    made
+}
+
+// --------------------------------------------------------------------- headers
+
+// Places for the probabilities of what comes before the tokens: first those of
+// the parts of a motion, then these.
+const IS_EMPTY: i16 = 38
+const IS_INTER: i16 = 39
+
+@inline(always)
+priv fn told(bit: bool, place: i16) -> i16 { if bit { place | ONE } else { place } }
+
+/// Write one direction of a motion, whose probabilities start at `from` (17.2).
+@overflow(wrap)
+fn path(mut t: Vec<i16>, d: i32, from: i16) {
+    let size = if d < 0 { -d } else { d }
+    t.push(told(size > 7, from))
+    if size < 8 {
+        let (a, b, c) = (size >> 2 & 1, size >> 1 & 1, size & 1)
+        let second = from + (if a == 1 { 6 } else { 3 })
+        t.push(told(a == 1, from + 2))
+        t.push(told(b == 1, second))
+        t.push(told(c == 1, second + 1 + b.to_i16()))
+    } else {
+        for i in [0u32, 1, 2, 9, 8, 7, 6, 5, 4] { t.push(told(size.to_u32() >> i & 1 == 1, from + 9 + i.to_i16())) }
+        // That it is one goes without saying if no larger bit is.
+        if size > 15 { t.push(told(size >> 3 & 1 == 1, from + 12)) }
+    }
+    if size > 0 { t.push(told(d < 0, from + 1)) }
+}
+
+/// What is known of each square of a frame that builds on another.
+@overflow(wrap)
+fn Video.told(v: Video, skips: bool) -> Vec<i16> {
+    let t: Vec<i16> = Vec.with_capacity(v.kinds.len() * 4)
+    let next: u64 = 0
+    for y in 0..v.down {
+        for x in 0..v.across {
+            let kind = v.kinds[y * v.across + x]
+            if skips { t.push(told(kind & EMPTY != 0, IS_EMPTY)) }
+            t.push(told(kind & INTER != 0, IS_INTER))
+            if kind & INTER != 0 {
+                t.push(FIXED + 255) // from the last frame
+                let m = v.motions[(y + 1) * (v.across + 1) + x + 1]
+                let n = v.near(x, y)
+                let p = [MOTION_PROBS[n.much[0]][0], MOTION_PROBS[n.much[1]][1], MOTION_PROBS[n.much[2]][2], MOTION_PROBS[n.much[3]][3]]
+                t.push(told(!m.still(), FIXED + p[0].to_i16()))
+                if m.still() { continue }
+                t.push(told(m != n.nearest, FIXED + p[1].to_i16()))
+                if m == n.nearest { continue }
+                t.push(told(m != n.near, FIXED + p[2].to_i16()))
+                if m == n.near { continue }
+                t.push(FIXED + p[3].to_i16())
+                path(mut t, m.y - n.best.y, 0)
+                path(mut t, m.x - n.best.x, 19)
+            } else {
+                let mode = kind & 7
+                t.push(told(mode != 0, FIXED + 112))
+                if mode != 0 {
+                    // V and H, or TM and pieces.
+                    let odd = mode == 1 || mode == 4
+                    t.push(told(odd, FIXED + 86))
+                    t.push(if odd { told(mode == 4, FIXED + 37) } else { told(mode == 3, FIXED + 140) })
+                }
+                if mode == 4 {
+                    for m in v.inner.view_of()[next..next + 16] {
+                        for i in 0..9u64 {
+                            let (node, bit) = turn(m.to_u64(), i)
+                            if node == 9 { break }
+                            t.push(told(bit, FIXED + LOOSE_PROBS[node].to_i16()))
+                        }
+                    }
+                    next += 16
+                }
+                let tint = kind >> 3 & 3
+                t.push(told(tint != 0, FIXED + 162))
+                if tint != 0 {
+                    t.push(told(tint != 2, FIXED + 101))
+                    if tint != 2 { t.push(told(tint == 1, FIXED + 204)) }
+                }
+            }
+        }
+    }
+    t
+}
+
+/// Put a frame together, and the probabilities that a decoder has after it.
+@overflow(wrap)
+fn Video.write(v: Video, p: Plan, key: bool, made: Made, mut probs: [u8; 2048], mut paths: [u8; 38]) -> Option<Vec<u8>> {
+    let tokens = v.tokens.view_of()[..made.end]
+    let squares = v.kinds.len()
+    let c = Coder { out: Vec.with_capacity(made.end / 6 + squares + 1024) }
+    c.out.push_bytes(b"\0\0\0")
+    if key {
+        c.out.push_bytes(b"\x9d\x01\x2a")
+        c.out.push_u16_le(v.w.to_u16())
+        c.out.push_u16_le(v.h.to_u16())
+    }
+    let from = c.out.len()
+    if key { c.number(0, 2) } // the usual colours, clamped
+    c.plan(p, if key { .Told } else { .Same })
+    // Nothing for the other two references: not new, no copy, no sign.
+    if !key { c.number(0, 8) }
+    c.number(1, 1) // probabilities stay
+    if !key { c.number(1, 1) } // and this is what the next builds on
+    let old: [u8; 1056] = DEFAULTS
+    if !key { for i in 0..1056u64 { old[i] = probs[i] } }
+    probs = c.probabilities(tokens, old)
+
+    c.number(if made.empty > 0 { 1 } else { 0 }, 1)
+    let full = likely(squares - made.empty, made.empty)
+    if made.empty > 0 { c.number(full.to_u32(), 8) }
+    if key {
+        modes(mut c, v.kinds, v.inner, v.w, made.empty > 0, full.to_u32())
+    } else {
+        let t = v.told(made.empty > 0)
+        let seen: [[u64; 2]; 40] = [[0; 2]; 40]
+        for token in t { if token & 2047 < 40 { seen[(token & 2047).to_u64()][if token < 0 { 1 } else { 0 }] += 1 } }
+        let ways: [u8; 2048] = [0; 2048]
+        for i in 1..256u64 { ways[FIXED.to_u64() + i] = i.to_u8() }
+        ways[IS_EMPTY.to_u64()] = full.to_u8()
+        let fresh = likely(seen[IS_INTER.to_u64()][0], seen[IS_INTER.to_u64()][1])
+        ways[IS_INTER.to_u64()] = fresh.to_u8()
+        c.number(fresh.to_u32(), 8)
+        c.number(255, 8) // always from the last frame
+        c.number(128, 8)
+        c.number(0, 2) // the usual modes for what is made anew
+        for i in 0..38u64 {
+            let (zeros, ones) = (seen[i][0], seen[i][1])
+            let was = paths[i].to_u64()
+            let own = std.num.max(likely(zeros, ones) & ~1u64, 1)
+            let stay = PATH_UPDATES[i].to_u64()
+            let as_is = zeros * COSTS[was].to_u64() + ones * COSTS[256 - was].to_u64() + COSTS[stay].to_u64()
+            let anew = zeros * COSTS[own].to_u64() + ones * COSTS[256 - own].to_u64() + COSTS[256 - stay].to_u64() + 7 * 256
+            c.put(anew < as_is, stay.to_u32())
+            if anew < as_is {
+                c.number(own.to_u32() >> 1, 7)
+                paths[i] = own.to_u8()
+            }
+            ways[i] = paths[i]
+        }
+        c.tokens(t, ways)
+    }
+    c.finish()
+    let first = c.out.len() - from
+    if first >= 1 << 19 { return .None }
+    c = Coder { out: c.out }
+    c.tokens(tokens, probs)
+    c.finish()
+    let out = c.out
+    // The first version, to be shown.
+    out.put_u24_le(0, (if key { 0u32 } else { 1 }) | (1u32 << 4) | first.to_u32() << 5)
+    .Some(out)
+}
+
+// ------------------------------------------------------------------- smoothing
+
+/// -1 where `a` is above `b`.
+@inline(always) @overflow(wrap)
+priv fn above(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { b - a >> all(15) }
+
+@inline(always) @overflow(wrap)
+priv fn off(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(a - b, b - a) }
+
+@inline(always)
+priv fn tame(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, all(-128)), all(127)) }
+
+/// How strongly the edges of one square are smoothed (section 15).
+@derive(Copy)
+struct Smooth {
+    whole: i16
+    part: i16
+    inside: i16
+    sharp: i16
+}
+
+fn Smooth.new(level: u32, key: bool) -> Smooth {
+    let n = level.to_i16()
+    let sharp: i16 = if level >= 40 { if key { 2 } else { 3 } } else if level >= 20 { if key { 1 } else { 2 } } else if level >= 15 { 1 } else { 0 }
+    Smooth { whole: n * 3 + 4, part: n * 3, inside: std.num.max(n, 1), sharp }
+}
+
+/// Smooth 16 places along an edge, between the fourth and the fifth of `r`.
+/// Returns false if nothing is to be done.
+@inline(always) @overflow(wrap)
+priv fn smooth(mut r: [simd<i16, 16>; 8], f: Smooth, is_whole: bool) -> bool {
+    let inside = std.simd.i16x16.max(
+        std.simd.i16x16.max(std.simd.i16x16.max(off(r[0], r[1]), off(r[1], r[2])), off(r[2], r[3])),
+        std.simd.i16x16.max(std.simd.i16x16.max(off(r[7], r[6]), off(r[6], r[5])), off(r[5], r[4])))
+    let step = off(r[3], r[4]) * all(2) + (off(r[2], r[5]) >> all(1))
+    let on = ~(above(inside, all(f.inside)) | above(step, all(if is_whole { f.whole } else { f.part })))
+    if some(on) == 0 { return false }
+    let sharp = above(std.simd.i16x16.max(off(r[2], r[3]), off(r[5], r[4])), all(f.sharp))
+    let half = all(128)
+    let (p2, p1, p0, q0, q1, q2) = (r[1] - half, r[2] - half, r[3] - half, r[4] - half, r[5] - half, r[6] - half)
+    let outer = tame(p1 - q1)
+    let three = (q0 - p0) * all(3)
+    if is_whole {
+        let w = tame(outer + three) & on
+        let h = w & sharp
+        q0 = tame(q0 - (tame(h + all(4)) >> all(3)))
+        p0 = tame(p0 + (tame(h + all(3)) >> all(3)))
+        let u = w & ~sharp
+        let a = tame(u * all(27) + all(63) >> all(7))
+        let b = tame(u * all(18) + all(63) >> all(7))
+        let c = tame(u * all(9) + all(63) >> all(7))
+        r[1] = tame(p2 + c) + half
+        r[2] = tame(p1 + b) + half
+        r[3] = tame(p0 + a) + half
+        r[4] = tame(q0 - a) + half
+        r[5] = tame(q1 - b) + half
+        r[6] = tame(q2 - c) + half
+    } else {
+        let w = tame((outer & sharp) + three) & on
+        let a = tame(w + all(4)) >> all(3)
+        let u = (a + all(1) >> all(1)) & ~sharp
+        r[2] = tame(p1 + u) + half
+        r[3] = tame(p0 + (tame(w + all(3)) >> all(3))) + half
+        r[4] = tame(q0 - a) + half
+        r[5] = tame(q1 - u) + half
+    }
+    true
+}
+
+/// Turns a block of 4 by 4 bytes over its diagonal. As data, or the compiler
+/// takes it apart and moves bytes one by one.
+const TURN: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+
+/// From four rows in each of four vectors to the first rows of all, the second
+/// and so on, or back.
+@inline(always)
+priv fn dealt(r: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let a = std.simd.u32x4.from_u8_bits(r[0]).to_array()
+    let b = std.simd.u32x4.from_u8_bits(r[1]).to_array()
+    let c = std.simd.u32x4.from_u8_bits(r[2]).to_array()
+    let d = std.simd.u32x4.from_u8_bits(r[3]).to_array()
+    [
+        std.simd.u32x4.to_u8_bits(std.simd.u32x4.from_array([a[0], b[0], c[0], d[0]])),
+        std.simd.u32x4.to_u8_bits(std.simd.u32x4.from_array([a[1], b[1], c[1], d[1]])),
+        std.simd.u32x4.to_u8_bits(std.simd.u32x4.from_array([a[2], b[2], c[2], d[2]])),
+        std.simd.u32x4.to_u8_bits(std.simd.u32x4.from_array([a[3], b[3], c[3], d[3]])),
+    ]
+}
+
+/// Four columns of 16 rows, 8 from `a` and 8 from `b` on.
+@inline(always) @overflow(wrap)
+fn columns(p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) -> [simd<i16, 16>; 4] {
+    let c = dealt([std.simd.u8x16.swizzle(fours(p, a, row), turn), std.simd.u8x16.swizzle(fours(p, a + 4 * row, row), turn), std.simd.u8x16.swizzle(fours(p, b, row), turn), std.simd.u8x16.swizzle(fours(p, b + 4 * row, row), turn)])
+    [std.simd.i16x16.widen_u8(c[0]), std.simd.i16x16.widen_u8(c[1]), std.simd.i16x16.widen_u8(c[2]), std.simd.i16x16.widen_u8(c[3])]
+}
+
+@inline(always) @overflow(wrap)
+priv fn fours(p: [u8], at: u64, row: u64) -> simd<u8, 16> {
+    std.simd.u32x4.to_u8_bits(std.simd.u32x4.from_array([
+        std.bytes.load_u32_le(p, at), std.bytes.load_u32_le(p, at + row), std.bytes.load_u32_le(p, at + 2 * row), std.bytes.load_u32_le(p, at + 3 * row),
+    ]))
+}
+
+@inline(always) @overflow(wrap)
+fn put_columns(c: [simd<i16, 16>; 4], mut p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) {
+    let blocks = dealt([bytes(c[0]), bytes(c[1]), bytes(c[2]), bytes(c[3])])
+    for k in 0..4u64 {
+        let at = (if k < 2 { a } else { b }) + (k & 1) * 4 * row
+        let four = std.simd.u32x4.from_u8_bits(std.simd.u8x16.swizzle(blocks[k], turn)).to_array()
+        std.bytes.store_u32_le_slice(mut p, at, four[0])
+        std.bytes.store_u32_le_slice(mut p, at + row, four[1])
+        std.bytes.store_u32_le_slice(mut p, at + 2 * row, four[2])
+        std.bytes.store_u32_le_slice(mut p, at + 3 * row, four[3])
+    }
+}
+
+/// Smooth the upright edges of a square `parts` times 4 wide.
+@inline(always) @overflow(wrap)
+priv fn upright(mut p: [u8], a: u64, b: u64, row: u64, parts: u64, f: Smooth, has_left: bool, within: bool, turn: simd<u8, 16>) {
+    let before = if has_left { columns(p, a - 4, b - 4, row, turn) } else { [all(0); 4] }
+    for k in 0..parts {
+        if k > 0 && !within { break }
+        let at = k * 4
+        let here = columns(p, a + at, b + at, row, turn)
+        if k > 0 || has_left {
+            let r = [before[0], before[1], before[2], before[3], here[0], here[1], here[2], here[3]]
+            if smooth(mut r, f, k == 0) {
+                put_columns([r[0], r[1], r[2], r[3]], mut p, a + at - 4, b + at - 4, row, turn)
+                here = [r[4], r[5], r[6], r[7]]
+                put_columns(here, mut p, a + at, b + at, row, turn)
+            }
+        }
+        before = here
+    }
+}
+
+/// Smooth the level edge at `at`.
+@inline(always) @overflow(wrap)
+priv fn level_edge(mut p: [u8], at: u64, row: u64, is_luma: bool, f: Smooth, is_whole: bool) {
+    let r: [simd<i16, 16>; 8] = [all(0); 8]
+    let from = at - 4 * row
+    for k in 0..8u64 { r[k] = if is_luma { wide(p, from + k * row) } else { both(p, from + k * row, row) } }
+    if !smooth(mut r, f, is_whole) { return }
+    for k in 1..7u64 {
+        if is_luma { std.simd.u8x16.store(bytes(r[k]), mut p, from + k * row) } else { put_both(bytes(r[k]), mut p, from + k * row, row) }
+    }
+}
+
+/// Smooth `v.next` as a decoder does.
+@overflow(wrap)
+fn Video.smooth(mut v: Video, level: u32, key: bool) {
+    if level == 0 { return }
+    let usual = Smooth.new(level, key)
+    let less = if level > SOFTER { level - SOFTER } else { 0 }
+    let softer = Smooth.new(less, key)
+    let row = v.row
+    let turn = std.simd.u8x16.load_slice(v.turn, 0)
+    for y in 0..v.down {
+        for x in 0..v.across {
+            let kind = v.kinds[y * v.across + x]
+            let is_still = kind & INTER != 0 && v.motions[(y + 1) * (v.across + 1) + x + 1].still()
+            if is_still && less == 0 { continue }
+            let f = if is_still { softer } else { usual }
+            let within = kind & EMPTY == 0 || kind & 7 == 4
+            let (at, tint_at) = v.places(x, y)
+            upright(mut v.next.luma, at, at + 8 * row, row, 4, f, x > 0, within, turn)
+            upright(mut v.next.chroma, tint_at, tint_at + row / 2, row, 2, f, x > 0, within, turn)
+            if y > 0 {
+                level_edge(mut v.next.luma, at, row, true, f, true)
+                level_edge(mut v.next.chroma, tint_at, row, false, f, true)
+            }
+            if within {
+                for k in 1..4u64 { level_edge(mut v.next.luma, at + k * 4 * row, row, true, f, false) }
+                level_edge(mut v.next.chroma, tint_at + 4 * row, row, false, f, false)
+            }
+        }
+    }
+}
+
+/// Have the pixels along the edges go on into the margins.
+@overflow(wrap)
+fn spread(mut p: [u8], row: u64, rows: u64, margin: u64) {
+    // A row of chroma is two halves with margins of their own.
+    let halves: u64 = if margin == MARGIN { 1 } else { 2 }
+    let part = row / halves
+    for y in margin..margin + rows {
+        for h in 0..halves {
+            let at = y * row + h * part
+            let first = std.simd.u8x16.splat(p[at + margin])
+            let last = std.simd.u8x16.splat(p[at + part - margin - 1])
+            for i in 0..margin / 16 {
+                std.simd.u8x16.store(first, mut p, at + i * 16)
+                std.simd.u8x16.store(last, mut p, at + part - margin + i * 16)
+            }
+        }
+    }
+    for y in 0..margin {
+        for i in 0..row / 16 {
+            let first = std.simd.u8x16.load(p, margin * row + i * 16)
+            let last = std.simd.u8x16.load(p, (margin + rows - 1) * row + i * 16)
+            std.simd.u8x16.store(first, mut p, y * row + i * 16)
+            std.simd.u8x16.store(last, mut p, (margin + rows + y) * row + i * 16)
+        }
+    }
+}
+
+// ------------------------------------------------------------------------ rate
+
+/// The finest quantizer whose step is at least `step`.
+priv fn index_of(step: f64) -> u32 {
+    for i in 0..COARSEST { if AC_STEPS[i.to_u64()].to_f64() >= step { return i } }
+    COARSEST
+}
+
+/// How to code what a frame has beyond the one before it. That is mostly noise,
+/// so it is rounded down more than in a key frame, and the more so the finer
+/// its pattern is.
+@overflow(wrap)
+fn onward(index: u32) -> Plan {
+    let p = Plan.rounding(index, [96, 80, 112, 96, 112, 88])
+    let ac = AC_STEPS[index.to_u64()].to_u32()
+    p.bit = ac * ac / 20 + 1
+    for k in 16..80u64 { p.luma.bias[k] = (p.luma.bias[k].to_i32() - p.luma.step[k].to_i32() * 6 * (k % 4 + (k / 16 - 1)).to_i32() / 256).to_i16() }
+    p
+}
+
+/// Encode the next frame from `px[base]` on, 4 bytes a pixel, no finer than
+/// quantizer `finest` and, over time, in no more than `most` bytes a frame.
+/// Returns it, and whether it is a key frame: the first is, and when `key`.
+@overflow(wrap)
+pub fn Video.encode(mut v: Video, px: [u8], base: u64, stride: u64, red_first: bool, finest: u32, most: u64, key: bool) -> Option<(Vec<u8>, bool)> {
+    let (w, h) = (v.w, v.h)
+    if stride < w * 4 || finest > 127 || most == 0 { return .None }
+    if px.len() < w * 4 || base > px.len() - w * 4 || (px.len() - w * 4 - base) / stride < h - 1 { return .None }
+    let key = key || !v.started
+    let colours = Colours.new(red_first)
+    let share = most.to_f64()
+    // A key frame may take the time of many others, which then make up for it.
+    let aim = if key { share * 30.0 } else { std.f64.clamp(share - v.debt / 120.0, share * 0.75, share) }
+    let index = if finest > KEY_FINER { finest - KEY_FINER } else { finest }
+    if !key {
+        // Coarser at once, but finer only bit by bit.
+        index = std.num.max(index_of(v.weight / aim), finest)
+        if v.index > index + 4 { index = v.index - 4 }
+    }
+    // None are spare when what moves wants more.
+    let spare = if index > finest + 4 { 0 } else { (aim * v.dense * 0.8).to_u64() }
+    for tries in 0..3u64 {
+        let p = if key { Plan.new(index) } else { onward(index) }
+        p.filter = std.num.min(AC_STEPS[index.to_u64()].to_u32() / 4, 63)
+        let made = v.squares(px, base, stride, colours, p, key, spare)
+        if made.same { p.filter = 0 }
+        let probs = v.probs
+        let paths = if key { PATH_PROBS } else { v.paths }
+        let .Some(out) = v.write(p, key, made, mut probs, mut paths) else { return .None }
+        let size = out.len().to_f64()
+        let step = AC_STEPS[index.to_u64()].to_f64()
+        if size > aim * (if key { 1.25 } else { 3.0 }) && index < COARSEST && tries < 2 {
+            index = std.num.max(index_of(step * size / aim), index + 1)
+            continue
+        }
+        v.smooth(p.filter, key)
+        spread(mut v.next.luma, v.row, v.down * 16, MARGIN)
+        spread(mut v.next.chroma, v.row, v.down * 8, MARGIN / 2)
+        std.mem.swap(mut v.last, mut v.next)
+        std.mem.swap(mut v.seen, mut v.fresh)
+        v.probs = probs
+        v.paths = paths
+        v.started = true
+        v.index = index
+        if !key { v.weight = size * step }
+        if made.end > 1000 { v.dense = std.f64.clamp(made.end.to_f64() / size, 2.0, 40.0) }
+        v.debt = std.f64.clamp(v.debt + size - share, 0.0, share * 60.0)
+        return .Some((out, key))
+    }
+    .None
+}

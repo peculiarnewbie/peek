@@ -1,0 +1,475 @@
+/// Just enough HTTP/1.1 to serve the client and open its socket, and the
+/// rules on who may: the same ones as src/server.rs. Blood's http package
+/// checks a request's head; what peek makes of it is here.
+namespace peek.http
+
+/// Longest request head read.
+pub const MAX_HEAD: u64 = 16384
+const MAX_BODY: u64 = 2 << 20
+
+pub struct Request {
+    method: str
+    path: str
+    query: str
+    host: str = ""
+    if_none_match: str = ""
+    origin: str = ""
+    key: str = ""
+    upgrade: bool = false
+    encodings: Encodings = Encodings {}
+    chunked: bool = false
+    close: bool = false
+    /// The token of an `Authorization: Bearer` header.
+    bearer: str = ""
+    /// Where a proxied request came from (behind `tailscale serve`).
+    forwarded_for: str = ""
+    /// Headers for file-capable cross-machine operations.
+    content_type: str = ""
+    peek_grant: str = ""
+    peek_source: str = ""
+    /// Which state of a `plugin dev` preview a request is about.
+    peek_revision: str = ""
+    /// Where a browser says a request comes from: `same-origin`, `cross-site`...
+    fetch_site: str = ""
+    /// A public page asks whether it may reach this private address.
+    private_network: bool = false
+    body: Vec<u8>
+}
+
+pub enum Parsed {
+    Request { request: Request, size: u64 }
+    StreamUpload { request: Request, head_size: u64, content_length: u64 }
+    Chunked { request: Request, head_size: u64 }
+    Partial
+    TooLarge
+    Bad
+}
+
+/// Every value of a header, in order: the package's own lookup stops at the first.
+fn values(rx: [u8], head: http.RequestHead, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let rest = head.headers
+    let stop = rest.off.to_u64() + rest.len.to_u64()
+    while (try http.header_in(rx, rest, name)).ok() is .Some(v) {
+        let end = v.off.to_u64() + v.len.to_u64()
+        found.push(std.bytes.to_str(rx[v.off.to_u64()..end]) ?? "")
+        let next = http.line_end_of(rx, end, stop) + 2
+        rest = std.bytes.Span { off: next.to_u32(), len: (stop - next).to_u32() }
+    }
+    found
+}
+
+/// A header's last value, or "".
+fn value(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let all = values(rx, head, name)
+    all.pop() ?? ""
+}
+
+/// The package refuses an HTTP/1.1 request without a Host. peek answers one:
+/// with no host, no Origin matches. So have the package check it with a Host
+/// added, which `parse` then leaves out.
+fn with_host(buf: [u8]) -> Option<(std.bytes.Bytes, u64)> {
+    let scan = 0u64
+    let end = http.scan_head(buf[..std.num.min(buf.len(), MAX_HEAD + 4)], mut scan) ?? return .None
+    let first = http.line_end_of(buf, 0, end) + 2
+    if first > end - 2 { return .None }
+    let lines = std.bytes.Span { off: first.to_u32(), len: (end - 2 - first).to_u32() }
+    if (try http.header_in(buf, lines, "host")) is .Ok(_) { return .None }
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(buf[..end - 2])
+    whole.push_str("Host: none\r\n\r\n")
+    .Some((move whole, end))
+}
+
+pub fn parse(buf: [u8]) -> Parsed {
+    // The size bounds the number of headers too.
+    let limits = http.ConnLimits { max_head: MAX_HEAD + 4, max_headers: MAX_HEAD }
+    let scan = 0u64
+    match http.next_head(buf, mut scan, limits) {
+        .More => .Partial,
+        .Whole { head, end } => take(buf, buf, head, end, value(buf, head, "host")),
+        .Refused { .. } => {
+            let .Some(p) = with_host(buf) else { return .Bad }
+            limits.max_head += 12
+            let head = http.parse_head(p.0, p.0.len(), limits) ?? return .Bad
+            take(buf, p.0, head, p.1, "")
+        },
+    }
+}
+
+/// What peek wants of a request whose `head`, in `rx`, the package accepts.
+/// It took `end` bytes of `buf`.
+fn take(buf: [u8], rx: [u8], head: http.RequestHead, end: u64, host: str) -> Parsed {
+    // Stricter than the package: text only, a path of our own rather than a
+    // whole URL, and one length even if a second would say the same.
+    let origins = values(rx, head, "origin")
+    if !std.bytes.is_valid_utf8(buf[..end]) || rx[head.target.off.to_u64()] != 47
+        || (head.chunked && head.minor != 1) || values(rx, head, "content-length").len() > 1
+        // Only a missing header represents a non-browser request.
+        || origins.len() > 1 || origins.contains("") { return .Bad }
+    let r = Request {
+        method: http.method_name(head.method),
+        path: http.path(rx, head),
+        query: http.query_text(rx, head),
+        host: host.clone(),
+        if_none_match: value(rx, head, "if-none-match"),
+        origin: origins.pop() ?? "",
+        key: value(rx, head, "sec-websocket-key"),
+        upgrade: std.text.ascii_lower_str(value(rx, head, "upgrade")) == "websocket",
+        chunked: head.chunked,
+        close: !head.keep_alive,
+        forwarded_for: value(rx, head, "x-forwarded-for"),
+        content_type: value(rx, head, "content-type"),
+        peek_grant: value(rx, head, "x-peek-grant"),
+        peek_source: value(rx, head, "x-peek-source"),
+        peek_revision: value(rx, head, "x-peek-revision"),
+        fetch_site: value(rx, head, "sec-fetch-site"),
+        private_network: values(rx, head, "access-control-request-private-network").len() > 0,
+        body: [],
+    }
+    for v in values(rx, head, "accept-encoding") { r.encodings.add(v) }
+    for v in values(rx, head, "authorization") {
+        if std.text.ascii_lower_str(v).starts_with("bearer ") { r.bearer = v[7..].trim().clone() }
+    }
+    let body = head.content_length
+    if r.method == "POST" && r.path.starts_with("/api/operations/") && r.path.ends_with("/file") {
+        if body > peek.operations.MAX_FILE_SIZE { return .TooLarge }
+        return .StreamUpload { request: move r, head_size: end, content_length: body }
+    }
+    if r.chunked { return .Chunked { request: move r, head_size: end } }
+    if body > MAX_BODY { return .TooLarge }
+    if buf.len() - end < body { return .Partial }
+    r.body = buf[end..end + body].to_vec()
+    .Request { request: move r, size: end + body }
+}
+
+/// A query's value for `key`, as sent: peek's own values need no decoding.
+pub fn param(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        if (try pair.split_once("=")).ok() is .Some(p) {
+            if p.before == key { return .Some(p.after.clone()) }
+        }
+    }
+    .None
+}
+
+/// Only private, link-local and tailnet IPv4 addresses may talk to us at all.
+pub fn allowed(ip: u32) -> bool {
+    ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe
+        || (ip >> 22 == 0x191)
+}
+
+/// Unmap an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its IPv4 bits.
+pub fn mapped_v4(v6: std.sys.Ipv6Addr) -> Option<u32> {
+    let o = v6.octets()
+    for i in 0..10u64 { if o[i] != 0 { return .None } }
+    if o[10] == 0xff && o[11] == 0xff {
+        return .Some((o[12].to_u32() << 24) | (o[13].to_u32() << 16) | (o[14].to_u32() << 8) | o[15].to_u32())
+    }
+    .None
+}
+
+/// Only private, loopback, link-local and tailnet IPv4/IPv6 addresses may talk to us.
+pub fn allowed_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => allowed(v4.bits()),
+        .V6(v6) => {
+            if mapped_v4(v6) is .Some(bits) { return allowed(bits) }
+            let o = v6.octets()
+            let loopback = o[15] == 1
+            for i in 0..15u64 { if o[i] != 0 { loopback = false } }
+            if loopback { return true }
+            // ULA fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
+            if (o[0] & 0xfe) == 0xfc { return true }
+            // Link-local fe80::/10
+            o[0] == 0xfe && (o[1] & 0xc0) == 0x80
+        },
+    }
+}
+
+pub fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => (v4.bits() >> 24) == 127,
+        .V6(v6) => {
+            if mapped_v4(v6) is .Some(bits) { return (bits >> 24) == 127 }
+            let o = v6.octets()
+            if o[15] != 1 { return false }
+            for i in 0..15u64 { if o[i] != 0 { return false } }
+            true
+        },
+    }
+}
+
+pub fn is_unspecified(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.bits() == 0,
+        .V6(v6) => {
+            let o = v6.octets()
+            for i in 0..16u64 { if o[i] != 0 { return false } }
+            true
+        },
+    }
+}
+
+/// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+pub fn tailnet(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => (v4.bits() >> 22) == 0x191,
+        .V6(v6) => {
+            if mapped_v4(v6) is .Some(bits) { return (bits >> 22) == 0x191 }
+            let o = v6.octets()
+            o[0] == 0xfd && o[1] == 0x7a && o[2] == 0x11 && o[3] == 0x5c && o[4] == 0xa1 && o[5] == 0xe0
+        },
+    }
+}
+
+/// Without a token (`--no-token`), only Tailscale or loopback connections are allowed.
+pub fn tailnet_connection(remote: std.sys.IpAddr, local: Option<std.sys.IpAddr>) -> bool {
+    let l = local ?? return false
+    (tailnet(remote) && tailnet(l)) || (is_loopback(remote) && is_loopback(l))
+}
+
+/// Format an IP for a URL host (`127.0.0.1` or `[::1]`).
+pub fn host_url(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => v4.text(),
+        .V6(v6) => "[${v6.text()}]",
+    }
+}
+
+/// Whether a Host header is a trusted name safe against DNS rebinding when `--no-token` is set.
+pub fn trusted_name(host: str) -> bool {
+    if host.starts_with("[") {
+        if (try host[1..].split_once("]")).ok() is .Some(p) {
+            return (try std.sys.Ipv6Addr.parse(p.before)).ok() is .Some(_)
+        }
+        return false
+    }
+    let name = host.clone()
+    if (try host.split_once(":")).ok() is .Some(p) { name = p.before.clone() }
+    if name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.len() == 0 { return false }
+    if (try std.sys.Ipv4Addr.parse(lower)).ok() is .Some(_) { return true }
+    lower == "localhost" || !lower.contains(".") || lower.ends_with(".ts.net")
+}
+
+/// A socket must come from our own page: any other page can open one too,
+/// from a device we trust.
+pub fn origin_ok(host: str, origin: str) -> bool {
+    let from: str = if origin.starts_with("http://") {
+        origin[7..].clone()
+    } else if origin.starts_with("https://") {
+        origin[8..].clone()
+    } else {
+        return false
+    }
+    host.len() > 0 && std.text.ascii_lower_str(from) == std.text.ascii_lower_str(host)
+}
+
+pub fn origin_ok_trusted(host: str, origin: str, need_trusted: bool) -> bool {
+    origin_ok(host, origin) && (!need_trusted || trusted_name(host))
+}
+
+/// Where a request really came from: behind `tailscale serve` every
+/// connection is from loopback, and the proxy names the client.
+pub fn client_ip(peer_ip: std.sys.IpAddr, r: Request) -> str {
+    if is_loopback(peer_ip) && r.forwarded_for.len() > 0 {
+        let first = (try r.forwarded_for.split_once(",")).ok()
+        let raw = if first is .Some(p) { p.before } else { r.forwarded_for }
+        let trimmed = raw.trim().clone()
+        if trimmed.len() > 0 { return trimmed }
+    }
+    match peer_ip {
+        .V4(v4) => v4.text(),
+        .V6(v6) => match mapped_v4(v6) {
+            .Some(bits) => std.sys.Ipv4Addr.from_bits(bits).text(),
+            .None => v6.text(),
+        },
+    }
+}
+
+pub fn token_ok(given: str, expected: str) -> bool {
+    expected.len() > 0 && std.crypto.ct_eq(given, expected)
+}
+
+/// Headers that let the pages in `web`, and only them, read an answer.
+/// Chrome also asks before a public page may reach a private address.
+pub fn cors(r: Request, web: Vec<str>) -> str {
+    if r.origin.len() == 0 || !web.contains(r.origin) { return "Vary: Origin\r\n" }
+    let reach = if r.private_network { "Access-Control-Allow-Private-Network: true\r\n" } else { "" }
+    "Vary: Origin\r\nAccess-Control-Allow-Origin: ${r.origin}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: content-type, authorization, x-peek-grant, x-peek-source\r\nAccess-Control-Max-Age: 600\r\n$reach"
+}
+
+fn response_head(mut out: std.bytes.Bytes, status: str, content_type: str, extra: str, size: u64) {
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $size\r\n$extra\r\n")
+}
+
+pub fn push_response(mut out: std.bytes.Bytes, status: str, content_type: str, extra: str, body: [u8]) {
+    response_head(mut out, status, content_type, extra, body.len())
+    out.push_bytes(body)
+}
+
+pub fn reply(mut out: std.bytes.Bytes, r: Request, status: str, content_type: str, extra: str, body: [u8]) {
+    response_head(mut out, status, content_type, extra, body.len())
+    if r.method != "HEAD" { out.push_bytes(body) }
+}
+
+test "HEAD returns GET headers including the representation length, without a body" {
+    let head = std.bytes.Bytes.new()
+    let get = std.bytes.Bytes.new()
+    let r = Request { method: "HEAD", path: "/", query: "", body: [] }
+    reply(mut head, r, "200 OK", "text/plain", "Content-Encoding: br\r\n", "abc")
+    r.method = "GET"
+    reply(mut get, r, "200 OK", "text/plain", "Content-Encoding: br\r\n", "abc")
+    assert head.len() + 3 == get.len() && get.view_range(0, head.len()) == head.view_of()
+    assert std.text.from_utf8_lossy(head).contains("Content-Length: 3\r\n")
+}
+
+test "a request's line and headers are read" {
+    let raw = "GET /ws?v=4&token=abc HTTP/1.1\r\nHost: a:1\r\nORIGIN: http://A:1\r\nAccept-Encoding: gzip;q=0.8, br\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: k\r\n\r\nrest"
+    match parse(raw) {
+        .Request { request, size } => {
+            assert request.path == "/ws" && request.query == "v=4&token=abc" && request.key == "k" && request.upgrade && request.encodings.choose(true, true) == .Brotli
+            assert size == raw.len() - 4
+            assert origin_ok(request.host, request.origin)
+            assert (param(request.query, "token") ?? "") == "abc"
+            assert param(request.query, "tok") is .None
+        },
+        _ => assert false,
+    }
+    assert parse("GET / HTTP/1.1\r\nHost: a") is .Partial
+    assert parse("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcd") is .Partial
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcdef") is .Request { size, .. } && size == 43
+    assert parse("POST / HTTP/1.1\r\nAuthorization: bearer  a1 \r\nContent-Length: 2\r\n\r\nhi") is .Request { request, .. } && request.bearer == "a1" && request.body == b"hi"
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 2097152\r\n\r\n") is .Partial
+    assert parse("POST / HTTP/1.1\r\nContent-Length: 2097153\r\n\r\n") is .TooLarge
+    assert parse("nonsense\r\n\r\n") is .Bad
+}
+
+test "empty or repeated Origin and Host headers are never treated as local" {
+    for fields in ["Origin: ", "Host: ", "Origin: https://a\r\nOrigin: https://b", "Host: a\r\nHost: b"] {
+        assert parse("POST /api/pair HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
+        assert parse("GET /api/frame/jobs/ws HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
+    }
+}
+
+test "a request without a Host is read, and its host stays empty" {
+    let raw = "GET /a?b=c HTTP/1.1\r\nOrigin: http://none\r\n\r\nrest"
+    match parse(raw) {
+        .Request { request, size } => {
+            assert request.host == "" && request.path == "/a" && request.query == "b=c" && size == raw.len() - 4
+            assert !origin_ok(request.host, request.origin)
+        },
+        _ => assert false,
+    }
+}
+
+test "heads that other parsers read differently are refused" {
+    for host in ["", "Host: a\r\n"] {
+        for fields in ["Origin: http://a\nHost: b", "A: b\rC: d", "A: b\0", " folded: a", "A b: c", "no colon", ": none",
+            "Transfer-Encoding: chunked\r\nContent-Length: 1", "Content-Length: 1\r\nContent-Length: 1", "Content-Length: +1",
+            "Content-Length: 1, 1", "Transfer-Encoding: chunked, chunked", "Connection: host", "Host: a b", "Host: a,b"] {
+            assert parse("POST / HTTP/1.1\r\n$host$fields\r\n\r\n") is .Bad
+        }
+        for line in ["GET http://a/ HTTP/1.1", "GET * HTTP/1.1", "OPTIONS * HTTP/1.1", "CONNECT a:1 HTTP/1.1", "GET / HTTP/2.0", "GET / HTTP/1.x",
+            "GET  / HTTP/1.1", "GET /a b HTTP/1.1", "GET / HTTP/1.0\r\nTransfer-Encoding: chunked", "GET / HTTP/1.2\r\nTransfer-Encoding: chunked"] {
+            assert parse("$line\r\n$host\r\n") is .Bad
+        }
+    }
+}
+
+test "a browser's many headers fit, up to the longest head read" {
+    let raw = "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n"
+    for i in 0..100u64 { raw.push("X-Header-$i: $i\r\n") }
+    raw.push("Accept-Encoding: br\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n")
+    assert parse("$raw\r\n") is .Request { request, .. } && request.encodings.choose(true, true) == .Brotli && request.forwarded_for == "10.0.0.2"
+    let pad = "a".repeat(MAX_HEAD - raw.len() - 3)
+    assert parse("${raw}P: $pad\r\n\r\n") is .Request { .. }
+    assert parse("${raw}P: a$pad\r\n\r\n") is .Bad
+    assert parse("${raw}P: $pad") is .Partial && parse("${raw}P: aaaa$pad") is .Bad
+}
+
+test "a tokenless host refuses a rebound name even when Host matches Origin" {
+    assert origin_ok_trusted("evil.example:9440", "http://evil.example:9440", false)
+    assert !origin_ok_trusted("evil.example:9440", "http://evil.example:9440", true)
+    assert !origin_ok_trusted("evil.example", "https://other.example", false)
+    for host in ["localhost:9440", "box", "box.tail.ts.net.", "[::1]", "127.0.0.1"] {
+        assert origin_ok_trusted(host, "http://$host", true)
+    }
+}
+
+test "only a hosted client's page may read answers" {
+    let r = Request { method: "GET", path: "/", query: "", body: [], origin: "https://a.example", private_network: true }
+    assert cors(r, ["https://a.example"]).contains("Allow-Origin: https://a.example\r\n") && cors(r, ["https://a.example"]).contains("Private-Network: true")
+    assert !cors(r, ["https://b.example"]).contains("Allow") && !cors(r, []).contains("Allow")
+}
+
+test "only private IPv4/IPv6 addresses, our own origin and the right token" {
+    for ok in [0x7f000001u32, 0x0a010203, 0xac100001, 0xac1fffff, 0xc0a80114, 0x64400001, 0x647fffff, 0xa9fe0101] {
+        assert allowed(ok) && allowed_ip(.V4(std.sys.Ipv4Addr.from_bits(ok)))
+    }
+    for no in [0x08080808u32, 0xac200001, 0xac0fffff, 0x64800001, 0x643fffff, 0xc0a90101] {
+        assert !allowed(no) && !allowed_ip(.V4(std.sys.Ipv4Addr.from_bits(no)))
+    }
+    for v6ok in ["::1", "fd7a:115c:a1e0::1", "fc00::42", "fe80::1", "febf::1", "::ffff:127.0.0.1", "::ffff:10.0.0.5", "::ffff:169.254.2.1", "::ffff:100.64.0.1"] {
+        let ip = std.sys.IpAddr.parse(v6ok) ?? { assert false; return }
+        assert allowed_ip(ip)
+    }
+    for v6no in ["::", "::2", "fe7f::1", "fec0::1", "ff02::1", "2001:4860:4860::8888", "2606:4700::1111", "::ffff:8.8.8.8", "::ffff:100.128.0.1", "::ffff:172.32.0.1"] {
+        let ip = std.sys.IpAddr.parse(v6no) ?? { assert false; return }
+        assert !allowed_ip(ip)
+    }
+    assert is_loopback(std.sys.IpAddr.parse("::1") ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED))
+    assert is_unspecified(std.sys.IpAddr.parse("::") ?? .V4(std.sys.Ipv4Addr.LOCALHOST))
+    assert host_url(std.sys.IpAddr.parse("::1") ?? .V4(std.sys.Ipv4Addr.LOCALHOST)) == "[::1]"
+    assert !origin_ok("a:1", "http://b:1") && !origin_ok("a:1", "") && !origin_ok("", "http://") && !origin_ok("a:1", "null")
+    assert token_ok("abc", "abc") && !token_ok("abd", "abc") && !token_ok("", "") && !token_ok("ab", "abc")
+}
+
+
+test "without a token both endpoints must be loopback or both on Tailscale" {
+    let lan = std.sys.IpAddr.parse("192.168.1.10")?
+    let here = std.sys.IpAddr.parse("100.97.2.26")?
+    let local = std.sys.IpAddr.parse("127.0.0.1")?
+    for raw in ["100.64.0.0", "100.127.255.255", "::ffff:100.64.38.83", "fd7a:115c:a1e0::5"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(here)) && tailnet_connection(here, .Some(remote))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert tailnet_connection(remote, .Some(local))
+        assert !tailnet_connection(remote, .Some(lan)) && !tailnet_connection(remote, .Some(here))
+        assert !tailnet_connection(remote, .None)
+    }
+    for raw in ["192.168.1.20", "100.63.255.255", "100.128.0.0", "::ffff:10.0.0.1", "fd7a:115c:a1e1::1", "fe80::1", "::"] {
+        let remote = std.sys.IpAddr.parse(raw)?
+        assert !tailnet_connection(remote, .Some(here)) && !tailnet_connection(remote, .Some(local))
+    }
+}
+
+test "conditional client requests retain a weak entity tag" {
+    let r = parse("GET /app.wasm HTTP/1.1\r\nIf-None-Match: W/\"abc\"\r\n\r\n")
+    assert r is .Request { request,.. } && request.if_none_match == "W/\"abc\""
+}
+
+/// Generated tags contain a hex digest and never a comma. GET validators
+/// match either strength, across all encodings of the same representation.
+pub fn unchanged(header:str, tag:str) -> bool {
+    if header.is_empty() { return false }
+    if header == tag || header == "*" { return true }
+    let expected = tag.strip_prefix("W/") ?? tag.clone()
+    for part in header.split(",") {
+        let candidate = part.trim()
+        if candidate == expected || candidate == tag { return true }
+    }
+    false
+}
+
+test "a conditional GET accepts the digest in a list or a wildcard" {
+    let tag = "W/\"abc\""
+    assert unchanged("\"other\", \"abc\"",tag) && unchanged("*",tag)
+    assert !unchanged("\"abcd\"",tag) && !unchanged("",tag)
+}

@@ -1,0 +1,365 @@
+namespace peek_stream
+
+@derive(Copy, Eq, Show)
+pub enum Naming { Apple, Windows, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Mod { Ctrl, Alt, Shift, Meta }
+
+pub fn modifier(code: str) -> Option<Mod> {
+    if code == "ControlLeft" || code == "ControlRight" { return .Some(.Ctrl) }
+    if code == "ShiftLeft" || code == "ShiftRight" { return .Some(.Shift) }
+    if code == "AltLeft" || code == "AltRight" { return .Some(.Alt) }
+    if code == "MetaLeft" || code == "MetaRight" || code == "OSLeft" || code == "OSRight" { return .Some(.Meta) }
+    .None
+}
+
+priv fn left(m: Mod) -> str {
+    match m { .Ctrl => "ControlLeft", .Alt => "AltLeft", .Shift => "ShiftLeft", .Meta => "MetaLeft" }
+}
+
+pub fn mod_label(m: Mod, os: Naming) -> str {
+    match m {
+        .Ctrl => "Ctrl",
+        .Shift => "Shift",
+        .Alt => if os == .Apple { "Option" } else { "Alt" },
+        .Meta => if os == .Apple { "Cmd" } else if os == .Windows { "Win" } else { "Super" },
+    }
+}
+
+pub fn key_label(code: str, os: Naming) -> str {
+    if modifier(code) is .Some(m) {
+        let side = if code.ends_with("Left") { "Left" } else { "Right" }
+        return "$side ${mod_label(m, os)}"
+    }
+    for entry in KEYS { if entry.0 == code { return entry.2.clone() } }
+    code.clone()
+}
+
+pub struct Combo { pub mods: Vec<Mod> = [], pub key: str }
+
+pub fn combo_label(c: Combo, os: Naming) -> str {
+    let label = ""
+    for m in [Mod.Ctrl, Mod.Alt, Mod.Shift, Mod.Meta] {
+        if c.mods.contains(m) { label.push("${mod_label(m, os)}+") }
+    }
+    label.push(key_label(c.key, os))
+    move label
+}
+
+/// Code, group, default label in settings order.
+pub const KEYS: [(str,str,str); 138] = [
+    ("ControlLeft", "Modifiers", "Left Ctrl"),
+    ("ControlRight", "Modifiers", "Right Ctrl"),
+    ("AltLeft", "Modifiers", "Left Alt"),
+    ("AltRight", "Modifiers", "Right Alt"),
+    ("ShiftLeft", "Modifiers", "Left Shift"),
+    ("ShiftRight", "Modifiers", "Right Shift"),
+    ("MetaLeft", "Modifiers", "Left Super"),
+    ("MetaRight", "Modifiers", "Right Super"),
+    ("KeyA", "Letters", "A"),
+    ("KeyB", "Letters", "B"),
+    ("KeyC", "Letters", "C"),
+    ("KeyD", "Letters", "D"),
+    ("KeyE", "Letters", "E"),
+    ("KeyF", "Letters", "F"),
+    ("KeyG", "Letters", "G"),
+    ("KeyH", "Letters", "H"),
+    ("KeyI", "Letters", "I"),
+    ("KeyJ", "Letters", "J"),
+    ("KeyK", "Letters", "K"),
+    ("KeyL", "Letters", "L"),
+    ("KeyM", "Letters", "M"),
+    ("KeyN", "Letters", "N"),
+    ("KeyO", "Letters", "O"),
+    ("KeyP", "Letters", "P"),
+    ("KeyQ", "Letters", "Q"),
+    ("KeyR", "Letters", "R"),
+    ("KeyS", "Letters", "S"),
+    ("KeyT", "Letters", "T"),
+    ("KeyU", "Letters", "U"),
+    ("KeyV", "Letters", "V"),
+    ("KeyW", "Letters", "W"),
+    ("KeyX", "Letters", "X"),
+    ("KeyY", "Letters", "Y"),
+    ("KeyZ", "Letters", "Z"),
+    ("Digit0", "Digits", "0"),
+    ("Digit1", "Digits", "1"),
+    ("Digit2", "Digits", "2"),
+    ("Digit3", "Digits", "3"),
+    ("Digit4", "Digits", "4"),
+    ("Digit5", "Digits", "5"),
+    ("Digit6", "Digits", "6"),
+    ("Digit7", "Digits", "7"),
+    ("Digit8", "Digits", "8"),
+    ("Digit9", "Digits", "9"),
+    ("F1", "Function", "F1"),
+    ("F2", "Function", "F2"),
+    ("F3", "Function", "F3"),
+    ("F4", "Function", "F4"),
+    ("F5", "Function", "F5"),
+    ("F6", "Function", "F6"),
+    ("F7", "Function", "F7"),
+    ("F8", "Function", "F8"),
+    ("F9", "Function", "F9"),
+    ("F10", "Function", "F10"),
+    ("F11", "Function", "F11"),
+    ("F12", "Function", "F12"),
+    ("F13", "Function", "F13"),
+    ("F14", "Function", "F14"),
+    ("F15", "Function", "F15"),
+    ("F16", "Function", "F16"),
+    ("F17", "Function", "F17"),
+    ("F18", "Function", "F18"),
+    ("F19", "Function", "F19"),
+    ("F20", "Function", "F20"),
+    ("F21", "Function", "F21"),
+    ("F22", "Function", "F22"),
+    ("F23", "Function", "F23"),
+    ("F24", "Function", "F24"),
+    ("Home", "Navigation", "Home"),
+    ("End", "Navigation", "End"),
+    ("PageUp", "Navigation", "Page Up"),
+    ("PageDown", "Navigation", "Page Down"),
+    ("ArrowUp", "Navigation", "↑"),
+    ("ArrowDown", "Navigation", "↓"),
+    ("ArrowLeft", "Navigation", "←"),
+    ("ArrowRight", "Navigation", "→"),
+    ("Backspace", "Editing", "Backspace"),
+    ("Tab", "Editing", "Tab"),
+    ("Enter", "Editing", "Enter"),
+    ("Space", "Editing", "Space"),
+    ("Insert", "Editing", "Insert"),
+    ("Delete", "Editing", "Delete"),
+    ("Minus", "Symbols", "-"),
+    ("Equal", "Symbols", "="),
+    ("BracketLeft", "Symbols", "["),
+    ("BracketRight", "Symbols", "]"),
+    ("Semicolon", "Symbols", ";"),
+    ("Quote", "Symbols", "'"),
+    ("Backquote", "Symbols", "`"),
+    ("Backslash", "Symbols", "\\"),
+    ("Comma", "Symbols", ","),
+    ("Period", "Symbols", "."),
+    ("Slash", "Symbols", "/"),
+    ("Numpad0", "Numpad", "Numpad 0"),
+    ("Numpad1", "Numpad", "Numpad 1"),
+    ("Numpad2", "Numpad", "Numpad 2"),
+    ("Numpad3", "Numpad", "Numpad 3"),
+    ("Numpad4", "Numpad", "Numpad 4"),
+    ("Numpad5", "Numpad", "Numpad 5"),
+    ("Numpad6", "Numpad", "Numpad 6"),
+    ("Numpad7", "Numpad", "Numpad 7"),
+    ("Numpad8", "Numpad", "Numpad 8"),
+    ("Numpad9", "Numpad", "Numpad 9"),
+    ("NumpadSubtract", "Numpad", "Numpad -"),
+    ("NumpadAdd", "Numpad", "Numpad +"),
+    ("NumpadDecimal", "Numpad", "Numpad ."),
+    ("NumpadEnter", "Numpad", "Numpad Enter"),
+    ("NumpadDivide", "Numpad", "Numpad /"),
+    ("NumpadEqual", "Numpad", "Numpad ="),
+    ("NumpadComma", "Numpad", "Numpad ,"),
+    ("NumpadMultiply", "Numpad", "Numpad *"),
+    ("CapsLock", "Locks", "Caps Lock"),
+    ("NumLock", "Locks", "Num Lock"),
+    ("ScrollLock", "Locks", "Scroll Lock"),
+    ("IntlBackslash", "International", "ISO \\"),
+    ("IntlRo", "International", "Ro"),
+    ("IntlYen", "International", "Yen"),
+    ("Lang1", "International", "Hangul / Kana"),
+    ("Lang2", "International", "Hanja / Eisu"),
+    ("KanaMode", "International", "Kana Mode"),
+    ("Convert", "International", "Convert"),
+    ("NonConvert", "International", "Non Convert"),
+    ("AudioVolumeMute", "Media", "Volume Mute"),
+    ("AudioVolumeDown", "Media", "Volume Down"),
+    ("AudioVolumeUp", "Media", "Volume Up"),
+    ("MediaPlayPause", "Media", "Play/Pause"),
+    ("MediaStop", "Media", "Stop"),
+    ("MediaTrackNext", "Media", "Next Track"),
+    ("MediaTrackPrevious", "Media", "Previous Track"),
+    ("BrowserBack", "Media", "Browser Back"),
+    ("BrowserForward", "Media", "Browser Forward"),
+    ("BrowserRefresh", "Media", "Browser Refresh"),
+    ("BrowserHome", "Media", "Browser Home"),
+    ("BrowserSearch", "Media", "Browser Search"),
+    ("Escape", "System", "Escape"),
+    ("PrintScreen", "System", "Print Screen"),
+    ("Pause", "System", "Pause"),
+    ("ContextMenu", "System", "Menu"),
+]
+
+/// Dock rows, including Fn. Widths are in key units.
+pub struct KeyCap {
+    pub code: str
+    pub label: str
+    pub shift: str
+    pub units: f64 = 1.0
+    pub kind: str = "key"
+    pub small: bool = false
+}
+pub fn main_keys() -> Vec<Vec<KeyCap>> {
+    [
+        [
+            KeyCap { code: "Backquote", label: "`", shift: "~" },
+            KeyCap { code: "Digit1", label: "1", shift: "!" },
+            KeyCap { code: "Digit2", label: "2", shift: "@" },
+            KeyCap { code: "Digit3", label: "3", shift: "#" },
+            KeyCap { code: "Digit4", label: "4", shift: "$$" },
+            KeyCap { code: "Digit5", label: "5", shift: "%" },
+            KeyCap { code: "Digit6", label: "6", shift: "^" },
+            KeyCap { code: "Digit7", label: "7", shift: "&" },
+            KeyCap { code: "Digit8", label: "8", shift: "*" },
+            KeyCap { code: "Digit9", label: "9", shift: "(" },
+            KeyCap { code: "Digit0", label: "0", shift: ")" },
+            KeyCap { code: "Minus", label: "-", shift: "_" },
+            KeyCap { code: "Equal", label: "=", shift: "+" },
+            KeyCap { code: "Backspace", label: "⌫", shift: "⌫", units: 1.50 },
+        ],
+        [
+            KeyCap { code: "Tab", label: "Tab", shift: "Tab", units: 1.50, small: true },
+            KeyCap { code: "KeyQ", label: "q", shift: "Q" },
+            KeyCap { code: "KeyW", label: "w", shift: "W" },
+            KeyCap { code: "KeyE", label: "e", shift: "E" },
+            KeyCap { code: "KeyR", label: "r", shift: "R" },
+            KeyCap { code: "KeyT", label: "t", shift: "T" },
+            KeyCap { code: "KeyY", label: "y", shift: "Y" },
+            KeyCap { code: "KeyU", label: "u", shift: "U" },
+            KeyCap { code: "KeyI", label: "i", shift: "I" },
+            KeyCap { code: "KeyO", label: "o", shift: "O" },
+            KeyCap { code: "KeyP", label: "p", shift: "P" },
+            KeyCap { code: "BracketLeft", label: "[", shift: "{" },
+            KeyCap { code: "BracketRight", label: "]", shift: "}" },
+            KeyCap { code: "Backslash", label: "\\", shift: "|" },
+        ],
+        [
+            KeyCap { code: "CapsLock", label: "Caps", shift: "Caps", units: 1.75, small: true },
+            KeyCap { code: "KeyA", label: "a", shift: "A" },
+            KeyCap { code: "KeyS", label: "s", shift: "S" },
+            KeyCap { code: "KeyD", label: "d", shift: "D" },
+            KeyCap { code: "KeyF", label: "f", shift: "F" },
+            KeyCap { code: "KeyG", label: "g", shift: "G" },
+            KeyCap { code: "KeyH", label: "h", shift: "H" },
+            KeyCap { code: "KeyJ", label: "j", shift: "J" },
+            KeyCap { code: "KeyK", label: "k", shift: "K" },
+            KeyCap { code: "KeyL", label: "l", shift: "L" },
+            KeyCap { code: "Semicolon", label: ";", shift: ":" },
+            KeyCap { code: "Quote", label: "'", shift: "\"" },
+            KeyCap { code: "Enter", label: "↵", shift: "↵", units: 1.75 },
+        ],
+        [
+            KeyCap { code: "ShiftLeft", label: "⇧", shift: "⇧", units: 2.25, kind: "mod" },
+            KeyCap { code: "KeyZ", label: "z", shift: "Z" },
+            KeyCap { code: "KeyX", label: "x", shift: "X" },
+            KeyCap { code: "KeyC", label: "c", shift: "C" },
+            KeyCap { code: "KeyV", label: "v", shift: "V" },
+            KeyCap { code: "KeyB", label: "b", shift: "B" },
+            KeyCap { code: "KeyN", label: "n", shift: "N" },
+            KeyCap { code: "KeyM", label: "m", shift: "M" },
+            KeyCap { code: "Comma", label: ",", shift: "<" },
+            KeyCap { code: "Period", label: ".", shift: ">" },
+            KeyCap { code: "Slash", label: "/", shift: "?" },
+            KeyCap { code: "ShiftRight", label: "⇧", shift: "⇧", units: 2.25, kind: "mod" },
+        ],
+        [
+            KeyCap { code: "", label: "Fn", shift: "Fn", kind: "fn" },
+            KeyCap { code: "ControlLeft", label: "Ctrl", shift: "Ctrl", kind: "mod", small: true },
+            KeyCap { code: "MetaLeft", label: "Win", shift: "Win", kind: "mod", small: true },
+            KeyCap { code: "AltLeft", label: "Alt", shift: "Alt", kind: "mod", small: true },
+            KeyCap { code: "Space", label: "", shift: "", units: 5.50 },
+            KeyCap { code: "AltRight", label: "Alt", shift: "Alt", kind: "mod", small: true },
+            KeyCap { code: "MetaRight", label: "Win", shift: "Win", kind: "mod", small: true },
+            KeyCap { code: "ContextMenu", label: "Menu", shift: "Menu", small: true },
+            KeyCap { code: "ControlRight", label: "Ctrl", shift: "Ctrl", kind: "mod", small: true },
+            KeyCap { code: "", label: "✎", shift: "✎", kind: "text" },
+        ],
+    ]
+}
+pub fn fn_keys() -> Vec<Vec<KeyCap>> {
+    [
+        [
+            KeyCap { code: "Escape", label: "Esc", shift: "Esc", small: true },
+            KeyCap { code: "F1", label: "F1", shift: "F1", small: true },
+            KeyCap { code: "F2", label: "F2", shift: "F2", small: true },
+            KeyCap { code: "F3", label: "F3", shift: "F3", small: true },
+            KeyCap { code: "F4", label: "F4", shift: "F4", small: true },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "NumLock", label: "Num", shift: "Num", small: true },
+            KeyCap { code: "NumpadDivide", label: "/", shift: "/" },
+            KeyCap { code: "NumpadMultiply", label: "*", shift: "*" },
+            KeyCap { code: "NumpadSubtract", label: "-", shift: "-" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Insert", label: "Ins", shift: "Ins", small: true },
+            KeyCap { code: "Home", label: "Home", shift: "Home", small: true },
+            KeyCap { code: "PageUp", label: "PgUp", shift: "PgUp", small: true },
+            KeyCap { code: "Backspace", label: "⌫", shift: "⌫" },
+        ],
+        [
+            KeyCap { code: "Tab", label: "Tab", shift: "Tab", small: true },
+            KeyCap { code: "F5", label: "F5", shift: "F5", small: true },
+            KeyCap { code: "F6", label: "F6", shift: "F6", small: true },
+            KeyCap { code: "F7", label: "F7", shift: "F7", small: true },
+            KeyCap { code: "F8", label: "F8", shift: "F8", small: true },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Numpad7", label: "7", shift: "7" },
+            KeyCap { code: "Numpad8", label: "8", shift: "8" },
+            KeyCap { code: "Numpad9", label: "9", shift: "9" },
+            KeyCap { code: "NumpadAdd", label: "+", shift: "+" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Delete", label: "Del", shift: "Del", small: true },
+            KeyCap { code: "End", label: "End", shift: "End", small: true },
+            KeyCap { code: "PageDown", label: "PgDn", shift: "PgDn", small: true },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+        ],
+        [
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "F9", label: "F9", shift: "F9", small: true },
+            KeyCap { code: "F10", label: "F10", shift: "F10", small: true },
+            KeyCap { code: "F11", label: "F11", shift: "F11", small: true },
+            KeyCap { code: "F12", label: "F12", shift: "F12", small: true },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Numpad4", label: "4", shift: "4" },
+            KeyCap { code: "Numpad5", label: "5", shift: "5" },
+            KeyCap { code: "Numpad6", label: "6", shift: "6" },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "ArrowUp", label: "↑", shift: "↑" },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+        ],
+        [
+            KeyCap { code: "ShiftLeft", label: "⇧", shift: "⇧", kind: "mod" },
+            KeyCap { code: "PrintScreen", label: "PrtSc", shift: "PrtSc", small: true },
+            KeyCap { code: "ScrollLock", label: "ScrLk", shift: "ScrLk", small: true },
+            KeyCap { code: "Pause", label: "Pause", shift: "Pause", small: true },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Numpad1", label: "1", shift: "1" },
+            KeyCap { code: "Numpad2", label: "2", shift: "2" },
+            KeyCap { code: "Numpad3", label: "3", shift: "3" },
+            KeyCap { code: "NumpadEnter", label: "↵", shift: "↵" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "ArrowLeft", label: "←", shift: "←" },
+            KeyCap { code: "ArrowDown", label: "↓", shift: "↓" },
+            KeyCap { code: "ArrowRight", label: "→", shift: "→" },
+            KeyCap { code: "ShiftRight", label: "⇧", shift: "⇧", kind: "mod" },
+        ],
+        [
+            KeyCap { code: "", label: "Fn", shift: "Fn", kind: "fn" },
+            KeyCap { code: "ControlLeft", label: "Ctrl", shift: "Ctrl", kind: "mod", small: true },
+            KeyCap { code: "MetaLeft", label: "Win", shift: "Win", kind: "mod", small: true },
+            KeyCap { code: "AltLeft", label: "Alt", shift: "Alt", kind: "mod", small: true },
+            KeyCap { code: "Space", label: "", shift: "" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "Numpad0", label: "0", shift: "0", units: 2.00 },
+            KeyCap { code: "NumpadDecimal", label: ".", shift: "." },
+            KeyCap { code: "", label: "", shift: "", kind: "gap" },
+            KeyCap { code: "", label: "", shift: "", units: 0.40, kind: "gap" },
+            KeyCap { code: "ControlRight", label: "Ctrl", shift: "Ctrl", kind: "mod", small: true },
+            KeyCap { code: "AltRight", label: "Alt", shift: "Alt", kind: "mod", small: true },
+            KeyCap { code: "MetaRight", label: "Win", shift: "Win", kind: "mod", small: true },
+            KeyCap { code: "", label: "✎", shift: "✎", kind: "text" },
+        ],
+    ]
+}

@@ -1,0 +1,118 @@
+/// Windows clipboard pictures. Convert only after closing the clipboard on
+/// read, and before opening it on write (src/platform/windows/mod.rs).
+namespace peek.win_clip
+
+pub const MAX_DECODED: u64 = 192 << 20
+
+fn white(c: u8, a: u8) -> u8 {
+    ((c.to_u32() * a.to_u32() + 255 * (255 - a.to_u32()) + 127) / 255).to_u8()
+}
+
+/// Keep the original PNG for readers that understand alpha. For the others,
+/// supply a bottom-up CF_DIB with transparent pixels laid over white.
+pub fn dib(png: [u8]) -> Option<Vec<u8>> {
+    let im = image.png_decode(png, image.Caps { max_pixels: MAX_DECODED / 4 }, .Libpng) ?? return .None
+    let stride = im.w.to_u64() * 4
+    let out: Vec<u8> = Vec.zeroed_u8(40 + im.pixels.len())
+    out.put_u32_le(0, 40)
+    out.put_u32_le(4, im.w)
+    out.put_u32_le(8, im.h)
+    out.put_u16_le(12, 1)
+    out.put_u16_le(14, 32)
+    out.put_u32_le(20, im.pixels.len().to_u32())
+    for y in 0..im.h.to_u64() {
+        let src = y * stride
+        let dst = 40 + im.pixels.len() - src - stride
+        for x in 0..im.w.to_u64() {
+            let i = src + 4*x
+            let j = dst + 4*x
+            let a = im.pixels[i + 3]
+            out[j] = white(im.pixels[i + 2], a)
+            out[j + 1] = white(im.pixels[i + 1], a)
+            out[j + 2] = white(im.pixels[i], a)
+            out[j + 3] = 255
+        }
+    }
+    .Some(move out)
+}
+
+/// BITMAPINFOHEADER or later. Read BI_RGB and standard BGRA BI_BITFIELDS.
+pub fn png(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() < 40 { return .None }
+    let header = std.bytes.load_u32_le(d, 0).to_u64()
+    let w = std.bytes.load_u32_le(d, 4).to_u64()
+    let signed = std.bytes.load_u32_le(d, 8).to_u64()
+    let top = signed >= 0x80000000
+    let h = if top { 0x100000000u64 - signed } else { signed }
+    if header < 40 || w == 0 || h == 0 || w*h > MAX_DECODED / 4 { return .None }
+    let bits = std.bytes.load_u16_le(d, 14)
+    let compression = std.bytes.load_u32_le(d, 16)
+    let start = header + 4 * std.bytes.load_u32_le(d, 32).to_u64()
+    if compression == 3 && bits == 32 {
+        if d.len() < 52 || (header != 40 && header < 52) || std.bytes.load_u32_le(d, 40) != 0xff0000
+            || std.bytes.load_u32_le(d, 44) != 0xff00 || std.bytes.load_u32_le(d, 48) != 0xff { return .None }
+        if header == 40 { start += 12 }
+    } else if compression != 0 || (bits != 24 && bits != 32) { return .None }
+    let step = bits.to_u64() / 8
+    let stride = (step*w + 3) / 4 * 4
+    if start + stride*h > d.len() { return .None }
+    let pixels: Vec<u8> = Vec.zeroed_u8(w*h*4)
+    let alpha = false
+    for y in 0..h {
+        let src = start + (if top { y } else { h - 1 - y }) * stride
+        for x in 0..w {
+            let i = src + x*step
+            let j = (y*w + x)*4
+            pixels[j] = d[i+2]
+            pixels[j+1] = d[i+1]
+            pixels[j+2] = d[i]
+            pixels[j+3] = if step == 4 { d[i+3] } else { 255u8 }
+            if pixels[j+3] != 0 { alpha = true }
+        }
+    }
+    // A 32-bit bitmap with all alpha bytes unset is opaque.
+    if !alpha { for i in 0..w*h { pixels[i*4+3] = 255 } }
+    (try image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels })).ok()
+}
+
+test "Windows clipboard PNG becomes a bottom-up DIB over white" {
+    let pixels: Vec<u8> = [255,0,0,255, 0,255,0,255, 0,0,255,255, 9,9,9,0]
+    let src = image.png_encode(image.Image { w: 2, h: 2, pixels: move pixels })?
+    let d = dib(src) ?? { assert false; return }
+    assert d.view_of()[40..] == b"\xff\x00\x00\xff\xff\xff\xff\xff\x00\x00\xff\xff\x00\xff\x00\xff"
+    assert dib(b"not a png") is .None && white(0, 128) == 127
+    let back = png(d) ?? { assert false; return }
+    let im = image.decode(back, image.Caps {})?
+    assert im.w == 2 && im.h == 2 && im.pixels == [255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255]
+}
+
+test "Windows clipboard DIB rows, masks, alpha and size limits" {
+    let d: Vec<u8> = Vec.zeroed_u8(48)
+    d.put_u32_le(0, 40)
+    d.put_u32_le(4, 1)
+    d.put_u32_le(8, 0xfffffffe)
+    d.put_u16_le(12, 1)
+    d.put_u16_le(14, 24)
+    d[42] = 255
+    d[44] = 255
+    assert png(d.view_of()[..45]) is .None
+    for bits in [24u16, 32u16] {
+        d.put_u16_le(14, bits)
+        let data = png(d) ?? { assert false; return }
+        assert image.decode(data, image.Caps {})?.pixels == [255,0,0,255, 0,0,255,255]
+    }
+    for _ in 0..12 { d.push(0) }
+    d.put_u32_le(16, 3)
+    d.put_u32_le(40, 0xff0000)
+    d.put_u32_le(44, 0xff00)
+    d.put_u32_le(48, 0xff)
+    d[55] = 64
+    let data = png(d) ?? { assert false; return }
+    assert image.decode(data, image.Caps {})?.pixels == [0,0,0,64, 0,0,0,0]
+    d.put_u32_le(48, 1)
+    assert png(d) is .None
+    d.put_u32_le(16, 0)
+    d.put_u32_le(4, 0xffffffff)
+    d.put_u32_le(8, 0x80000000)
+    assert png(d) is .None
+}

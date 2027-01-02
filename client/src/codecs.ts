@@ -2,7 +2,7 @@
 // - Self-priming stripped baseline JPEG reassembly (FMT_JPEG_STRIPPED = 2)
 // - Bit-packed palette tile unpacking from raw DEFLATE batches (FMT_PALETTE = 3)
 
-export { FMT_JPEG, FMT_WEBP, FMT_JPEG_STRIPPED, FMT_PALETTE, FLAG_CACHE } from './screen-protocol';
+export { FMT_JPEG, FMT_WEBP, FMT_JPEG_STRIPPED, FMT_PALETTE, FMT_VIDEO, FLAG_CACHE } from './screen-protocol';
 
 export interface CacheOp {
   tile: number;

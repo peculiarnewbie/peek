@@ -1,0 +1,66 @@
+/// Only for the small JSON documents in storage and on the management API.
+/// Preserve unknown fields, including the exact spelling of numbers.
+namespace peek_core
+
+pub fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+pub fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+pub fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+pub fn number(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+pub fn field(obj: std.json.Value, key: str) -> std.json.Value { obj.get(key) ?? .Null }
+pub fn text(obj: std.json.Value, key: str) -> str { field(obj, key).as_str() ?? "" }
+pub fn yes(obj: std.json.Value, key: str) -> bool { field(obj, key).as_bool() ?? false }
+pub fn has(obj: std.json.Value, key: str) -> bool { obj.get_view(key) is .Some(_) }
+
+pub fn keys_of(obj: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if obj is .Object { keys, .. } {
+        for i in 0u64..keys.len() { names.push(keys.get(i).clone()) }
+    }
+    names
+}
+
+pub fn elements(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0u64..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+pub fn array(list: [std.json.Value]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for item in list { items.push(item.clone()) }
+    .List { items }
+}
+
+pub fn object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let obj = std.json.object()
+    for (key, value) in fields { obj.push(key, value) }
+    obj.finish()
+}
+
+priv fn edit(mut obj: std.json.Value, key: str, next: Option<std.json.Value>) {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if next is .Some(v) { out.push(key, v) }
+    obj = out.finish()
+}
+
+pub fn put(mut obj: std.json.Value, key: str, value: std.json.Value) {
+    edit(mut obj, key, .Some(value.clone()))
+}
+
+priv fn remove_field(mut obj: std.json.Value, key: str) { edit(mut obj, key, .None) }
+
+priv fn units(value: str) -> u64 { std.utf16.utf8_to_utf16(value).len() }
+priv fn short(value: str, limit: u64) -> str {
+    let words = std.utf16.utf8_to_utf16(value)
+    if words.len() <= limit { return value.clone() }
+    words.truncate(limit)
+    if limit > 0 && std.utf16.is_high_surrogate(words[limit - 1]) { words.truncate(limit - 1) }
+    std.utf16.utf16_to_utf8_lossy(words.view_of())
+}

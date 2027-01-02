@@ -105,8 +105,3 @@ export function AddForm(props: {
     </section>
   );
 }
-
-export const Foot = () => (
-  <p class="hint small foot">The list of machines and their keys stay in this browser. Nothing about them is
-    stored on this site.</p>
-);

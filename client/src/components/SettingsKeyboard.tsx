@@ -8,6 +8,7 @@ import type { Combo, KeyRule, ShortcutRule } from '../keymap';
 import { ALL_BUILT_IN, sameCombo } from '../sendkeys';
 import { Icon } from './Icons';
 import { Choice, Row, scope } from './SettingsRow';
+import { NATIVE } from '../util';
 
 const MAC = CLIENT_OS === 'mac' || CLIENT_OS === 'ios';
 /** The machine's own names for keys: its OS is not known here. */
@@ -298,10 +299,10 @@ export function KeyboardSection() {
   onCleanup(cancelRecording);
   return (
     <>
-      <Choice key="lockKeys" title="Desktop shortcuts in fullscreen" options={[[false, 'Stay here'], [true, 'Go to the machine']]}
+      <Show when={!NATIVE}><Choice key="lockKeys" title="Desktop shortcuts in fullscreen" options={[[false, 'Stay here'], [true, 'Go to the machine']]}
         desc={canLock
           ? 'In fullscreen, keys your desktop would act on (Alt+Tab, Super) go to the machine instead. Hold Esc to leave fullscreen.'
-          : 'This browser keeps your desktop\'s shortcuts (Super, Alt+Tab) even in fullscreen; Chrome and Edge can pass them on. A key remap can stand in for them.'} />
+          : 'This browser keeps your desktop\'s shortcuts (Super, Alt+Tab) even in fullscreen; Chrome and Edge can pass them on. A key remap can stand in for them.'} /></Show>
       <Choice key="metaKey" title={`The ${modLabel('meta')} key`} options={[['fullscreen', 'In fullscreen'], ['always', 'Always'], ['never', 'Never']]}
         desc={`When ${modLabel('meta')} goes to the machine. Outside fullscreen your own desktop acts on it too${MAC ? ', and Cmd shortcuts stay with the browser' : ''}.`} />
       <KeyRemaps />

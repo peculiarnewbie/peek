@@ -1,0 +1,125 @@
+namespace peek_core
+
+/// Bound encoded size and dimensions before giving anything to an image decoder.
+pub fn valid_thumbnail(item: std.json.Value) -> bool {
+    let jpeg = text(item, "jpeg")
+    let alt = field(item, "alt").as_str() ?? return false
+    if text(item, "kind") != "thumbnail" || units(alt) > 160 || jpeg.len() > 49152 || jpeg.len() % 4 != 0 { return false }
+    let b = std.enc.base64_decode_vec(jpeg, .Standard) ?? return false
+    if b.len() < 4 || b[0] != 255 || b[1] != 216 { return false }
+    let pos = 2u64
+    while pos + 3 < b.len() {
+        if b[pos] != 255 { return false }
+        while pos < b.len() && b[pos] == 255 { pos += 1 }
+        if pos >= b.len() { return false }
+        let marker = b[pos]
+        pos += 1
+        if marker == 1 || (marker >= 208 && marker <= 217) { continue }
+        if marker == 218 || pos + 1 >= b.len() { return false }
+        let n = b[pos].to_u64() * 256 + b[pos+1].to_u64()
+        if n < 2 || pos + n > b.len() { return false }
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            if n < 7 { return false }
+            let h = b[pos+3].to_u64() * 256 + b[pos+4].to_u64()
+            let w = b[pos+5].to_u64() * 256 + b[pos+6].to_u64()
+            return w > 0 && h > 0 && w <= 320 && h <= 200
+        }
+        pos += n
+    }
+    false
+}
+
+priv fn valid_item(item: std.json.Value, live: bool) -> bool {
+    let kind = text(item, "kind")
+    match kind {
+        "text" => field(item, "text").is_str(),
+        "button" => field(item, "label").is_str(),
+        "open" => {
+            let label = text(item, "label")
+            if label.trim().is_empty() || units(label) > 80 { return false }
+            for key in keys_of(item) { if !one_of(key, ["label","kind","route"]) { return false } }
+            !has(item, "route") || is_route(text(item, "route"))
+        },
+        "tiles" | "meters" => {
+            let rows = field(item, kind)
+            if !rows.is_array() { return false }
+            for row in elements(rows) {
+                if !field(row, "label").is_str() { return false }
+                if kind == "tiles" {
+                    let v = field(row, "value")
+                    if !v.is_number() && !v.is_str() { return false }
+                } else if !field(row, "fraction").is_number() || !field(row, "text").is_str() { return false }
+            }
+            true
+        },
+        "thumbnail" => live && valid_thumbnail(item),
+        _ => false,
+    }
+}
+
+pub fn clean_view(raw: std.json.Value, live: bool) -> std.json.Value {
+    let items = elements(field(raw, "items"))
+    items.retain { item => valid_item(item, live) }
+    let obj = std.json.object()
+    for k in ["title", "aside"] { if field(raw, k).is_str() { obj.push(k, field(raw, k)) } }
+    obj.push("items", array(items.view_of()))
+    obj.finish()
+}
+
+priv fn persistent_record(v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_array() {
+        let list: Vec<std.json.Value> = []
+        for item in elements(v) { if persistent_record(item) is .Some(child) { list.push(child.clone()) } }
+        return .Some(array(list.view_of()))
+    }
+    if !v.is_object() { return .Some(v.clone()) }
+    if text(v, "kind") == "thumbnail" { return .None }
+    let obj = std.json.object()
+    for k in keys_of(v) { if persistent_record(field(v,k)) is .Some(child) { obj.push(k, child) } }
+    .Some(obj.finish())
+}
+
+pub fn toolbar_item(answer: std.json.Value) -> std.json.Value {
+    if text(answer, "t") != "view" || text(answer, "place") != "toolbar" { return .Null }
+    for item in elements(field(field(answer, "view"), "items")) {
+        let label = text(item, "label")
+        if text(item, "kind") != "button" || label.trim().is_empty() || field(item, "do").is_null() ||
+            has(item, "about") || has(item, "first") || (has(item, "disabled") && !field(item, "disabled").is_str()) ||
+            (has(item, "confirm") && !field(item, "confirm").is_str()) { continue }
+        let out = object([("kind", string("button")), ("label", string(short(label, 120))), ("do", field(item, "do"))])
+        for k in ["note", "confirm", "disabled"] {
+            if field(item, k).is_str() { put(mut out, k, string(short(text(item,k), if k == "disabled" { 160 } else { 240 }))) }
+        }
+        if field(item, "active").is_bool() { put(mut out, "active", field(item, "active")) }
+        if one_of(text(item, "icon"), ["check","download","gear","grid","list","monitor","pause","play","plus","puzzle","star"]) {
+            put(mut out, "icon", field(item, "icon"))
+        }
+        return out
+    }
+    .Null
+}
+
+test "open items cannot address other apps or use the button transport" {
+    let view = clean_view(json(r#"{"items":[{"kind":"open","label":"Inspect","route":"job-42"},{"kind":"open","label":"Other","about":"laptop"},{"kind":"open","label":"Oops","route":"../other"},{"kind":"open","label":"Oops","do":{}},{"kind":"open","label":""},{"kind":"meters","meters":[null]},{"kind":"tiles","tiles":[{}]}]}"#), true)
+    assert field(view, "items").len() == 1
+}
+
+test "bounded live thumbnails stay out of cached cards and nested records" {
+    let bytes: Vec<u8> = [255,216,255,192,0,17,8,0,200,1,64,3,1,17,0,2,17,0,3,17,0,255,217]
+    let item = object([("kind",string("thumbnail")),("alt",string("Desk")),("jpeg",string(std.enc.base64_str(bytes.view_of(), .Standard)))])
+    assert valid_thumbnail(item)
+    let view = object([("items", array([item.clone()]))])
+    assert field(clean_view(view,true),"items").len() == 1 && field(clean_view(view,false),"items").len() == 0
+    assert persistent_record(view) == .Some(json(r#"{"items":[]}"#))
+    bytes[10] = 65
+    put(mut item, "jpeg", string(std.enc.base64_str(bytes.view_of(), .Standard)))
+    assert !valid_thumbnail(item)
+    bytes[10] = 64
+    bytes[8] = 201
+    put(mut item, "jpeg", string(std.enc.base64_str(bytes.view_of(), .Standard)))
+    assert !valid_thumbnail(item)
+    for bad in ["https://example.org/image.jpg","AAA", std.text.repeat("AAAA",12289)] {
+        put(mut item, "jpeg", string(bad))
+        assert !valid_thumbnail(item)
+    }
+}

@@ -1,0 +1,79 @@
+namespace peek_android
+
+/// The Android reader returns one block per requested slot in FIFO order.
+/// Check all of them before modifying any byte of the published picture.
+pub fn recall(mut p:Picture,f:peek_stream.Frame,mut index:peek_stream.Index,blocks:[u8]) -> bool {
+    let offset:u64 = 0
+    for op in f.ops {
+        if op is .Get(t) && t.file {
+            let end = offset + peek_stream.TILE_BYTES
+            if end > blocks.len() { return false }
+            peek_stream.recalled(mut index,t.slot,blocks[offset..end]) ?? return false
+            offset = end
+        }
+    }
+    if offset != blocks.len() { return false }
+    compose(mut p,f,blocks,true)
+}
+
+pub fn slots(f:peek_stream.Frame,write:bool) -> Vec<u8> {
+    let list:Vec<u8> = []
+    for op in f.ops {
+        if op is .Get(t) && t.file && !write { list.push_u16_le(t.slot.to_u16()) }
+        if op is .Put(t) && t.file && write { list.push_u16_le(t.slot.to_u16()) }
+    }
+    list
+}
+
+pub fn snapshot(p:Picture,f:peek_stream.Frame,mut blocks:Vec<u8>) -> bool {
+    let tight:Vec<u8> = []
+    let block:Vec<u8> = []
+    blocks.clear()
+    for op in f.ops {
+        if op is .Put(t) && t.file {
+            let r = t.dst
+            tight.clear()
+            for i in 0..r.h {
+                let at = ((r.y+i)*p.width+r.x)*4
+                tight.push_bytes(p.rgba.view_of()[at..at+r.w*4])
+            }
+            peek_stream.block(r,tight,mut block) ?? return false
+            blocks.push_bytes(block)
+        }
+    }
+    true
+}
+
+pub fn saved(mut index:peek_stream.Index,f:peek_stream.Frame,blocks:[u8],now:u64) -> bool {
+    let offset:u64 = 0
+    for op in f.ops {
+        if op is .Put(t) && t.file {
+            let end = offset + peek_stream.TILE_BYTES
+            if end > blocks.len() { return false }
+            peek_stream.saved(mut index,t.slot,t.hash,blocks[offset..end],now) ?? return false
+            offset = end
+        }
+    }
+    offset == blocks.len()
+}
+
+test "file puts are captured after draw and corrupt recalls cannot publish a partial surface" {
+    let p = Picture {}
+    let a = peek_stream.Tile { file:true,slot:0,dst:peek_stream.Rect { x:0,y:0,w:1,h:1 },hash:3 }
+    let b = peek_stream.Tile { file:true,slot:1,dst:peek_stream.Rect { x:1,y:0,w:1,h:1 },hash:7 }
+    let f = peek_stream.Frame { head:peek_stream.Header { width:2,height:1 },ops:[
+        .Fill { dst:a.dst,color:1 },.Fill { dst:b.dst,color:2 },.Put(a),.Put(b)] }
+    let index = peek_stream.Index {}
+    assert recall(mut p,f,mut index,[])
+    assert slots(f,true) == [0u8,0,1,0]
+    let bytes:Vec<u8> = []
+    assert snapshot(p,f,mut bytes) && saved(mut index,f,bytes,0)
+    let other = peek_stream.restore(peek_stream.commit(mut index),bytes.len())?
+    f.ops = [.Get(a),.Get(b)]
+    p.rgba = Vec.filled(8,0u8)
+    bytes[16384] = 0
+    assert !recall(mut p,f,mut other,bytes) && p.rgba[0] == 0
+    bytes[16384] = 2
+    assert recall(mut p,f,mut other,bytes)
+    assert p.rgba == [1u8,0,0,0,2,0,0,0]
+}

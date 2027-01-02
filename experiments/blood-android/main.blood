@@ -1,0 +1,181 @@
+/// What BloodView calls: AndroidApp.h's functions over one screen, on the view's own thread.
+namespace peek_android
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view" }
+
+/// bridge.c: what Blood asks of MainActivity.java.
+extern service Host {
+    fn load(vm: u64) -> i32 = "peek_bridge_load"
+    fn machines(mut out: [u8]) -> u64 = "peek_bridge_machines"
+    fn desktop(index: i32) = "peek_bridge_desktop"
+    fn place(x: f32, y: f32, w: f32, h: f32) = "peek_bridge_place"
+}
+
+/// What MainActivity.java tells, as EV_EXTERNAL's code.
+const REACH: i32 = 1
+const SIZE: i32 = 2
+const CLOSED: i32 = 3
+
+struct Screen {
+    surface: ui.android.Surface<Msg>
+    peek: Peek
+    /// The view's size in dp, and the desktop's in pixels.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    screen_w: f32 = 0.0
+    screen_h: f32 = 0.0
+}
+
+impl ui.App<Msg> for Peek {
+    fn draw(s: Peek, mut v: ui.View<Msg>) { draw(s, mut v) }
+    /// Pairing is not part of this experiment: its button does nothing.
+    fn on(mut s: Peek, m: Msg, mut _cmds: ui.Cmds<Msg>) {
+        if m is .Open { index } {
+            s.open = index
+            s.live = false
+            s.lost = false
+            s.ask = .Desktop { index }
+        } else if m is .Leave {
+            s.open = -1
+            s.ask = .Desktop { index: -1 }
+        }
+    }
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge, Host } {
+    let _ = reserved
+    if Host.load(vm) == 0 { return -1 }
+    Bridge.register(vm)
+}
+
+@export("blood_android_open")
+pub fn open(_snapshot: [u8]) -> u64 needs { Host } {
+    let peek = Peek.new()
+    peek.machines = saved()
+    let screen = Screen { surface: ui.android.Surface.new<Msg>(128u64, .Dark), peek: move peek }
+    match std.hot.try_box_new<Screen>(move screen) { .Ok(raw) => raw, .Err(_) => 0u64 }
+}
+
+priv fn saved() -> Vec<Machine> needs { Host } {
+    let bytes: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let size = Host.machines(mut bytes[..])
+    let list: Vec<Machine> = []
+    if size > bytes.len() { return list }
+    let text = std.text.from_utf8_lossy(bytes[0u64..size].to_vec())
+    for line in text.split("\n") {
+        let part = line.split("\t")
+        if part.len() == 2u64 { list.push(Machine { name: part[0].clone(), host: part[1].clone() }) }
+    }
+    list
+}
+
+priv fn i32_at(data: [u8], at: u64) -> i32 {
+    (data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)).to_i32()
+}
+
+priv fn told(mut s: Screen, code: i32, data: [u8]) {
+    if code == REACH && data.len() == 2u64 && data[0].to_u64() < s.peek.machines.len() {
+        s.peek.machines[data[0].to_u64()].reach = data[1]
+    } else if code == SIZE && data.len() == 8u64 {
+        s.screen_w = i32_at(data, 0u64).to_f32()
+        s.screen_h = i32_at(data, 4u64).to_f32()
+        s.peek.live = true
+    } else if code == CLOSED {
+        s.peek.live = false
+        s.peek.lost = true
+    }
+    s.surface.inner.window.invalidate()
+}
+
+/// The whole desktop, as large as it fits above the dock (screen.ts).
+priv fn place(s: Screen) needs { Host } {
+    if s.peek.open < 0 || s.screen_w <= 0.0 { return }
+    let e = s.peek.insets
+    let aw = s.w - e.left - e.right
+    let ah = s.h - e.top - e.bottom - 51.0
+    let k = std.num.min<f32>(aw / s.screen_w, ah / s.screen_h)
+    let w = s.screen_w * k
+    let h = s.screen_h * k
+    Host.place(e.left + (aw - w) / 2.0, e.top + (ah - h) / 2.0, w, h)
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Screen>(handle) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0u64 }
+
+priv fn active(s: Screen) -> ui.Id {
+    let id = s.surface.inner.window.focused()
+    if id == host_id() || id == code_id() { id } else { ui.Id.none() }
+}
+
+priv fn handle_event(mut s: Screen, handle: u64, ev: ui.engine.HostEvent, reduce_motion: bool, data: [u8]) -> u32
+    needs { ui.WindowHost, ui.AndroidViewHost, Host } {
+    s.surface.inner.window.prefer(if reduce_motion { .Instant } else { .Full })
+    if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(data) is .Some(edges) {
+            s.peek.insets = edges.combined()
+            s.surface.inner.window.invalidate()
+            place(s)
+        }
+    } else if ev.kind == ui.android.EV_EXTERNAL {
+        told(mut s, ev.a, data)
+        if ev.a == SIZE { place(s) }
+    } else if ev.kind == ui.android.EV_EDIT {
+        if s.peek.host.receive(host_id(), ev, data) || s.peek.code.receive(code_id(), ev, data) {
+            s.surface.inner.window.invalidate()
+        }
+    } else {
+        ui.android.route(mut s.surface.inner.window, mut s.peek, ev)
+        if ev.kind == ui.engine.EV_RESIZE {
+            s.w = ev.a.to_f32() / 16.0
+            s.h = ev.b.to_f32() / 16.0
+            place(s)
+        }
+    }
+    if s.peek.ask is .Desktop { index } {
+        s.peek.ask = .Nothing
+        s.screen_w = 0.0
+        Host.desktop(index)
+        s.surface.inner.window.invalidate()
+    }
+    if ev.kind == ui.engine.EV_TICK {
+        s.surface.step(s.peek, handle)
+        let _ = s.surface.overlay(active(s))
+        s.surface.show(handle)
+    }
+    let editing: u32 = if active(s).is_none() { 0u32 } else { 1u32 }
+    s.surface.view_requests(handle, editing, false) | (if s.peek.open >= 0 { ui.android.REQ_BACK } else { 0u32 })
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32
+    needs { ui.WindowHost, ui.AndroidViewHost, Host } {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    std.hot.try_with_box_mut<Screen, u32>(handle, |mut s| handle_event(mut s, handle, ev, reduce_motion, text)).unwrap_or(0u32)
+}
+
+/// The focused field for the native editor. BloodView asks for the size with an empty buffer first.
+priv fn write_editor(s: Screen, mut out: [u8]) -> u64 {
+    let id = active(s)
+    if id == host_id() { return s.peek.host.write(s.surface, id, mut out) }
+    if id == code_id() { return s.peek.code.write(s.surface, id, mut out) }
+    0u64
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    // The box lends its value to a closure that cannot write to `out`, so the bytes come back in a Vec.
+    let cap = out.len()
+    let data = std.hot.try_with_box_mut<Screen, Vec<u8>>(handle, |mut s| {
+        let none: Vec<u8> = []
+        let size = write_editor(s, mut none[..])
+        let bytes: Vec<u8> = Vec.filled(size, 0u8)
+        let _ = write_editor(s, mut bytes[..])
+        bytes
+    }).unwrap_or([])
+    if data.len() <= cap { for i in 0u64..data.len() { out[i] = data[i] } }
+    data.len()
+}

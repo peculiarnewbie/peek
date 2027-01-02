@@ -1,0 +1,773 @@
+/// Built-in processes provider (`peek --provider processes`), matching
+/// apps/processes/src/{lib,linux}.rs: live process list from /proc, card
+/// summary when CPU or memory is high, and pidfd-verified ending.
+namespace peek.processes
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000 * MS
+const EVERY: u64 = 1_000 * MS
+const SOON: u64 = 400 * MS
+const FRESH: u64 = 1_500 * MS
+const STALE: u64 = 60 * SECOND
+const CARD_BUSY: u32 = 250
+const CARD_ALSO: u32 = 100
+const CARD_MEMORY: f64 = 0.9
+const MEM_STEP: u64 = 256 << 10
+const UID_MIN: u32 = 1000
+
+@derive(Copy)
+struct SysInfo {
+    my_pid: u32
+    parent_pid: u32
+    my_euid: u32
+    cores: u32
+    clk_tck: f64
+    page_size: u64
+}
+
+fn sys_info() -> SysInfo needs { peek.sys.C } {
+    let raw: [u32; 6] = [0; 6]
+    peek.sys.C.proc_info(mut raw)
+    SysInfo {
+        my_pid: raw[0],
+        parent_pid: raw[1],
+        my_euid: raw[2],
+        cores: if raw[3] > 0 { raw[3] } else { 1 },
+        clk_tck: if raw[4] > 0 { raw[4].to_f64() } else { 100.0 },
+        page_size: if raw[5] > 0 { raw[5].to_u64() } else { 4096 },
+    }
+}
+
+struct Stat {
+    comm: str
+    ppid: u32
+    cpu: u64
+    start: u64
+    rss: u64
+}
+
+/// Parse `/proc/<pid>/stat`, counting fields from the last `)` so names with
+/// spaces or parentheses work reliably.
+fn parse_stat(s: str, page_size: u64) -> Option<Stat> {
+    let open: i64 = -1
+    let close: i64 = -1
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 40 && open < 0 { open = i.to_i64() }
+        if b == 41 { close = i.to_i64() }
+    }
+    if open < 0 || close <= open { return .None }
+    let comm = s[(open + 1).to_u64()..close.to_u64()].clone()
+    let rest = s[(close + 1).to_u64()..].clone()
+    let fields: Vec<str> = []
+    for w in rest.split(" ") {
+        let t = w.trim()
+        if t.len() > 0 { fields.push(t.clone()) }
+    }
+    // field 3 is index 0; field k is index k - 3
+    if fields.len() <= 21 { return .None }
+    let ppid = (try std.num.parse_u64(fields[1])).ok()?.to_u32()
+    let utime = (try std.num.parse_u64(fields[11])).ok()?
+    let stime = (try std.num.parse_u64(fields[12])).ok()?
+    let start = (try std.num.parse_u64(fields[19])).ok()?
+    let rss_pages = (try std.num.parse_u64(fields[21])).ok()?
+    .Some(Stat { comm, ppid, cpu: utime + stime, start, rss: rss_pages * page_size })
+}
+
+fn read_stat(pid: u32, page_size: u64) -> Option<Stat> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") ?? return .None
+    parse_stat(text, page_size)
+}
+
+fn is_kernel(pid: u32, ppid: u32) -> bool { pid == 2 || ppid == 2 }
+
+struct UserEntry {
+    uid: u32
+    name: str
+}
+
+fn load_passwd() -> Vec<UserEntry> needs { std.sys.Fs } {
+    let out: Vec<UserEntry> = []
+    let text = std.sys.Fs.read_text("/etc/passwd") ?? return out
+    for line in text.split("\n") {
+        let parts = line.split(":")
+        if parts.len() >= 3 {
+            if (try std.num.parse_u64(parts[2])).ok() is .Some(uid) {
+                out.push(UserEntry { uid: uid.to_u32(), name: parts[0].clone() })
+            }
+        }
+    }
+    out
+}
+
+fn user_name(users: Vec<UserEntry>, uid: u32) -> str {
+    for u in users { if u.uid == uid { return u.name.clone() } }
+    "$uid"
+}
+
+fn cpu_times() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/stat") ?? return .None
+    let first = text.split("\n")[0]
+    let total: u64 = 0
+    let idle: u64 = 0
+    let n: u64 = 0
+    for w in first.split(" ") {
+        let v = std.num.parse_u64(w) ?? continue
+        if n < 8 { total += v }
+        if n == 3 || n == 4 { idle += v }
+        n += 1
+    }
+    if n < 4 { return .None }
+    .Some((total - std.num.min(idle, total), total))
+}
+
+fn memory() -> (u64, u64) needs { std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/meminfo") ?? return (0, 0)
+    let total: u64 = 0
+    let avail: u64 = 0
+    for line in info.split("\n") {
+        if !line.ends_with(" kB") { continue }
+        let p = (try line.split_once(":")).ok() ?? continue
+        let kb = std.num.parse_u64(p.after[..p.after.len() - 3].trim()) ?? continue
+        if p.before == "MemTotal" { total = kb } else if p.before == "MemAvailable" { avail = kb }
+    }
+    ((total - std.num.min(avail, total)) * 1024, total * 1024)
+}
+
+struct Meta {
+    name: str
+    user: str
+    cmd: str
+    sys: bool
+}
+
+struct Proc {
+    pid: u32
+    start: u64
+    ppid: u32
+    meta: Meta
+    cpu_time: u64
+    cpu: Option<u32>
+    mem: u64
+}
+
+struct Sample {
+    at: u64
+    procs: Vec<Proc>
+    times: Option<(u64, u64)>
+    cpu: Option<u32>
+    mem: (u64, u64)
+}
+
+fn read_meta(pid: u32, ppid: u32, comm: str, users: Vec<UserEntry>, my_euid: u32) -> Meta needs { std.sys.Fs, peek.sys.C } {
+    let uid_i = peek.sys.C.path_uid("/proc/$pid")
+    let has_uid = uid_i >= 0
+    let uid = if has_uid { uid_i.to_u32() } else { 0 }
+    let kern = is_kernel(pid, ppid)
+    let words: Vec<str> = []
+    if !kern {
+        if (try std.sys.Fs.read("/proc/$pid/cmdline")) is .Ok(raw) {
+            let start: u64 = 0
+            for i in 0..raw.len() {
+                if raw[i] == 0 {
+                    if i > start { words.push(std.text.from_utf8_lossy(raw.view_of()[start..i])) }
+                    start = i + 1
+                }
+            }
+            if start < raw.len() { words.push(std.text.from_utf8_lossy(raw.view_of()[start..])) }
+        }
+    }
+    let name = comm.clone()
+    if name.len() >= 15 && words.len() > 0 {
+        let parts = words[0].split("/")
+        let base = parts[parts.len() - 1]
+        if base.starts_with(name) { name = base.clone() }
+    }
+    let cmd = ""
+    for w in words {
+        if cmd.len() > 0 { cmd.push(" ") }
+        cmd.push(w)
+        if cmd.len() >= 400 { break }
+    }
+    if cmd.len() > 400 {
+        // Trim cleanly on UTF-8 boundary (ASCII or valid prefix).
+        let cut: u64 = 400
+        while cut > 0 && (cmd.byte(cut) & 0xc0) == 0x80 { cut -= 1 }
+        cmd = cmd[..cut].clone()
+    }
+    let user = if has_uid { user_name(users, uid) } else { "" }
+    let sys_flag = kern || (has_uid && uid < UID_MIN && uid != my_euid)
+    Meta { name, user, cmd, sys: sys_flag }
+}
+
+fn find_proc(procs: Vec<Proc>, pid: u32, start: u64) -> Option<u64> {
+    for i in 0..procs.len() {
+        if procs[i].pid == pid && procs[i].start == start { return .Some(i) }
+    }
+    .None
+}
+
+struct Sampler {
+    last: Option<Sample> = .None
+    info: SysInfo
+    users: Vec<UserEntry>
+}
+
+fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Clock, peek.sys.C, peek.win.Win } {
+    let now = std.sys.Clock.now()
+    let prev = s.last.take()
+    let elapsed_s: Option<f64> = if prev is .Some(p) && now > p.at {
+        let sec = (now - p.at).to_f64() / 1_000_000_000.0
+        if sec > 0.05 { .Some(sec) } else { .None }
+    } else { .None }
+    let cores_f = s.info.cores.to_f64()
+    if std.os.target() is .Windows {
+        let v: [u64; 7] = [0; 7]
+        let ok_v = peek.win.Win.vitals(mut v) != 0
+        let times: Option<(u64, u64)> = if ok_v && v[1] > 0 { .Some((v[0], v[1])) } else { .None }
+        let mem = if ok_v { (v[2], v[3]) } else { (0u64, 0u64) }
+        let buf: Vec<u8> = Vec.zeroed_u8(512 * 1024)
+        let n = peek.win.Win.proc_snapshot(mut buf)
+        let procs: Vec<Proc> = []
+        if n > 0 {
+            let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+            for line in text.split("\n") {
+                if line.len() == 0 { continue }
+                let cols = line.split("\t")
+                if cols.len() < 7 { continue }
+                let pid = ((try std.num.parse_u64(cols[0])).ok() ?? continue).to_u32()
+                let ppid = ((try std.num.parse_u64(cols[1])).ok() ?? 0).to_u32()
+                let start = (try std.num.parse_u64(cols[2])).ok() ?? 0
+                let cpu_t = (try std.num.parse_u64(cols[3])).ok() ?? 0
+                let rss = (try std.num.parse_u64(cols[4])).ok() ?? 0
+                let sess = ((try std.num.parse_u64(cols[5])).ok() ?? 0).to_u32()
+                let before_i: Option<u64> = if prev is .Some(p) { find_proc(p.procs, pid, start) } else { .None }
+                let cpu: Option<u32> = .None
+                if prev is .Some(p) && before_i is .Some(bi) && elapsed_s is .Some(sec) {
+                    let b = p.procs[bi]
+                    let dcpu = if cpu_t >= b.cpu_time { cpu_t - b.cpu_time } else { 0 }
+                    let share = std.num.clamp(dcpu.to_f64() / (sec * 10_000_000.0 * cores_f), 0.0, 1.0)
+                    cpu = .Some((share * 1000.0 + 0.5).to_u32())
+                }
+                let meta = Meta { name: cols[6].clone(), user: "", cmd: "", sys: sess == 0 }
+                procs.push(Proc { pid, start, ppid, meta, cpu_time: cpu_t, cpu, mem: rss })
+            }
+        }
+        let total_cpu: Option<u32> = .None
+        if prev is .Some(p) && p.times is .Some(t0) && times is .Some(t1) && t1.1 > t0.1 {
+            let db = if t1.0 >= t0.0 { t1.0 - t0.0 } else { 0 }
+            total_cpu = .Some(std.num.min((db.to_f64() / (t1.1 - t0.1).to_f64() * 1000.0 + 0.5).to_u32(), 1000u32))
+        }
+        s.last = .Some(Sample { at: now, procs, times, cpu: total_cpu, mem })
+        return
+    }
+    let entries = std.sys.Fs.list("/proc") ?? []
+    let times = cpu_times()
+    let mem = memory()
+    let procs: Vec<Proc> = []
+    for e in entries {
+        let pid_u = std.num.parse_u64(e.name) ?? continue
+        let pid = pid_u.to_u32()
+        let st = read_stat(pid, s.info.page_size) ?? continue
+        let before_i: Option<u64> = if prev is .Some(p) { find_proc(p.procs, pid, st.start) } else { .None }
+        let cpu: Option<u32> = .None
+        let meta = if prev is .Some(p) && before_i is .Some(bi) {
+            let b = p.procs[bi]
+            if elapsed_s is .Some(sec) {
+                let dcpu = if st.cpu >= b.cpu_time { st.cpu - b.cpu_time } else { 0 }
+                let share = std.num.clamp(dcpu.to_f64() / (sec * s.info.clk_tck * cores_f), 0.0, 1.0)
+                cpu = .Some((share * 1000.0 + 0.5).to_u32())
+            }
+            b.meta.clone()
+        } else {
+            read_meta(pid, st.ppid, st.comm, s.users, s.info.my_euid)
+        }
+        procs.push(Proc { pid, start: st.start, ppid: st.ppid, meta, cpu_time: st.cpu, cpu, mem: st.rss })
+    }
+    let total_cpu: Option<u32> = .None
+    if prev is .Some(p) && p.times is .Some(t0) && times is .Some(t1) && t1.1 > t0.1 {
+        let db = if t1.0 >= t0.0 { t1.0 - t0.0 } else { 0 }
+        let pct = std.num.min((db.to_f64() / (t1.1 - t0.1).to_f64() * 1000.0 + 0.5).to_u32(), 1000u32)
+        total_cpu = .Some(pct)
+    }
+    s.last = .Some(Sample { at: now, procs, times, cpu: total_cpu, mem })
+}
+
+fn Sampler.for_card(mut s: Sampler) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let now = std.sys.Clock.now()
+    let fresh_ok = false
+    let stale = true
+    if s.last is .Some(last) {
+        let age = if now >= last.at { now - last.at } else { 0 }
+        stale = age > STALE
+        fresh_ok = age <= FRESH && last.cpu is .Some(_)
+    }
+    if fresh_ok { return }
+    if stale {
+        s.sample()
+        peek.wayland.wait_readable(-1, 400)
+    }
+    s.sample()
+}
+
+struct Sent {
+    pid: u32
+    start: u64
+    cpu: Option<u32>
+    mem: u64
+}
+
+struct Watcher {
+    channel: u64
+    on: bool = false
+    sent: Vec<Sent>
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+
+fn opt_eq(a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn Watcher.tick(mut w: Watcher, s: Sample, cores: u32, ending: bool, any: bool) -> str {
+    let full = w.sent.len() == 0
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("t", "tick")
+    j.field_bool("full", full)
+    match s.cpu {
+        .Some(c) => j.field_u64("cpu", c.to_u64()),
+        .None => j.field_null("cpu"),
+    }
+    j.key("mem")
+    j.begin_array()
+    j.u64(s.mem.0)
+    j.u64(s.mem.1)
+    j.end_array()
+    if full {
+        j.field_u64("cores", cores.to_u64())
+        j.field_bool("force", !(std.os.target() is .Windows))
+        j.field_bool("ending", ending)
+        j.field_bool("any", any)
+    }
+
+    let next_sent: Vec<Sent> = []
+    let add_idx: Vec<u64> = []
+    let set_idx: Vec<u64> = []
+    for i in 0..s.procs.len() {
+        let p = s.procs[i]
+        let found: Option<u64> = .None
+        for k in 0..w.sent.len() {
+            if w.sent[k].pid == p.pid { found = .Some(k); break }
+        }
+        if found is .Some(k) && w.sent[k].start == p.start {
+            let old = w.sent[k]
+            let moved = abs_diff(p.mem, old.mem)
+            let mem_changed = moved >= MEM_STEP && moved * 100 >= old.mem
+            if !opt_eq(old.cpu, p.cpu) || mem_changed {
+                set_idx.push(i)
+                next_sent.push(Sent { pid: p.pid, start: p.start, cpu: p.cpu, mem: if mem_changed { p.mem } else { old.mem } })
+            } else {
+                next_sent.push(old)
+            }
+        } else {
+            add_idx.push(i)
+            next_sent.push(Sent { pid: p.pid, start: p.start, cpu: p.cpu, mem: p.mem })
+        }
+    }
+
+    let gone: Vec<u32> = []
+    for old in w.sent {
+        let still = false
+        for p in s.procs { if p.pid == old.pid { still = true; break } }
+        if !still { gone.push(old.pid) }
+    }
+    w.sent = move next_sent
+
+    j.key("add")
+    j.begin_array()
+    for i in add_idx {
+        let p = s.procs[i]
+        j.begin_array()
+        j.u64(p.pid.to_u64())
+        j.str("${p.start}")
+        j.u64(p.ppid.to_u64())
+        j.str(p.meta.name)
+        j.str(p.meta.user)
+        j.str(p.meta.cmd)
+        j.bool(p.meta.sys)
+        match p.cpu {
+            .Some(c) => j.u64(c.to_u64()),
+            .None => j.null(),
+        }
+        j.u64(p.mem)
+        j.end_array()
+    }
+    j.end_array()
+
+    j.key("set")
+    j.begin_array()
+    for i in set_idx {
+        let p = s.procs[i]
+        j.begin_array()
+        j.u64(p.pid.to_u64())
+        match p.cpu {
+            .Some(c) => j.u64(c.to_u64()),
+            .None => j.null(),
+        }
+        j.u64(p.mem)
+        j.end_array()
+    }
+    j.end_array()
+
+    j.key("gone")
+    j.begin_array()
+    for pid in gone { j.u64(pid.to_u64()) }
+    j.end_array()
+    j.end_object()
+    j.finish()
+}
+
+struct Group {
+    name: str
+    cpu: u32
+    mem: u64
+}
+
+fn percent_str(tenths: u32) -> str { "${(tenths + 9) / 10} %" }
+
+fn size_str(bytes: u64) -> str {
+    let gb = bytes.to_f64() / 1073741824.0
+    if gb >= 1.0 {
+        let tenths = (gb * 10.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} GB"
+    } else {
+        "${bytes >> 20} MB"
+    }
+}
+
+fn card_json(s: Sample) -> str {
+    let groups: Vec<Group> = []
+    for p in s.procs {
+        let found: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].name == p.meta.name { found = .Some(i); break }
+        }
+        let c = p.cpu ?? 0
+        if found is .Some(i) {
+            groups[i].cpu += c
+            groups[i].mem += p.mem
+        } else {
+            groups.push(Group { name: p.meta.name.clone(), cpu: c, mem: p.mem })
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+
+    // Pick top 3 by CPU (simple selection, groups.len() is small).
+    let by_cpu = groups.clone()
+    for i in 0..by_cpu.len() {
+        let best = i
+        for j in (i + 1)..by_cpu.len() {
+            if by_cpu[j].cpu > by_cpu[best].cpu || (by_cpu[j].cpu == by_cpu[best].cpu && by_cpu[j].name < by_cpu[best].name) {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = by_cpu[i].clone()
+            by_cpu[i] = by_cpu[best].clone()
+            by_cpu[best] = move tmp
+        }
+    }
+    if by_cpu.len() > 0 && by_cpu[0].cpu >= CARD_BUSY {
+        let text = "Busy: "
+        let shown: u64 = 0
+        for g in by_cpu {
+            if shown >= 3 || g.cpu < CARD_ALSO { break }
+            if shown > 0 { text.push(", ") }
+            text.push("${g.name} ${percent_str(g.cpu)}")
+            shown += 1
+        }
+        w.begin_object()
+        w.field_str("kind", "text")
+        w.field_str("text", text)
+        w.end_object()
+        let busiest = by_cpu[0].name
+        let best_i: Option<u64> = .None
+        for i in 0..s.procs.len() {
+            if s.procs[i].meta.name != busiest { continue }
+            if best_i is .Some(bi) {
+                let a = s.procs[i]
+                let b = s.procs[bi]
+                let ac = a.cpu ?? 0
+                let bc = b.cpu ?? 0
+                if ac > bc || (ac == bc && (a.mem > b.mem || (a.mem == b.mem && a.pid < b.pid))) { best_i = .Some(i) }
+            } else { best_i = .Some(i) }
+        }
+        if best_i is .Some(bi) {
+            let p = s.procs[bi]
+            w.begin_object()
+            w.field_str("kind", "open")
+            w.field_str("label", "Inspect CPU")
+            w.field_str("route", "cpu-${p.pid}-${p.start}")
+            w.end_object()
+        }
+    }
+
+    let (used, total) = s.mem
+    if total > 0 && used.to_f64() / total.to_f64() >= CARD_MEMORY {
+        let top_i: Option<u64> = .None
+        for i in 0..groups.len() {
+            if top_i is .Some(ti) {
+                if groups[i].mem > groups[ti].mem || (groups[i].mem == groups[ti].mem && groups[i].name > groups[ti].name) {
+                    top_i = .Some(i)
+                }
+            } else { top_i = .Some(i) }
+        }
+        let most = if top_i is .Some(ti) { ", most by ${groups[ti].name} (${size_str(groups[ti].mem)})" } else { "" }
+        let pct = (used.to_f64() / total.to_f64() * 1000.0).to_u32()
+        w.begin_object()
+        w.field_str("kind", "text")
+        w.field_str("tone", "error")
+        w.field_str("text", "Memory ${percent_str(pct)} used$most")
+        w.end_object()
+        if top_i is .Some(ti) {
+            let tname = groups[ti].name
+            let best_i: Option<u64> = .None
+            for i in 0..s.procs.len() {
+                if s.procs[i].meta.name != tname { continue }
+                if best_i is .Some(bi) {
+                    let a = s.procs[i]
+                    let b = s.procs[bi]
+                    if a.mem > b.mem || (a.mem == b.mem && a.pid < b.pid) { best_i = .Some(i) }
+                } else { best_i = .Some(i) }
+            }
+            if best_i is .Some(bi) {
+                let p = s.procs[bi]
+                w.begin_object()
+                w.field_str("kind", "open")
+                w.field_str("label", "Inspect memory")
+                w.field_str("route", "memory-${p.pid}-${p.start}")
+                w.end_object()
+            }
+        }
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn end_process(what: std.json.Cursor, info: SysInfo, end_any: bool) -> Result<u32, str> needs { std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let t = (try what.str_or("t", "")).ok() ?? ""
+    if t != "end" { return .Err("processes does not know that") }
+    let pid_u = (try what.u64_or("pid", 0x1_0000_0000)).ok() ?? 0x1_0000_0000
+    if (pid_u == 0 && std.os.target() is .Linux) || pid_u > 0xffff_ffff { return .Err("which process?") }
+    let pid = pid_u.to_u32()
+    let start_s = (try what.str_or("start", "")).ok() ?? ""
+    let start = std.num.parse_u64(start_s) ?? return .Err("which process?")
+    let force = (try what.bool_or("force", false)).ok() ?? false
+    if pid == info.my_pid || (pid != 0 && pid == info.parent_pid) { return .Err("that is peek itself") }
+    if std.os.target() is .Windows {
+        let rc = peek.win.Win.proc_end(pid, start, if end_any { 1u32 } else { 0u32 })
+        if rc == 0 { return .Ok(pid) }
+        if rc == 1 { return .Err("it has already ended") }
+        if rc == 2 { return .Err("Windows cannot run without it") }
+        if rc == 3 { return .Err("it is the system's or a service's: allow that in the settings of processes") }
+        return .Err("not allowed to end it")
+    }
+    if pid <= 1 { return .Err("the machine cannot run without it") }
+    let pidfd: i32 = -1
+    if std.os.target() is .Linux {
+        match try peek.sys.C.pidfd_open(pid.to_i32(), 0) {
+            .Ok(fd) => pidfd = fd,
+            .Err(e) => if e.code == 3 { return .Err("it has already ended") },
+        }
+    }
+    let st_opt = read_stat(pid, info.page_size)
+    let st = if st_opt is .Some(s) && s.start == start { s } else {
+        if pidfd >= 0 { let _ = try std.os.close(std.os.from_raw(pidfd)) }
+        return .Err("it has already ended")
+    }
+    if is_kernel(pid, st.ppid) {
+        if pidfd >= 0 { let _ = try std.os.close(std.os.from_raw(pidfd)) }
+        return .Err("it is part of the kernel")
+    }
+    if !end_any {
+        let uid_i = peek.sys.C.path_uid("/proc/$pid")
+        if uid_i < 0 {
+            if pidfd >= 0 { let _ = try std.os.close(std.os.from_raw(pidfd)) }
+            return .Err("it has already ended")
+        }
+        let uid = uid_i.to_u32()
+        let mine = if info.my_euid == 0 { uid >= UID_MIN } else { uid == info.my_euid }
+        if !mine {
+            if pidfd >= 0 { let _ = try std.os.close(std.os.from_raw(pidfd)) }
+            return .Err("it is the system's or another user's: allow that in the settings of processes")
+        }
+    }
+    let err = peek.sys.C.signal_process(pidfd, pid, if force { 1u32 } else { 0u32 })
+    if pidfd >= 0 { let _ = try std.os.close(std.os.from_raw(pidfd)) }
+    if err == 0 { return .Ok(pid) }
+    if err == 3 { return .Err("it has already ended") }
+    if err == 1 { return .Err("not allowed to end it: it runs as another user") }
+    .Err("errno $err")
+}
+
+fn find_watcher(mut watchers: Vec<Watcher>, ch: u64) -> u64 {
+    for i in 0..watchers.len() { if watchers[i].channel == ch { return i } }
+    watchers.push(Watcher { channel: ch, sent: [] })
+    watchers.len() - 1
+}
+
+fn read_end_any() -> bool needs { std.sys.Env } {
+    let raw = std.sys.Env.var("PEEK_SETTINGS") ?? "{}"
+    let c = std.json.Cursor.new(raw)
+    (try c.bool_or("end_any", false)).ok() ?? false
+}
+
+pub fn run(view_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.os.Errno } {
+    let info = sys_info()
+    let end_any = read_end_any()
+    let sampler = Sampler { info, users: load_passwd() }
+    peek.pipe.say(peek.pipe.ABOUT, 0, "{\"places\":[\"card\"]}")?
+
+    let watchers: Vec<Watcher> = []
+    let next_due: Option<u64> = .None
+    let host = peek.pipe.Host.new()
+
+    while true {
+        let now = std.sys.Clock.now()
+        let wait_ms: i32 = match next_due {
+            .None => -1,
+            .Some(due) => if due <= now { 0 } else {
+                let d = (due - now) / MS
+                if d > 3_600_000 { 3_600_000 } else { d.to_i32() }
+            },
+        }
+        let msg = host.hear(wait_ms)?
+        if msg is .Some(m) {
+            if m.kind == peek.pipe.CLOSE {
+                watchers.retain({ w => w.channel != m.channel })
+            } else if m.kind == peek.pipe.OPEN || m.kind == peek.pipe.TEXT {
+                let c = std.json.Cursor.new(m.payload)
+                let t = if m.kind == peek.pipe.OPEN {
+                    if (try c.bool_or("watch", false)).ok() ?? false { "watch" } else { "" }
+                } else {
+                    (try c.str_or("t", "")).ok() ?? ""
+                }
+                if t == "watch" {
+                    let wi = find_watcher(mut watchers, m.channel)
+                    if !watchers[wi].on {
+                        peek.pipe.say(peek.pipe.STATE, m.channel, "{\"watch\":true}")?
+                        watchers[wi].on = true
+                        watchers[wi].sent.clear()
+                        let tnow = std.sys.Clock.now()
+                        let fresh = if sampler.last is .Some(l) { tnow >= l.at && tnow - l.at <= FRESH } else { false }
+                        if !fresh { sampler.sample() }
+                        if sampler.last is .Some(s) {
+                            let tick = watchers[wi].tick(s, info.cores, !view_only, end_any)
+                            peek.pipe.say(peek.pipe.TEXT, m.channel, tick)?
+                            let soon = std.sys.Clock.now() + if s.cpu is .None { SOON } else { EVERY }
+                            next_due = match next_due {
+                                .Some(n) => .Some(std.num.min(n, soon)),
+                                .None => .Some(soon),
+                            }
+                        }
+                    }
+                } else if t == "pause" {
+                    peek.pipe.say(peek.pipe.STATE, m.channel, "{\"watch\":false}")?
+                    for w in mut watchers {
+                        if w.channel == m.channel { w.on = false; w.sent.clear() }
+                    }
+                } else if t == "alive" {
+                    // heartbeat
+                } else if t == "view" {
+                    sampler.for_card()
+                    let place = (try c.str_or("place", "card")).ok() ?? "card"
+                    if sampler.last is .Some(s) {
+                        let view = card_json(s)
+                        peek.pipe.say(peek.pipe.TEXT, m.channel, "{\"t\":\"view\",\"place\":${std.json.encode(place)},\"view\":$view}")?
+                    }
+                } else if t == "do" {
+                    let mark = "null"
+                    let body = ""
+                    if (try c.opt_field("do")) is .Ok(.Some(what)) {
+                        if (try what.opt_field("ref")) is .Ok(.Some(r)) && (try r.raw()) is .Ok(raw) {
+                            mark = std.text.from_utf8_lossy(raw)
+                        }
+                        if view_only {
+                            body = "{\"t\":\"error\",\"why\":\"this machine is view-only\",\"ref\":$mark}"
+                        } else {
+                            body = match end_process(what, info, end_any) {
+                                .Ok(pid) => "{\"t\":\"ended\",\"pid\":$pid,\"ref\":$mark}",
+                                .Err(why) => "{\"t\":\"error\",\"why\":${std.json.encode(why)},\"ref\":$mark}",
+                            }
+                        }
+                    } else {
+                        body = "{\"t\":\"error\",\"why\":\"processes does not know that\"}"
+                    }
+                    peek.pipe.say(peek.pipe.TEXT, m.channel, body)?
+                } else if m.kind == peek.pipe.TEXT {
+                    peek.pipe.say(peek.pipe.TEXT, m.channel, "{\"t\":\"error\",\"why\":\"processes does not know that\"}")?
+                }
+            }
+        }
+        let now2 = std.sys.Clock.now()
+        if next_due is .Some(due) && now2 >= due {
+            let any_on = false
+            for w in watchers { if w.on { any_on = true; break } }
+            if any_on {
+                sampler.sample()
+                if sampler.last is .Some(s) {
+                    for w in mut watchers {
+                        if w.on {
+                            let tick = w.tick(s, info.cores, !view_only, end_any)
+                            peek.pipe.say(peek.pipe.TEXT, w.channel, tick)?
+                        }
+                    }
+                }
+                next_due = .Some(std.sys.Clock.now() + EVERY)
+            } else {
+                next_due = .None
+            }
+        }
+    }
+}
+
+test "parse_stat handles spaces and nested parentheses" {
+    let line = "1234 (Web (Content) x) S 1000 1234 1234 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 30 0 98765 4096000 512 18446744073709551615"
+    let st = parse_stat(line, 4096) ?? Stat { comm: "", ppid: 0, cpu: 0, start: 0, rss: 0 }
+    assert st.comm == "Web (Content) x"
+    assert st.ppid == 1000 && st.cpu == 300 && st.start == 98765 && st.rss == 512 * 4096
+}
+
+test "card is quiet when calm and reports busy groups and high memory" {
+    let calm = Sample {
+        at: 0, times: .None, cpu: .Some(0), mem: (1, 10),
+        procs: [
+            Proc { pid: 1, start: 1, ppid: 0, meta: Meta { name: "a", user: "", cmd: "", sys: false }, cpu_time: 0, cpu: .Some(50), mem: 10 },
+        ],
+    }
+    assert card_json(calm) == "{\"items\":[]}"
+    let busy = Sample {
+        at: 0, times: .None, cpu: .Some(420), mem: (95, 100),
+        procs: [
+            Proc { pid: 1, start: 1, ppid: 0, meta: Meta { name: "chrome", user: "", cmd: "", sys: false }, cpu_time: 0, cpu: .Some(100), mem: 1 << 30 },
+            Proc { pid: 2, start: 1, ppid: 0, meta: Meta { name: "chrome", user: "", cmd: "", sys: false }, cpu_time: 0, cpu: .Some(100), mem: 1 << 30 },
+            Proc { pid: 3, start: 1, ppid: 0, meta: Meta { name: "chrome", user: "", cmd: "", sys: false }, cpu_time: 0, cpu: .Some(100), mem: 0 },
+            Proc { pid: 4, start: 1, ppid: 0, meta: Meta { name: "rustc", user: "", cmd: "", sys: false }, cpu_time: 0, cpu: .Some(120), mem: 0 },
+        ],
+    }
+    let out = card_json(busy)
+    assert out.contains("Busy: chrome 30 %, rustc 12 %")
+    assert out.contains("cpu-1-1")
+    assert out.contains("Memory 95 % used, most by chrome (2.0 GB)")
+    assert out.contains("memory-1-1")
+}

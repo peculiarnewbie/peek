@@ -1,0 +1,363 @@
+namespace peek_web
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct Props { pub unused: bool = false }
+enum Ui { Action(peek_core.Msg), Platform(str) }
+
+struct Page {
+    state: peek_core.State
+    plugin: bool = false
+    tiles: bool = false
+}
+
+priv fn initial(move _p: Props) -> Page {
+    Page { state:peek_core.State.new(.Hosted,false,"","") }
+}
+
+priv fn draw(page:Page, mut v:web.View<Ui>) {
+    v.scope("peek",|move m:peek_core.Msg| -> Ui { .Action(move m) }) { mut sub =>
+        peek_core.draw(page.state,Adapter { plugin:page.plugin },mut sub)
+        let s = page.state
+        if s.touch && s.pref("scroll-strip") == "1" && s.desktop.live && !s.desktop.view_only && peek_core.active(s) {
+            sub.leaf("div",id:"scroll-strip")
+        }
+    }
+}
+
+priv fn listen(_page:Page, mut sub:web.Subs<Ui>) {
+    sub.broadcast("event") { move data => .Platform(move data) }
+}
+
+priv fn num(v:std.json.Value,k:str) -> u64 { peek_core.field(v,k).as_u64() ?? 0 }
+priv fn real(v:std.json.Value,k:str) -> f64 { peek_core.field(v,k).as_f64() ?? 0.0 }
+priv fn txt(v:std.json.Value,k:str) -> str { peek_core.text(v,k) }
+priv fn q(s:str) -> str { std.json.encode(s) }
+priv fn emit(mut c:web.Cmds<Ui>, name:str, args:str) {
+    c.broadcast("effect","[\"$name\",$args]")
+}
+
+priv fn request(mut c:web.Cmds<Ui>, r:peek_core.Request) {
+    let token = if r.bearer is .Some(t) { q(t.expose()) } else { "null" }
+    let post = if r.post is .Some(t) { q(t.expose()) } else { "null" }
+    let upload = if r.upload is .Some(f) { "[${f.0},${q(f.1)},${q(f.2.expose())}]" } else { "null" }
+    emit(mut c,"http","${r.id},${q(r.host)},${q(r.path)},${r.timeout_ms},$token,$post,$upload")
+}
+
+priv fn command(mut c:web.Cmds<Ui>, session:u64, cmd:peek_core.StreamCommand) {
+    let data = match cmd {
+        .Release => r#"{"t":"release"}"#,
+        .Visible { active,awake } => "{\"t\":\"visible\",\"active\":$active,\"awake\":$awake}",
+        .Configure(cfg) => "{\"t\":\"configure\",\"cfg\":${cfg.encode()}}",
+        .Combo(combo) => "{\"t\":\"combo\",\"combo\":${combo.encode()}}",
+        .Sas => r#"{"t":"sas"}"#,
+        .Key(code,down) => "{\"t\":\"key\",\"code\":${q(code)},\"down\":$down}",
+        .PairCode => r#"{"t":"paircode"}"#,
+        .Watch(names) => "{\"t\":\"watch\",\"names\":${std.json.encode(names)}}",
+        .Provider(name,data) => "{\"t\":\"to\",\"p\":${q(name)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}",
+        .Type(text) => "{\"t\":\"type\",\"s\":${q(text)}}",
+        .Audio(on) => "{\"t\":\"audio\",\"on\":$on}",
+    }
+    emit(mut c,"stream","$session,$data")
+}
+
+priv fn effect(page:Page, mut c:web.Cmds<Ui>, e:peek_core.Effect) {
+    let s = page.state
+    match e {
+        .Copy(id,t) => emit(mut c,"copy","$id,${q(t)}"),
+        .Capture(id,k) => emit(mut c,"capture","$id,${q(k)}"),
+        .Clock(id) => emit(mut c,"clock","$id"),
+        .Qr(id,t) => emit(mut c,"qr","$id,${q(pairing_path(t.expose()))}"),
+        .Load(id) => emit(mut c,"load","$id"),
+        .Save(k,v) => {
+            if !page.plugin || k != "peek-token" { emit(mut c,"store","${q(k)},${q(v.expose())}") }
+        },
+        .Remove(k) => emit(mut c,"store","${q(k)},null"),
+        .StatsContext(id) => emit(mut c,"context","$id,${s.desktop.session}"),
+        .Download(name,body) => emit(mut c,"download","${q(name)},${q(body)}"),
+        .Http(r) => { if !page.plugin { request(mut c,r) } },
+        .Abort(id) => emit(mut c,"abort","$id"),
+        .Random(id,n) => emit(mut c,"random","$id,$n"),
+        .Frame { id,origin,path,ticket } => {
+            let embedded = s.direct && s.section == "plugins" && s.page.is_empty()
+            let name = if embedded { "plugins" } else { s.page.clone() }
+            let machine = if s.index(s.current) is .Some(i) { s.machines[i].name.clone() } else { "" }
+            let title = "$name from $machine"
+            emit(mut c,"frame","$id,${q(origin)},${q(path)},${q(ticket.expose())},${q(peek_core.SANDBOX)},${q(peek_core.ALLOW)},${q(title)},$embedded")
+        },
+        .CloseFrame(id) => emit(mut c,"closeFrame","$id"),
+        .Post(id,data) => emit(mut c,"post","$id,${data.encode()}"),
+        .Theme(id) => emit(mut c,"theme","$id"),
+        .After(id,ms) => emit(mut c,"after","$id,$ms"),
+        .Navigate(path,replace) => emit(mut c,"navigate","${q(path)},$replace"),
+        .ClearTiles(host) => wipe(s,mut c,host),
+        .RememberTiles(host,on) => {
+            if !on { wipe(s,mut c,host) }
+            else { emit(mut c,"store","${q(tile_key(s,host))},\"on\"") }
+            emit(mut c,"tiles","0")
+        },
+        .Scan(id) => emit(mut c,"scan","$id"),
+        .StopScan => emit(mut c,"stopScan","0"),
+        .Connect { session,host,token,cfg,active } => {
+            emit(mut c,"connect","$session,${q(host)},${q(token.expose())},${cfg.encode()},$active")
+        },
+        .Disconnect(session) => emit(mut c,"stop","$session"),
+        .Stream(session,cmd) => command(mut c,session,cmd),
+        .Focus => emit(mut c,"focus","0"),
+        .Reload => emit(mut c,"reload","0"),
+        .Fullscreen(on) => emit(mut c,"full","$on"),
+        .LockKeys(on) => emit(mut c,"lock","$on"),
+        .App(_,_) | .CameraSettings => {}, // Android only
+    }
+}
+
+priv fn base(s:peek_core.State,host:str) -> str {
+    if s.direct { "ws${s.origin[4..]}/ws" } else { "wss://$host/ws" }
+}
+priv fn tile_key(s:peek_core.State,host:str) -> str { "peek-pcache:${base(s,host)}" }
+priv fn wipe(s:peek_core.State,mut c:web.Cmds<Ui>,host:str) {
+    let dir = "peek-tiles-${std.enc.hex_str(std.crypto.sha256(base(s,host)))}"
+    emit(mut c,"wipe","${q(tile_key(s,host))},${q(dir)}")
+}
+
+priv fn update_page(mut page:Page, move m:peek_core.Msg, mut c:web.Cmds<Ui>) {
+    let effects = peek_core.update(mut page.state,move m)
+    for e in effects { effect(page,mut c,e) }
+}
+
+priv fn tile_status(mut page:Page, raw:std.json.Value) {
+    if !page.tiles { return }
+    for m in page.state.machines {
+        let value = txt(raw,tile_key(page.state,m.host))
+        peek_core.put(mut page.state.tile_settings,m.id,peek_core.boolean(peek_stream.cache_hint(value) != 0))
+    }
+}
+
+priv fn host_event(mut page:Page, mut c:web.Cmds<Ui>, session:u64, v:std.json.Value, data:std.json.Value) {
+    let t = txt(data,"t")
+    let msg:peek_core.DesktopMsg = match t {
+        "hello" => {
+            let monitors:Vec<(u64,u64)> = []
+            for m in peek_core.elements(peek_core.field(data,"monitors")) { monitors.push((num(m,"w"),num(m,"h"))) }
+            let info = data.clone()
+            let list = peek_core.field(data,"monitors")
+            peek_core.put(mut info,"monitor",list.at(num(data,"mon")) ?? .Null)
+            update_page(mut page,.Stats(session,.Event(real(v,"at"),"hello",move info)),mut c)
+            update_page(mut page,.Stats(session,.Info(data.clone())),mut c)
+            .Welcome { monitor:num(data,"mon"),monitors,view_only:peek_core.field(data,"viewOnly").as_bool() ?? true,clipboard:peek_core.yes(data,"clipboard"),audio:peek_core.yes(data,"audio") }
+        },
+        "from" => .Page(txt(data,"p"),peek_core.field(data,"m")),
+        "sas" => .Sas(peek_core.yes(data,"ok")),
+        "blocked" => .Blocked(peek_core.yes(data,"v") && !page.state.desktop.view_only),
+        "paircode" => .PairOffer { data:data.clone(),now:num(v,"now") },
+        "stat" => {
+            update_page(mut page,.Stats(session,.Host(real(v,"at"),data.clone())),mut c)
+            c.skip_draw()
+            return
+        },
+        _ => return,
+    }
+    update_page(mut page,.Desktop(session,msg),mut c)
+}
+
+priv fn platform(mut page:Page, v:std.json.Value, mut c:web.Cmds<Ui>) {
+    let id = num(v,"id")
+    let now = num(v,"now")
+    let value = txt(v,"value")
+    let on = peek_core.yes(v,"on")
+    let data = peek_core.field(v,"data")
+    let x = real(v,"x")
+    let y = real(v,"y")
+    let session = page.state.desktop.session
+    let m:peek_core.Msg = match txt(v,"t") {
+        "init" => {
+            page.plugin = peek_core.yes(v,"plugin")
+            page.tiles = peek_core.yes(v,"tiles") && !page.plugin
+            page.state = peek_core.State.new(if on { .Direct } else { .Hosted },peek_core.yes(v,"touch"),txt(v,"origin"),txt(v,"ua"))
+            page.state.hidden = peek_core.yes(v,"hidden")
+            page.state.can_lock = peek_core.yes(v,"lock")
+            page.state.can_scan = peek_core.yes(v,"scan")
+            .Start
+        },
+        "load" => {
+            let values:Vec<(str,str)> = []
+            for k in peek_core.keys_of(data) { values.push((k.clone(),txt(data,k))) }
+            update_page(mut page,.Loaded { id,values,path:txt(v,"path"),search:txt(v,"search"),hash:txt(v,"hash") },mut c)
+            tile_status(mut page,data)
+            return
+        },
+        "tiles" => { tile_status(mut page,data); return },
+        "reply" => .Reply(peek_core.Reply { id,now,body:value,status:num(v,"status"),timeout:on }),
+        "timer" => .Timer(id,now),
+        "clock" => .Now(id,now),
+        "go" => .Go(value),
+        "history" => .History(value),
+        "fragment" => .Fragment(value),
+        "probe" => .Probe,
+        "denied" => .AccessDenied(on),
+        "settings" => {
+            page.state.settings = peek_core.settings_from(data)
+            if session != 0 { command(mut c,session,.Configure(peek_core.config(page.state))) }
+            return
+        },
+        "hidden" => .Hidden(on),
+        "focused" => .Control(.Focused(on)),
+        "full" => {
+            if on && peek_core.yes(peek_core.config(page.state),"lockKeys") { emit(mut c,"lock","true") }
+            .Desktop(session,.Fullscreen(on))
+        },
+        "bar" => .Control(.Bar),
+        "resume" => .Control(.Sleep(false)),
+        "escape" => {
+            if page.state.desktop.apps { .Control(.Apps) }
+            else if page.state.desktop.keys { .Control(.Keys) }
+            else if !page.state.section.is_empty() || !page.state.confirm.is_empty() || !page.state.page.is_empty() ||
+                page.state.pairing.scan != 0 || page.state.op.step is .Choose | .Approve { .Back("") }
+            else { return }
+        },
+        "copy" => .Copied(id,on),
+        "capture" => {
+            let rule = captured_rule(txt(v,"key"),v) ?? return
+            emit(mut c,"capture","0")
+            .Captured(id,move rule)
+        },
+        "storage" => {
+            let key = txt(v,"key")
+            if key.starts_with("peek-pcache:") {
+                emit(mut c,"tiles","0")
+                if value.is_empty() { emit(mut c,"invalidate",q(key)) }
+            } else if key == "peek-settings" { emit(mut c,"settings","0") }
+            else if (page.state.direct && key == "peek-token") ||
+                (!page.state.direct && key == "peek-machines" && identities_changed(txt(v,"before"),value)) {
+                emit(mut c,"reload","0")
+            }
+            return
+        },
+        "random" => .Operation(.Random(id,value,now)),
+        "scanned" => .Pair(.Scanned(id,value)),
+        "camera" => .Pair(.CameraError(id,on)),
+        "frame" => .Frame(.Loaded(id)),
+        "message" => {
+            let file:Option<peek_core.Upload> = if num(v,"resource") == 0 { .None } else {
+                .Some(peek_core.Upload { resource:num(v,"resource"),name:txt(v,"name"),size:num(v,"size") })
+            }
+            .Frame(.Message { id,origin:txt(v,"origin"),data,activated:on,now,file })
+        },
+        "resize" => .Chart(.Resize { width:x,height:y,panel:real(v,"panel") }),
+        "drag" => .Chart(.Start(id,x,y)),
+        "move" => .Chart(.Move(id,x,y)),
+        "end" => .Chart(.End(id)),
+        "hover" => .Chart(.Hover(x,y)),
+        "leave" => .Chart(.Leave),
+        "context" => .Stats(num(v,"session"),.Context { id,saved:value,origin:page.state.origin.clone(),stamp:txt(v,"stamp"),browser:data,
+            w:num(v,"w"),h:num(v,"h"),scale:page.state.desktop.sent_scale }),
+        "host" => { host_event(mut page,mut c,id,v,data); return },
+        "first" => {
+            update_page(mut page,.Stats(id,.First { started:0.0,live:x,boot:.None }),mut c)
+            .Desktop(id,.FirstFrame)
+        },
+        "scale" => .Desktop(id,.Scale(if x == 2.0 { 2 } else { 1 })),
+        "phase" => {
+            if value == "live" { update_page(mut page,.Stats(id,.Event(real(v,"at"),"open",.Null)),mut c) }
+            .Desktop(id,match value {
+            "live" => .Live, "token" => .BadToken, "origin" => .BadOrigin, "outdated" => .Outdated, _ => .Lost(num(v,"attempts")),
+            })
+        },
+        "connect" | "cfg" | "recover" | "closed" | "active" | "inactive" => {
+            let name = txt(v,"t")
+            if name == "connect" && page.state.index(page.state.current) is .Some(i) {
+                peek_core.put(mut data,"to",peek_core.string(page.state.machines[i].name))
+            }
+            if name == "closed" { name = "close" }
+            update_page(mut page,.Stats(id,.Event(real(v,"at"),name,data)),mut c)
+            c.skip_draw()
+            return
+        },
+        "frames" => {
+            if id == session {
+                let batch = std.json.decode<Vec<peek_core.FrameSample>>(value) ?? return
+                for f in move batch { peek_core.record_frame(mut page.state.stats,move f) }
+            }
+            c.skip_draw()
+            return
+        },
+        "sample" => {
+            let tick = interval(data,real(v,"at").to_u64())
+            update_page(mut page,.Stats(id,.Tick(tick)),mut c)
+            if page.state.pref("stats") != "open" { c.skip_draw() }
+            return
+        },
+        _ => return,
+    }
+    update_page(mut page,move m,mut c)
+}
+
+priv fn on(mut page:Page, move event:Ui, mut c:web.Cmds<Ui>) {
+    let before = page.state.machines.len()
+    match move event {
+        .Action(msg) => update_page(mut page,move msg,mut c),
+        .Platform(raw) => platform(mut page,peek_core.json(raw),mut c),
+    }
+    if page.tiles && page.state.machines.len() != before { emit(mut c,"tiles","0") }
+}
+
+@export("bw_call")
+pub fn bw_call(op:u32,h:u64,arg:u32,input:[u8],mut out:[u8]) -> u64 {
+    let app = web.App.from("peek",initial,draw,on).listen(listen)
+    web.host.dispatch_prod(app,op,h,arg,input,mut out)
+}
+
+// Stream publishes averages. Core accepts accumulated durations.
+priv fn interval(data:std.json.Value,at:u64) -> peek_core.Tick {
+    let frames = num(data,"frames")
+    let pongs = num(data,"pongs")
+    peek_core.Tick { at,bytes_in:num(data,"received"),bytes_out:num(data,"sent"),frames,
+        rects:num(data,"rects"),host:real(data,"host_ms")*frames.to_f64(),client:real(data,"draw_ms")*frames.to_f64(),
+        rtt:real(data,"rtt_ms")*pongs.to_f64(),pongs }
+}
+
+test "averages survive a multi-frame sample" {
+    let t = interval(peek_core.json(r#"{"frames":3,"pongs":2,"host_ms":2.5,"draw_ms":4,"rtt_ms":13}"#),1000)
+    assert t.host == 7.5 && t.client == 12.0 && t.rtt == 26.0
+}
+
+/// Ignore provider data and last-seen metadata written by discovery in
+/// other tabs. A changed identity invalidates the session and its grants.
+priv fn identities_changed(before:str, after:str) -> bool {
+    let a = peek_core.elements(peek_core.json(before))
+    let b = peek_core.elements(peek_core.json(after))
+    if a.len() != b.len() { return true }
+    for i in 0u64..a.len() {
+        for k in ["id","host","token"] { if txt(a[i],k) != txt(b[i],k) { return true } }
+    }
+    false
+}
+
+priv fn captured_rule(key:str, v:std.json.Value) -> Option<std.json.Value> {
+    if peek_core.yes(v,"cancel") { return .Some(.Null) }
+    let code = txt(v,"code")
+    let raw = peek_core.string(code)
+    if key == "keyMap" { return .Some(peek_core.object([("from",raw.clone()),("to",raw.clone())])) }
+    let side = code.strip_suffix("Left") ?? code.strip_suffix("Right") ?? ""
+    if key != "key" && (side == "Control" || side == "Alt" || side == "Shift" || side == "Meta") { return .None }
+    let mods:Vec<std.json.Value> = []
+    for name in ["ctrl","alt","shift","meta"] { if peek_core.yes(v,name) { mods.push(peek_core.string(name)) } }
+    let combo = peek_core.object([("key",raw.clone()),("mods",peek_core.array(mods.view_of()))])
+    if key == "shortcuts" { return .Some(peek_core.object([("from",combo.clone()),("to",combo.clone())])) }
+    .Some(move combo)
+}
+
+test "only changes of machine identity invalidate other tabs" {
+    let a = r#"[{"id":"id","host":"desk","token":"a"}]"#
+    assert !identities_changed(a,r#"[{"id":"id","host":"desk","token":"a","name":"New"}]"#)
+    assert identities_changed(a,r#"[{"id":"id","host":"desk","token":"b"}]"#)
+    assert identities_changed(a,"[]")
+}
+
+test "capture waits for a chord but can remap a bare modifier" {
+    let ctrl = peek_core.json(r#"{"code":"ControlLeft","ctrl":true}"#)
+    assert captured_rule("shortcuts",ctrl) is .None
+    assert txt(captured_rule("keyMap",ctrl) ?? { assert false; return },"from") == "ControlLeft"
+    let chord = captured_rule("shortcuts",peek_core.json(r#"{"code":"KeyK","alt":true}"#)) ?? { assert false; return }
+    assert peek_core.field(chord,"from") == peek_core.json(r#"{"key":"KeyK","mods":["alt"]}"#)
+    assert captured_rule("key",peek_core.json(r#"{"cancel":true}"#)) is .Some(.Null)
+}

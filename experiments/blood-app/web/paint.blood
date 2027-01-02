@@ -1,0 +1,108 @@
+namespace peek_web
+
+/// The only views lent to JS live for one synchronous call. Blob and
+/// EncodedVideoChunk snapshot their input. putImageData consumes it in place.
+extern service Canvas {
+    fn begin(seq: u32, w: u32, h: u32) = "peek_begin"
+    fn bitmap(bytes: [u8], webp: bool) = "peek_bitmap"
+    fn video(bytes: [u8], reset: bool, avc: bool, w: u32, h: u32, key: bool, micros: u32) = "peek_video"
+    fn file(put: bool, slot: u32, hash: u64, x: u32, y: u32, w: u32, h: u32) = "peek_file"
+    fn ready() = "peek_ready"
+    fn recall(seq: u32) = "peek_recall"
+    fn surface(seq: u32) = "peek_surface"
+    fn copy(x: u32, y: u32, w: u32, h: u32, sx: u32, sy: u32) = "peek_copy"
+    fn reset() = "peek_reset"
+    fn tile(put: bool, x: u32, y: u32, w: u32, h: u32, sx: u32, sy: u32) = "peek_tile"
+    fn draw(x: u32, y: u32, w: u32, h: u32, index: u32) = "peek_draw"
+    fn fill(x: u32, y: u32, w: u32, h: u32, color: u32) = "peek_fill"
+    fn pixels(x: u32, y: u32, w: u32, h: u32, rgba: [u32]) = "peek_pixels"
+    fn recalled(x: u32, y: u32, w: u32, h: u32) = "peek_recalled"
+    fn done() = "peek_done"
+    fn codecs(on: bool) = "peek_codecs"
+    fn mark(x: u32, y: u32, w: u32, h: u32, codec: u32) = "peek_mark"
+}
+
+priv fn disk(t: peek_stream.Tile, put: bool) needs { Canvas } {
+    let r = t.dst
+    Canvas.file(put, t.slot.to_u32(), t.hash, r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32())
+}
+
+priv fn jobs(f: peek_stream.Frame, packet: [u8]) needs { Canvas } {
+    Canvas.begin(f.head.seq, f.head.width.to_u32(), f.head.height.to_u32())
+    for img in f.images {
+        let i = img.start
+        let end = i + img.len
+        match img.source {
+            .Jpeg => Canvas.bitmap(packet[i..end], false),
+            .Webp => Canvas.bitmap(packet[i..end], true),
+            .Spliced => Canvas.bitmap(f.jpeg.view_of()[i..end], false),
+            .Video { codec, reset, key, micros } => Canvas.video(packet[i..end], reset, codec.h264, codec.w.to_u32(), codec.h.to_u32(), key, micros),
+        }
+    }
+    if f.file_hits || f.file_puts {
+        for op in f.ops {
+            match op {
+                .Get(t) => { if t.file { disk(t, false) } },
+                .Put(t) => { if t.file { disk(t, true) } },
+                _ => {},
+            }
+        }
+    }
+    Canvas.ready()
+}
+
+priv fn tile(t: peek_stream.Tile, put: bool) needs { Canvas } {
+    let r = t.dst
+    if !t.file {
+        Canvas.tile(put, r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(),
+            (t.slot % 32 * 64).to_u32(), (t.slot / 32 * 64).to_u32())
+    } else if !put { Canvas.recalled(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()) }
+}
+
+/// The codec overlay's index for an image, in the order of codecs.js.
+priv fn painted_by(f: peek_stream.Frame, image: u64) -> u32 {
+    match f.images[image].source {
+        .Video { codec, .. } => if codec.h264 { 0 } else { 1 },
+        .Webp => if f.moving_webp { 2 } else { 3 },
+        .Jpeg | .Spliced => 3,
+    }
+}
+
+/// Runs only while the overlay is on. Copies and cached tiles decoded
+/// nothing, so they get no mark. Palette tiles join into rows.
+priv fn mark(f: peek_stream.Frame) needs { Canvas } {
+    let row = peek_stream.Rect { x: 0, y: 0, w: 0, h: 0 }
+    for op in f.ops {
+        match op {
+            .Draw { dst: r, image } => Canvas.mark(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), painted_by(f, image)),
+            .Fill { dst: r, .. } | .Pixels { dst: r, .. } => {
+                if row.w != 0 && r.y == row.y && r.h == row.h && r.x == row.x + row.w { row.w += r.w }
+                else { lossless(row); row = r }
+            },
+            _ => {},
+        }
+    }
+    lossless(row)
+}
+
+priv fn lossless(r: peek_stream.Rect) needs { Canvas } {
+    if r.w != 0 { Canvas.mark(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), 3) }
+}
+
+priv fn paint(f: peek_stream.Frame, codecs: bool) needs { Canvas } {
+    Canvas.surface(f.head.seq)
+    for op in f.ops {
+        match op {
+            .Copy { dst: r, sx, sy } => Canvas.copy(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), sx.to_u32(), sy.to_u32()),
+            .Reset => Canvas.reset(),
+            .Get(t) => tile(t, false),
+            .Put(t) => tile(t, true),
+            .Draw { dst: r, image } => Canvas.draw(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), image.to_u32()),
+            .Fill { dst: r, color } => Canvas.fill(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), color),
+            .Pixels { dst: r, start } => Canvas.pixels(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(),
+                f.pixels.view_of()[start..start + r.w * r.h]),
+        }
+    }
+    Canvas.done()
+    if codecs { mark(f) }
+}

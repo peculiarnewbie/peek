@@ -1,0 +1,14 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="favorite" android:shortcutShortLabel="@string/favorite" android:icon="@drawable/peek">
+        <intent android:action="dev.peek.app.FAVORITE" android:targetPackage="dev.peek.app" android:targetClass="dev.peach.core.PeekActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="a" android:shortcutShortLabel="@string/shortcut_a" android:icon="@drawable/peek">
+        <intent android:action="dev.peek.app.A" android:targetPackage="dev.peek.app" android:targetClass="dev.peach.core.PeekActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="b" android:shortcutShortLabel="@string/shortcut_b" android:icon="@drawable/peek">
+        <intent android:action="dev.peek.app.B" android:targetPackage="dev.peek.app" android:targetClass="dev.peach.core.PeekActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="updates" android:shortcutShortLabel="@string/updates" android:icon="@drawable/peek">
+        <intent android:action="dev.peek.app.UPDATES" android:targetPackage="dev.peek.app" android:targetClass="dev.peach.core.PeekActivity" />
+    </shortcut>
+</shortcuts>

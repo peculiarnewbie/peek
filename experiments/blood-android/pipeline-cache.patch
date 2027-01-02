@@ -1,0 +1,148 @@
+diff --git a/pkg/ui/android/host/pipeline_cache.h b/pkg/ui/android/host/pipeline_cache.h
+new file mode 100644
+index 0000000..75a5aa6
+--- /dev/null
++++ b/pkg/ui/android/host/pipeline_cache.h
+@@ -0,0 +1,50 @@
++// Keeps the driver's compiled shaders between launches, in the file BLOOD_PIPELINE_CACHE names
++// (set before the renderer is created). Without it every launch compiles them again.
++#pragma once
++#include <stdio.h>
++#include <stdlib.h>
++#include <vulkan/vulkan.h>
++
++static size_t g_pipeline_cache_loaded = 0u;
++
++static VkPipelineCache pipeline_cache_open(VkDevice device, PFN_vkCreatePipelineCache create) {
++    const char *path = getenv("BLOOD_PIPELINE_CACHE");
++    if (path == NULL || create == NULL) return VK_NULL_HANDLE;
++    void *data = NULL;
++    size_t size = 0u;
++    FILE *f = fopen(path, "rb");
++    if (f != NULL) {
++        if (fseek(f, 0, SEEK_END) == 0) {
++            const long n = ftell(f);
++            if (n > 0 && n < (8 << 20) && fseek(f, 0, SEEK_SET) == 0 && (data = malloc((size_t)n)) != NULL)
++                size = fread(data, 1u, (size_t)n, f);
++        }
++        fclose(f);
++    }
++    // The driver checks the header, and starts empty when it is another device's or driver's.
++    const VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++                                           .initialDataSize = size, .pInitialData = data };
++    VkPipelineCache cache = VK_NULL_HANDLE;
++    if (create(device, &ci, NULL, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
++    free(data);
++    g_pipeline_cache_loaded = size;
++    return cache;
++}
++
++static void pipeline_cache_save(VkDevice device, VkPipelineCache cache, PFN_vkGetPipelineCacheData get) {
++    const char *path = getenv("BLOOD_PIPELINE_CACHE");
++    size_t size = 0u;
++    if (path == NULL || cache == VK_NULL_HANDLE || get == NULL ||
++        get(device, cache, &size, NULL) != VK_SUCCESS || size == 0u || size == g_pipeline_cache_loaded) return;
++    char next[1024];
++    if ((size_t)snprintf(next, sizeof(next), "%s.new", path) >= sizeof(next)) return;
++    void *data = malloc(size);
++    if (data != NULL && get(device, cache, &size, data) == VK_SUCCESS) {
++        FILE *f = fopen(next, "wb");
++        if (f != NULL) {
++            const bool whole = fwrite(data, 1u, size, f) == size;
++            if (fclose(f) == 0 && whole && rename(next, path) == 0) g_pipeline_cache_loaded = size;
++        }
++    }
++    free(data);
++}
+diff --git a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+index d6ed4d3..2c085e8 100644
+--- a/pkg/ui/android/host/vulkan_android.c
++++ b/pkg/ui/android/host/vulkan_android.c
+@@ -61,6 +61,7 @@
+ #include "shaders_spv.h"
+ #include "shaders_card_spv.h"
+ #include "vulkan_text_android.h"
++#include "pipeline_cache.h"
+ 
+ #define BLOOD_VK_FRAMES                     2u
+ #define BLOOD_VK_INITIAL_QUADS              256u
+@@ -119,6 +120,7 @@ typedef struct VkChosenFormat {
+     X(CreateShaderModule) X(DestroyShaderModule) \
+     X(CreatePipelineLayout) X(DestroyPipelineLayout) \
+     X(CreateGraphicsPipelines) X(DestroyPipeline) \
++    X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
+     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) \
+     X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
+     X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) \
+@@ -244,6 +246,7 @@ struct BloodAndroidRenderer {
+     VkFence *images_in_flight;
+     VkRenderPass render_pass;
+     VkPipelineLayout pipeline_layout;
++    VkPipelineCache pipeline_cache;
+     VkDescriptorSetLayout pixel_layout;
+     VkDescriptorPool pixel_pool;
+     const AndroidImages *images;
+@@ -767,7 +770,7 @@ static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
+         .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = card ? r->card.layout : r->pipeline_layout, .renderPass = r->render_pass,
+     };
+     VkPipeline pipe_tmp = VK_NULL_HANDLE;
+-    rc = r->vk.CreateGraphicsPipelines(r->device, VK_NULL_HANDLE, 1u, &ci, NULL, &pipe_tmp);
++    rc = r->vk.CreateGraphicsPipelines(r->device, r->pipeline_cache, 1u, &ci, NULL, &pipe_tmp);
+     r->vk.DestroyShaderModule(r->device, frag, NULL);
+     r->vk.DestroyShaderModule(r->device, vert, NULL);
+     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+@@ -2173,6 +2176,7 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
+                 if (f->image_available != VK_NULL_HANDLE && r->vk.DestroySemaphore != NULL) r->vk.DestroySemaphore(r->device, f->image_available, NULL);
+                 if (f->cmd_pool != VK_NULL_HANDLE && r->vk.DestroyCommandPool != NULL) r->vk.DestroyCommandPool(r->device, f->cmd_pool, NULL);
+             }
++            if (r->pipeline_cache != VK_NULL_HANDLE && r->vk.DestroyPipelineCache != NULL) r->vk.DestroyPipelineCache(r->device, r->pipeline_cache, NULL);
+             if (r->vk.DestroyDevice != NULL) r->vk.DestroyDevice(r->device, NULL);
+         } else {
+ #if defined(__ANDROID__)
+@@ -2237,11 +2241,12 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
+     VkPipelineLayout layout_tmp = VK_NULL_HANDLE;
+     if (r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp) != VK_SUCCESS) goto fail;
+     r->pipeline_layout = layout_tmp;
++    r->pipeline_cache = pipeline_cache_open(r->device, r->vk.CreatePipelineCache);
+     if (!vk_recreate_swapchain(r)) goto fail;
+     if (!card_ensure_pipeline(r) && r->device_lost) goto fail;
+     JavaVM *vm = vk_copy_jvm();
+     if (vm != NULL) {
+-        BloodVkTextVk tvk = { .encoded = vk_encoded(r->view_format), .device = r->device, .mem_props = r->mem_props };
++        BloodVkTextVk tvk = { .encoded = vk_encoded(r->view_format), .device = r->device, .pipeline_cache = r->pipeline_cache, .mem_props = r->mem_props };
+ #define BLOOD_VK_COPY_TEXT_FN(s) tvk.s = r->vk.s;
+         BLOOD_VK_TEXT_FNS(BLOOD_VK_COPY_TEXT_FN)
+ #undef BLOOD_VK_COPY_TEXT_FN
+@@ -2259,6 +2264,7 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
+         }
+ #endif
+     }
++    pipeline_cache_save(r->device, r->pipeline_cache, r->vk.GetPipelineCacheData);
+     return r;
+ fail:
+     blood_vk_destroy(r);
+diff --git a/pkg/ui/android/host/vulkan_text_android.c b/pkg/ui/android/host/vulkan_text_android.c
+index 0061403..3c7d923 100644
+--- a/pkg/ui/android/host/vulkan_text_android.c
++++ b/pkg/ui/android/host/vulkan_text_android.c
+@@ -429,7 +429,7 @@ BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
+     };
+ 
+     VkPipeline pipe_tmp = VK_NULL_HANDLE;
+-    rc = vk->CreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1u, &pci, NULL, &pipe_tmp);
++    rc = vk->CreateGraphicsPipelines(vk->device, vk->pipeline_cache, 1u, &pci, NULL, &pipe_tmp);
+     vk->DestroyShaderModule(vk->device, frag, NULL);
+     vk->DestroyShaderModule(vk->device, vert, NULL);
+     if (rc != VK_SUCCESS) {
+diff --git a/pkg/ui/android/host/vulkan_text_android.h b/pkg/ui/android/host/vulkan_text_android.h
+index 4cb0bb3..c6401dd 100644
+--- a/pkg/ui/android/host/vulkan_text_android.h
++++ b/pkg/ui/android/host/vulkan_text_android.h
+@@ -56,6 +56,7 @@ typedef struct BloodVkText BloodVkText;
+ 
+ typedef struct BloodVkTextVk {
+     VkDevice device;
++    VkPipelineCache pipeline_cache;
+     bool encoded;
+     VkPhysicalDeviceMemoryProperties mem_props;
+ #define BLOOD_VK_TEXT_FIELD(s) PFN_vk##s s;

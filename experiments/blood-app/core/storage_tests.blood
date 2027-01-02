@@ -1,0 +1,173 @@
+namespace peek_core
+
+priv fn restored(values: Vec<(str,str)>) -> State {
+    let s = State {}
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:values.clone(),path:"/",search:"",hash:"" })
+    s
+}
+
+priv fn saved_value(effects: Vec<Effect>, key: str) -> str {
+    for effect in effects {
+        if effect is .Save(name,body) && name == "peek-$key" { return body.expose() }
+    }
+    assert false
+    ""
+}
+
+priv const MIXED: str = r#"[{"id":"a1","name":"A","host":"a.x.ts.net","token":"t1","added":1},{"id":"b1","name":"B","host":"desk","token":"t2","added":2}]"#
+
+test "forgetting a usable machine preserves the entire other record" {
+    let s = restored([("peek-machines",MIXED.clone())])
+    assert s.machines.len() == 1 && s.slots.len() == 2
+    for e in update(mut s,.Probe) { if e is .Http(r) { assert r.host == "a.x.ts.net" } }
+    let _ = update(mut s,.Forget("a1"))
+    let effects = update(mut s,.Confirm(s.confirm_id,true))
+    assert json(saved_value(effects,"machines")) == json(r#"[{"id":"b1","name":"B","host":"desk","token":"t2","added":2}]"#)
+    let .Unavailable(saved) = s.slots[0] else { assert false; return }
+    let _ = update(mut s,.DropSaved(saved.key))
+    let dropped = update(mut s,.Confirm(s.confirm_id,true))
+    assert saved_value(dropped,"machines") == "[]"
+}
+
+test "duplicates and future ids retain their original positions across discovery" {
+    let raw = r#"[{"id":"a","name":"A","host":"a.x","token":"one"},{"id":"a","name":"B","host":"b.x","token":"two","extra":[1,2]},{"id":"?","name":"C","host":"c.x","token":"three"},{"id":"d","name":"D","host":"d.x","token":"four"}]"#
+    let s = restored([("peek-machines",raw.clone())])
+    assert s.machines.len() == 2
+    let out = answer(mut s,s.machines[0].probe,r#"{"id":"a","protocol":4,"version":"2"}"#)
+    let list = elements(json(saved_value(out,"machines")))
+    let input = elements(json(raw))
+    assert list.len() == 4 && list[1] == input[1] && list[2] == input[2]
+    assert text(list[0],"version") == "2" && text(list[3],"id") == "d"
+}
+
+test "pins retain filtered provider names for other machines" {
+    let s = restored([("peek-machines",MIXED.clone()),("peek-toolbar-pins",r#"{"b1":["ok","bad/name"],"outside":["other"]}"#)])
+    let out = update(mut s,.Provider(.Pin("a1","jobs",true)))
+    let pins = json(saved_value(out,"toolbar-pins"))
+    assert field(pins,"b1") == json(r#"["ok"]"#) && field(pins,"outside") == json(r#"["other"]"#)
+}
+
+test "cached cards keep orphan providers and unknown item fields while dropping media" {
+    let s = restored([("peek-machines",MIXED.clone()),("peek-cards",r#"{"a1":{"future.app":{"items":[{"kind":"text","text":"live"}]}},"outside":{"jobs":{"items":[{"kind":"text","text":"last","future":7},{"kind":"thumbnail","jpeg":"xxx"}]}}}"#)])
+    let out: Vec<Effect> = []
+    save_cards(s,mut out)
+    let cards = json(saved_value(out,"cards"))
+    assert has(field(cards,"a1"),"future.app")
+    assert field(field(field(cards,"outside"),"jobs"),"items") == json(r#"[{"kind":"text","text":"last","future":7}]"#)
+}
+
+test "hourly check pruning retains unavailable machines and drops forgotten ids" {
+    let s = restored([("peek-machines",MIXED.clone()),("peek-update-checks",r#"{"gone":11,"b1":22}"#)])
+    let out = answer(mut s,s.machines[0].probe,r#"{"id":"a1","protocol":4}"#)
+    let checks = json(saved_value(out,"update-checks"))
+    assert !has(checks,"gone") && field(checks,"b1") == number(22) && field(checks,"a1") == number(12345678)
+}
+
+test "editing a preset keeps cleaned partial presets and other machine settings" {
+    let s = restored([("peek-presets",r#"[{"name":" My preset ","values":{"quality":"high","bad":3}}]"#),
+        ("peek-settings",r#"{"all":{"soft":true},"machines":{"b1":{"fps":15,"other":1}}}"#)])
+    let out = update(mut s,.Preset("Second",false))
+    let entries = elements(json(saved_value(out,"presets")))
+    assert entries.len() == 2 && text(entries[0],"name") == "My preset"
+    assert field(entries[0],"values") == json(r#"{"quality":"high"}"#)
+    let changes = update(mut s,.Change("","fps",number(30)))
+    let layers = json(saved_value(changes,"settings"))
+    assert field(field(layers,"machines"),"b1") == json(r#"{"fps":15}"#) && yes(field(layers,"all"),"soft")
+}
+
+test "raw preferences keep the exact key, casing and unrelated values" {
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"] {
+        let s = restored([("peek-$k","Existing"),("peek-shortcut-a","b1")])
+        assert s.pref(k) == "Existing"
+        let effects = update(mut s,.Preference(k.clone(),"New"))
+        assert saved_value(effects,k) == "New" && s.pref("shortcut-a") == "b1"
+    }
+}
+test "Stats clips only for display, ignores foreign drags and selects a right-aligned rate" {
+    let s = restored([("peek-stats-pos",r#"{"x":510,"y":600}"#)])
+    let _ = update(mut s,.Chart(.Resize { width:360.0,height:480.0,panel:280.0 }))
+    assert s.chart.position.x == 80.0 && s.chart.position.y == 446.0
+    let _ = update(mut s,.Chart(.Resize { width:1440.0,height:900.0,panel:320.0 }))
+    assert s.chart.position.x == 510.0 && s.chart.position.y == 600.0
+    let _ = update(mut s,.Chart(.Start(4,520.0,610.0)))
+    let _ = update(mut s,.Chart(.Move(4,32.0,45.0)))
+    assert update(mut s,.Chart(.End(3))).is_empty()
+    let out = update(mut s,.Chart(.End(4)))
+    assert field(json(saved_value(out,"stats-pos")),"x").as_f64() == .Some(22.0)
+    s.stats.rate = [2.0,1300.0]
+    let _ = update(mut s,.Chart(.Hover(333.0,334.0)))
+    assert rate_chart(s).selected == .Some(1) && rate_chart(s).max == 1536.0
+    let _ = update(mut s,.Chart(.Hover(100.0,334.0)))
+    assert rate_chart(s).selected is .None
+}
+
+priv const PAIR: str = r#"[{"id":"a1","name":"A","host":"a.x.ts.net","token":"t1","added":1},{"id":"b1","name":"B","host":"b.x.ts.net","token":"t2","added":2}]"#
+
+priv fn saved_screen(path: str, values: Vec<(str,str)>) -> State {
+    let s = State {}
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:values.clone(),path:path.clone(),search:"",hash:"" })
+    s
+}
+
+priv fn welcome(mut s: State, audio: bool) -> Vec<Effect> {
+    update(mut s,.Desktop(s.desktop.session,.Welcome { monitor:0,monitors:[(800,600)],view_only:false,clipboard:true,audio }))
+}
+
+/// How often these effects turn the stream's audio on and off.
+priv fn audio_commands(effects: Vec<Effect>) -> (u64,u64) {
+    let on: u64 = 0
+    let off: u64 = 0
+    for e in effects { if e is .Stream(_,.Audio(v)) { if v { on += 1 } else { off += 1 } } }
+    (on,off)
+}
+
+test "audio starts muted and a choice survives a reconnect and a refresh" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone())])
+    assert audio_commands(welcome(mut s,true)) == (0,0) && !s.desktop.audio && s.desktop.audio_available
+    let on = update(mut s,.Control(.Audio))
+    assert saved_value(on,"audio:a1") == "1" && audio_commands(on) == (1,0)
+    // The socket drops and returns within one session.
+    let _ = update(mut s,.Desktop(s.desktop.session,.Lost(1)))
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+    // Retry starts a new session.
+    let _ = update(mut s,.Control(.Retry))
+    assert !s.desktop.audio
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+    // A refresh starts from storage alone.
+    let fresh = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    assert audio_commands(welcome(mut fresh,true)) == (1,0) && fresh.desktop.audio
+    let off = update(mut fresh,.Control(.Audio))
+    assert off.any { e => e is .Remove("peek-audio:a1") } && audio_commands(off) == (0,1)
+    let _ = update(mut fresh,.Control(.Retry))
+    assert audio_commands(welcome(mut fresh,true)) == (0,0) && !fresh.desktop.audio
+}
+
+test "a host without audio stays silent and keeps the saved choice" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    let hello = welcome(mut s,false)
+    assert audio_commands(hello) == (0,0) && !s.desktop.audio && !s.desktop.audio_available
+    assert !(hello.any { e => e is .Remove("peek-audio:a1") })
+    assert update(mut s,.Control(.Audio)).is_empty() && s.pref("audio:a1") == "1"
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+}
+
+test "audio is remembered per machine and forgotten with it" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    let _ = welcome(mut s,true)
+    let _ = update(mut s,.Go("/screen/b"))
+    assert audio_commands(welcome(mut s,true)) == (0,0) && !s.desktop.audio
+    let _ = update(mut s,.Go("/screen/a"))
+    assert audio_commands(welcome(mut s,true)) == (1,0)
+    let _ = update(mut s,.Forget("a1"))
+    let gone = update(mut s,.Confirm(s.confirm_id,true))
+    assert gone.any { e => e is .Remove("peek-audio:a1") } && s.pref("audio:a1").is_empty()
+}
+
+test "a machine's own page remembers audio too" {
+    let s = State.new(.Direct,false,"http://192.168.0.2:9182","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-token","key"),("peek-audio:own","1")],path:"/",search:"",hash:"" })
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+}

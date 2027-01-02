@@ -1,0 +1,73 @@
+/// Text measured with the browser's own fonts, in place of ui.web's fixed 7/13 em for every
+/// character. The page measures each character once and passes the table in; the painter breaks
+/// lines with the same table (web-text.patch), so both agree on where they break. No kerning, no
+/// ligatures, and one width for everything past ASCII: measuring Latin-1 too took 37 ms at every start.
+namespace peek_ui
+
+const CODES: u64 = 95u64
+
+/// Widths in em: seven faces of the characters 32 to 126.
+pub struct WebText { pub em: Vec<f32> = [] }
+
+@export("set_advances")
+pub fn set_advances(handle: u64, table: [f32]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let em: Vec<f32> = Vec.with_capacity<f32>(table.len())
+    for i in 0u64..table.len() { em.push(table[i]) }
+    s.surface.text = WebText { em }
+    true
+}
+
+priv fn pt(font: ui.Font) -> f32 { font.effective_scale() * 13.0 }
+
+/// The width of the character whose first byte is `at`, in em. Zero for the bytes after it.
+priv fn width(t: WebText, face: u8, bytes: Vec<u8>, at: u64) -> f32 {
+    let b = bytes[at]
+    if !ui.utf8_is_lead(b) { return 0.0 }
+    if b >= 127u8 { return if b >= 0xe3u8 { 1.0 } else { 0.6 } }
+    let code = b.to_u64()
+    let ix = face.to_u64() * CODES + code - 32u64
+    if code < 32u64 || ix >= t.em.len() { 0.0 } else { t.em[ix] }
+}
+
+priv fn metrics(font: ui.Font, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let sc = font.effective_scale()
+    font.set_lines(ui.engine.GlyphMetrics { w, h: 16.0 * sc * lines.to_f32(), base: 12.0 * sc, cap: 9.0 * sc }, lines)
+}
+
+impl ui.engine.TextSystem for WebText {
+    fn line(t: WebText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let sum: f32 = 0.0
+        for i in at.to_u64()..at.to_u64() + len.to_u64() { sum += width(t, font.face, bytes, i) }
+        metrics(font, sum * pt(font), 1u64)
+    }
+    fn wrap(t: WebText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let size = pt(font)
+        let fit = width + 0.05
+        let lines: u64 = 1u64
+        let widest: f32 = 0.0
+        let x: f32 = 0.0      // the line up to the last word that fits
+        let gap: f32 = 0.0    // the spaces after it
+        let word: f32 = 0.0
+        let end = at.to_u64() + len.to_u64()
+        for i in at.to_u64()..end + 1u64 {
+            let c = if i < end { bytes[i] } else { 10u8 }
+            if c != 32u8 && c != 10u8 {
+                word += peek_ui.width(t, font.face, bytes, i) * size
+                continue
+            }
+            if x > 0.0 && word > 0.0 && x + gap + word > fit {
+                widest = std.num.max<f32>(widest, x)
+                lines += 1u64
+                x = word
+            } else if word > 0.0 { x = x + gap + word }
+            if word > 0.0 { gap = 0.0 }
+            word = 0.0
+            if c == 32u8 { gap += peek_ui.width(t, font.face, bytes, i) * size }
+            else if i < end { widest = std.num.max<f32>(widest, x); lines += 1u64; x = 0.0; gap = 0.0 }
+        }
+        metrics(font, std.num.max<f32>(widest, x), lines)
+    }
+    fn empty(_t: WebText, font: ui.Font) -> ui.engine.GlyphMetrics { metrics(font, 0.0, 1u64) }
+}

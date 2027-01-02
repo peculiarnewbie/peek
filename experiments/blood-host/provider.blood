@@ -1,0 +1,831 @@
+/// One provider: a program beside the host, spoken to over its standard input
+/// and output (pipe.blood), and started again when it ends. As the core's end
+/// of src/provider.rs, but its pipes go through the server's poller.
+namespace peek.provider
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+/// How long before one that ended is started again: at first, and at most,
+/// while it keeps ending.
+const RESTART_FIRST: u64 = SECOND
+const RESTART_MAX: u64 = 60 * SECOND
+const KEEP_LOG: u64 = 40
+/// Lines of each run's stderr that go to the host's log too.
+const TO_LOG: u64 = 20
+const MAX_LINE: u64 = 1000
+pub const MAX_ABOUT: u64 = 4096
+/// Read from it at a time, before others have their turn.
+const TURN: u64 = 1 << 20
+/// Waiting for it to read: more, and it never will.
+const MAX_WAITING: u64 = 32 << 20
+const OFFER_FOR: u64 = 60 * SECOND
+const WATCH_PAGE: str = "{\"t\":\"view\",\"place\":\"page\"}"
+
+/// A program to start: the command and its arguments, the folder it starts
+/// in, and what it is told in its environment.
+pub struct Program {
+    words: Vec<str>
+    dir: str = ""
+    env: Vec<(str, str)>
+}
+
+struct Channel {
+    id: u64
+    /// What opens this channel again as it is now: what the provider last
+    /// sent as `STATE`.
+    open: Vec<u8>
+    /// It asked to be shown the page, and has no `STATE`: ask again.
+    watch: bool
+}
+
+struct Offer {
+    id: str
+    path: str
+    name: str
+    until: u64
+}
+
+/// What a provider said, for the connection on a channel.
+pub enum Said {
+    Text { channel: u64, payload: Vec<u8> }
+    Binary { channel: u64, payload: Vec<u8> }
+}
+
+/// What it last announced, as it came: `about` has only what could be used.
+pub enum Heard {
+    Nothing
+    TooLarge { bytes: u64 }
+    Said { payload: Vec<u8> }
+}
+
+pub struct Link {
+    name: str
+    heard: Heard = .Nothing
+    /// Every line of its stderr goes to the host's log: somebody works on it.
+    loud: bool = false
+    /// Which installation it is of: a page's ticket and a watch are good for one only.
+    installation: str
+    priv program: Program
+    priv view_only: bool
+    /// Its process, or 0; when it ends, `ended_fd` can be read (Linux) or `win_proc` polled (Windows).
+    priv pid: i32 = 0
+    console: u32 = 0
+    priv win_proc: u64 = 0
+    priv ended_fd: i32 = -1
+    priv to: i32 = -1
+    priv from: i32 = -1
+    priv err: i32 = -1
+    priv inbox: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+    /// The poller watches for room to write.
+    priv waiting: bool = false
+    /// Its first output was a message.
+    priv spoke: bool = false
+    priv line: std.bytes.Bytes
+    priv lines: u64 = 0
+    priv channels: Vec<Channel>
+    priv offers: Vec<Offer>
+    /// What it says of itself, less what is only for the host, as the inside
+    /// of a JSON object. None until it says it.
+    about: Option<str> = .None
+    /// The folder of its own page, or empty.
+    page: str = ""
+    /// Declared cross-machine operations, if any.
+    remote: Option<peek.operations.RemoteSpec> = .None
+    /// It wants to know when the screen is watched.
+    priv wants_screen: bool = false
+    priv started_at: u64 = 0
+    priv retry_at: u64 = 0
+    priv wait: u64 = RESTART_FIRST
+    starts: u64 = 0
+    /// How it last ended, or why it could not start.
+    ended: str = ""
+    log: Vec<str>
+}
+
+pub fn Link.new(name: str, installation: str, move program: Program, view_only: bool) -> Link {
+    Link {
+        name: name.clone(), installation: installation.clone(), program: move program, view_only, inbox: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), channels: [], offers: [], log: [],
+    }
+}
+
+pub fn Link.running(l: Link) -> bool { l.pid != 0 || l.win_proc != 0 }
+
+/// Whether one of its descriptors is `fd`.
+pub fn Link.has(l: Link, fd: i32) -> bool { fd >= 0 && (fd == l.from || fd == l.to || fd == l.err || fd == l.ended_fd) }
+
+/// How long ago it was last started, if it has been.
+pub fn Link.started_for(l: Link, now: u64) -> Option<u64> {
+    if l.starts > 0 && now >= l.started_at { .Some(now - l.started_at) } else { .None }
+}
+
+/// When it is to be started, if it is not running.
+pub fn Link.due_at(l: Link) -> Option<u64> { if !l.running() { .Some(l.retry_at) } else { .None } }
+
+fn Link.note(mut l: Link, line: str, aloud: bool) needs { std.sys.Stdio } {
+    if aloud { std.sys.Stdio.eprintln("peek: ${l.name}: $line") }
+    if l.log.len() >= KEEP_LOG { let _ = try l.log.remove(0) }
+    l.log.push(line.clone())
+}
+
+priv fn close(mut poll: std.sys.Poller, mut fd: i32) needs { std.sys.Poll, std.os.Libc } {
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.os.close(std.os.from_raw(fd)) ?? ()
+    fd = -1
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> { b.to_vec() }
+
+// ------------------------------------------------------------------- process
+
+/// The environment as `NAME=value`, with `more` in place of what it had.
+fn environment(had: Vec<str>, more: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in had {
+        let replaced = false
+        for m in more { if e.starts_with("${m.0}=") { replaced = true } }
+        if !replaced { out.push(e.clone()) }
+    }
+    for m in more { out.push("${m.0}=${m.1}") }
+    out
+}
+
+fn pipes(mut ends: Vec<i32>) needs { peek.sys.C } fails { std.os.Errno } {
+    for _ in 0..3u64 {
+        let (r, w) = peek.sys.pipe()?
+        ends.push(r)
+        ends.push(w)
+    }
+}
+
+/// Start `p` with pipes for its input, output and errors: its process, and our ends.
+fn spawn(p: Program, view_only: bool) -> (i32, i32, i32, i32) needs { std.sys.ProcSys, std.os.Libc, peek.sys.C } fails { std.os.Errno } {
+    let ends: Vec<i32> = []
+    let started = try {
+        pipes(mut ends)?
+        spawn_on(p, view_only, ends)?
+    }
+    for i in 0..ends.len() {
+        let ours = i == 1 || i == 2 || i == 4
+        if !ours || started is .Err(_) { std.os.close(std.os.from_raw(ends[i])) ?? () }
+    }
+    match started {
+        .Ok(pid) => (pid, ends[1], ends[2], ends[4]),
+        .Err(e) => fail e,
+    }
+}
+
+fn spawn_on(p: Program, view_only: bool, ends: Vec<i32>) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: 38 } }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    let bad: i32 = 0
+    for d in [(ends[0], 0i32), (ends[3], 1), (ends[5], 2)] { if bad == 0 { bad = std.sys.ProcSys.actions_dup(mut actions, d.0, d.1) } }
+    if bad == 0 && p.dir.len() > 0 { bad = std.sys.actions_dir(mut actions, p.dir) }
+    // It must end like any program when nobody reads it, which we do not.
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let pipes = std.sys.SigSet { words: [0; 16] }
+    pipes.words[0] = 1u64 << 12
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipes)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF)
+    let more = p.env.clone()
+    if view_only { more.push(("PEEK_VIEW_ONLY", "1")) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let started = try std.sys.ProcSys.spawn_attrs(mut pid, p.words[0], .Some(actions), .Some(attrs), p.words, environment(std.sys.inherited_env(), more))
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    match started {
+        .Err(e) => fail e,
+        .Ok(code) => { if code != 0 { bad = code } },
+    }
+    if bad != 0 { fail std.os.Errno { code: bad } }
+    pid.value
+}
+
+/// Start it, and open on it every channel that is open already. `token` tells
+/// the poller's events of a provider from others.
+pub fn Link.start(mut l: Link, mut poll: std.sys.Poller, token: u64, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
+    l.started_at = now
+    if std.os.target() is .Windows {
+        let cmdline = peek.win.format_cmdline(l.program.words)
+        let extra = std.bytes.Bytes.new()
+        for e in l.program.env {
+            if e.0.contains("\x00") || e.1.contains("\x00") { continue }
+            extra.push_str("${e.0}=${e.1}")
+            extra.push_byte(0)
+        }
+        if l.view_only { extra.push_bytes(b"PEEK_VIEW_ONLY=1\x00") }
+        let h = if l.console != 0 { peek.win.Win.console_spawn(cmdline, l.console) } else { peek.win.Win.proc_spawn(cmdline, l.program.dir, extra) }
+        if h == 0 {
+            l.ended = "cannot start: ${l.program.words[0]}"
+            l.note(l.ended.clone(), true)
+            l.later(now)
+            return
+        }
+        l.win_proc = h
+        l.heard = .Nothing
+        l.starts += 1
+        l.replay()
+        return
+    }
+    let spawned = try spawn(l.program, l.view_only)
+    match spawned {
+        .Err(e) => {
+            l.ended = if e.code == std.os.ENOENT { "cannot start: there is no ${l.program.words[0]}" } else { "cannot start (errno ${e.code})" }
+            l.note(l.ended.clone(), true)
+            l.later(now)
+            return
+        },
+        .Ok(got) => {
+            l.pid = got.0
+            l.to = got.1
+            l.from = got.2
+            l.err = got.3
+        },
+    }
+    l.heard = .Nothing
+    l.starts += 1
+    if std.os.target() is .Linux {
+        l.ended_fd = peek.sys.C.pidfd_open(l.pid, 0) ?? -1
+        for fd in [l.to, l.from, l.err] { std.os.fcntl_nonblocking(fd, true) ?? () }
+    }
+    for fd in [l.from, l.err, l.ended_fd] {
+        if fd >= 0 { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token | fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? () }
+    }
+    l.replay()
+}
+
+fn Link.replay(mut l: Link) {
+    for c in l.channels {
+        peek.pipe.push(mut l.out, peek.pipe.OPEN, c.id, c.open)
+        if c.watch { peek.pipe.push(mut l.out, peek.pipe.TEXT, c.id, WATCH_PAGE) }
+    }
+}
+
+pub fn Link.change_console(mut l: Link, session: u32) {
+    l.console = session
+    l.wait = 0
+    l.retry_at = 0
+}
+
+/// Quickly after a long run; ever more slowly while it keeps failing.
+fn Link.later(mut l: Link, now: u64) {
+    l.wait = if now > l.started_at + RESTART_MAX { RESTART_FIRST } else { std.num.min(std.num.max(RESTART_FIRST, l.wait * 2), RESTART_MAX) }
+    l.retry_at = now + l.wait
+}
+
+/// Its process is gone, or no longer ours to talk to.
+fn Link.detach(mut l: Link, mut poll: std.sys.Poller) needs { std.sys.Poll, std.os.Libc, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if l.win_proc != 0 {
+            peek.win.Win.proc_close(l.win_proc, 0)
+            l.win_proc = 0
+        }
+    } else {
+        close(mut poll, mut l.to)
+        close(mut poll, mut l.from)
+        close(mut poll, mut l.err)
+        close(mut poll, mut l.ended_fd)
+        l.pid = 0
+    }
+    l.waiting = false
+    l.spoke = false
+    l.lines = 0
+    l.inbox.clear()
+    l.out.clear()
+    l.line.clear()
+    l.about = .None
+    l.page = ""
+    l.remote = .None
+    l.wants_screen = false
+}
+
+/// End it for good.
+pub fn Link.stop(mut l: Link, mut poll: std.sys.Poller) needs { std.sys.ProcSys, std.sys.Poll, std.os.Libc, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if l.win_proc != 0 {
+            peek.win.Win.proc_close(l.win_proc, if l.console != 0 { 2 } else { 1 })
+            l.win_proc = 0
+        }
+    } else if l.pid != 0 {
+        let _ = std.sys.ProcSys.kill(l.pid, std.sys.SIGKILL)
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(l.pid, mut status, 0)
+    }
+    l.detach(mut poll)
+    l.retry_at = std.u64.MAX
+}
+
+fn how(status: i32) -> str { if status & 0x7f == 0 { "exited (exit status: ${status >> 8 & 0xff})" } else { "exited (signal: ${status & 0x7f})" } }
+
+/// Poll a Windows provider's pipes and exit status on each event-loop turn.
+pub fn Link.poll_win(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: u64, mut said: Vec<Said>)
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
+    if !(std.os.target() is .Windows) || l.win_proc == 0 { return }
+    // A provider can write its last reply and exit between checking the
+    // pipe and checking its handle. Observe exit before draining the pipes.
+    let code = peek.win.Win.proc_poll_exit(l.win_proc)
+    let ebuf: Vec<u8> = Vec.zeroed_u8(8192)
+    for _ in 0..8u64 {
+        let n = peek.win.Win.proc_read_err(l.win_proc, mut ebuf)
+        if n <= 0 { break }
+        for b in ebuf.view_of()[..n.to_u64()] {
+            if b != 10 {
+                if b != 13 && l.line.len() < MAX_LINE { l.line.push_byte(b) }
+                continue
+            }
+            l.end_line()
+        }
+    }
+    let taken: u64 = 0
+    let over = false
+    while taken < TURN {
+        let old = l.inbox.len()
+        l.inbox.resize(old + 65536, 0)
+        let got = peek.win.Win.proc_read_out(l.win_proc, mut l.inbox.slice_mut(old, old + 65536))
+        if got <= 0 {
+            l.inbox.truncate(old)
+            if got == -2 { over = true }
+            break
+        }
+        l.inbox.truncate(old + got.to_u64())
+        taken += got.to_u64()
+    }
+    let at: u64 = 0
+    let bad = false
+    while true {
+        match peek.pipe.next(l.inbox, mut at) {
+            .Message(m) => { l.spoke = true; l.receive(m, watched, now, mut said) },
+            .Partial => break,
+            .Bad => { bad = true; break },
+        }
+    }
+    if bad || (over && !l.spoke && l.inbox.len() > 0) {
+        let began = std.text.from_utf8_lossy(l.inbox.view_range(at, std.num.min(l.inbox.len(), at + 64)))
+        l.note("its output is not peek messages, so peek stopped reading it. It began ${std.json.encode(began)}.", true)
+    }
+    l.inbox.consume(at)
+    if (code >= 0 && taken < TURN) || bad {
+        l.end_line()
+        l.detach(mut poll)
+        l.ended = "exited (exit status: $code)"
+        l.note(l.ended.clone(), true)
+        l.later(now)
+    }
+}
+
+/// One of its descriptors has something, or room. What it said for others is
+/// added to `said`. `watched`: somebody is looking at the screen.
+pub fn Link.moved(mut l: Link, mut poll: std.sys.Poller, fd: i32, watched: bool, now: u64, mut said: Vec<Said>)
+    needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
+    if std.os.target() is .Windows { return }
+    if fd == l.err { l.read_errors(mut poll) }
+    if fd == l.from { l.read(mut poll, watched, now, mut said) }
+    if fd == l.ended_fd {
+        // What it wrote last is still there to read.
+        l.read_errors(mut poll)
+        l.read(mut poll, watched, now, mut said)
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(l.pid, mut status, 0)
+        l.detach(mut poll)
+        l.ended = how(status.value)
+        l.note(l.ended.clone(), true)
+        l.later(now)
+    }
+}
+
+/// Its stderr, a line at a time into its log. Always read, so that it never
+/// waits on a full pipe.
+fn Link.read_errors(mut l: Link, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+    if l.err < 0 { return }
+    let buf: Vec<u8> = Vec.zeroed_u8(16384)
+    for _ in 0..16u64 {
+        let got = try std.os.Libc.read(l.err, mut buf)
+        let n: u64 = if got is .Ok(n) { n.to_u64() } else { 0 }
+        for b in buf.view_of()[..n] {
+            if b != 10 {
+                if l.line.len() < MAX_LINE { l.line.push_byte(b) }
+                continue
+            }
+            l.end_line()
+        }
+        if n == 0 {
+            if !(got is .Err(_)) {
+                l.end_line()
+                close(mut poll, mut l.err)
+            }
+            return
+        }
+    }
+}
+
+fn Link.end_line(mut l: Link) needs { std.sys.Stdio } {
+    let text = std.text.from_utf8_lossy(l.line).trim().clone()
+    l.line.clear()
+    if text.len() == 0 { return }
+    l.lines += 1
+    if l.lines == TO_LOG + 1 && !l.loud { std.sys.Stdio.eprintln("peek: ${l.name}: (more on stderr: see its Plugins page)") }
+    l.note(text, l.loud || l.lines <= TO_LOG)
+}
+
+// ------------------------------------------------------------------ messages
+
+fn Link.read(mut l: Link, mut poll: std.sys.Poller, watched: bool, now: u64, mut said: Vec<Said>)
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc } {
+    if l.from < 0 { return }
+    let over = false
+    let taken: u64 = 0
+    while taken < TURN {
+        let old = l.inbox.len()
+        l.inbox.resize(old + 65536, 0)
+        let got = try std.os.Libc.read(l.from, mut l.inbox.slice_mut(old, old + 65536))
+        let n: u64 = if got is .Ok(n) { n.to_u64() } else { 0 }
+        l.inbox.truncate(old + n)
+        taken += n
+        if n < 65536 {
+            over = n == 0 && got is .Ok(_)
+            break
+        }
+    }
+    let at: u64 = 0
+    let bad = false
+    while true {
+        match peek.pipe.next(l.inbox, mut at) {
+            .Message(m) => {
+                l.spoke = true
+                l.receive(m, watched, now, mut said)
+            },
+            .Partial => break,
+            .Bad => {
+                bad = true
+                break
+            },
+        }
+    }
+    // Text on stdout (a banner, a print left in) reads as a length far too
+    // large, or ends midway without a whole message.
+    if bad || (over && !l.spoke && l.inbox.len() > 0) {
+        let began = std.text.from_utf8_lossy(l.inbox.view_range(at, std.num.min(l.inbox.len(), at + 64)))
+        l.note("its output is not peek messages, so peek stopped reading it. It began ${std.json.encode(began)}. A provider writes only framed messages to stdout (docs/providers.md), and anything else to stderr.", true)
+    }
+    l.inbox.consume(at)
+    if bad || over {
+        close(mut poll, mut l.from)
+        l.inbox.clear()
+    }
+}
+
+fn Link.receive(mut l: Link, m: peek.pipe.Message, watched: bool, now: u64, mut said: Vec<Said>) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    let channel = m.channel
+    match m.kind {
+        3 => { if l.is_open(channel) { said.push(.Text { channel, payload: m.payload.clone() }) } },
+        4 => { if l.is_open(channel) { said.push(.Binary { channel, payload: m.payload.clone() }) } },
+        5 => for c in mut l.channels {
+            if c.id == channel {
+                c.open = m.payload.clone()
+                c.watch = false
+            }
+        },
+        6 => l.note(std.text.from_utf8_lossy(m.payload), true),
+        7 => {
+            l.heard = if m.payload.len() > MAX_ABOUT { .TooLarge { bytes: m.payload.len() } } else { .Said { payload: m.payload.clone() } }
+            if m.payload.len() <= MAX_ABOUT {
+                let had = l.wants_screen
+                let said_of = std.json.Cursor.new(m.payload)
+                let read = try l.describe(mut said_of)
+                if read is .Err(_) { l.note("what it says of itself is not a JSON object", true) }
+                if l.wants_screen && !had { l.screen(watched) }
+            }
+        },
+        8 => { if l.is_open(channel) { said.push(.Text { channel, payload: owned(l.offer(m.payload, now)) }) } },
+        _ => {},
+    }
+}
+
+/// Take in what it says of itself: what clients may read, and what is for us.
+fn Link.describe(mut l: Link, mut m: std.json.Cursor) needs { std.sys.Stdio, std.sys.Fs } fails { std.json.Bad } {
+    let out = ""
+    let page = ""
+    let screen = false
+    let remote: Option<peek.operations.RemoteSpec> = .None
+    while m.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "page" {
+            page = f.value.as_str()?
+        } else if key == "events" {
+            let ev = f.value
+            while ev.next_elem()? is .Some(e) { if e.as_str()? == "screen" { screen = true } }
+        } else if key == "remote" {
+            remote = peek.operations.RemoteSpec.parse(l.installation, f.value)
+        } else if key != "frame" && key != "name" {
+            if out.len() > 0 { out.push(",") }
+            out.push("${std.json.encode(key)}:${std.text.from_utf8_lossy(f.value.raw()?)}")
+        }
+    }
+    if l.name == "files" || l.name == "processes" {
+        page = "builtin:${l.name}"
+    } else if page.len() > 0 {
+        // Named relative to the folder it runs in, which is not ours.
+        if !page.starts_with("/") && l.program.dir.len() > 0 {
+            if std.os.target() is .Windows {
+                if !std.path.is_abs_in(.Windows, page) { page = std.path.join_in(.Windows, l.program.dir, page) }
+            } else { page = "${l.program.dir}/$page" }
+        }
+        // It may be a link to one.
+        let st = try std.sys.Fs.stat(std.sys.Fs.resolve(page) ?? page.clone())
+        if !(st is .Ok(s) && s.kind == .Dir) {
+            l.note("its page, $page, is not a folder, so it has none", true)
+            page = ""
+        }
+    }
+    l.about = .Some(out)
+    l.page = page
+    l.remote = move remote
+    l.wants_screen = screen
+}
+
+/// A file it offers the client on a channel: a link that downloads it once.
+/// Which files is its own business: it runs as our user, and could send the
+/// bytes itself.
+fn Link.offer(mut l: Link, payload: [u8], now: u64) -> str needs { std.sys.Random, std.sys.Fs } {
+    let ask = std.json.Cursor.new(payload)
+    let mark = "null"
+    if (try ask.opt_field("ref")) is .Ok(.Some(r)) && (try r.raw()) is .Ok(raw) { mark = std.text.from_utf8_lossy(raw) }
+    let path = (try ask.str_or("path", "")).ok() ?? ""
+    let size: u64 = 0
+    let why = "no path"
+    if path.len() > 0 {
+        why = "not a file"
+        if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind == .File {
+            why = ""
+            size = s.len
+        }
+    }
+    let id = std.enc.hex_str(std.sys.Random.bytes(24) ?? [])
+    if why.len() == 0 && id.len() == 0 { why = "no link" }
+    if why.len() > 0 { return "{\"t\":\"file\",\"ref\":$mark,\"error\":\"$why\"}" }
+    let name = (try ask.str_or("name", "")).ok() ?? ""
+    if name.len() == 0 {
+        if std.os.target() is .Windows {
+            name = std.path.file_name_in(.Windows, path) ?? "download"
+        } else {
+            let parts = path.split("/")
+            name = parts[parts.len() - 1].clone()
+        }
+    }
+    l.offers.retain({ o => o.until > now })
+    l.offers.push(Offer { id: id.clone(), path, name: name.clone(), until: now + OFFER_FOR })
+    "{\"t\":\"file\",\"ref\":$mark,\"url\":\"/api/frame/${l.name}/file/$id\",\"name\":${std.json.encode(name)},\"size\":$size}"
+}
+
+/// The file behind a download link, once: where it is, and its name.
+pub fn Link.take_offer(mut l: Link, id: str, now: u64) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for o in l.offers { if o.until > now && std.crypto.ct_eq(o.id, id) { found = .Some((o.path.clone(), o.name.clone())) } }
+    l.offers.retain({ o => o.id != id })
+    found
+}
+
+pub fn Link.is_open(l: Link, channel: u64) -> bool { l.channels.any({ c => c.id == channel }) }
+
+fn Link.send(mut l: Link, kind: u8, channel: u64, payload: [u8]) {
+    if l.to >= 0 || l.win_proc != 0 { peek.pipe.push(mut l.out, kind, channel, payload) }
+}
+
+/// Open a channel, saying `how`, a JSON object.
+pub fn Link.open(mut l: Link, channel: u64, how: str) {
+    if l.is_open(channel) { return }
+    l.channels.push(Channel { id: channel, open: owned(how), watch: false })
+    l.send(peek.pipe.OPEN, channel, how)
+}
+
+/// Ask for the page on a channel, now and whenever it is started again.
+pub fn Link.watch(mut l: Link, channel: u64) {
+    l.open(channel, "{}")
+    for c in mut l.channels { if c.id == channel { c.watch = true } }
+    l.send(peek.pipe.TEXT, channel, WATCH_PAGE)
+}
+
+pub fn Link.operation(mut l: Link, channel: u64, message: [u8]) { l.send(peek.pipe.OPERATION, channel, message) }
+
+pub fn Link.text(mut l: Link, channel: u64, message: [u8]) { l.send(peek.pipe.TEXT, channel, message) }
+
+pub fn Link.binary(mut l: Link, channel: u64, bytes: [u8]) { l.send(peek.pipe.BINARY, channel, bytes) }
+
+pub fn Link.close(mut l: Link, channel: u64) {
+    if !l.is_open(channel) { return }
+    l.channels.retain({ c => c.id != channel })
+    l.send(peek.pipe.CLOSE, channel, "")
+}
+
+/// Tell it whether anybody is looking at the screen, if it asked.
+pub fn Link.screen(mut l: Link, watched: bool) {
+    if l.wants_screen { l.send(peek.pipe.TEXT, 0, "{\"t\":\"event\",\"screen\":\"${if watched { "active" } else { "idle" }}\"}") }
+}
+
+/// Channels that a new process of the same installation takes over.
+pub fn Link.watches(l: Link) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in l.channels { if c.watch { out.push(c.id) } }
+    out
+}
+
+/// Write what it has room for.
+pub fn Link.flush(mut l: Link, mut poll: std.sys.Poller, token: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.os.Libc, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if l.win_proc == 0 || l.out.len() == 0 { return }
+        let at = 0u64
+        while at < l.out.len() && at < TURN {
+            let n = peek.win.Win.proc_write(l.win_proc, l.out.view_range(at, l.out.len()))
+            if n < 0 { l.out.clear(); return }
+            if n == 0 { break }
+            at += n.to_u64()
+        }
+        l.out.consume(at)
+        if l.out.len() > MAX_WAITING {
+            l.note("it does not read what it is sent; ending it", true)
+            l.out.clear()
+            peek.win.Win.proc_close(l.win_proc, 1)
+            l.win_proc = 0
+            l.detach(mut poll)
+        }
+        return
+    }
+    if l.to < 0 || (l.out.len() == 0 && !l.waiting) { return }
+    let at: u64 = 0
+    let full = false
+    while at < l.out.len() && !full {
+        let put = try std.os.Libc.write(l.to, l.out.view_range(at, l.out.len()))
+        match put {
+            .Ok(n) => { at += n.to_u64() },
+            .Err(e) => {
+                full = e.code == std.os.EAGAIN
+                if !full && e.code != std.os.EINTR {
+                    // It reads no more: it is ending.
+                    close(mut poll, mut l.to)
+                    l.out.clear()
+                    l.waiting = false
+                    return
+                }
+            },
+        }
+    }
+    l.out.consume(at)
+    if l.out.len() > MAX_WAITING {
+        l.note("it does not read what it is sent; ending it", true)
+        l.out.clear()
+        let _ = std.sys.ProcSys.kill(l.pid, std.sys.SIGKILL)
+    }
+    let more = l.out.len() > 0
+    if more == l.waiting { return }
+    if more {
+        std.sys.Poll.register(mut poll, l.to, std.sys.Token { raw: token | l.to.to_u64() }, std.sys.Interest.of(.Writable)) ?? ()
+    } else {
+        std.sys.Poll.deregister(mut poll, l.to) ?? ()
+    }
+    l.waiting = more
+}
+
+test "the environment is passed on, with ours in place" {
+    assert environment(["A=1", "PEEK_SETTINGS=x", "B=2"], [("PEEK_SETTINGS", "{}")]) == ["A=1", "B=2", "PEEK_SETTINGS={}"]
+    assert how(0) == "exited (exit status: 0)" && how(3 << 8) == "exited (exit status: 3)" && how(9) == "exited (signal: 9)"
+}
+
+test "a program is started, answers, and is started again when it ends" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
+        std.sys.Process.ignore_sigpipe()
+        let poll = std.sys.Poll.open()?
+        // Sends back what it is sent, up to the end of the first text; stderr has its folder.
+        let script = "pwd >&2; echo $$PEEK_VIEW_ONLY$$X >&2; exec head -c 30"
+        let program = Program { words: ["sh", "-c", script], dir: "/usr", env: [("X", "y")] }
+        if std.os.target() is .Windows {
+            program.dir = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            // Case-insensitive overrides apply to a provider's own settings too.
+            program.env.push(("peek_view_only", "0"))
+            let shell = "${program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            let echo = "[Console]::Error.WriteLine([Environment]::CurrentDirectory); [Console]::Error.WriteLine($$env:PEEK_VIEW_ONLY + $$env:X); $$r = [IO.BinaryReader]::new([Console]::OpenStandardInput()); [Console]::OpenStandardOutput().Write($$r.ReadBytes(30), 0, 30)"
+            program.words = [shell, "-NoProfile", "-NonInteractive", "-Command", echo]
+        }
+        let l = Link.new("echo", "one", move program, true)
+        l.open(7, "{}")
+        l.start(mut poll, 0, std.sys.Clock.now())
+        l.text(7, b"\"\"")
+        let said: Vec<Said> = []
+        let ready: Vec<std.sys.PollEvent> = []
+        let until = std.sys.Clock.now() + 5 * SECOND
+        while l.running() && std.sys.Clock.now() < until {
+            l.flush(mut poll, 0)
+            if std.os.target() is .Windows {
+                peek.win.Win.sleep_ms(10)
+                l.poll_win(mut poll, false, std.sys.Clock.now(), mut said)
+                continue
+            }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100 * MS))?
+            for ev in ready { if l.has(ev.token.raw.to_i32()) { l.moved(mut poll, ev.token.raw.to_i32(), false, std.sys.Clock.now(), mut said) } }
+        }
+        assert said.len() == 1 && said[0] is .Text { channel, payload } && channel == 7 && payload == b"\"\""
+        assert l.log.contains(l.program.dir) && l.log.contains("1y") && l.ended == "exited (exit status: 0)"
+        assert l.is_open(7) && (l.due_at() ?? 0) > std.sys.Clock.now()
+        l.program.words = ["/no/such/program"]
+        l.start(mut poll, 0, std.sys.Clock.now())
+        let message = if std.os.target() is .Windows { "cannot start: /no/such/program" } else { "cannot start: there is no /no/such/program" }
+        assert !l.running() && l.ended == message
+        l.program.words = if std.os.target() is .Windows {
+            ["${l.program.dir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 2"]
+        } else { ["sleep", "100"] }
+        l.start(mut poll, 0, std.sys.Clock.now())
+        assert l.running()
+        if std.os.target() is .Windows {
+            // More than the pipe can hold. The sleeping child never reads.
+            let message: Vec<u8> = Vec.zeroed_u8(1 << 20)
+            l.text(7, message)
+            l.flush(mut poll, 0)
+            let left = l.out.len()
+            assert left > 0 && left < message.len()
+            l.flush(mut poll, 0)
+            assert l.out.len() == left
+        }
+        l.stop(mut poll)
+        assert !l.running()
+    }
+}
+
+test "what it says of itself is split into ours and the clients'" {
+    provide { std.sys.Host } {
+        let win = std.os.target() is .Windows
+        let dir = if win { std.sys.Env.var("SystemRoot") ?? "C:\\Windows" } else { "/" }
+        let page = if win { "System32" } else { "usr" }
+        let l = Link.new("a", "one", Program { words: ["a"], dir: dir.clone(), env: [] }, false)
+        let one = std.json.Cursor.new("{\"places\":[\"card\"],\"page\":\"$page\",\"events\":[\"screen\"],\"remote\":{\"a\":1},\"name\":\"b\",\"peers\":true}")
+        l.describe(mut one)?
+        let expected = if win { "$dir\\System32" } else { "//usr" }
+        assert (l.about ?? "") == "\"places\":[\"card\"],\"peers\":true" && l.page == expected && l.wants_screen
+        if win {
+            let absolute = std.json.Cursor.new("{\"page\":${std.json.encode(dir)}}")
+            l.describe(mut absolute)?
+            assert l.page == dir
+        }
+        let two = std.json.Cursor.new("{\"page\":\"/no/such\"}")
+        l.describe(mut two)?
+        assert (l.about ?? "x") == "" && l.page == "" && l.log.len() == 1
+    }
+}
+
+test "an offered file can be fetched once, and only for a while" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/a b.txt", [1, 2, 3])?
+        let l = Link.new("f", "one", Program { words: ["f"], env: [] }, false)
+        let m = std.json.Cursor.new(l.offer("{\"path\":\"/a b.txt\",\"ref\":[1]}", 0))
+        assert m.u64_or("size", 0)? == 3 && m.str_or("name", "")? == "a b.txt" && m.field("ref")?.raw()? == b"[1]"
+        let id = m.str_or("url", "")?[18..].clone()
+        assert (l.take_offer(id, 1) ?? ("", "")).0 == "/a b.txt" && l.take_offer(id, 1) is .None
+        let _ = l.offer("{\"path\":\"/a b.txt\"}", 0)
+        assert l.take_offer(l.offers[0].id.clone(), OFFER_FOR) is .None
+        assert l.offer("{\"path\":\"/none\"}", 0).contains("not a file") && l.offer("nonsense", 0).contains("no path")
+        if std.os.target() is .Windows {
+            let path = "C:\\reports\\a b.txt"
+            std.sys.Fs.make_dir_all("C:\\reports")?
+            std.sys.Fs.write(path, [1])?
+            let reply = std.json.Cursor.new(l.offer("{\"path\":${std.json.encode(path)}}", 0))
+            assert reply.str_or("name", "")? == "a b.txt"
+        }
+    }
+}
+
+test "only host operations use frame kind 9 even when the payload is identical" {
+    let link = Link.new("demo", "one", Program { words: ["demo"], env: [] }, false)
+    link.to = 1
+    let payload = r#"{"t":"operation"}"#
+    link.text(7, payload)
+    link.operation(8, payload)
+    let at = 0u64
+    assert peek.pipe.next(link.out.view_of(), mut at) is .Message(a) && a.kind == 3 && a.channel == 7
+    assert peek.pipe.next(link.out.view_of(), mut at) is .Message(b) && b.kind == 9 && b.channel == 8
+    assert at == link.out.len()
+}
+
+test "console backoff resets on switch and replay contains state but never queued input" {
+    let l = Link.new("screen", "", Program { words: ["fake"], env: [] }, true)
+    l.change_console(4)
+    l.later(0)
+    assert l.due_at() == .Some(SECOND)
+    l.later(SECOND)
+    assert l.due_at() == .Some(3 * SECOND)
+    l.open(1, "{}")
+    l.open(2, "{}")
+    l.close(2)
+    l.text(1, "never replay")
+    provide { std.sys.Host } {
+        let said: Vec<Said> = []
+        l.receive(peek.pipe.Message { kind: peek.pipe.STATE, channel: 1, payload: owned("state") }, false, 0, mut said)
+    }
+    l.change_console(7)
+    assert l.due_at() == .Some(0)
+    l.replay()
+    let at = 0u64
+    assert peek.pipe.next(l.out, mut at) is .Message(m) && m.channel == 1 && m.kind == peek.pipe.OPEN && m.payload == b"state"
+    assert at == l.out.len()
+}

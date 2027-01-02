@@ -1,0 +1,78 @@
+namespace peek_core
+
+pub fn can_go_back(s: State) -> bool {
+    s.pairing.scan != 0 || !s.confirm.is_empty() || s.op.step is .Choose | .Approve ||
+        s.app.open || !s.section.is_empty() || s.desktop.fullscreen || s.path != "/" || !s.page.is_empty()
+}
+
+priv fn dismiss(mut s: State, mut out: Vec<Effect>) {
+    if s.confirm_id != 0 { confirm(mut s,s.confirm_id,false,mut out) }
+    if s.pairing.scan != 0 { pair(mut s,.Cancel,mut out) }
+    if s.op.step is .Choose | .Approve { refused(mut s,"Cancelled",mut out) }
+    s.recording = 0
+    s.section = ""
+    s.app.open = false
+}
+
+priv fn back(mut s: State, previous: str, mut out: Vec<Effect>) {
+    if s.pairing.scan != 0 { pair(mut s,.Cancel,mut out) }
+    else if !s.confirm.is_empty() { confirm(mut s,s.confirm_id,false,mut out) }
+    else if s.op.step is .Choose | .Approve { refused(mut s,"Cancelled",mut out) }
+    else if s.app.open { s.app.open = false }
+    else if !s.section.is_empty() { s.section = ""; s.recording = 0 }
+    else if s.desktop.fullscreen { out.push(.Fullscreen(false)) }
+    else if s.direct && !s.page.is_empty() { open_page(mut s,"","",true,mut out) }
+    else if s.path != "/" { visit(mut s,if previous.is_empty() { "/" } else { previous.clone() },true,true,mut out) }
+}
+
+priv fn launch(mut s: State, search: str, mut out: Vec<Effect>) {
+    if s.direct { return }
+    dismiss(mut s,mut out)
+    let target = launcher_path(s,search)
+    visit(mut s,target,true,true,mut out)
+    if search == "?updates" && s.android {
+        app_event(mut s,.Open(true),mut out)
+        app_event(mut s,.Check,mut out)
+    }
+}
+
+priv fn external(mut s: State, raw: str, shared: bool, mut out: Vec<Effect>) {
+    if s.direct { return }
+    let recognized = intent(raw,shared) ?? return
+    dismiss(mut s,mut out)
+    match recognized {
+        .Visit(path) => visit(mut s,path,true,false,mut out),
+        .Pair(link) => {
+            visit(mut s,"/",true,true,mut out)
+            s.pairing = Pairing { open:true,host:link.host.clone(),code:link.code.clone() }
+            submit(mut s,mut out)
+        },
+    }
+}
+
+/// Changes in subscriptions are reported only on transitions. No UI work on data frames.
+priv fn watch_pages(mut s: State, mut out: Vec<Effect>) {
+    let names: Vec<str> = []
+    if s.desktop.live && active(s) && s.pref("stats") == "open" && s.index(s.current) is .Some(i) {
+        for p in providers(s.machines[i]) {
+            let name = text(p,"name")
+            if is_provider(name) && elements(field(p,"places")).contains(string("page")) { names.push(move name) }
+        }
+    }
+    if names == s.desktop.watching { return }
+    s.desktop.pages = .Null
+    s.desktop.watching = names.clone()
+    if s.desktop.live { out.push(.Stream(s.desktop.session,.Watch(move names))) }
+}
+
+priv fn watch_updates(mut s: State, mut out: Vec<Effect>) {
+    if !s.android { return }
+    if s.hidden || !s.current.is_empty() || !s.section.is_empty() {
+        s.app.look = 0
+        return
+    }
+    if s.app.look == 0 && s.app.timer == 0 && !s.app.checking && s.app.status is .None | .Available | .Ready {
+        s.app.look = s.issue()
+        out.push(.After(s.app.look,2500))
+    }
+}

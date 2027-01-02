@@ -1,0 +1,305 @@
+namespace peek_core
+
+pub const MAX_SEND_KEYS: u64 = 32
+pub const DEFAULTS: str = r#"{"quality":"lowest","bw":0,"scale":"auto","soft":true,"lossless":true,"fps":60,"clipImages":true,"lockKeys":true,"metaKey":"fullscreen","keyMap":[],"shortcuts":[],"sendKeys":[],"hideKeys":[]}"#
+pub const PRESETS: str = r#"[{"name":"Fast","values":{"quality":"lowest","scale":"auto","soft":true,"fps":60}},{"name":"Saver","values":{"quality":"lowest","scale":"auto","soft":true,"fps":30}},{"name":"Balanced","values":{"quality":"med","scale":"auto","soft":false,"fps":60}},{"name":"Crisp","values":{"quality":"high","scale":1,"soft":false,"fps":60}}]"#
+
+/// How many of the presets above lead `Settings.presets`.
+pub const BUILT_IN_PRESETS: u64 = 4
+/// The named qualities while changing, and once still.
+const QUALITIES: [(str, u64, u64); 4] = [("lowest", 30, 65), ("low", 45, 75), ("med", 70, 90), ("high", 85, 95)]
+pub const MIN_QUALITY: u64 = 20
+pub const MAX_QUALITY: u64 = 85
+
+/// A saved quality, a name or a number, while changing and once still. A
+/// number is still as sharp as the named quality below it.
+pub fn quality_pair(quality: std.json.Value) -> (u64, u64) {
+    if quality.as_u64() is .Some(n) {
+        let still = QUALITIES[0].2
+        for q in QUALITIES { if q.1 <= n { still = q.2 } }
+        return (n, still)
+    }
+    for q in QUALITIES { if quality == string(q.0) { return (q.1, q.2) } }
+    (QUALITIES[0].1, QUALITIES[0].2)
+}
+
+priv fn one_of(s: str, choices: [str]) -> bool {
+    for choice in choices { if choice == s { return true } }
+    false
+}
+
+priv fn combo(rule: std.json.Value) -> bool {
+    let mods = field(rule, "mods")
+    if !mods.is_array() || !identifier(text(rule, "key"), 24, "") { return false }
+    for m in elements(mods) {
+        if !one_of(m.as_str() ?? "", ["ctrl", "alt", "shift", "meta"]) { return false }
+    }
+    true
+}
+
+priv fn valid_rules(key: str, value: std.json.Value) -> bool {
+    if !value.is_array() || (key == "hideKeys" && value.len() > MAX_SEND_KEYS) { return false }
+    for rule in elements(value) {
+        if key == "keyMap" {
+            if !identifier(text(rule, "from"), 24, "") || !identifier(text(rule, "to"), 24, "") { return false }
+        } else if key == "shortcuts" {
+            let from = field(rule, "from")
+            if !combo(from) || !combo(field(rule, "to")) || one_of(text(from, "key"),
+                ["ControlLeft","ControlRight","ShiftLeft","ShiftRight","AltLeft","AltRight",
+                 "MetaLeft","MetaRight","OSLeft","OSRight"]) { return false }
+        } else {
+            if !combo(rule) { return false }
+            if key == "sendKeys" && has(rule, "does") {
+                let label = field(rule, "does").as_str() ?? return false
+                if units(label) > 40 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_setting(key: str, v: std.json.Value) -> bool {
+    match key {
+        "quality" => match v.as_u64() {
+            .Some(n) => n >= MIN_QUALITY && n <= MAX_QUALITY,
+            .None => one_of(v.as_str() ?? "", ["lowest", "low", "med", "high"]),
+        },
+        // In kbit/s, or 0 for no limit.
+        "bw" => match v.as_u64() { .Some(n) => n == 0 || (n >= 200 && n <= 100_000), .None => false },
+        "scale" => v == string("auto") || v == number(1) || v == number(2),
+        "soft" | "lossless" | "clipImages" | "lockKeys" => v.is_bool(),
+        "fps" => match v.as_u64() ?? 0 { 60 | 30 | 15 | 10 => true, _ => false },
+        "metaKey" => one_of(v.as_str() ?? "", ["fullscreen", "always", "never"]),
+        "keyMap" | "shortcuts" | "sendKeys" | "hideKeys" => valid_rules(key, v),
+        _ => false,
+    }
+}
+
+pub fn clean_settings(raw: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for k in keys_of(raw) {
+        let v = field(raw, k)
+        if !valid_setting(k, v) { continue }
+        if k == "sendKeys" && v.len() > MAX_SEND_KEYS {
+            let items = elements(v)
+            items.truncate(MAX_SEND_KEYS)
+            v = array(items.view_of())
+        }
+        // One spelling for each quality that has a name.
+        if k == "quality" && v.as_u64() is .Some(n) {
+            for q in QUALITIES { if q.1 == n { v = string(q.0) } }
+        }
+        out.push(k, v)
+    }
+    out.finish()
+}
+
+pub struct Settings {
+    pub all: std.json.Value = .Null
+    pub machines: std.json.Value = .Null
+    pub own: Vec<std.json.Value> = []
+}
+
+priv fn migrate(storage: std.json.Value) -> std.json.Value {
+    let old = object([])
+    for (legacy, key) in [("q", "quality"), ("scale", "scale"), ("fps", "fps"),
+            ("soft", "soft"), ("lossless", "lossless"), ("clipimg", "clipImages")] {
+        let raw = text(storage, "peek-$legacy")
+        if raw.is_empty() { continue }
+        let v = match legacy {
+            "q" => string(raw),
+            "scale" | "fps" => number(std.num.parse_u64(raw) ?? 0),
+            "soft" => boolean(raw == "1"),
+            _ => boolean(raw != "0"),
+        }
+        if valid_setting(key, v) && v != field(json(DEFAULTS), key) { put(mut old, key, v) }
+    }
+    old
+}
+
+pub fn settings_from(storage: std.json.Value) -> Settings {
+    let raw = json(text(storage, "peek-settings"))
+    let all = if raw.is_object() { clean_settings(field(raw, "all")) } else { migrate(storage) }
+    let layers = field(raw, "machines")
+    let machines = std.json.object()
+    for id in keys_of(layers) { machines.push(id, clean_settings(field(layers, id))) }
+    let own: Vec<std.json.Value> = []
+    for entry in elements(json(text(storage, "peek-presets"))) {
+        let name = short(text(entry, "name").trim(), 40)
+        if !name.is_empty() {
+            own.push(object([("name", string(name)), ("values", clean_settings(field(entry, "values")))]))
+        }
+    }
+    Settings { all, machines: machines.finish(), own }
+}
+
+pub fn Settings.saved(s: Settings) -> str {
+    object([("all", s.all.clone()), ("machines", s.machines.clone())]).encode()
+}
+
+@derive(Copy, Eq)
+pub enum Source { Default, All, Machine }
+
+pub fn Settings.source(s: Settings, id: str, key: str) -> Source {
+    if !id.is_empty() && has(field(s.machines, id), key) { .Machine }
+    else if has(s.all, key) { .All } else { .Default }
+}
+
+pub fn Settings.overrides(s: Settings, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in keys_of(s.machines) { if has(field(s.machines, id), key) { out.push(id.clone()) } }
+    out
+}
+
+pub fn Settings.resolve(s: Settings, id: str) -> std.json.Value {
+    let defaults = json(DEFAULTS)
+    let layer = field(s.machines, id)
+    let out = std.json.object()
+    for k in keys_of(defaults) { out.push(k, layer.get(k) ?? s.all.get(k) ?? field(defaults, k)) }
+    out.finish()
+}
+
+/// Empty scope is All. A null value restores inheritance.
+pub fn Settings.change(mut s: Settings, id: str, key: str, value: std.json.Value) {
+    if !has(json(DEFAULTS), key) { return }
+    let clean = clean_settings(object([(key.clone(), value.clone())]))
+    if !value.is_null() && !has(clean, key) { return }
+    let next = field(clean, key)
+    let reset = value.is_null() || (id.is_empty() && field(json(DEFAULTS), key) == next)
+    let layer = if id.is_empty() { s.all.clone() } else { field(s.machines, id) }
+    if reset { remove_field(mut layer, key) } else { put(mut layer, key, next) }
+    if id.is_empty() { s.all = move layer }
+    else if layer.len() == 0 { remove_field(mut s.machines, id) }
+    else { put(mut s.machines, id, layer) }
+}
+
+pub fn Settings.preset(mut s: Settings, scope: str, raw: str, delete: bool) {
+    let name = short(raw.trim(), 40)
+    if name.is_empty() { return }
+    s.own.retain { p => text(p, "name") != name }
+    if delete { return }
+    let cfg = s.resolve(scope)
+    let values = std.json.object()
+    for k in ["quality", "scale", "soft", "lossless", "fps"] { values.push(k, field(cfg, k)) }
+    s.own.push(object([("name", string(name)), ("values", values.finish())]))
+}
+
+pub fn Settings.presets(s: Settings) -> Vec<std.json.Value> {
+    let list = elements(json(PRESETS))
+    list.append_cloned(s.own)
+    list
+}
+
+pub fn same_combo(a: std.json.Value, b: std.json.Value) -> bool {
+    let left = elements(field(a, "mods"))
+    let right = elements(field(b, "mods"))
+    if text(a, "key") != text(b, "key") || left.len() != right.len() { return false }
+    for m in left { if !right.contains(m) { return false } }
+    true
+}
+
+pub fn built_ins(windows: bool) -> Vec<std.json.Value> {
+    if windows {
+        elements(json(r#"[{"key":"Delete","mods":["ctrl","alt"],"does":"Security screen"},{"key":"Escape","mods":["ctrl","shift"],"does":"Task Manager"},{"key":"Tab","mods":["alt"],"does":"The last window"},{"key":"MetaLeft","mods":[],"does":"Start"},{"key":"KeyR","mods":["meta"],"does":"Run"},{"key":"KeyD","mods":["meta"],"does":"The desktop"},{"key":"F4","mods":["alt"],"does":"Close the window"},{"key":"PrintScreen","mods":[],"does":"Screenshot"}]"#))
+    } else {
+        elements(json(r#"[{"key":"MetaLeft","mods":[]},{"key":"Tab","mods":["alt"],"does":"Switch windows"},{"key":"F4","mods":["alt"],"does":"Close the window"},{"key":"PrintScreen","mods":[],"does":"Screenshot"}]"#))
+    }
+}
+
+test "saved Send keys retain the first 32, or drop a broken menu in full" {
+    assert MAX_SEND_KEYS == 32
+    let list: Vec<std.json.Value> = []
+    for i in 1u64..=40u64 {
+        list.push(object([("mods", json(r#"["ctrl"]"#)), ("key", string("F$i"))]))
+        let kept = field(clean_settings(object([("sendKeys", array(list.view_of()))])), "sendKeys")
+        assert kept.len() == std.num.min(i, MAX_SEND_KEYS)
+    }
+    let all = object([("sendKeys", array(list.view_of())), ("quality", string("high"))])
+    let one = object([("sendKeys", array(list.view_of()[..3]))])
+    let saved = object([("all", all), ("machines", object([("m1", one)]))])
+    let s = settings_from(object([("peek-settings", string(saved.encode()))]))
+    assert text(s.all, "quality") == "high" && field(s.resolve("m1"), "sendKeys").len() == 3
+    assert text(field(s.all, "sendKeys").at(31)?, "key") == "F32"
+    list.push(json(r#"{"mods":["hyper"],"key":"KeyA"}"#))
+    assert clean_settings(object([("sendKeys", array(list.view_of()))])).len() == 0
+    assert clean_settings(json(r#"{"sendKeys":"F1","unknown":true,"fps":45}"#)).len() == 0
+    assert clean_settings(json(r#"{"sendKeys":[]}"#)).len() == 1
+}
+
+test "migrate, override even an equal value, reset, prune and save a preset" {
+    let s = settings_from(json(r#"{"peek-q":"low","peek-scale":"1","peek-lossless":"0","peek-fps":"60"}"#))
+    assert s.source("", "fps") == .Default && s.source("m", "quality") == .All
+    s.change("m", "quality", string("low"))
+    s.change("", "quality", string("lowest"))
+    assert s.source("", "quality") == .Default && s.overrides("quality") == ["m"]
+    assert text(s.resolve("m"), "quality") == "low"
+    s.preset("m", " My preset ", false)
+    assert s.presets().len() == BUILT_IN_PRESETS + 1 && field(s.own[0], "values").len() == 5
+    s.change("m", "quality", .Null)
+    assert s.machines.len() == 0
+    s.preset("", "My preset", true)
+    assert s.own.is_empty()
+}
+
+pub fn matching_preset(s: Settings, scope: str) -> Option<u64> {
+    let cfg = s.resolve(scope)
+    let list = s.presets()
+    for i in 0u64..list.len() {
+        let values = field(list[i],"values")
+        if !(keys_of(values).any { k => field(values,k) != field(cfg,k) }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn key_presets(mac: bool) -> Vec<(str,std.json.Value)> {
+    let list: Vec<(str,std.json.Value)> = [
+        ("Right Alt → Super",json(r#"[{"from":"AltRight","to":"MetaLeft"}]"#)),
+        ("Caps Lock → Ctrl",json(r#"[{"from":"CapsLock","to":"ControlLeft"}]"#)),
+        ("Menu → Super",json(r#"[{"from":"ContextMenu","to":"MetaLeft"}]"#)),
+    ]
+    if mac {
+        list.push(("Swap Cmd and Ctrl",json(r#"[{"from":"MetaLeft","to":"ControlLeft"},{"from":"MetaRight","to":"ControlRight"},{"from":"ControlLeft","to":"MetaLeft"},{"from":"ControlRight","to":"MetaRight"}]"#)))
+    }
+    list
+}
+
+priv fn apple_editing(current: std.json.Value) -> std.json.Value {
+    let rules = elements(current)
+    for code in ["KeyA","KeyB","KeyC","KeyF","KeyI","KeyK","KeyO","KeyP","KeyS","KeyU","KeyV","KeyX","KeyZ","ShiftZ"] {
+        let shift = code == "ShiftZ"
+        let key = if shift { "KeyZ" } else { code.clone() }
+        let left = if shift { json(r#"["meta","shift"]"#) } else { json(r#"["meta"]"#) }
+        let right = if shift { json(r#"["ctrl","shift"]"#) } else { json(r#"["ctrl"]"#) }
+        let from = object([("mods",left),("key",string(key))])
+        if (rules.any { r => same_combo(field(r,"from"),from) }) { continue }
+        let to = object([("mods",right),("key",string(key))])
+        rules.push(object([("from",from),("to",to)]))
+    }
+    array(rules.view_of())
+}
+
+test "quality is a name or a number, and bandwidth is kbit/s" {
+    let s = settings_from(object([("peek-settings",string(r#"{"all":{"quality":"med","bw":5000},"machines":{"a":{"quality":52},"b":{"quality":19,"bw":100}}}"#))]))
+    assert text(s.resolve(""),"quality") == "med" && field(s.resolve("a"),"quality") == number(52)
+    assert s.source("b","quality") == .All && field(s.resolve("b"),"bw") == number(5000)
+    // A number with a name is saved as that name, which an older client reads.
+    s.change("a","quality",number(45))
+    assert text(s.resolve("a"),"quality") == "low"
+    s.change("","quality",number(30))
+    s.change("","bw",number(0))
+    assert s.all.len() == 0
+    s.change("","bw",string("fast"))
+    assert s.all.len() == 0
+    assert quality_pair(string("high")) == (85,95) && quality_pair(number(69)) == (69,75) && quality_pair(number(20)) == (20,65)
+}
+
+test "preset matching ignores settings a preset does not set and editing shortcuts preserve existing choices" {
+    let s = settings_from(.Null)
+    assert s.presets().len() == BUILT_IN_PRESETS && matching_preset(s,"") == .Some(0)
+    s.change("m","lossless",boolean(false))
+    assert matching_preset(s,"m") == .Some(0)
+    let existing = json(r#"[{"from":{"key":"KeyC","mods":["meta"]},"to":{"key":"KeyX","mods":["ctrl"]}}]"#)
+    let editing = apple_editing(existing)
+    assert editing.len() == 14 && text(field(editing.at(0)?,"to"),"key") == "KeyX"
+    assert valid_setting("shortcuts",editing)
+}

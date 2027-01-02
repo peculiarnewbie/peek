@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body><div id="root"></div><script>
+window.onerror=(e,url,l)=>{document.body.innerText=e+" line "+l};
+localStorage.clear();
+localStorage.setItem("peek-machines",JSON.stringify([{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]));
+localStorage.setItem("peek-cards",JSON.stringify({"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}));
+localStorage.setItem("peek-pin","1");
+localStorage.setItem("peek-favorite","desk");
+Date.now=()=>10;window.fetch=()=>new Promise(()=>{});
+</script><script type="module" src="./render.tsx"></script></body></html>

@@ -1,0 +1,6 @@
+{"mode": "scroll", "run": 0, "name": "peek", "frames": 105, "mean": 45.36, "median": 49.29, "cpu": 41.9, "pss": 270781, "buffers": 106, "interval": 44.93}
+{"mode": "scroll", "run": 0, "name": "blood", "frames": 105, "mean": 9.7, "median": 7.23, "cpu": 11.71, "pss": 282532, "buffers": 50, "interval": 19.34}
+{"mode": "scroll", "run": 0, "name": "vulkan", "frames": 105, "mean": 14.15, "median": 11.75, "cpu": 13.9, "pss": 155593, "buffers": 75, "interval": 18.42}
+{"mode": "video", "run": 0, "name": "peek", "frames": 104, "mean": 71.99, "median": 75.55, "cpu": 66.44, "pss": 258647, "buffers": 128, "interval": 59.04}
+{"mode": "video", "run": 0, "name": "blood", "frames": 104, "mean": 40.41, "median": 39.15, "cpu": 32.98, "pss": 206329, "buffers": 104, "interval": 40.12}
+{"mode": "video", "run": 0, "name": "vulkan", "frames": 104, "mean": 50.59, "median": 50.79, "cpu": 39.9, "pss": 178064, "buffers": 85, "interval": 61.17}

@@ -1,0 +1,46 @@
+namespace peek_android
+
+priv fn rect(x: u64, y: u64, w: u64, h: u64) -> peek_stream.Rect { peek_stream.Rect { x, y, w, h } }
+
+test "overlapping moves use the preceding operation, including diagonal and same-row moves" {
+    let p = Picture {}
+    let f = peek_stream.Frame {
+        head: peek_stream.Header { width: 3, height: 3 }, pixels: [0,1,2,3,4,5,6,7,8], used: 9,
+        ops: [
+            .Pixels { dst: rect(0,0,3,3), start: 0 },
+            .Copy { dst: rect(1,1,2,2), sx: 0, sy: 0 },
+            .Copy { dst: rect(0,0,2,2), sx: 1, sy: 1 },
+            .Copy { dst: rect(1,0,2,1), sx: 0, sy: 0 },
+        ],
+    }
+    assert paint(mut p, f)
+    let expected: Vec<u8> = [0,0,1,3,4,1,6,3,4]
+    for i in 0..9u64 { assert p.rgba[i * 4] == expected[i] }
+}
+
+test "partial last slot, draw index, endianness and reset" {
+    let p = Picture {}
+    let edge = peek_stream.Tile { dst: rect(0,0,2,1), slot: 1023, file: false, hash: 0 }
+    let f = peek_stream.Frame {
+        head: peek_stream.Header { width: 2, height: 1 },
+        images: [peek_stream.Image { source: .Jpeg, start: 0, len: 1 }],
+        ops: [
+            .Fill { dst: rect(0,0,2,1), color: 0xff030201 },
+            .Draw { dst: rect(0,0,1,1), image: 0 }, .Put(edge),
+            .Fill { dst: rect(0,0,2,1), color: 0 }, .Get(edge),
+        ],
+    }
+    assert prepare(mut p, f)
+    p.decoded = [9,8,7,255]
+    assert paint(mut p, f)
+    assert p.rgba == [9,8,7,255,1,2,3,255]
+    f.ops = [.Reset, .Get(edge)]
+    assert !paint(mut p, f)
+}
+
+test "unnegotiated disk references never alias the session atlas" {
+    let p = Picture {}
+    let t = peek_stream.Tile { dst: rect(0,0,1,1), slot: 0, file: true, hash: 0 }
+    let f = peek_stream.Frame { head: peek_stream.Header { width: 1, height: 1 }, ops: [.Put(t)] }
+    assert !paint(mut p, f)
+}

@@ -1,0 +1,116 @@
+/// Chunked bodies, for ordinary requests and streamed uploads.
+namespace peek.http
+
+pub struct Chunks {
+    wire: http.ChunkedDecoder = http.ChunkedDecoder.new()
+}
+
+@derive(Eq, Copy)
+pub enum ChunkError { Bad, TooLarge }
+
+/// Decode what has arrived. Leave any following request in the inbox. The
+/// budget counts decoded bytes only, and an oversized chunk is refused from
+/// its size line, before any of it is kept.
+pub fn Chunks.read(mut c: Chunks, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes, budget: u64) -> Result<bool, ChunkError> {
+    let max = out.len() + budget
+    let used = try { c.wire.feed_bounded(inbox, mut out, max)? } catch {
+        http.BadReply { .. } => return .Err(.Bad),
+        http.BodyTooLarge { .. } => return .Err(.TooLarge),
+    }
+    inbox.consume(used)
+    .Ok(c.wire.is_done())
+}
+
+/// For uploads, the one-use grant fixes the exact decoded length. Reaching
+/// it does not finish the upload until the sender also terminates the body.
+pub fn Chunks.upload(mut c: Chunks, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes, left: u64) -> Result<bool, ChunkError> {
+    match c.read(mut inbox, mut out, left) {
+        .Ok(true) if out.len() != left => .Err(.Bad),
+        other => other,
+    }
+}
+
+test "chunked uploads must end at exactly the granted size" {
+    for end in ["0\r\n\r\n", "1\r\nx\r\n0\r\n\r\n"] {
+        let inbox = std.bytes.Bytes.new()
+        let chunks = Chunks {}
+        let out = std.bytes.Bytes.new()
+        inbox.push_str("3\r\nabc\r\n")
+        assert chunks.upload(mut inbox, mut out, 3) is .Ok(false)
+        assert out.view_of() == b"abc"
+        out.clear()
+        inbox.push_str(end)
+        let result = chunks.upload(mut inbox, mut out, 0)
+        if end.starts_with("0") { assert result is .Ok(true) }
+        else { assert result is .Err(.TooLarge) && out.len() == 0 }
+    }
+    let inbox = std.bytes.Bytes.new()
+    let chunks = Chunks {}
+    let out = std.bytes.Bytes.new()
+    inbox.push_str("3\r\nabc\r\n0\r\n\r\n")
+    assert chunks.upload(mut inbox, mut out, 4) is .Err(.Bad)
+}
+
+pub struct Pending {
+    request: Request
+    chunks: Chunks
+    data: std.bytes.Bytes
+}
+
+/// File requests leave parse() immediately so authentication precedes
+/// decoding. Only the smaller buffered requests can reach this state.
+pub fn receive(mut inbox: std.bytes.Bytes, mut pending: Option<Pending>) -> Parsed {
+    if pending is .None {
+        let parsed = parse(inbox)
+        if !(parsed is .Chunked { .. }) { return parsed }
+        let .Chunked { request, head_size } = move parsed else { return .Bad }
+        inbox.consume(head_size)
+        pending = .Some(Pending { request, chunks: Chunks {}, data: std.bytes.Bytes.new() })
+    }
+    let .Some(p) = pending.take() else { return .Bad }
+    let left = MAX_BODY - p.data.len()
+    match p.chunks.read(mut inbox, mut p.data, left) {
+        .Err(.Bad) => .Bad,
+        .Err(.TooLarge) => .TooLarge,
+        .Ok(false) => { pending = .Some(move p); .Partial },
+        .Ok(true) => {
+            p.request.body = p.data.into_vec()
+            .Request { request: move p.request, size: 0 }
+        },
+    }
+}
+
+test "chunked requests accept split framing, extensions, trailers and a pipelined request" {
+    let wire = "POST /api/plugins HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n3;foo=bar\r\nabc\r\n2\r\nde\r\n0\r\nExtra: ignored\r\n\r\n"
+    for split in 1..wire.len() {
+        let inbox = std.bytes.Bytes.new()
+        let pending: Option<Pending> = .None
+        inbox.push_str(wire[..split])
+        assert receive(mut inbox, mut pending) is .Partial
+        inbox.push_str(wire[split..])
+        inbox.push_str("GET / HTTP/1.1\r\n\r\n")
+        assert receive(mut inbox, mut pending) is .Request { request, .. } && request.body == b"abcde"
+        assert parse(inbox) is .Request { request, .. } && request.path == "/"
+    }
+}
+
+test "ambiguous lengths, malformed chunks and oversized bodies fail closed" {
+    let te = "Transfer-Encoding: chunked\r\n"
+    let cl = "Content-Length: 1\r\n"
+    for headers in ["$te$cl", "$cl$te", "$cl$cl", "$te$te", "Transfer-Encoding: gzip, chunked\r\n", "Content-Length : 1\r\n"] {
+        assert parse("POST / HTTP/1.1\r\n$headers\r\n") is .Bad
+    }
+    for body in ["\r\n", "-1\r\n", "1\r\nx!!", "Z\r\n", "0\r\nwrong\r\n", "12345678901234567\r\n", "1;\r\n", "0\r\nAuthorization: Bearer x\r\n\r\n", "0\r\nContent-Length: 1\r\n\r\n"] {
+        let inbox = std.bytes.Bytes.new()
+        inbox.push_str(body)
+        let out = std.bytes.Bytes.new()
+        let chunks = Chunks {}
+        assert chunks.read(mut inbox, mut out, 100) is .Err(.Bad)
+    }
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("POST / HTTP/1.1\r\n$te\r\n1\r\nx\r\n200000\r\n")
+    let pending: Option<Pending> = .None
+    assert receive(mut inbox, mut pending) is .TooLarge
+    assert parse("POST /api/operations/a/file HTTP/1.1\r\n$te\r\n") is .StreamUpload { request, .. } && request.chunked
+    assert parse("POST /api/operations/a/file HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n") is .TooLarge
+}

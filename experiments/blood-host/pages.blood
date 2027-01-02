@@ -1,0 +1,867 @@
+/// The server's half that passes between clients and providers: requests, a
+/// viewer's channels, and providers' own pages with their sockets and
+/// downloads. As the same parts of src/server.rs.
+namespace peek.server
+
+/// How long a request waits for a provider's answer.
+const ANSWER_WITHIN: u64 = 10_000 * MS
+/// Messages waiting for a slow page, before its socket is closed.
+const MAX_PAGE_OUT: u64 = 16 << 20
+/// How long a download may stand still.
+const DOWNLOAD_WAITS: u64 = 600_000 * MS
+/// Maximum concurrent cross-machine file uploads.
+const MAX_UPLOADS: u64 = 4
+const UPLOAD_WITHIN: u64 = 120_000 * MS
+const VIEW_ONLY: str = "this machine is view-only"
+const JSON: str = "application/json"
+
+fn refusal(why: str) -> str { "{\"t\":\"error\",\"why\":${std.json.encode(why)}}" }
+
+fn valid(payload: [u8]) -> bool {
+    let c = std.json.Cursor.new(payload)
+    (try c.skip_value()) is .Ok(_) && c.at_end()
+}
+
+/// Whether a view-only host may pass this message on to a provider. It may
+/// look, never act. Providers read JSON their own way (of a repeated key most
+/// take the last, some accept NaN), so only a message that reads the same to
+/// everyone counts as looking: one valid object, naming `t` at most once.
+fn looks(payload: [u8]) -> bool {
+    if !valid(payload) { return false }
+    let m = std.json.Cursor.new(payload)
+    let read = try {
+        let named = 0u64
+        let acts = false
+        while m.next_field()? is .Some(f) {
+            if f.key_str()? != "t" { continue }
+            named += 1
+            let t = (try f.value.as_str()).ok() ?? ""
+            if t == "do" || t == "peer" { acts = true }
+        }
+        named <= 1 && !acts
+    }
+    read.ok() ?? false
+}
+
+test "a view-only host passes on looking, and nothing a provider could read as acting" {
+    for ok in ["{}", "{\"t\":\"view\",\"place\":\"page\"}", "{\"a\":{\"t\":\"do\"},\"t\":\"view\"}", "{\"t\":1}"] { assert looks(ok) }
+    let deep = ""
+    for _ in 0..400u64 { deep.push("[") }
+    for _ in 0..400u64 { deep.push("]") }
+    for bad in [
+        "{\"t\":\"do\"}", "{\"t\":\"peer\"}", "{\"t\":\"view\",\"t\":\"do\"}", "{\"t\":\"do\",\"t\":\"view\"}",
+        "{\"t\":1,\"t\":\"do\"}", "{\"\\u0074\":\"do\"}", "{\"t\":\"view\",\"\\u0074\":\"do\"}", "{\"t\":\"\\u0064o\"}",
+        "{\"x\":NaN,\"t\":\"do\"}", "{\"x\":$deep,\"t\":\"do\"}", "{\"t\":\"view\"} {\"t\":\"do\"}", "[{\"t\":\"do\"}]", "do", "",
+    ] { assert !looks(bad) }
+}
+
+/// Who may ask for something with a token: our own pages and the hosted
+/// client's. The browser that is paired, or empty with the host's own token
+/// (or direct access on a `--no-token` host from a non-hosted origin).
+fn Server.asker(mut s: Server, i: u64, r: peek.http.Request, body_token: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let no_token = s.config.token.len() == 0
+    let web = s.config.web.contains(r.origin)
+    if r.origin.len() > 0 && !web && !peek.http.origin_ok_trusted(r.host, r.origin, no_token) {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("origin"))
+        return .None
+    }
+    let given = if r.bearer.len() > 0 { r.bearer.clone() } else { body_token.clone() }
+    if s.pairing.check(given, unix_seconds()) is .Some(browser) { return .Some(browser) }
+    if no_token {
+        if !web { return .Some("") }
+    } else if peek.http.token_ok(given, s.config.token) {
+        return .Some("")
+    }
+    s.answer(i, r, "403 Forbidden", JSON, refusal("token"))
+    .None
+}
+
+/// A request's object without its `token`, and the token.
+fn without_token(body: [u8]) -> (str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let token = ""
+    let out = ""
+    // Not an object: this says so.
+    let _ = c.opt_field("token")?
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("token") {
+            token = (try f.value.as_str()).ok() ?? ""
+            continue
+        }
+        if out.len() > 0 { out.push(",") }
+        out.push("${std.json.encode(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)}")
+    }
+    ("{$out}", token)
+}
+
+/// Requests under /api/provider, /api/plugins, /api/frame and /api/operations,
+/// and pages under /p. False when it is none of them.
+fn Server.for_providers(mut s: Server, i: u64, r: peek.http.Request, now: u64) -> bool
+    needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if r.path.starts_with("/p/") && r.path != "/p/_sdk.js" && (r.method == "GET" || r.method == "HEAD") {
+        s.serve_page(i, r)
+        return true
+    }
+    if r.path == "/api/plugins/reload" && r.method == "POST" {
+        if r.origin.len() > 0 || !peek.http.token_ok(r.bearer, s.pairing.local_secret) {
+            peek.http.push_response(mut s.clients[i].out, "403 Forbidden", "text/plain", "", "")
+        } else {
+            s.plugins.apply(mut s.poll, "")
+            peek.http.push_response(mut s.clients[i].out, "204 No Content", "text/plain", "", "")
+        }
+        return true
+    }
+    let parts = r.path.split("/")
+    let what = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let name = if parts.len() > 3 { parts[3].clone() } else { "" }
+    if r.method == "GET" && what == "frame" && parts.len() == 6 && parts[4] == "file" {
+        s.download(i, name, parts[5], "", now)
+        return true
+    }
+    if r.method == "POST" && what == "operations" && parts.len() == 4 {
+        s.handle_operation(i, r, name, now)
+        return true
+    }
+    let ours = (what == "provider" || what == "frame") && parts.len() == 4 || r.path == "/api/plugins"
+    if !ours || r.method != "POST" { return false }
+    let (ask, token) = (try without_token(r.body)).ok() ?? {
+        // A page's ticket may be asked for with a header alone.
+        if what != "frame" {
+            s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
+            return true
+        }
+        ("{}", "")
+    }
+    let browser = s.asker(i, r, token) ?? return true
+    if what == "plugins" {
+        let answer = (try s.plugins.answer(mut s.poll, mut s.clients[i].plugin_job, std.json.Cursor.new(ask), now)).ok() ?? refusal("request")
+        if answer == "" {
+            s.clients[i].deferred_head = "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}"
+            s.clients[i].deferred_close = r.close
+        } else { s.answer(i, r, "200 OK", JSON, answer) }
+    } else if what == "frame" {
+        let ticket = s.pairing.ticket(s.scope(name), browser, unix_seconds())
+        let has_remote = if browser != "" && s.plugins.at(name) is .Some(at) { s.plugins.links[at].remote is .Some(_) } else { false }
+        if ticket is .None || !s.has_page(name) {
+            s.answer(i, r, "404 Not Found", JSON, "{\"error\":\"no page\"}")
+        } else {
+            s.answer(i, r, "200 OK", JSON, "{\"ticket\":\"${ticket ?? ""}\",\"path\":\"/p/$name/\",\"viewOnly\":${s.config.view_only},\"remote\":$has_remote}")
+        }
+    } else if s.plugins.at(name) is .Some(at) {
+        if s.config.view_only && !looks(ask) {
+            s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
+        } else if !s.plugins.links[at].running() {
+            s.answer(i, r, "503 Service Unavailable", JSON, refusal("the provider did not answer"))
+        } else {
+            s.last_id += 1
+            let channel = s.last_id
+            s.clients[i].asking = .Some(peek.client.Asking { channel, until: now + ANSWER_WITHIN, head: "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}" })
+            s.plugins.links[at].open(channel, "{}")
+            s.plugins.links[at].text(channel, ask)
+        }
+    } else {
+        s.answer(i, r, "404 Not Found", JSON, refusal("no such provider"))
+    }
+    true
+}
+
+/// Format and validate a provider's answer to a cross-machine operation.
+fn format_operation_answer(payload: [u8]) -> (str, str) {
+    if payload.len() > peek.operations.MAX_RESPONSE {
+        return ("502 Bad Gateway", refusal("provider response too large"))
+    }
+    let parsed = try {
+        let c = std.json.Cursor.new(payload)
+        let t = c.str_or("t", "")?
+        if t == "result" {
+            if c.opt_field("value")? is .Some(v) {
+                return ("200 OK", "{\"t\":\"result\",\"value\":${std.text.from_utf8_lossy(v.raw()?)}}")
+            }
+        } else if t == "error" {
+            let why = c.str_or("why", "operation failed")?
+            return ("200 OK", refusal(why))
+        }
+        ("502 Bad Gateway", refusal("invalid provider response"))
+    }
+    parsed.ok() ?? ("502 Bad Gateway", refusal("invalid provider response"))
+}
+
+test "oversized operation replies are refused before forwarding" {
+    let response = r#"{"t":"result","value":1}"#
+    while response.len() < 16384 { response.push(" ") }
+    let (ok, _) = format_operation_answer(response)
+    response.push(" ")
+    let (bad, _) = format_operation_answer(response)
+    assert ok == "200 OK" && bad == "502 Bad Gateway"
+}
+
+/// POST /api/operations/{name}: describe, grant, or invoke a browser-mediated
+/// cross-machine operation (matching src/server.rs::operation).
+fn Server.handle_operation(mut s: Server, i: u64, r: peek.http.Request, name: str, now: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if !s.config.web.contains(r.origin) {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("origin"))
+        return
+    }
+    let client_id = s.pairing.check(r.bearer, unix_seconds()) ?? {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("paired browser required"))
+        return
+    }
+    let request = peek.operations.Request.parse(r.body) ?? {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
+        return
+    }
+    let .Some(at) = s.plugins.at(name) else {
+        s.answer(i, r, "404 Not Found", JSON, refusal("no such provider"))
+        return
+    }
+    let .Some(spec) = s.plugins.links[at].remote else {
+        s.answer(i, r, "404 Not Found", JSON, refusal("provider has no operations"))
+        return
+    }
+    if request is .Describe { ticket } {
+        if ticket is .Some(ticket_value) {
+            let holder = s.pairing.holder(s.scope(name), ticket_value, unix_seconds()) ?? ""
+            if holder != client_id {
+                s.answer(i, r, "403 Forbidden", JSON, refusal("ticket"))
+                return
+            }
+        }
+        let body = "{\"t\":\"operations\",\"machine\":${std.json.encode(s.pairing.host_id)},\"viewOnly\":${s.config.view_only},\"installation\":${std.json.encode(spec.installation)},\"contract\":${std.json.encode(spec.contract)},\"operations\":${spec.operations_json()}}"
+        s.answer(i, r, "200 OK", JSON, body)
+        return
+    }
+    if request is .Grant { source, inst, contract, op_name, effect, args_json, file } {
+        if !peek.operations.source_ok(source, s.pairing.host_id) {
+            s.answer(i, r, "400 Bad Request", JSON, refusal("source"))
+            return
+        }
+        if file is .Some(meta) && meta.validate() is .Err(why) {
+            s.answer(i, r, "400 Bad Request", JSON, refusal(why))
+            return
+        }
+        let .Some(declared) = spec.find(op_name) else {
+            s.answer(i, r, "409 Conflict", JSON, refusal("operation changed or unavailable"))
+            return
+        }
+        let has_file = file is .Some(_)
+        if inst != spec.installation || contract != spec.contract || declared.effect != effect || declared.file != has_file {
+            s.answer(i, r, "409 Conflict", JSON, refusal("operation changed or unavailable"))
+            return
+        }
+        if s.config.view_only && effect == .Write {
+            s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
+            return
+        }
+        let grant = peek.operations.Grant {
+            spec: spec.clone(), client: client_id, source: source.clone(), operation: op_name.clone(),
+            args_json: args_json.clone(), file: file.clone(),
+        }
+        match s.operations.issue(move grant, now) {
+            .Some(tok) => s.answer(i, r, "200 OK", JSON, "{\"t\":\"grant\",\"grant\":${std.json.encode(tok)}}"),
+            .None => s.answer(i, r, "503 Service Unavailable", JSON, refusal("could not issue grant")),
+        }
+        return
+    }
+    if request is .Invoke { grant_tok, source } {
+        let .Some(approved) = s.operations.take(grant_tok, client_id, source, spec, false, now) else {
+            s.answer(i, r, "403 Forbidden", JSON, refusal("grant invalid, expired or already used"))
+            return
+        }
+        let .Some(declared) = spec.find(approved.operation) else {
+            s.answer(i, r, "409 Conflict", JSON, refusal("operation changed or unavailable"))
+            return
+        }
+        if s.config.view_only && declared.effect == .Write {
+            s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
+            return
+        }
+        if !s.plugins.links[at].running() {
+            s.answer(i, r, "503 Service Unavailable", JSON, refusal("provider unavailable"))
+            return
+        }
+        let payload = "{\"t\":\"operation\",\"contract\":${std.json.encode(spec.contract)},\"name\":${std.json.encode(approved.operation)},\"effect\":${std.json.encode(declared.effect.as_str())},\"args\":${approved.args_json}}"
+        s.last_id += 1
+        let channel = s.last_id
+        s.clients[i].asking = .Some(peek.client.Asking {
+            channel, until: now + ANSWER_WITHIN, head: "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}", operation: true,
+        })
+        s.plugins.links[at].open(channel, "{\"from\":\"operation\"}")
+        s.plugins.links[at].operation(channel, payload)
+        return
+    }
+    s.answer(i, r, "400 Bad Request", JSON, refusal("request"))
+}
+
+/// Start streaming a file upload (`POST /api/operations/{name}/file`) directly
+/// to disk in O(1) memory, after validating auth, concurrency, and the one-use
+/// grant before writing a single byte.
+fn Server.start_operation_upload(mut s: Server, i: u64, r: peek.http.Request, content_length: u64, now: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let parts = r.path.split("/")
+    let name = if parts.len() == 5 && parts[2] == "operations" && parts[4] == "file" { parts[3].clone() } else { "" }
+    if name.len() == 0 {
+        s.answer(i, r, "404 Not Found", JSON, refusal("no such provider"))
+        s.clients[i].closing = true
+        return
+    }
+    if !s.config.web.contains(r.origin) {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("origin"))
+        s.clients[i].closing = true
+        return
+    }
+    let client_id = s.pairing.check(r.bearer, unix_seconds()) ?? {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("paired browser required"))
+        s.clients[i].closing = true
+        return
+    }
+    if s.config.view_only {
+        s.answer(i, r, "403 Forbidden", JSON, refusal(VIEW_ONLY))
+        s.clients[i].closing = true
+        return
+    }
+    let active_uploads: u64 = 0
+    for c in s.clients {
+        // Also those received, while the provider has yet to take the file.
+        let handed = if c.asking is .Some(a) { a.temp_file.len() > 0 } else { false }
+        if c.upload is .Some(_) || handed { active_uploads += 1 }
+    }
+    if active_uploads >= MAX_UPLOADS {
+        s.answer(i, r, "429 Too Many Requests", JSON, refusal("uploads busy"))
+        s.clients[i].closing = true
+        return
+    }
+    if r.content_type != "application/octet-stream" {
+        s.answer(i, r, "415 Unsupported Media Type", JSON, refusal("content type"))
+        s.clients[i].closing = true
+        return
+    }
+    if r.peek_grant.len() == 0 {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("grant"))
+        s.clients[i].closing = true
+        return
+    }
+    if r.peek_source.len() == 0 {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("source"))
+        s.clients[i].closing = true
+        return
+    }
+    let .Some(at) = s.plugins.at(name) else {
+        s.answer(i, r, "404 Not Found", JSON, refusal("no such provider"))
+        s.clients[i].closing = true
+        return
+    }
+    let .Some(spec) = s.plugins.links[at].remote else {
+        s.answer(i, r, "404 Not Found", JSON, refusal("provider has no operations"))
+        s.clients[i].closing = true
+        return
+    }
+    let .Some(grant) = s.operations.take(r.peek_grant, client_id, r.peek_source, spec, true, now) else {
+        s.answer(i, r, "403 Forbidden", JSON, refusal("grant invalid, expired or already used"))
+        s.clients[i].closing = true
+        return
+    }
+    let .Some(file) = grant.file else {
+        s.answer(i, r, "409 Conflict", JSON, refusal("operation does not accept a file"))
+        s.clients[i].closing = true
+        return
+    }
+    let .Some(declared) = spec.find(grant.operation) else {
+        s.answer(i, r, "409 Conflict", JSON, refusal("operation changed or unavailable"))
+        s.clients[i].closing = true
+        return
+    }
+    if !declared.file || declared.effect != .Write {
+        s.answer(i, r, "409 Conflict", JSON, refusal("operation does not accept a file"))
+        s.clients[i].closing = true
+        return
+    }
+    if !r.chunked && content_length != file.size {
+        s.answer(i, r, "400 Bad Request", JSON, refusal("file size"))
+        s.clients[i].closing = true
+        return
+    }
+    if !s.plugins.links[at].running() {
+        s.answer(i, r, "503 Service Unavailable", JSON, refusal("provider unavailable"))
+        s.clients[i].closing = true
+        return
+    }
+    let up_dir = "${s.plugins.dir}/.op-uploads"
+    if (try std.sys.Fs.make_dir_all(up_dir)) is .Err(_) {
+        s.answer(i, r, "503 Service Unavailable", JSON, refusal("cannot create upload"))
+        s.clients[i].closing = true
+        return
+    }
+    let rand = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    if rand.len() == 0 {
+        s.answer(i, r, "503 Service Unavailable", JSON, refusal("cannot create upload"))
+        s.clients[i].closing = true
+        return
+    }
+    let temp_path = "$up_dir/$rand"
+    let opened = (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .CreateNew, 0o600)).ok()
+    let .Some(f) = opened else {
+        s.answer(i, r, "503 Service Unavailable", JSON, refusal("cannot create upload"))
+        s.clients[i].closing = true
+        return
+    }
+    let fd = std.os.into_raw(move f)
+    s.clients[i].upload = .Some(peek.client.Upload {
+        fd,
+        path: temp_path,
+        started_at: now,
+        chunks: if r.chunked { .Some(peek.http.Chunks {}) } else { .None },
+        left: file.size,
+        provider: name,
+        client_id,
+        bearer: r.bearer.clone(),
+        spec: spec.clone(),
+        operation: grant.operation,
+        effect: declared.effect,
+        args_json: grant.args_json,
+        file_name: file.name,
+        file_size: file.size,
+        head: "Cache-Control: no-store\r\n${peek.http.cors(r, s.config.web)}",
+        close_after: r.close,
+    })
+    s.feed_upload(i, now)
+}
+
+/// Abort an in-progress streamed upload, closing its fd and deleting its temp file.
+fn Server.abort_upload(mut s: Server, i: u64) needs { std.os.Libc, std.sys.Fs } {
+    if s.clients[i].upload.take() is .Some(u) {
+        if u.fd >= 0 { close(u.fd) }
+        if u.path.len() > 0 { let _ = try std.sys.Fs.remove(u.path) }
+    }
+}
+
+fn upload_expired(started_at: u64, now: u64) -> bool {
+    now >= started_at + UPLOAD_WITHIN
+}
+
+test "receiving more bytes cannot extend an upload beyond two minutes" {
+    let start = 1234u64
+    assert !upload_expired(start, start + 119_999 * MS)
+    assert upload_expired(start, start + 120_000 * MS)
+}
+
+/// Drain received upload bytes straight from `inbox` to disk; once complete,
+/// recheck pairing/provider and dispatch the operation.
+fn Server.feed_upload(mut s: Server, i: u64, now: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(u) = s.clients[i].upload.take() else { return }
+    let decoded = std.bytes.Bytes.new()
+    let chunked = u.chunks is .Some(_)
+    let complete = false
+    let invalid = upload_expired(u.started_at, now)
+    if !invalid && u.chunks.take() is .Some(chunks) {
+        match chunks.upload(mut s.clients[i].inbox, mut decoded, u.left) {
+            .Err(_) => invalid = true,
+            .Ok(done) => complete = done,
+        }
+        u.chunks = .Some(move chunks)
+    }
+    if invalid {
+        close(u.fd)
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "400 Bad Request", JSON, u.head, refusal("incomplete or oversized file"))
+        s.clients[i].closing = true
+        return
+    }
+    let take = if chunked { decoded.len() } else { std.num.min(u.left, s.clients[i].inbox.len()) }
+    let failed = false
+    let at = 0u64
+    while at < take {
+        let data = if chunked { decoded.view_range(at, take) } else { s.clients[i].inbox.view_range(at, take) }
+        match try std.os.Libc.write(u.fd, data) {
+            .Ok(n) if n > 0 => { at += n.to_u64() },
+            _ => { failed = true; break },
+        }
+    }
+    if !chunked { s.clients[i].inbox.consume(at) }
+    u.left -= at
+    if failed {
+        close(u.fd)
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "500 Internal Server Error", JSON, u.head, refusal("cannot write upload"))
+        s.clients[i].closing = true
+        return
+    }
+    if u.left > 0 || (chunked && !complete) {
+        s.clients[i].upload = .Some(move u)
+        return
+    }
+    // Complete: close the writer fd before handing the path to the provider.
+    close(u.fd)
+    if s.pairing.check(u.bearer, unix_seconds()) != .Some(u.client_id) {
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "403 Forbidden", JSON, u.head, refusal("pairing changed"))
+        if u.close_after { s.clients[i].closing = true }
+        return
+    }
+    let .Some(at) = s.plugins.at(u.provider) else {
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "503 Service Unavailable", JSON, u.head, refusal("provider unavailable"))
+        if u.close_after { s.clients[i].closing = true }
+        return
+    }
+    let still_same = s.plugins.links[at].running() && s.plugins.links[at].remote is .Some(cur) && cur.same(u.spec)
+    if !still_same {
+        let _ = try std.sys.Fs.remove(u.path)
+        peek.http.push_response(mut s.clients[i].out, "409 Conflict", JSON, u.head, refusal("operation changed or unavailable"))
+        if u.close_after { s.clients[i].closing = true }
+        return
+    }
+    let payload = "{\"t\":\"operation\",\"contract\":${std.json.encode(u.spec.contract)},\"name\":${std.json.encode(u.operation)},\"effect\":${std.json.encode(u.effect.as_str())},\"args\":${u.args_json},\"file\":{\"name\":${std.json.encode(u.file_name)},\"size\":${u.file_size},\"path\":${std.json.encode(u.path)}}}"
+    s.last_id += 1
+    let channel = s.last_id
+    s.clients[i].asking = .Some(peek.client.Asking {
+        channel, until: now + ANSWER_WITHIN, head: u.head, operation: true, temp_file: u.path,
+    })
+    s.plugins.links[at].open(channel, "{\"from\":\"operation\"}")
+    s.plugins.links[at].operation(channel, payload)
+}
+
+/// Give a waiting request its answer.
+fn Server.answered(mut s: Server, i: u64, status: str, body: [u8]) needs { std.sys.Fs } {
+    let .Some(a) = s.clients[i].asking.take() else { return }
+    if a.temp_file.len() > 0 { let _ = try std.sys.Fs.remove(a.temp_file) }
+    if a.operation && status == "200 OK" {
+        let (st, formatted) = format_operation_answer(body)
+        peek.http.push_response(mut s.clients[i].out, st, JSON, a.head, formatted)
+    } else {
+        peek.http.push_response(mut s.clients[i].out, status, JSON, a.head, body)
+    }
+    s.plugins.close(a.channel)
+}
+
+// --------------------------------------------------------------------- pages
+
+fn Server.scope(s: Server, name: str) -> peek.pairing.Scope {
+    let installation = "manager"
+    if s.plugins.at(name) is .Some(at) { installation = s.plugins.links[at].installation.clone() }
+    peek.pairing.Scope { provider: name.clone(), installation, view_only: s.config.view_only, token: s.config.token.clone() }
+}
+
+fn Server.has_page(s: Server, name: str) -> bool {
+    if name == peek.plugins.PLUGINS { return s.config.manager.len() > 0 }
+    if s.plugins.at(name) is .Some(at) { s.plugins.links[at].page != "" } else { false }
+}
+
+/// A page's path as one inside its folder and nowhere else.
+fn page_path(path: str) -> Option<str> {
+    let whole = if path == "" || path.ends_with("/") { "${path}index.html" } else { path.clone() }
+    for part in whole.split("/") {
+        if part == "" || part.starts_with(".") { return .None }
+        for c in part.chars() {
+            let plain = (c >= 48 && c < 58) || (c >= 65 && c < 91) || (c >= 97 && c < 123) || c == 45 || c == 46 || c == 95
+            if !plain { return .None }
+        }
+    }
+    .Some(whole)
+}
+
+fn content_type(path: str) -> str {
+    let parts = path.split(".")
+    match std.text.ascii_lower_str(parts[parts.len() - 1]) {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A file of a provider's page, at /p/NAME/. Only the hosted client, and this
+/// machine's own pages, may frame it.
+fn Server.serve_page(mut s: Server, i: u64, r: peek.http.Request) needs { std.sys.Fs, peek.sys.C } {
+    let p = (try r.path[3..].split_once("/")).ok()
+    let body: Option<Vec<u8>> = .None
+    let path = "index.html"
+    if p is .Some(p) && page_path(p.after) is .Some(file) {
+        path = file
+        if p.before == peek.plugins.PLUGINS {
+            if path == "index.html" && s.config.manager.len() > 0 { body = .Some(s.config.manager.view_of().to_vec()) }
+        } else if s.plugins.at(p.before) is .Some(at) && s.plugins.links[at].page != "" {
+            let pg = s.plugins.links[at].page
+            if pg == "builtin:files" {
+                if path == "index.html" && peek.sys.embedded_asset("files.html") is .Some(a) { body = .Some(a.view_of().to_vec()) }
+            } else if pg == "builtin:processes" {
+                if path == "index.html" && peek.sys.embedded_asset("processes.html") is .Some(a) { body = .Some(a.view_of().to_vec()) }
+            } else {
+                body = read_inside(pg, path)
+            }
+        }
+    }
+    let found = body ?? {
+        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", "", "")
+        return
+    }
+    let who = "'self'"
+    for w in s.config.web { who.push(" $w") }
+    peek.http.reply(mut s.clients[i].out, r, "200 OK", content_type(path),
+        "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors $who\r\n", found)
+}
+
+/// A file in `dir`, wherever links in it lead, but not out of it.
+fn read_inside(dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(dir) ?? return .None
+    let file = std.sys.Fs.resolve("$dir/$path") ?? return .None
+    // Windows resolves to paths with backslashes.
+    if !std.path.is_under_in(std.path.host_flavor(), file, root) { return .None }
+    (try std.sys.Fs.read(file)).ok()
+}
+
+test "a page's file is read from its folder, and never from beside it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("peek-page-")?
+        defer { temp.close_quiet() }
+        let dir = "${temp.path()}/page"
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        std.sys.write_text("$dir/index.html", "index")?
+        std.sys.write_text("$dir/sub/a.js", "script")?
+        std.sys.write_text("${temp.path()}/page-secret", "no")?
+        assert std.text.from_utf8_lossy(read_inside(dir, "index.html") ?? []) == "index"
+        assert std.text.from_utf8_lossy(read_inside(dir, "sub/a.js") ?? []) == "script"
+        for no in ["../page-secret", "missing.js", "sub", "."] { assert read_inside(dir, no) is .None }
+    }
+}
+
+/// Whether a socket is asked for at a page's own address, and whose page.
+fn page_socket(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() == 5 && parts[1] == "api" && parts[2] == "frame" && parts[4] == "ws" { .Some(parts[3].clone()) } else { .None }
+}
+
+/// Open a page's socket to its provider. Only the page itself may, whose
+/// origin is this host, with a ticket for that provider.
+fn Server.open_page(mut s: Server, i: u64, r: peek.http.Request, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !s.has_page(name) {
+        // Stopped for a moment, say: it tries again.
+        peek.http.push_response(mut s.clients[i].out, "503 Service Unavailable", "text/plain", "", "")
+        return
+    }
+    if !s.shake_hands(i, r) { return }
+    let browser = if peek.http.origin_ok_trusted(r.host, r.origin, s.config.token.is_empty()) {
+        s.pairing.holder(s.scope(name), param(r.query, "ticket"), unix_seconds())
+    } else { Option<str>.None }
+    let who = browser ?? {
+        s.clients[i].refuse(4403, "bad ticket")
+        return
+    }
+    s.clients[i].browser = who
+    s.clients[i].page = name.clone()
+    s.clients[i].page_of = s.scope(name).installation
+    if s.plugins.at(name) is .Some(at) {
+        s.plugins.links[at].open(s.clients[i].id, "{\"from\":\"page\"}")
+    } else {
+        s.clients[i].text(s.plugins.list(false))
+    }
+}
+
+/// A message on a page's socket.
+fn Server.from_page(mut s: Server, i: u64, opcode: u8, payload: [u8], now: u64) needs { std.os.Libc, peek.sys.C, peek.win.Win, std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let id = s.clients[i].id
+    let .Some(at) = s.plugins.at(s.clients[i].page) else {
+        if s.clients[i].page == peek.plugins.PLUGINS && opcode == peek.ws.TEXT {
+            let answer = (try s.plugins.answer(mut s.poll, mut s.clients[i].plugin_job, std.json.Cursor.new(payload), now)).ok()
+            if answer is .Some(a) && a != "" { s.clients[i].text(a) }
+        }
+        return
+    }
+    if opcode == peek.ws.BINARY {
+        if !s.config.view_only { s.plugins.links[at].binary(id, payload) }
+        return
+    }
+    let ask = std.json.Cursor.new(payload)
+    if s.config.view_only && !looks(payload) {
+        let mark = ""
+        if (try ask.opt_field("ref")) is .Ok(.Some(r)) && (try r.raw()) is .Ok(raw) { mark = ",\"ref\":${std.text.from_utf8_lossy(raw)}" }
+        s.clients[i].text("{\"t\":\"error\",\"why\":\"$VIEW_ONLY\"$mark}")
+    } else {
+        s.plugins.links[at].text(id, payload)
+    }
+}
+
+/// A file a provider offered, once, as a download however big. `more`:
+/// further headers.
+fn Server.download(mut s: Server, i: u64, name: str, id: str, more: str, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let offered: Option<(str, str)> = .None
+    if s.plugins.at(name) is .Some(at) { offered = s.plugins.links[at].take_offer(id, now) }
+    let (path, called) = offered ?? {
+        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", more, "This link is used or expired.")
+        return
+    }
+    let opened = try {
+        let f = std.sys.Fs.open(path, .Read)?
+        let n = std.sys.Fs.size(f) ?? 0
+        (std.os.into_raw(move f), n)
+    }
+    let (fd, size) = opened.ok() ?? {
+        peek.http.push_response(mut s.clients[i].out, "404 Not Found", "text/plain", more, "The file cannot be read.")
+        return
+    }
+    s.log.note("$name: sending $called ($size bytes)")
+    s.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $size\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: ${attachment(called)}\r\n$more\r\n")
+    s.clients[i].file = fd
+    s.clients[i].file_left = size
+}
+
+priv fn raw_bytes(b: [u8]) -> Vec<u8> { b.to_vec() }
+
+/// `Content-Disposition` for a download named `name`: a plain fallback, and
+/// the name itself in UTF-8.
+fn attachment(name: str) -> str {
+    let plain = ""
+    for c in name.chars() { if c >= 32 && c < 127 && c != 34 && c != 92 { plain.push_scalar(c) } else { plain.push("_") } }
+    let encoded = ""
+    for b in raw_bytes(name) {
+        let kept = (b >= 48 && b < 58) || (b >= 65 && b < 91) || (b >= 97 && b < 123) || b == 45 || b == 46 || b == 95 || b == 126
+        if kept { encoded.push_byte(b & 127) } else { encoded.push("%${std.text.ascii_upper_str(std.enc.hex_str([b]))}") }
+    }
+    "attachment; filename=\"$plain\"; filename*=UTF-8''$encoded"
+}
+
+/// Have more of a download ready to send, once the last of it has gone.
+fn Server.refill(mut s: Server, i: u64) needs { std.os.Libc } {
+    if s.clients[i].file < 0 || s.clients[i].out.len() > 0 { return }
+    let want = std.num.min(s.clients[i].file_left, 262144)
+    let fd = s.clients[i].file
+    if want > 0 {
+        s.clients[i].out.resize(want, 0)
+        let got = (std.os.Libc.read(fd, mut s.clients[i].out.slice_mut(0, want)) ?? 0).to_u64()
+        s.clients[i].out.truncate(got)
+        s.clients[i].file_left -= got
+        // Shorter than it was: the browser is to know it is not whole.
+        if got == 0 { s.clients[i].dead = true }
+    }
+    if s.clients[i].file_left == 0 || s.clients[i].dead {
+        close(fd)
+        s.clients[i].file = -1
+    }
+}
+
+// ------------------------------------------------------------------ channels
+
+/// A viewer's message about a provider: `open`, `to` and `close`.
+fn Server.for_channel(mut s: Server, i: u64, t: str, m: std.json.Cursor) fails { std.json.Bad } {
+    let name = m.str_or("p", "")?
+    let id = s.clients[i].id
+    let at = s.plugins.at(name)
+    if t == "open" {
+        if at is .Some(k) {
+            let of = s.plugins.links[k].installation.clone()
+            s.clients[i].forget(name)
+            s.clients[i].opened.push((name, of))
+            s.plugins.links[k].open(id, "{}")
+        }
+        return
+    }
+    let of = ""
+    for o in s.clients[i].opened { if o.0 == name { of = o.1.clone() } }
+    if of == "" { return }
+    if t == "close" {
+        s.clients[i].forget(name)
+        if at is .Some(k) { s.plugins.links[k].close(id) }
+        return
+    }
+    let what = m.field("m")?
+    let why = ""
+    if s.config.view_only && !looks(what.raw()?) {
+        why = VIEW_ONLY.clone()
+    } else if at is .Some(k) && s.plugins.links[k].installation == of {
+        if what.str_or("t", "")? == "view" && what.str_or("place", "")? == "page" { s.plugins.links[k].watch(id) } else { s.plugins.links[k].text(id, what.raw()?) }
+    } else {
+        why = "provider changed or unavailable"
+    }
+    if why != "" { s.clients[i].text("{\"t\":\"from\",\"p\":${std.json.encode(name)},\"m\":${refusal(why)}}") }
+}
+
+/// Pass on what the provider `name` said on a channel.
+fn Server.pass_on(mut s: Server, name: str, said: peek.provider.Said) needs { std.sys.Fs } {
+    let (channel, payload, binary) = match said {
+        .Text { channel, payload } => (channel, payload.clone(), false),
+        .Binary { channel, payload } => (channel, payload.clone(), true),
+    }
+    for i in 0..s.clients.len() {
+        let asked = s.clients[i].asking is .Some(a) && a.channel == channel
+        if asked && !binary {
+            s.answered(i, "200 OK", payload)
+        } else if s.clients[i].id == channel && !s.clients[i].closing {
+            if s.clients[i].page != "" {
+                peek.ws.push_message(mut s.clients[i].out, if binary { peek.ws.BINARY } else { peek.ws.TEXT }, payload)
+            } else if !binary && valid(payload) {
+                s.clients[i].text("{\"t\":\"from\",\"p\":\"$name\",\"m\":${std.text.from_utf8_lossy(payload)}}")
+            }
+            // It does not read, and dropping a message would lose track.
+            if s.clients[i].out.len() > MAX_PAGE_OUT { s.clients[i].dead = true }
+        }
+    }
+}
+
+/// Something happened on a provider's descriptor.
+fn Server.provider_moved(mut s: Server, fd: i32, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.win.Win } {
+    for k in 0..s.plugins.links.len() {
+        if !s.plugins.links[k].has(fd) { continue }
+        let said: Vec<peek.provider.Said> = []
+        s.plugins.links[k].moved(mut s.poll, fd, s.watched, now, mut said)
+        let name = s.plugins.links[k].name.clone()
+        for one in said { s.pass_on(name, one) }
+        return
+    }
+}
+
+/// Start providers that are due, tell them whether the screen is watched, and
+/// let go of requests and pages whose provider is gone.
+fn Server.tend_providers(mut s: Server, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
+    let watched = false
+    for c in s.clients { if c.watching() || (c.arriving && !c.closing && !c.dead) { watched = true } }
+    if watched != s.watched {
+        s.watched = watched
+        for l in mut s.plugins.links { l.screen(watched) }
+    }
+    for k in 0..s.plugins.links.len() {
+        if (s.plugins.links[k].due_at() ?? std.u64.MAX) <= now { s.plugins.links[k].start(mut s.poll, PROVIDER, now) }
+    }
+    if std.os.target() is .Windows {
+        for k in 0..s.plugins.links.len() {
+            if !s.plugins.links[k].running() { continue }
+            let said: Vec<peek.provider.Said> = []
+            s.plugins.links[k].poll_win(mut s.poll, s.watched, now, mut said)
+            let name = s.plugins.links[k].name.clone()
+            for one in said { s.pass_on(name, one) }
+        }
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].asking is .Some(a) && now >= a.until { s.answered(i, "503 Service Unavailable", refusal("the provider did not answer")) }
+        if s.clients[i].page != "" && s.clients[i].page != peek.plugins.PLUGINS && !s.clients[i].closing {
+            let there = false
+            for l in s.plugins.links { if l.name == s.clients[i].page && l.is_open(s.clients[i].id) { there = true } }
+            if !there { s.clients[i].refuse(1012, "provider restarted") }
+        }
+    }
+    for l in mut s.plugins.links { l.flush(mut s.poll, PROVIDER) }
+}
+
+test "a page's files are inside its folder" {
+    assert (page_path("") ?? "") == "index.html" && (page_path("a/") ?? "") == "a/index.html" && (page_path("a/b-1_c.js") ?? "") == "a/b-1_c.js"
+    for no in ["../x", "a//b", ".git", "a/.x", "a b", "a%2e", "/x"] { assert page_path(no) is .None }
+    assert content_type("a/b.JS") == "text/javascript; charset=utf-8" && content_type("x") == "application/octet-stream"
+    assert (page_socket("/api/frame/files/ws") ?? "") == "files" && page_socket("/api/frame/files") is .None && page_socket("/ws") is .None
+}
+
+test "a download keeps its name" {
+    assert attachment("a \"b\" é.txt") == "attachment; filename=\"a _b_ _.txt\"; filename*=UTF-8''a%20%22b%22%20%C3%A9.txt"
+}
+
+test "a request goes on without its token" {
+    let (ask, token) = without_token("{\"t\":\"view\",\"token\":\"s\",\"peers\":[{\"token\":1}]}")?
+    assert ask == "{\"t\":\"view\",\"peers\":[{\"token\":1}]}" && token == "s"
+    assert (try without_token("[1]")) is .Err(_) && (try without_token("")) is .Err(_)
+    assert valid("{\"a\":[1]}") && !valid("{\"a\":[1]") && !valid("1 2") && !valid("")
+}

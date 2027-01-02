@@ -1,0 +1,143 @@
+/// The parts drawn with pkg/ui, from experiments/blood-android/machines.blood.
+namespace peek_shared
+
+const PAGE: u32 = 0x0d0d0du32
+const PANEL: u32 = 0x191918u32
+const RAISED: u32 = 0x2c2c2au32
+const INK: u32 = 0xf0efecu32
+const INK_2: u32 = 0xc3c2b7u32
+const MUTED: u32 = 0x898781u32
+const GOOD: u32 = 0x0ca30cu32
+const LEAF: u32 = 0x4a4a47u32
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn line_ink() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.10) }
+priv fn ink(size: f32, face: u8, line: f32, color: u32) -> ui.Style {
+    ui.Style { font: ui.Font { size_pt: size, face, explicit_face: true, line_height: line, trim_line_height: false }, color: .Some(rgb(color)) }
+}
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+priv fn stroke(color: u32, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: rgb(color), caps: ui.CAP_ROUND }
+}
+priv fn outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.line(at(x + r, y), at(x + w - r, y), st)
+    c.line(at(x + w, y + r), at(x + w, y + h - r), st)
+    c.line(at(x + w - r, y + h), at(x + r, y + h), st)
+    c.line(at(x, y + h - r), at(x, y + r), st)
+    c.quad_bezier(at(x, y + r), at(x, y), at(x + r, y), st)
+    c.quad_bezier(at(x + w - r, y), at(x + w, y), at(x + w, y + r), st)
+    c.quad_bezier(at(x + w, y + h - r), at(x + w, y + h), at(x + w - r, y + h), st)
+    c.quad_bezier(at(x + r, y + h), at(x, y + h), at(x, y + h - r), st)
+}
+
+priv fn icon(mut v: ui.View<Msg>, i: Icon) {
+    v.canvas_static("i", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let k = 16.0 / 24.0
+        let st = stroke(INK_2, 1.75 * k)
+        match i {
+            .Plus => {
+                c.line(at(12.0 * k, 5.0 * k), at(12.0 * k, 19.0 * k), st)
+                c.line(at(5.0 * k, 12.0 * k), at(19.0 * k, 12.0 * k), st)
+            },
+            .Sliders => {
+                c.line(at(4.0 * k, 7.0 * k), at(13.0 * k, 7.0 * k), st)
+                c.line(at(17.0 * k, 7.0 * k), at(20.0 * k, 7.0 * k), st)
+                c.line(at(4.0 * k, 17.0 * k), at(7.0 * k, 17.0 * k), st)
+                c.line(at(11.0 * k, 17.0 * k), at(20.0 * k, 17.0 * k), st)
+                outline(mut c, 13.0 * k, 5.0 * k, 4.0 * k, 4.0 * k, 2.0 * k, st)
+                outline(mut c, 7.0 * k, 15.0 * k, 4.0 * k, 4.0 * k, 2.0 * k, st)
+            },
+            .Star => {
+                let xs = [12.0f32, 14.4, 19.8, 15.8, 16.9, 12.0, 7.1, 8.2, 4.2, 9.6]
+                let ys = [4.0f32, 9.0, 9.6, 13.3, 18.7, 16.0, 18.7, 13.3, 9.6, 9.0]
+                for a in 0u64..10u64 {
+                    let b = (a + 1u64) % 10u64
+                    c.line(at(xs[a] * k, ys[a] * k), at(xs[b] * k, ys[b] * k), st)
+                }
+            },
+            .Close => {
+                c.line(at(6.5 * k, 6.5 * k), at(17.5 * k, 17.5 * k), st)
+                c.line(at(17.5 * k, 6.5 * k), at(6.5 * k, 17.5 * k), st)
+            },
+        }
+    }
+}
+
+priv fn holder(mut v: ui.View<Msg>, key: str, i: Icon) {
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v => icon(mut v, i) }
+}
+
+impl Kit for ui.View<Msg> {
+    fn page(mut v: Self, body: |mut Self| -> ()) {
+        let page = v.style(ui.Style { bg: .Some(rgb(PAGE)) })
+        let side = std.num.max<f32>(16.0, (v.width() - 760.0) / 2.0)
+        v.scroll("page", ui.Box { h: .Fill, style: page }) { mut v =>
+            v.col("body", ui.Box { pad: ui.Insets { left: side, top: 28.0, right: side, bottom: 28.0 }, gap: 14.0 }) { mut v => body(mut v) }
+        }
+    }
+    fn header(mut v: Self, title: str, actions: [(Icon, str)]) {
+        v.row("head", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text("name", title, v.style(ink(22.0, ui.FACE_SEMIBOLD, 30.0, INK)))
+            v.space()
+            for (i, name) in actions { holder(mut v, name, i) }
+        }
+    }
+    fn tabs(mut v: Self, names: [str], on: u64) {
+        let tabs = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(line_ink()), radius: 19.0, pad: ui.Insets.xy(4.0, 4.0) })
+        v.row("tabs", ui.Box { style: tabs, w: .Hug, gap: 2.0 }) { mut v =>
+            for i in 0u64..names.len() {
+                let bg: Option<ui.Color> = if i == on { .Some(rgb(RAISED)) } else { .None }
+                let tab = v.style(ui.Style { bg, radius: 15.0, pad: ui.Insets.xy(10.0, 6.0) })
+                v.row(names[i], ui.Box { style: tab, w: .Hug }) { mut v =>
+                    v.text("t", names[i], v.style(ink(13.0, ui.FACE_REGULAR, 18.0, if i == on { INK } else { INK_2 })))
+                }
+            }
+        }
+    }
+    fn action(mut v: Self, key: str, label: str, move msg: Msg) {
+        let look = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 8.0, pad: ui.Insets.xy(12.0, 5.0), ..ink(13.0, ui.FACE_SEMIBOLD, 18.0, INK) })
+        v.button_box(key, label, .Hug, .Hug, look, move msg)
+    }
+    fn cards(mut v: Self, body: |mut Self| -> ()) {
+        v.col("cards", ui.Box { gap: 12.0 }) { mut v => body(mut v) }
+    }
+    fn card(mut v: Self, index: u64, m: Machine, state: str) {
+        v.stack_ix(index, ui.Box { h: .Fixed { pt: 101.0 } }) { mut v =>
+            let panel = v.style(ui.Style { bg: .Some(rgb(PANEL)), pressed_bg: .Some(rgb(0x20201fu32)), border_w: 1.0, border: .Some(line_ink()), radius: 12.0 })
+            v.button_box("open", "", .Fill, .Fill, panel, .Open { index: index.to_i32() })
+            v.row("in", ui.Box { pad: ui.Insets.xy(17.0, 17.0), gap: 12.0 }) { mut v =>
+                let tile = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 10.0 })
+                v.row("tile", ui.Box { style: tile, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.canvas_static("i", ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+                        let k = 20.0 / 24.0
+                        let st = stroke(if m.reach == .Down { MUTED } else { INK_2 }, 1.75 * k)
+                        outline(mut c, 3.0 * k, 4.5 * k, 18.0 * k, 12.0 * k, 2.0 * k, st)
+                        c.line(at(9.0 * k, 20.0 * k), at(15.0 * k, 20.0 * k), st)
+                        c.line(at(12.0 * k, 16.5 * k), at(12.0 * k, 20.0 * k), st)
+                    }
+                }
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("name", m.name, v.style(ink(15.0, ui.FACE_SEMIBOLD, 21.0, INK)))
+                    v.text("host", m.host, v.style(ink(12.0, ui.FACE_REGULAR, 17.0, MUTED)))
+                    v.row("state", ui.Box { h: .Fixed { pt: 21.0 }, align: .End, gap: 6.0 }) { mut v =>
+                        v.row("d", ui.Box { w: .Hug, h: .Fixed { pt: 13.0 } }) { mut v =>
+                            v.canvas_static("dot", ui.Size { w: 8.0, h: 8.0 }) { mut c =>
+                                c.line(at(4.0, 4.0), at(4.01, 4.0), stroke(if m.reach == .Up { GOOD } else { LEAF }, 8.0))
+                            }
+                        }
+                        v.text("t", state, v.style(ink(12.0, ui.FACE_REGULAR, 17.0, INK_2)))
+                    }
+                }
+                v.col("acts", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.row("r", ui.Box { w: .Hug }) { mut v =>
+                        holder(mut v, "star", .Star)
+                        holder(mut v, "x", .Close)
+                    }
+                }
+            }
+        }
+    }
+    fn note(mut v: Self, text: str) {
+        v.text_box("foot", text, .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, 18.0, MUTED)))
+    }
+}

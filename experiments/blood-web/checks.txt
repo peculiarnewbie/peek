@@ -1,0 +1,43 @@
+# Chromium 158
+click a field and type             ["my-pç 😀",""]
+undo (Ctrl+Z)                      ["",""]
+compose, then commit (IME)         {"during":["","にほ"],"after":["","日本"]}
+select all, paste                  ["","AB12"]
+Tab order                          ["Pair","BODY","my-pc.tail1234.ts.net or","Code","Pair"]
+blood: find, links, text           {"find":false,"anchors":0,"bodyText":0}
+blood: drag over a paragraph       selected: ""
+blood: accessibility tree          {"RootWebArea":1,"group":1,"Canvas":1,"textbox":2,"button":1}
+solid: find, links, text           {"find":true,"anchors":6,"bodyText":1082}
+solid: drag over a paragraph       selected: "eek is a small, fast remote desktop, tailor"
+solid: accessibility tree          {"RootWebArea":1,"image":3,"main":1,"sectionheader":1,"paragraph":6,"heading":1,"navigation":1,"DescriptionList":1,"link":6,"StaticText":31,"button":3,"form":1,"code":3,"term":4,"definition":4,"textbox":2}
+phone: canvas pixels               [3,1170,390]
+controls out of view, in the page  0
+Tab reaches one out of view        BODY
+phone: drag to scroll              {"before":328,"after":328}
+wheel to scroll                    {"before":328,"after":28,"field":315.5}
+phone: tap a field                 {"focused":"my-pc.tail1234.ts.net or","fieldTop":315.5}
+phone: keyboard takes 250 px       {"fieldRect":[-9999,-9999],"pageHeight":250,"focused":"my-pc.tail1234.ts.net or"}
+zoom to 150%                       [1001,1000.5]
+Peek's CSP                         {"drew":false,"error":"WebAssembly.instantiate(): Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the follow"}
+with 'wasm-unsafe-eval'            {"drew":true,"error":""}
+desktop: click the canvas          {"down":1,"move":1,"wheel":0,"keys":""}
+desktop: type to the desktop       {"down":1,"move":1,"wheel":0,"keys":"q"}
+desktop: click the toolbar         {"taps":"1 taps","down":1,"move":1,"wheel":0,"keys":"q"}
+desktop: type after the toolbar    {"down":1,"move":1,"wheel":0,"keys":"q","focused":"Keys"}
+desktop: wheel over the canvas     {"down":1,"move":1,"wheel":1,"keys":"q"}
+desktop (strip): click the canvas  {"down":1,"move":1,"wheel":0,"keys":""}
+desktop (strip): type to the desktop {"down":1,"move":1,"wheel":0,"keys":"q"}
+desktop (strip): click the toolbar {"taps":"1 taps","down":1,"move":1,"wheel":0,"keys":"q"}
+desktop (strip): type after the toolbar {"down":1,"move":1,"wheel":0,"keys":"q","focused":"Keys"}
+desktop (strip): wheel over the canvas {"down":1,"move":1,"wheel":1,"keys":"q"}
+
+# Firefox 160, dom.webgpu.enabled on
+WebGPU adapter                     true
+click a field and type             ["pc-1",""]
+paste (Ctrl+V)                     ["pc-1.ts.net",""]
+Tab order                          ["Code","Pair","BODY"]
+blood: find, links, text           {"find":false,"anchors":0,"bodyText":0}
+solid: find, links, text           {"find":true,"anchors":6,"bodyText":1082}
+desktop: click canvas, type        {"down":1,"move":1,"keys":"q","steps":1,"focus":"screen"}
+desktop: click toolbar, type       {"taps":"1 taps","down":1,"move":1,"keys":"q","steps":5,"focus":"Keys"}
+log                                []

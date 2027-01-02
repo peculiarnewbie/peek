@@ -13,6 +13,7 @@ export function remembered(url: string) {
 export const machineUrl = () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
 export const hasPalette = () => typeof DecompressionStream === 'function';
 export const hasCache = () => typeof OffscreenCanvas === 'function';
+export const hasVideo = () => typeof VideoDecoder === 'function';
 
 export function socketUrl(base: string, token: string, c: StreamValues & { mon: number }, scale: number,
                           visible: boolean, stat: boolean, extras = true, plugin = false) {
@@ -21,7 +22,7 @@ export function socketUrl(base: string, token: string, c: StreamValues & { mon: 
     v: String(PROTOCOL), token, q: c.quality, scale: String(scale), auto: flag(c.scale === 'auto'),
     fps: String(c.fps), soft: flag(c.soft), lossless: flag(c.lossless), mon: String(c.mon),
     vis: flag(visible), copy: flag(extras), strip: flag(extras), pal: flag(extras && hasPalette()),
-    cache: flag(extras && hasCache()), webp: flag(extras), stat: flag(stat),
+    cache: flag(extras && hasCache()), webp: flag(extras), vid: flag(extras && hasVideo()), stat: flag(stat),
   });
   if (!plugin && extras && token && scale === 1) {
     const mode = cacheMode(base);

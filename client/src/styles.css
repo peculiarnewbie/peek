@@ -380,7 +380,7 @@ body.sleeping #kbd { pointer-events: none; opacity: .4; }
 .key { flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: center; padding: 0;
   border-radius: 4px; background: #000; color: var(--ink); font-size: clamp(13px, 2.4vw, 20px);
   touch-action: none; overflow: hidden; }
-.key.small { font-size: clamp(10px, 1.6vw, 14px); }
+.key.small { font-size: clamp(8px, 2vw, 14px); }
 .key.gap { visibility: hidden; }
 .key.down { background: var(--raised); }
 .key.mod.latched, .key.on { background: #454541; }
@@ -420,7 +420,7 @@ body.home #stage, body.home #bar, body.home #stats, body.home #msg, body.home #k
 @media (max-width: 520px) { .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .dhead h1 { display: flex; align-items: center; gap: 10px; }
 .dhead h1 img { border-radius: 7px; }
-.dnav { display: flex; align-items: center; gap: 2px; }
+.dnav { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; min-width: 0; gap: 2px; }
 .dnav a.tb { text-decoration: none; }
 #devices a:not(.btn):not(.dopen):not(.tb) { color: var(--ink-2); text-decoration: underline; text-underline-offset: 2px; }
 #devices a:not(.btn):not(.dopen):not(.tb):hover { color: var(--ink); }

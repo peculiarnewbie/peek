@@ -1,0 +1,137 @@
+namespace peek_web
+
+// QR Model 2, version 12-L, byte mode. A bounded pairing URL fits in
+// 367 bytes. Four interleaved blocks, two of each length, carry 24 parity
+// bytes each. No cleartext URL is handed to the renderer.
+priv fn times(a:u32,b:u32) -> u32 {
+    let n = 0u32
+    let v = a
+    for i in 0u32..8u32 {
+        if b & (1u32 << i) != 0 { n ^= v }
+        v <<= 1
+        if v >= 256 { v ^= 285 }
+    }
+    n
+}
+
+priv fn parity(data:[u32]) -> Vec<u32> {
+    let generator = Vec.filled(24u64,0u32)
+    generator[23] = 1
+    let root = 1u32
+    for _i in 0..24 {
+        for j in 0u64..24u64 {
+            generator[j] = times(generator[j],root)
+            if j < 23 { generator[j] ^= generator[j+1] }
+        }
+        root = times(root,2)
+    }
+    let out = Vec.filled(24u64,0u32)
+    for byte in data {
+        let factor = byte ^ out[0]
+        for j in 0u64..24u64 {
+            let next = if j < 23 { out[j+1] } else { 0 }
+            out[j] = next ^ times(factor,generator[j])
+        }
+    }
+    move out
+}
+
+priv fn codewords(url:str) -> Vec<u32> {
+    let n = url.len().to_u32()
+    let data:Vec<u32> = [64u32 | (n >> 12),(n >> 4) & 255]
+    let carry = (n & 15) << 4
+    let raw:[u8] = url
+    for b in raw {
+        data.push(carry | (b.to_u32() >> 4))
+        carry = (b.to_u32() & 15) << 4
+    }
+    data.push(carry)
+    let pad = 236u32
+    while data.len() < 370 { data.push(pad); pad ^= 253 }
+    let offsets = [0u64,92,184,277,370]
+    let result:Vec<u32> = []
+    for i in 0u64..93u64 {
+        for j in 0u64..4u64 {
+            if offsets[j]+i < offsets[j+1] { result.push(data[offsets[j]+i]) }
+        }
+    }
+    let checks:Vec<Vec<u32>> = []
+    for j in 0u64..4u64 { checks.push(parity(data.view_of()[offsets[j]..offsets[j+1]])) }
+    for i in 0u64..24u64 { for block in checks { result.push(block[i]) } }
+    move result
+}
+
+priv fn distance(a:u64,b:u64) -> u64 { if a < b { b-a } else { a-b } }
+priv fn square(mut grid:Vec<u8>,cx:u64,cy:u64,size:u64) {
+    for y in 0u64..65u64 {
+        for x in 0u64..65u64 {
+            let d = std.num.max(distance(x,cx),distance(y,cy))
+            if d <= size { grid[y*65+x] = if (size == 2 && d == 1) || (size == 4 && (d == 2 || d == 4)) { 0 } else { 1 } }
+        }
+    }
+}
+
+priv fn bit(n:u32,i:u64) -> u8 { ((n >> i.to_u32()) & 1).to_u8() }
+
+priv fn pairing_grid(url:str) -> Vec<u8> {
+    if url.is_empty() || url.len() > 367 { return [] }
+    let grid = Vec.filled(65u64*65,2u8)
+    for i in 0u64..65u64 {
+        grid[6*65+i] = (1-i%2).to_u8()
+        grid[i*65+6] = (1-i%2).to_u8()
+    }
+    for (x,y) in [(3u64,3u64),(61,3),(3,61)] { square(mut grid,x,y,4) }
+    for (x,y) in [(32u64,6u64),(6,32),(32,32),(58,32),(32,58),(58,58)] { square(mut grid,x,y,2) }
+    // Error correction L, mask 0, BCH format word.
+    for i in 0u64..15u64 {
+        let on = bit(0x77c4,i)
+        if i <= 7 { grid[(if i < 6 { i } else { i+1 })*65+8] = on }
+        else { grid[8*65+(if i == 8 { 7 } else { 14-i })] = on }
+        if i < 8 { grid[8*65+64-i] = on } else { grid[(50+i)*65+8] = on }
+    }
+    grid[57*65+8] = 1
+    let remainder = 12u32
+    for _i in 0..12 {
+        remainder <<= 1
+        if remainder >= 4096 { remainder ^= 0x1f25 }
+    }
+    for i in 0u64..18u64 {
+        let x = 54+i%3
+        let y = i/3
+        let on = bit((12u32 << 12) | remainder,i)
+        grid[y*65+x] = on
+        grid[x*65+y] = on
+    }
+    let words = codewords(url)
+    let pos = 0u64
+    for band in 0u64..32u64 {
+        let right = if band < 29 { 64-band*2 } else { 63-band*2 }
+        for row in 0u64..65u64 {
+            let y = if band%2 == 0 { 64-row } else { row }
+            for x in [right,right-1] {
+                let i = y*65+x
+                if grid[i] != 2 { continue }
+                let b = bit(words[pos/8],7-pos%8)
+                grid[i] = if (x+y)%2 == 0 { b ^ 1 } else { b }
+                pos += 1
+            }
+        }
+    }
+    move grid
+}
+
+priv fn pairing_path(url:str) -> str {
+    let grid = pairing_grid(url)
+    let path = ""
+    for i in 0u64..grid.len() {
+        if grid[i] == 1 { path.push("M${i%65} ${i/65}h1v1h-1z") }
+    }
+    move path
+}
+
+test "pairing symbol is bounded and filled" {
+    let grid = pairing_grid("https://desk.home.ts.net/#code=ABCD-EFGH-1234")
+    assert grid.len() == 4225 && !grid.contains(2)
+    assert grid[0] == 1 && grid[3*65+3] == 1 && grid[7*65+7] == 0
+    assert pairing_grid("").is_empty()
+}

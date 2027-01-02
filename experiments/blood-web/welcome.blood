@@ -1,0 +1,183 @@
+/// The screen Peek opens on before a machine is paired: client/src/components/Welcome.tsx
+/// and Intro.tsx, with the sizes and colours of client/src/styles.css. One dp is one CSS pixel.
+/// The same file for Android and the web. What differs is in web.blood and android.blood: the
+/// `Peek` state, `host_field`, `code_field`, `host_text`, `code_text` and `edges`.
+namespace peek_ui
+
+pub const PAGE: u32 = 0x0d0d0du32
+const PANEL: u32 = 0x191918u32
+const RAISED: u32 = 0x2c2c2au32
+pub const INK: u32 = 0xf0efecu32
+const INK_2: u32 = 0xc3c2b7u32
+const MUTED: u32 = 0x898781u32
+const BLUE: u32 = 0x3987e5u32
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn line_ink() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.10) }
+
+pub fn font(size: f32, face: u8, line: f32) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, line_height: line, trim_line_height: false }
+}
+
+priv fn ink(size: f32, face: u8, line: f32, color: u32) -> ui.Style {
+    ui.Style { font: font(size, face, line), color: .Some(rgb(color)) }
+}
+
+pub fn host_id() -> ui.Id { ui.key("page").child("body").child("add").child("host") }
+pub fn code_id() -> ui.Id { ui.key("page").child("body").child("add").child("last").child("code") }
+
+priv fn stroke(color: u32, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: rgb(color), caps: ui.CAP_ROUND }
+}
+
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// A rounded rectangle's outline, as an SVG <rect rx> strokes it.
+priv fn outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.line(at(x + r, y), at(x + w - r, y), st)
+    c.line(at(x + w, y + r), at(x + w, y + h - r), st)
+    c.line(at(x + w - r, y + h), at(x + r, y + h), st)
+    c.line(at(x, y + h - r), at(x, y + r), st)
+    c.quad_bezier(at(x, y + r), at(x, y), at(x + r, y), st)
+    c.quad_bezier(at(x + w - r, y), at(x + w, y), at(x + w, y + r), st)
+    c.quad_bezier(at(x + w, y + h - r), at(x + w, y + h), at(x + w - r, y + h), st)
+    c.quad_bezier(at(x + r, y + h), at(x, y + h), at(x, y + h - r), st)
+}
+
+priv fn logo(mut v: ui.View<Msg>) {
+    let tile = v.style(ui.Style { bg: .Some(rgb(0x141413u32)), radius: 7.0 })
+    v.canvas_static_styled("logo", ui.Size { w: 28.0, h: 28.0 }, tile) { mut c =>
+        let k = 28.0 / 512.0
+        let st = stroke(INK, 22.0 * k)
+        outline(mut c, 136.0 * k, 160.0 * k, 240.0 * k, 166.0 * k, 22.0 * k, st)
+        c.line(at(206.0 * k, 372.0 * k), at(306.0 * k, 372.0 * k), st)
+        let dot = at(256.0 * k, 243.0 * k)
+        c.line(dot, at(dot.x + 0.01, dot.y), stroke(0x0ca30cu32, 60.0 * k))
+    }
+}
+
+priv fn copy_icon(mut v: ui.View<Msg>) {
+    v.canvas_static("copy", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let k = 16.0 / 24.0
+        let st = stroke(MUTED, 1.75 * k)
+        outline(mut c, 8.5 * k, 8.5 * k, 11.0 * k, 11.0 * k, 2.0 * k, st)
+        c.line(at(4.5 * k, 6.5 * k), at(4.5 * k, 13.5 * k), st)
+        c.line(at(6.5 * k, 4.5 * k), at(13.5 * k, 4.5 * k), st)
+        c.quad_bezier(at(4.5 * k, 6.5 * k), at(4.5 * k, 4.5 * k), at(6.5 * k, 4.5 * k), st)
+        c.quad_bezier(at(13.5 * k, 4.5 * k), at(15.5 * k, 4.5 * k), at(15.5 * k, 6.5 * k), st)
+        c.quad_bezier(at(4.5 * k, 13.5 * k), at(4.5 * k, 15.5 * k), at(6.5 * k, 15.5 * k), st)
+    }
+}
+
+priv fn qr_icon(mut v: ui.View<Msg>) {
+    v.canvas_static("qr", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let k = 16.0 / 24.0
+        let st = stroke(INK, 1.75 * k)
+        outline(mut c, 4.0 * k, 4.0 * k, 6.0 * k, 6.0 * k, 1.0 * k, st)
+        outline(mut c, 14.0 * k, 4.0 * k, 6.0 * k, 6.0 * k, 1.0 * k, st)
+        outline(mut c, 4.0 * k, 14.0 * k, 6.0 * k, 6.0 * k, 1.0 * k, st)
+        outline(mut c, 17.0 * k, 17.0 * k, 3.0 * k, 3.0 * k, 0.5 * k, st)
+        c.line(at(14.0 * k, 14.0 * k), at(16.0 * k, 14.0 * k), st)
+    }
+}
+
+priv fn figure(mut v: ui.View<Msg>, key: str, value: str, what: str) {
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        let big = v.style(ink(15.0, ui.FACE_SEMIBOLD, 21.0, INK))
+        let small = v.style(ink(11.5, ui.FACE_REGULAR, 15.5, MUTED))
+        v.text("dt", value, big)
+        v.text_box("dd", what, .Fill, .Hug, small)
+    }
+}
+
+priv fn field_style(value: str) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, border_w: 1.0, border: .Some(line_ink())
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05)), font: font(13.0, ui.FACE_REGULAR, 18.0)
+        color: .Some(rgb(if value.len == 0u64 { 0x757575u32 } else { INK }))
+    }
+}
+
+pub fn draw(s: Peek, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(rgb(PAGE)) })
+    let side = std.num.max<f32>(16.0, (v.width() - 760.0) / 2.0)
+    let inset = edges(s)
+    let top = std.num.max<f32>(28.0, inset.top) + 28.0
+    v.scroll("page", ui.Box { h: .Fill, style: page }) { mut v =>
+        let edge = ui.Insets { left: side + inset.left, top, right: side + inset.right, bottom: 28.0 + inset.bottom }
+        v.col("body", ui.Box { pad: edge }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                logo(mut v)
+                v.text("name", "peek", v.style(ink(22.0, ui.FACE_SEMIBOLD, 30.0, INK)))
+                v.space()
+                let nav = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0), ..ink(13.0, ui.FACE_REGULAR, 18.0, INK_2) })
+                v.text("docs", "Docs", nav)
+                v.text("changelog", "Changelog", nav)
+                v.text("github", "GitHub", nav)
+            }
+            v.spacer("a", .Fill, .Fixed { pt: 18.0 })
+            v.col("intro", ui.Box { max_w: 620.0, gap: 8.0 }) { mut v =>
+                let lead = v.style(ink(14.0, ui.FACE_REGULAR, 21.0, INK_2))
+                v.text_box("p1", "peek is a small, fast remote desktop, tailored for short sessions.", .Fill, .Hug, lead)
+                v.text_box("p2", "It also lets a machine show its vitals, sleep and wake, share folders, and run plugins: programs on the machine that show up in your browser through peek.", .Fill, .Hug, lead)
+                v.text_box("p3", "Run it on a computer (Windows, or Linux on Wayland) on your Tailscale network and pair this browser with it once. Its screen is then a click away, with mouse, keyboard and clipboard.", .Fill, .Hug, lead)
+                v.text_box("p4", "This site only serves the page: your browser connects straight to each machine over Tailscale.", .Fill, .Hug, lead)
+            }
+            v.spacer("b", .Fill, .Fixed { pt: 18.0 })
+            let card = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(line_ink()), radius: 10.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 } })
+            v.row("cmds", ui.Box { style: card, max_w: 620.0, align: .Center }) { mut v =>
+                v.text("line", "npx @peculiarnewbie/peek pair", v.style(ink(12.5, ui.FACE_MONO, 22.5, INK)))
+                v.space()
+                copy_icon(mut v)
+            }
+            v.spacer("c", .Fill, .Fixed { pt: 18.0 })
+            let two = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+            let four = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+            let cols: [ui.GridTrack] = if v.width() <= 520.0 { two } else { four }
+            v.grid("figures", ui.Box { max_w: 620.0, gap: 10.0 }, cols) { mut v =>
+                figure(mut v, "f1", "140 ms", "to a whole full-screen frame over Tailscale, from idle")
+                figure(mut v, "f2", "22 ms", "the same on the machine itself")
+                figure(mut v, "f3", "0.02%", "of a CPU core while nobody looks")
+                figure(mut v, "f4", "18 MB", "of memory, in a 4.6 MB program")
+            }
+            v.spacer("d", .Fill, .Fixed { pt: 8.0 })
+            v.text("how", "How these were measured", v.style(ink(11.5, ui.FACE_REGULAR, 16.0, INK_2)))
+            v.spacer("e", .Fill, .Fixed { pt: 18.0 })
+            add_form(s, mut v)
+            v.spacer("f", .Fill, .Fixed { pt: 22.0 })
+            v.text_box("foot", "The list of machines and their keys stay in this app.", .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, 18.0, MUTED)))
+            v.spacer("g", .Fill, .Fixed { pt: 12.0 })
+            v.text("updates", "App updates", v.style(ink(13.0, ui.FACE_REGULAR, 18.0, INK_2)))
+        }
+    }
+}
+
+priv fn add_form(s: Peek, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(line_ink()), radius: 12.0
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 16.0 }
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.45
+    })
+    v.col("add", ui.Box { style: panel, gap: 6.0 }) { mut v =>
+        v.text("title", "Add a machine", v.style(ink(13.0, ui.FACE_REGULAR, 18.0, INK_2)))
+        let hint = v.style(ink(13.0, ui.FACE_REGULAR, 19.5, INK_2))
+        v.text_box("hint", "On the machine, run peek pair (or, without installing peek, npx @peculiarnewbie/peek pair). Open the link it shows on this device (or scan its QR code), or enter its name and code here.", .Fill, .Hug, hint)
+        v.spacer("s1", .Fill, .Fixed { pt: 2.0 })
+        let scan = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 8.0 })
+        v.row("scan", ui.Box { style: scan, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            qr_icon(mut v)
+            v.text("label", "Scan QR code", v.style(ink(13.0, ui.FACE_SEMIBOLD, 18.0, INK)))
+        }
+        host_field(s, mut v, field_style(host_text(s)))
+        v.row("last", ui.Box { gap: 6.0 }) { mut v =>
+            code_field(s, mut v, field_style(code_text(s)))
+            let ready = host_text(s).trim() != "" && code_text(s).trim() != ""
+            let pair = v.style(ui.Style {
+                bg: .Some(rgb(BLUE)), radius: 8.0, pad: ui.Insets.xy(16.0, 8.0), text_align: .Some(.Center)
+                opacity: if ready { 1.0 } else { 0.5 }
+                ..ink(13.0, ui.FACE_SEMIBOLD, 18.0, 0xffffffu32)
+            })
+            v.button_box("pair", "Pair", .Hug, .Fixed { pt: 34.0 }, pair, .Pair)
+        }
+    }
+}

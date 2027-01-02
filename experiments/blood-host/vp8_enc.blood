@@ -1,0 +1,1377 @@
+/// Lossy WebP for what moves: one VP8 key frame (RFC 6386), straight from the
+/// screen's own pixels. Transforms go four blocks of 4 by 4 at a time, and the
+/// 4 by 4 predictions come from two vectors of averages along the edge. Tokens
+/// are kept until the frame is done, so that their probabilities can be its own.
+namespace peek.vp8_enc
+
+/// The most a side may have.
+pub const MOST: u64 = 16383
+
+// ---------------------------------------------------------------- what is fixed
+
+/// By place in the scan: where that is for probabilities (section 13.3).
+const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+
+/// Where the probabilities for the n-th coefficient start, by n and context.
+const PLACES: [i16; 64] = places()
+
+fn places() -> [i16; 64] {
+    let out: [i16; 64] = [0; 64]
+    for n in 0..17u64 { for ctx in 0..3u64 { out[n * 3 + ctx] = (BANDS[n].to_u64() * 33 + ctx * 11).to_i16() } }
+    out
+}
+
+/// Kinds of block, times the 264 probabilities of each.
+const AFTER_Y2: i16 = 0
+const Y2: i16 = 264
+const CHROMA: i16 = 528
+const WHOLE: i16 = 792
+
+// A token is a bit (one if below zero) and what its probability is found by: below
+// 1056 one of the frame's own, from `FIXED` on a probability that never changes.
+const ONE: i16 = -32768
+const FIXED: i16 = 1280
+const SIGN: i16 = 1408
+
+/// Tokens for -10..=10, but for where its probabilities start, which is to be
+/// added where `OPEN` is set.
+const SMALL: [i16; 256] = small()
+const OPEN: [i16; 256] = open(SMALL)
+const LENGTHS: [u8; 32] = [8, 8, 8, 8, 7, 7, 6, 6, 5, 3, 1, 3, 5, 6, 6, 7, 7, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn small() -> [i16; 256] {
+    let out: [i16; 256] = [0; 256]
+    for i in 0..21u64 {
+        let v: u64 = if i < 10 { 10 - i } else { i - 10 }
+        let sign = if i < 10 { SIGN | ONE } else { SIGN }
+        let t: [i16; 8] = if v == 0 { [1, 0, 0, 0, 0, 0, 0, 0] }
+            else if v == 1 { [1 | ONE, 2, sign, 0, 0, 0, 0, 0] }
+            else if v == 2 { [1 | ONE, 2 | ONE, 3, 4, sign, 0, 0, 0] }
+            else if v == 3 { [1 | ONE, 2 | ONE, 3, 4 | ONE, 5, sign, 0, 0] }
+            else if v == 4 { [1 | ONE, 2 | ONE, 3, 4 | ONE, 5 | ONE, sign, 0, 0] }
+            else if v < 7 { [1 | ONE, 2 | ONE, 3 | ONE, 6, 7, FIXED + 159 | (if v == 6 { ONE } else { 0 }), sign, 0] }
+            else {
+                [1 | ONE, 2 | ONE, 3 | ONE, 6, 7 | ONE, FIXED + 165 | (if v > 8 { ONE } else { 0 }),
+                    FIXED + 145 | (if v == 8 || v == 10 { ONE } else { 0 }), sign]
+            }
+        for k in 0..8u64 { out[i * 8 + k] = t[k] }
+    }
+    out
+}
+
+fn open(tokens: [i16; 256]) -> [i16; 256] {
+    let out: [i16; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = if tokens[i] & 0x7fff < 1056 { -1 } else { 0 } }
+    out
+}
+
+/// Probabilities of the bits that follow for larger values (13.2).
+const LARGE: [[u8; 11]; 4] = [
+    [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0],
+    [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0],
+    [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0],
+    [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+]
+
+/// What a bit costs, in 256ths of one, by its probability in 256ths.
+const COSTS: [u16; 257] = costs()
+
+fn costs() -> [u16; 257] {
+    let out: [u16; 257] = [0; 257]
+    out[0] = 2048
+    for p in 1..257u64 {
+        // Squaring gives one more bit of the logarithm each time.
+        let x = p.to_f64()
+        let whole: u64 = 0
+        while x >= 2.0 {
+            x = x / 2.0
+            whole += 1
+        }
+        let log: u64 = whole
+        for _ in 0..9 {
+            x = x * x
+            log = log * 2
+            if x >= 2.0 {
+                x = x / 2.0
+                log += 1
+            }
+        }
+        out[p] = ((4096 - log + 1) / 2).to_u16()
+    }
+    out
+}
+
+/// What each 4 by 4 mode costs, by the one above, the one to the left and itself.
+/// From `LOOSE` on, the same where the two do not count.
+const LOOSE: u64 = 1000
+const MODE_COSTS: [u16; 1024] = mode_costs()
+
+fn mode_costs() -> [u16; 1024] {
+    let out: [u16; 1024] = [0; 1024]
+    for about in 0..101u64 {
+        for mode in 0..10u64 {
+            let sum: u32 = 0
+            for step in 0..9u64 {
+                let (node, bit) = turn(mode, step)
+                if node == 9 { break }
+                let p = (if about == 100 { LOOSE_PROBS[node] } else { MODE_PROBS[about * 9 + node] }).to_u64()
+                sum += COSTS[if bit { 256 - p } else { p }].to_u32()
+            }
+            out[about * 10 + mode] = sum.to_u16()
+        }
+    }
+    out
+}
+
+/// The node a 4 by 4 mode's path comes to after `step` others, and the way it
+/// takes there. Node 9 is none.
+fn turn(mode: u64, step: u64) -> (u64, bool) {
+    // DC, TM, V and H, RD and VR, then LD, VL, HD and HU.
+    if step < 3 {
+        if step > mode { return (9, false) }
+        return (step, step < mode)
+    }
+    if mode < 3 { return (9, false) }
+    if step == 3 { return (3, mode >= 6) }
+    if mode < 6 {
+        if step == 4 { return (4, mode != 3) }
+        if step == 5 && mode != 3 { return (5, mode == 5) }
+        return (9, false)
+    }
+    // From the seventh node on, one more for each mode.
+    let k = step - 4
+    if k > 2 || mode < 6 + k { return (9, false) }
+    (6 + k, mode > 6 + k)
+}
+
+/// For the modes from V on, where in the averages of three (then of two) along
+/// the edge each pixel is; 128 for none.
+const THREES: [u8; 128] = [
+    5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8,
+    3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0,
+    4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4,
+    128, 128, 128, 128, 4, 5, 6, 7, 3, 128, 128, 128, 2, 4, 5, 6,
+    6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12,
+    128, 128, 128, 128, 6, 7, 8, 9, 128, 128, 128, 10, 7, 8, 9, 11,
+    128, 4, 5, 6, 128, 3, 128, 4, 128, 2, 128, 3, 128, 1, 128, 2,
+    128, 2, 128, 1, 128, 1, 128, 0, 128, 0, 128, 128, 128, 128, 128, 128,
+]
+const TWOS: [u8; 128] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    5, 6, 7, 8, 128, 128, 128, 128, 128, 5, 6, 7, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    6, 7, 8, 9, 128, 128, 128, 128, 7, 8, 9, 128, 128, 128, 128, 128,
+    4, 128, 128, 128, 3, 128, 4, 128, 2, 128, 3, 128, 1, 128, 2, 128,
+    3, 128, 2, 128, 2, 128, 1, 128, 1, 128, 0, 0, 0, 0, 0, 0,
+]
+
+// --------------------------------------------------------------------- vectors
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The high halves of the products.
+@inline(always) @overflow(wrap)
+priv fn high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let out: [i16; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = (x[i].to_i32() * y[i].to_i32() >> 16).to_i16() }
+    std.simd.i16x16.from_array(out)
+}
+
+/// As bytes, 0 to 255. Lane by lane, the compiler moves each on its own.
+@inline(always)
+fn bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let halves = std.simd.u64x4.from_u8_bits(std.simd.i16x16.to_u8_bits(clip(v))).to_array()
+    let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255])
+    let later = std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.swizzle(std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([halves[0], halves[1]])), even)
+        | std.simd.u8x16.swizzle(std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([halves[2], halves[3]])), later)
+}
+
+@inline(always)
+priv fn clip(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, all(0)), all(255)) }
+
+@inline(always)
+fn low_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
+}
+
+@inline(always)
+fn high_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+
+@inline(always)
+priv fn low_twos(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], y[0], y[1], x[2], x[3], y[2], y[3], x[8], x[9], y[8], y[9], x[10], x[11], y[10], y[11]])
+}
+
+@inline(always)
+priv fn high_twos(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], x[5], y[4], y[5], x[6], x[7], y[6], y[7], x[12], x[13], y[12], y[13], x[14], x[15], y[14], y[15]])
+}
+
+@inline(always)
+priv fn low_fours(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], x[8], x[9], x[10], x[11], y[8], y[9], y[10], y[11]])
+}
+
+@inline(always)
+priv fn high_fours(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7], x[12], x[13], x[14], x[15], y[12], y[13], y[14], y[15]])
+}
+
+@inline(always)
+priv fn low_halves(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+priv fn high_halves(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+
+/// Four rows of four blocks side by side, each block turned over its diagonal.
+@inline(always)
+fn transpose(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let a = low_ones(r[0], r[1])
+    let b = high_ones(r[0], r[1])
+    let c = low_ones(r[2], r[3])
+    let d = high_ones(r[2], r[3])
+    let ac = low_twos(a, c)
+    let ac2 = high_twos(a, c)
+    let bd = low_twos(b, d)
+    let bd2 = high_twos(b, d)
+    [low_fours(ac, bd), high_fours(ac, bd), low_fours(ac2, bd2), high_fours(ac2, bd2)]
+}
+
+/// From four rows of four blocks side by side to one block in each vector, or
+/// back.
+@inline(always)
+fn regroup(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let a = low_fours(r[0], r[1])
+    let b = high_fours(r[0], r[1])
+    let c = low_fours(r[2], r[3])
+    let d = high_fours(r[2], r[3])
+    [low_halves(a, c), low_halves(b, d), high_halves(a, c), high_halves(b, d)]
+}
+
+/// The rows of one block, each in the first four lanes.
+@inline(always)
+fn rows(v: simd<i16, 16>) -> [simd<i16, 16>; 4] {
+    let x = v.to_array()
+    [
+        v,
+        std.simd.i16x16.from_array([x[4], x[5], x[6], x[7], x[4], x[5], x[6], x[7], x[4], x[5], x[6], x[7], x[4], x[5], x[6], x[7]]),
+        std.simd.i16x16.from_array([x[8], x[9], x[10], x[11], x[8], x[9], x[10], x[11], x[8], x[9], x[10], x[11], x[8], x[9], x[10], x[11]]),
+        std.simd.i16x16.from_array([x[12], x[13], x[14], x[15], x[12], x[13], x[14], x[15], x[12], x[13], x[14], x[15], x[12], x[13], x[14], x[15]]),
+    ]
+}
+
+/// One block in the order of the scan.
+@inline(always)
+priv fn zigzag(v: simd<i16, 16>) -> simd<i16, 16> {
+    let x = v.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[4], x[8], x[5], x[2], x[3], x[6], x[9], x[12], x[13], x[10], x[7], x[11], x[14], x[15]])
+}
+
+/// Which lanes are not zero.
+@inline(always)
+priv fn some(v: simd<i16, 16>) -> u32 { std.simd.boolx16.bitmask(v == all(0)) ^ 0xffff }
+
+@inline(always) @overflow(wrap)
+priv fn squares(d: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(d, d) }
+
+@inline(always)
+priv fn sum(v: simd<i32, 8>) -> u32 { std.simd.i32x8.reduce_add(v).to_u32() }
+
+// ------------------------------------------------------------------ transforms
+
+/// `a` times the square root of two and the cosine (then sine) of an eighth of
+/// a half turn, as the decoder has them.
+@inline(always) @overflow(wrap)
+priv fn cosine(a: simd<i16, 16>) -> simd<i16, 16> { a + high(a, all(20091)) }
+
+@inline(always) @overflow(wrap)
+priv fn sine(a: simd<i16, 16>) -> simd<i16, 16> { a + high(a, all(-30068)) }
+
+/// Four points down each column.
+@inline(always) @overflow(wrap)
+priv fn down(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let a0 = r[0] + r[3]
+    let a1 = r[1] + r[2]
+    let a2 = r[1] - r[2]
+    let a3 = r[0] - r[3]
+    [a0 + a1, sine(a2) + cosine(a3), a0 - a1, sine(a3) - cosine(a2)]
+}
+
+/// Coefficients of four blocks side by side.
+@inline(always) @overflow(wrap)
+priv fn forward(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let three = all(3)
+    let a = transpose(down([r[0] << three, r[1] << three, r[2] << three, r[3] << three]))
+    let b = transpose(down(a))
+    let four = all(4)
+    let half = all(8)
+    [(b[0] + half) >> four, (b[1] + half) >> four, (b[2] + half) >> four, (b[3] + half) >> four]
+}
+
+@inline(always) @overflow(wrap)
+priv fn up(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let a = r[0] + r[2]
+    let b = r[0] - r[2]
+    let c = sine(r[1]) - cosine(r[3])
+    let d = cosine(r[1]) + sine(r[3])
+    [a + d, b + c, b - c, a - d]
+}
+
+/// The differences that a decoder gets from coefficients, to the last bit.
+@inline(always) @overflow(wrap)
+priv fn inverse(c: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let t = transpose(up(c))
+    let three = all(3)
+    let o = up([t[0] + all(4), t[1], t[2], t[3]])
+    transpose([o[0] >> three, o[1] >> three, o[2] >> three, o[3] >> three])
+}
+
+/// The first coefficients of the 16 blocks, transformed once more.
+@overflow(wrap)
+fn gather(dc: [i32; 16]) -> [i16; 16] {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let a0 = dc[i * 4] + dc[i * 4 + 2]
+        let a1 = dc[i * 4 + 1] + dc[i * 4 + 3]
+        let a2 = dc[i * 4 + 1] - dc[i * 4 + 3]
+        let a3 = dc[i * 4] - dc[i * 4 + 2]
+        t[i * 4] = a0 + a1
+        t[i * 4 + 1] = a3 + a2
+        t[i * 4 + 2] = a3 - a2
+        t[i * 4 + 3] = a0 - a1
+    }
+    let out: [i16; 16] = [0; 16]
+    for i in 0..4u64 {
+        let a0 = t[i] + t[i + 8]
+        let a1 = t[i + 4] + t[i + 12]
+        let a2 = t[i + 4] - t[i + 12]
+        let a3 = t[i] - t[i + 8]
+        out[i] = (a0 + a1 >> 1).to_i16()
+        out[i + 4] = (a3 + a2 >> 1).to_i16()
+        out[i + 8] = (a3 - a2 >> 1).to_i16()
+        out[i + 12] = (a0 - a1 >> 1).to_i16()
+    }
+    out
+}
+
+/// The other way, as a decoder does it.
+@overflow(wrap)
+fn scatter(c: [i16; 16]) -> [i16; 16] {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let a0 = c[i].to_i32() + c[i + 12].to_i32()
+        let a1 = c[i + 4].to_i32() + c[i + 8].to_i32()
+        let a2 = c[i + 4].to_i32() - c[i + 8].to_i32()
+        let a3 = c[i].to_i32() - c[i + 12].to_i32()
+        t[i] = a0 + a1
+        t[i + 8] = a0 - a1
+        t[i + 4] = a3 + a2
+        t[i + 12] = a3 - a2
+    }
+    let out: [i16; 16] = [0; 16]
+    for i in 0..4u64 {
+        let dc = t[i * 4] + 3
+        let a0 = dc + t[i * 4 + 3]
+        let a1 = t[i * 4 + 1] + t[i * 4 + 2]
+        let a2 = t[i * 4 + 1] - t[i * 4 + 2]
+        let a3 = dc - t[i * 4 + 3]
+        out[i * 4] = (a0 + a1 >> 3).to_i16()
+        out[i * 4 + 1] = (a3 + a2 >> 3).to_i16()
+        out[i * 4 + 2] = (a0 - a1 >> 3).to_i16()
+        out[i * 4 + 3] = (a3 - a2 >> 3).to_i16()
+    }
+    out
+}
+
+// --------------------------------------------------------------------- amounts
+
+/// Dividing by a quantizer's steps: add `bias`, then keep the high half of the
+/// product with `factor`. The first 16 are one block, the others four rows of
+/// four blocks.
+struct Steps {
+    bias: [i16; 80]
+    factor: [i16; 80]
+    step: [i16; 80]
+}
+
+fn Steps.new(dc: u64, ac: u64, dc_bias: u64, ac_bias: u64) -> Steps {
+    let s = Steps { bias: [0; 80], factor: [0; 80], step: [0; 80] }
+    for i in 0..80u64 {
+        let first = i == 0 || i >= 16 && i < 32 && i % 4 == 0
+        let by = if first { dc } else { ac }
+        s.step[i] = by.to_i16()
+        s.factor[i] = (65536 / by).to_i16()
+        s.bias[i] = (by * (if first { dc_bias } else { ac_bias }) / 256).to_i16()
+    }
+    s
+}
+
+@inline(always) @overflow(wrap)
+fn Steps.levels(s: Steps, v: simd<i16, 16>, at: u64) -> simd<i16, 16> {
+    let sign = v >> all(15)
+    let size = (v ^ sign) - sign + std.simd.i16x16.load_slice(s.bias, at)
+    (high(size, std.simd.i16x16.load_slice(s.factor, at)) ^ sign) - sign
+}
+
+@inline(always) @overflow(wrap)
+fn Steps.values(s: Steps, v: simd<i16, 16>, at: u64) -> simd<i16, 16> { v * std.simd.i16x16.load_slice(s.step, at) }
+
+/// What each byte of a pixel counts for, as data for the same reason as
+/// `peek.jpeg.Colours`.
+struct Colours {
+    luma: [i16; 32]
+    blue: [i16; 32]
+    red: [i16; 32]
+}
+
+fn Colours.new(red_first: bool) -> Colours {
+    let c = Colours { luma: [0; 32], blue: [0; 32], red: [0; 32] }
+    let r: u64 = if red_first { 0 } else { 1 }
+    for i in 0..8u64 {
+        // The first and third byte come together, then the second and fourth.
+        c.luma[i * 2 + r] = 8420
+        c.luma[i * 2 + 1 - r] = 3210
+        c.luma[16 + i * 2] = 16530
+        c.blue[i * 2 + r] = -2430
+        c.blue[i * 2 + 1 - r] = 7200
+        c.blue[16 + i * 2] = -4770
+        c.red[i * 2 + r] = 7200
+        c.red[i * 2 + 1 - r] = -1171
+        c.red[16 + i * 2] = -6029
+    }
+    c
+}
+
+/// How much lower the index is for the first coefficient of colour, 15 at most.
+const FINER: u64 = 15
+
+/// How one frame is coded: its quantizer and what is weighed against what.
+struct Plan {
+    index: u32
+    luma: Steps
+    second: Steps
+    chroma: Steps
+    /// What a bit is worth, in squared error of a prediction.
+    bit: u32
+    /// Below this squared error a block of 4 by 4 comes out all zero.
+    quiet: u32
+    /// The same for both colour differences.
+    calm: u32
+    /// Below this the 16 by 16 prediction will do.
+    smooth: u32
+    /// How strongly a decoder smooths the edges of blocks.
+    filter: u32
+}
+
+fn Plan.new(index: u32) -> Plan { Plan.rounding(index, [96, 104, 128, 108, 128, 112]) }
+
+/// `by` is what is added before dividing, in 256ths of a step: for the first
+/// and the other coefficients of luma, the second transform and colour.
+fn Plan.rounding(index: u32, by: [u64; 6]) -> Plan {
+    let i = index.to_u64()
+    let dc = DC_STEPS[i].to_u64()
+    let ac = AC_STEPS[i].to_u64()
+    let least = std.num.min(dc, ac)
+    // Coarse steps show in colour first, so its own are finer.
+    let fine = i - std.num.min(i, FINER)
+    let tint = std.num.min(DC_STEPS[fine].to_u64(), 132)
+    Plan {
+        index,
+        luma: Steps.new(dc, ac, by[0], by[1]),
+        second: Steps.new(dc * 2, std.num.max(ac * 155 / 100, 8), by[2], by[3]),
+        chroma: Steps.new(tint, ac, by[4], by[5]),
+        bit: (ac * ac / 80 + 1).to_u32(),
+        quiet: (least * least * 9 / 100).to_u32(),
+        calm: (tint * tint * 8 / 100).to_u32(),
+        smooth: (ac * ac / 2).to_u32(),
+        filter: std.num.min(ac / 8, 63).to_u32(),
+    }
+}
+
+// ---------------------------------------------------------------------- colour
+
+/// The high halves, in order.
+@inline(always) @overflow(wrap)
+priv fn narrow(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let x = (a >> std.simd.i32x8.splat(16)).to_array()
+    let y = (b >> std.simd.i32x8.splat(16)).to_array()
+    std.simd.i16x16.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(),
+        y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn light(v: simd<i16, 16>, outer: simd<i16, 16>, inner: simd<i16, 16>) -> simd<i32, 8> {
+    // Twice each sample, to end up in the upper half.
+    let two = all(510)
+    std.simd.i16x16.madd((v << all(1)) & two, outer) + std.simd.i16x16.madd((v >> all(7)) & two, inner) + std.simd.i32x8.splat(32768 + (16 << 16))
+}
+
+/// The 16 by 16 pixels at hand: luma by rows, then rows of 8 of the blue and
+/// 8 of the red difference.
+struct Source {
+    luma: [i16; 256]
+    chroma: [i16; 128]
+}
+
+@overflow(wrap)
+fn Source.load(mut s: Source, px: [u8], stride: u64, c: Colours) {
+    for y in 0..8u64 { s.load_two(px, y * 2 * stride, stride, c, y) }
+}
+
+/// Rows `y` times 2 and the one after, which begin at `at`.
+@inline(always) @overflow(wrap)
+fn Source.load_two(mut s: Source, px: [u8], at: u64, stride: u64, c: Colours, y: u64) {
+    let outer = std.simd.i16x16.load_slice(c.luma, 0)
+    let inner = std.simd.i16x16.load_slice(c.luma, 16)
+    let half = std.simd.i32x8.splat(32768 + (128 << 16))
+    let low = all(255)
+    let a = std.simd.i16x16.load(px, at)
+    let b = std.simd.i16x16.load(px, at + 32)
+    let d = std.simd.i16x16.load(px, at + stride)
+    let e = std.simd.i16x16.load(px, at + stride + 32)
+    std.simd.i16x16.store_slice(narrow(light(a, outer, inner), light(b, outer, inner)), mut s.luma, y * 32)
+    std.simd.i16x16.store_slice(narrow(light(d, outer, inner), light(e, outer, inner)), mut s.luma, y * 32 + 16)
+    let ends = peek.jpeg.joined((a & low) + (d & low), (b & low) + (e & low))
+    let green = peek.jpeg.joined(((a >> all(8)) & low) + ((d >> all(8)) & low), ((b >> all(8)) & low) + ((e >> all(8)) & low))
+    let blue = std.simd.i16x16.madd(ends, std.simd.i16x16.load_slice(c.blue, 0)) + std.simd.i16x16.madd(green, std.simd.i16x16.load_slice(c.blue, 16))
+    let red = std.simd.i16x16.madd(ends, std.simd.i16x16.load_slice(c.red, 0)) + std.simd.i16x16.madd(green, std.simd.i16x16.load_slice(c.red, 16))
+    std.simd.i16x16.store_slice(narrow(blue + half, red + half), mut s.chroma, y * 16)
+}
+
+/// Load the square `x`, `y` of a picture of `w` by `h`. Past the edge, its last
+/// pixels go on.
+@inline(always) @overflow(wrap)
+fn Source.take(mut s: Source, px: [u8], base: u64, stride: u64, w: u64, h: u64, x: u64, y: u64, colours: Colours) {
+    if x * 16 + 16 <= w && y * 16 + 16 <= h {
+        let at = base + y * 16 * stride + x * 64
+        s.load(px[at..at + 15 * stride + 64], stride, colours)
+    } else {
+        s.load_edge(px, base, stride, w, h, x, y, colours)
+    }
+}
+
+@cold @overflow(wrap)
+fn Source.load_edge(mut s: Source, px: [u8], base: u64, stride: u64, w: u64, h: u64, x: u64, y: u64, colours: Colours) {
+    let corner: [u8; 1024] = [0; 1024]
+    for row in 0..16u64 {
+        let line = base + std.num.min(y * 16 + row, h - 1) * stride
+        for col in 0..16u64 {
+            let from = line + std.num.min(x * 16 + col, w - 1) * 4
+            for c in 0..4u64 { corner[(row * 16 + col) * 4 + c] = px[from + c] }
+        }
+    }
+    s.load(corner, 64, colours)
+}
+
+// ----------------------------------------------------------------------- state
+
+/// What a decoder has of the squares around the one at hand, before smoothing.
+struct Around {
+    /// The last row of those above, all the way across.
+    luma: Vec<u8>
+    blue: Vec<u8>
+    red: Vec<u8>
+    /// The last column of the one to the left: 16 of luma, 8 of each difference.
+    left: [u8; 32]
+    /// The pixels between the two, of each plane.
+    corner: [u8; 3]
+    has_top: bool
+    has_left: bool
+}
+
+/// The levels of one square, by block in the order of the scan: 16 of luma, 8
+/// of chroma, and the second luma transform; and which are not zero.
+struct Levels {
+    c: [i16; 512]
+    some: [u32; 25]
+}
+
+@inline(always)
+fn Levels.keep(mut l: Levels, at: u64, v: simd<i16, 16>) {
+    let z = zigzag(v)
+    std.simd.i16x16.store_slice(z, mut l.c, at * 16)
+    l.some[at] = some(z)
+}
+
+// -------------------------------------------------------------- 16 by 16, chroma
+
+/// The best prediction of 16 rows whose lanes are all alike but for an average
+/// of their own, and its squared error with what its mode costs.
+@overflow(wrap)
+fn whole_mode(s: Source, top: simd<i16, 16>, left: [u8; 32], corner: u8, dc: i16, bit: u32) -> (u64, u32, u32) {
+    let d: simd<i32, 8> = std.simd.i32x8.splat(0)
+    let t = d
+    let v = d
+    let h = d
+    let slope = top - all(corner.to_i16())
+    for y in 0..16u64 {
+        let row = std.simd.i16x16.load_slice(s.luma, y * 16)
+        let side = all(left[y].to_i16())
+        d = d + squares(row - all(dc))
+        t = t + squares(row - clip(slope + side))
+        v = v + squares(row - top)
+        h = h + squares(row - side)
+    }
+    let errors: [u32; 4] = [sum(d), sum(t), sum(v), sum(h)]
+    best4(errors, [659, 912, 866, 912], bit)
+}
+
+/// The mode that is best of four, its squared error and that with its cost.
+@inline(always) @overflow(wrap)
+priv fn best4(errors: [u32; 4], costs: [u32; 4], bit: u32) -> (u64, u32, u32) {
+    let mode: u64 = 0
+    let least = errors[0] + (bit * costs[0] >> 8)
+    for m in 1..4u64 {
+        let all = errors[m] + (bit * costs[m] >> 8)
+        if all < least {
+            least = all
+            mode = m
+        }
+    }
+    (mode, errors[mode], least)
+}
+
+/// A row of the 16 by 16 prediction.
+@inline(always) @overflow(wrap)
+priv fn whole_row(mode: u64, top: simd<i16, 16>, side: i16, corner: i16, dc: i16) -> simd<i16, 16> {
+    if mode == 0 { all(dc) } else if mode == 2 { top } else if mode == 3 { all(side) } else { clip(top + all(side - corner)) }
+}
+
+/// What the last column of the 16 by 16 prediction has besides the pixel to
+/// the left, where that counts.
+@inline(always) @overflow(wrap)
+priv fn whole_edge(mode: u64, top: simd<i16, 16>, corner: i16, dc: i16) -> i32 {
+    let last = std.simd.i16x16.lane(top, 15).to_i32()
+    if mode == 0 { dc.to_i32() } else if mode == 1 { last - corner.to_i32() } else if mode == 2 { last } else { 0 }
+}
+
+@inline(always)
+priv fn clip1(x: i32) -> i32 { std.num.clamp(x, 0, 255) }
+
+/// The differences of four luma blocks side by side, of these levels and first
+/// coefficients.
+@inline(always) @overflow(wrap)
+priv fn rebuilt(p: Plan, n: [simd<i16, 16>; 4], first: [i16; 4], quiet: bool) -> [simd<i16, 16>; 4] {
+    if quiet {
+        let a = (first[0] + 4) >> 3
+        let b = (first[1] + 4) >> 3
+        let c = (first[2] + 4) >> 3
+        let d = (first[3] + 4) >> 3
+        return [std.simd.i16x16.from_array([a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d]); 4]
+    }
+    let firsts = std.simd.i16x16.from_array([first[0], 0, 0, 0, first[1], 0, 0, 0, first[2], 0, 0, 0, first[3], 0, 0, 0])
+    inverse([p.luma.values(n[0], 16) + firsts, p.luma.values(n[1], 32), p.luma.values(n[2], 48), p.luma.values(n[3], 64)])
+}
+
+/// Code luma by one prediction for all of it, and keep its last row and column.
+@overflow(wrap)
+fn whole(s: Source, p: Plan, mode: u64, error: u32, top: simd<i16, 16>, dc: i16, mut a: Around, x: u64, mut l: Levels) {
+    let corner = a.corner[0].to_i16()
+    let firsts: [i32; 16] = [0; 16]
+    // What is left of the last block in each of the first three rows of them,
+    // side by side, and all of the fourth row: the others are not seen again.
+    let ends: [simd<i16, 16>; 4] = [all(0); 4]
+    let lasts: [simd<i16, 16>; 4] = [all(0); 4]
+    let quiet = error < p.quiet
+    if quiet {
+        // Nothing but the first coefficients can matter.
+        for g in 0..4u64 {
+            let sums = all(0)
+            for i in 0..4u64 {
+                let y = g * 4 + i
+                sums = sums + std.simd.i16x16.load_slice(s.luma, y * 16) - whole_row(mode, top, a.left[y].to_i16(), corner, dc)
+            }
+            let four = std.simd.i16x16.madd(sums, all(1)).to_array()
+            for i in 0..4u64 { firsts[g * 4 + i] = four[i * 2] + four[i * 2 + 1] + 1 >> 1 }
+        }
+        for n in 0..16u64 { l.some[n] = 0 }
+    } else {
+        let rest = std.simd.i16x16.from_array([0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1])
+        for g in 0..4u64 {
+            let r: [simd<i16, 16>; 4] = [all(0); 4]
+            for i in 0..4u64 {
+                let y = g * 4 + i
+                r[i] = std.simd.i16x16.load_slice(s.luma, y * 16) - whole_row(mode, top, a.left[y].to_i16(), corner, dc)
+            }
+            let c = forward(r)
+            let f = c[0].to_array()
+            for i in 0..4u64 { firsts[g * 4 + i] = f[i * 4].to_i32() }
+            let n = [p.luma.levels(c[0], 16) & rest, p.luma.levels(c[1], 32), p.luma.levels(c[2], 48), p.luma.levels(c[3], 64)]
+            let b = regroup(n)
+            for i in 0..4u64 { l.keep(g * 4 + i, b[i]) }
+            if g < 3 { ends[g] = b[3] } else { lasts = n }
+        }
+    }
+    let seconds = p.second.levels(std.simd.i16x16.from_array(gather(firsts)), 0)
+    l.keep(24, seconds)
+    let back = if l.some[24] == 0 { [0i16; 16] } else { scatter(p.second.values(seconds, 0).to_array()) }
+    let e = regroup(ends)
+    let d = rebuilt(p, e, [back[3], back[7], back[11], 0], quiet)
+    let o = rebuilt(p, lasts, [back[12], back[13], back[14], back[15]], quiet)
+    let edge = whole_edge(mode, top, corner, dc)
+    for i in 0..4u64 {
+        let ends = d[i].to_array()
+        for g in 0..3u64 {
+            let was: i32 = if mode == 1 || mode == 3 { a.left[g * 4 + i].to_i32() } else { 0 }
+            a.left[g * 4 + i] = clip1(clip1(edge + was) + ends[g * 4 + 3].to_i32()).to_u8()
+        }
+        let made = bytes(whole_row(mode, top, a.left[12 + i].to_i16(), corner, dc) + o[i])
+        a.left[12 + i] = std.simd.u8x16.lane(made, 15)
+        if i == 3 {
+            a.corner[0] = a.luma[x * 16 + 15]
+            std.simd.u8x16.store(made, mut a.luma, x * 16)
+        }
+    }
+}
+/// The average of what there is above and to the left.
+@inline(always) @overflow(wrap)
+priv fn average(above: u32, beside: u32, a: Around, side: u32) -> i16 {
+    // `side` is 3 for 8 pixels, 4 for 16.
+    let half = 1u32 << (side - 1)
+    if a.has_top && a.has_left { return (above + beside + 2 * half >> side + 1).to_i16() }
+    if a.has_top { return (above + half >> side).to_i16() }
+    if a.has_left { return (beside + half >> side).to_i16() }
+    128
+}
+
+/// The first eight lanes from `a`, the others from `b`.
+@inline(always)
+priv fn beside(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, a, a, a, a, a, a, a, b, b, b, b, b, b, b, b]) }
+
+/// A prediction for both colour differences, which share a mode.
+struct Tint {
+    mode: u64
+    error: u32
+    dc: simd<i16, 16>
+    over: simd<i16, 16>
+    slope: simd<i16, 16>
+}
+
+@inline(always) @overflow(wrap)
+fn Tint.row(t: Tint, side: simd<i16, 16>) -> simd<i16, 16> {
+    if t.mode == 0 { t.dc } else if t.mode == 2 { t.over } else if t.mode == 3 { side } else { clip(t.slope + side) }
+}
+
+@inline(always) @overflow(wrap)
+fn tint(s: Source, a: Around, x: u64, bit: u32) -> Tint {
+    let over = std.simd.i16x16.widen_u8(std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([std.bytes.load_u64_le(a.blue, x * 8), std.bytes.load_u64_le(a.red, x * 8)])))
+    let o = over.to_array()
+    let sums: [u32; 4] = [0; 4]
+    for i in 0..8u64 {
+        sums[0] += o[i].to_u32()
+        sums[1] += o[i + 8].to_u32()
+        sums[2] += a.left[16 + i].to_u32()
+        sums[3] += a.left[24 + i].to_u32()
+    }
+    let dc = beside(average(sums[0], sums[2], a, 3), average(sums[1], sums[3], a, 3))
+    let slope = over - beside(a.corner[1].to_i16(), a.corner[2].to_i16())
+    let e0: simd<i32, 8> = std.simd.i32x8.splat(0)
+    let e1 = e0
+    let e2 = e0
+    let e3 = e0
+    for y in 0..8u64 {
+        let row = std.simd.i16x16.load_slice(s.chroma, y * 16)
+        let side = beside(a.left[16 + y].to_i16(), a.left[24 + y].to_i16())
+        e0 = e0 + squares(row - dc)
+        e1 = e1 + squares(row - clip(slope + side))
+        e2 = e2 + squares(row - over)
+        e3 = e3 + squares(row - side)
+    }
+    let (mode, error, _) = best4([sum(e0), sum(e1), sum(e2), sum(e3)], [302, 984, 439, 642], bit)
+    Tint { mode, error, dc, over, slope }
+}
+
+/// Predict and code both colour differences. Returns their mode.
+@overflow(wrap)
+fn colour(s: Source, p: Plan, mut a: Around, x: u64, mut l: Levels) -> u64 {
+    let t = tint(s, a, x, p.bit)
+    let (mode, error, over, dc, slope) = (t.mode, t.error, t.over, t.dc, t.slope)
+    let quiet = error < p.calm
+    if quiet { for n in 16..24u64 { l.some[n] = 0 } }
+    for g in 0..2u64 {
+        let guess: [simd<i16, 16>; 4] = [dc; 4]
+        let r: [simd<i16, 16>; 4] = [dc; 4]
+        for i in 0..4u64 {
+            let y = g * 4 + i
+            if mode == 2 { guess[i] = over } else if mode != 0 {
+                let side = beside(a.left[16 + y].to_i16(), a.left[24 + y].to_i16())
+                guess[i] = if mode == 3 { side } else { clip(slope + side) }
+            }
+            r[i] = std.simd.i16x16.load_slice(s.chroma, y * 16) - guess[i]
+        }
+        let d: [simd<i16, 16>; 4] = [all(0); 4]
+        if !quiet {
+            let c = forward(r)
+            let n = [p.chroma.levels(c[0], 16), p.chroma.levels(c[1], 32), p.chroma.levels(c[2], 48), p.chroma.levels(c[3], 64)]
+            let b = regroup(n)
+            l.keep(16 + g * 2, b[0])
+            l.keep(17 + g * 2, b[1])
+            l.keep(20 + g * 2, b[2])
+            l.keep(21 + g * 2, b[3])
+            d = inverse([p.chroma.values(n[0], 16), p.chroma.values(n[1], 32), p.chroma.values(n[2], 48), p.chroma.values(n[3], 64)])
+        }
+        for i in 0..4u64 {
+            let made = bytes(guess[i] + d[i])
+            a.left[16 + g * 4 + i] = std.simd.u8x16.lane(made, 7)
+            a.left[24 + g * 4 + i] = std.simd.u8x16.lane(made, 15)
+            if g * 4 + i == 7 {
+                a.corner[1] = a.blue[x * 8 + 7]
+                a.corner[2] = a.red[x * 8 + 7]
+                let halves = std.simd.u64x2.from_u8_bits(made).to_array()
+                std.bytes.store_u64_le_slice(mut a.blue, x * 8, halves[0])
+                std.bytes.store_u64_le_slice(mut a.red, x * 8, halves[1])
+            }
+        }
+    }
+    mode
+}
+
+// ---------------------------------------------------------------------- 4 by 4
+
+/// Modes of the blocks along the edges, which the next are told by.
+struct Modes {
+    top: Vec<u8>
+    left: [u8; 4]
+    here: [u8; 16]
+}
+
+const WIDE: u64 = 32
+
+/// Code luma with a prediction for each block of 4 by 4, unless that gets to
+/// cost more than `most`. Keeps the last row and column if so. `made` is what is
+/// made: a row above, a column to the left and one to spare.
+@overflow(wrap)
+fn pieces(s: Source, p: Plan, most: u32, loose: bool, mut a: Around, x: u64, last: bool, mut m: Modes, mut l: Levels, mut made: [u8; 576]) -> bool {
+    std.simd.u8x16.store(std.simd.u8x16.load(a.luma, x * 16), mut made, 8)
+    made[7] = a.corner[0]
+    for y in 0..16u64 { made[(y + 1) * WIDE + 7] = a.left[y] }
+    let beyond = if !a.has_top { 0x7f7f_7f7fu32 } else if last { a.luma[x * 16 + 15].to_u32() * 0x0101_0101 } else { std.bytes.load_u32_le(a.luma, x * 16 + 16) }
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut made, y * 4 * WIDE + 24, beyond) }
+    let above: [u8; 4] = [m.top[x * 4], m.top[x * 4 + 1], m.top[x * 4 + 2], m.top[x * 4 + 3]]
+    let left = m.left
+    let spent: u32 = p.bit * 211 >> 8
+    for by in 0..4u64 {
+        let source = regroup([std.simd.i16x16.load_slice(s.luma, by * 64), std.simd.i16x16.load_slice(s.luma, by * 64 + 16),
+            std.simd.i16x16.load_slice(s.luma, by * 64 + 32), std.simd.i16x16.load_slice(s.luma, by * 64 + 48)])
+        for bx in 0..4u64 {
+            let at = (by * 4 + 1) * WIDE + 8 + bx * 4
+            let about = if loose { LOOSE } else { (above[bx].to_u64() * 10 + left[by].to_u64()) * 10 }
+            let (mode, error, cost, guess) = piece_mode(source[bx], made, at, about, p.bit)
+            spent += cost
+            if spent >= most { return false }
+            let n = by * 4 + bx
+            m.here[n] = mode.to_u8()
+            above[bx] = mode.to_u8()
+            left[by] = mode.to_u8()
+            let out = guess
+            if error < p.quiet {
+                l.some[n] = 0
+            } else {
+                let c = regroup(forward(rows(source[bx] - guess)))[0]
+                let level = p.luma.levels(c, 0)
+                l.keep(n, level)
+                if l.some[n] != 0 { out = guess + regroup(inverse(rows(p.luma.values(level, 0))))[0] }
+            }
+            let four = std.simd.u32x4.from_u8_bits(bytes(out)).to_array()
+            std.bytes.store_u32_le_slice(mut made, at, four[0])
+            std.bytes.store_u32_le_slice(mut made, at + WIDE, four[1])
+            std.bytes.store_u32_le_slice(mut made, at + 2 * WIDE, four[2])
+            std.bytes.store_u32_le_slice(mut made, at + 3 * WIDE, four[3])
+        }
+    }
+    l.some[24] = 0
+    m.left = left
+    for i in 0..4u64 { m.top[x * 4 + i] = above[i] }
+    for y in 0..16u64 { a.left[y] = made[(y + 1) * WIDE + 23] }
+    a.corner[0] = a.luma[x * 16 + 15]
+    std.simd.u8x16.store(std.simd.u8x16.load(made, 16 * WIDE + 8), mut a.luma, x * 16)
+    true
+}
+
+/// The best of the ten predictions for the block at `at`: its number, squared
+/// error, that with the mode's cost, and the prediction.
+@inline(always) @overflow(wrap)
+priv fn piece_mode(s: simd<i16, 16>, made: [u8; 576], at: u64, about: u64, bit: u32) -> (u64, u32, u32, simd<i16, 16>) {
+    // From the bottom of the left column (and that pixel again) up, past the
+    // corner, along the top (and its last pixel again).
+    let top = std.bytes.load_u64_le(made, at - WIDE)
+    let l0 = made[at - 1].to_u64()
+    let l1 = made[at + WIDE - 1].to_u64()
+    let l2 = made[at + 2 * WIDE - 1].to_u64()
+    let l3 = made[at + 3 * WIDE - 1].to_u64()
+    let corner = made[at - WIDE - 1]
+    let low = l3 | l3 << 8 | l2 << 16 | l1 << 24 | l0 << 32 | corner.to_u64() << 40 | top << 48
+    let end = top >> 56
+    let edge = std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([low, top >> 16 | end << 48 | end << 56]))
+    let e0 = std.simd.i16x16.widen_u8(edge)
+    let e1 = std.simd.i16x16.widen_u8(std.simd.u8x16.alignr(edge, edge, 1))
+    let e2 = std.simd.i16x16.widen_u8(std.simd.u8x16.alignr(edge, edge, 2))
+    let threes = bytes((e0 + e1 + e1 + e2 + all(2)) >> all(2))
+    let twos = bytes((e0 + e1 + all(1)) >> all(1))
+
+    let t4 = top & 0xffff_ffff
+    let pairs = (t4 & 0x00ff_00ff) + (t4 >> 8 & 0x00ff_00ff)
+    let dc = (pairs & 0xffff) + (pairs >> 16) + l0 + l1 + l2 + l3 + 4 >> 3
+    let guesses: [simd<i16, 16>; 10] = [all(dc.to_i16()); 10]
+    let over = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(edge, std.simd.u8x16.from_array([6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9])))
+    let side = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(edge, std.simd.u8x16.from_array([4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1])))
+    guesses[1] = clip(over + side - all(corner.to_i16()))
+    for k in 0..8u64 {
+        guesses[k + 2] = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(threes, std.simd.u8x16.load_slice(THREES, k * 16))
+            | std.simd.u8x16.swizzle(twos, std.simd.u8x16.load_slice(TWOS, k * 16)))
+    }
+    let mode: u64 = 0
+    let error: u32 = 0
+    let least: u32 = std.u32.MAX
+    for k in 0..10u64 {
+        let e = sum(squares(s - guesses[k]))
+        let cost = e + (bit * MODE_COSTS[(about + k) & 1023].to_u32() >> 8)
+        if cost < least {
+            least = cost
+            error = e
+            mode = k
+        }
+    }
+    (mode, error, least, guesses[mode])
+}
+
+// ---------------------------------------------------------------------- tokens
+
+/// Write the tokens of one block into `t` from `from` on, and return where they
+/// end. `kind` is what it is, `first` its first coefficient, `some` which are
+/// not zero and `about` how many of the two blocks before it had any.
+@inline(always) @overflow(wrap)
+priv fn tokens(mut t: [i16], from: u64, c: [i16; 512], block: u64, first: u64, some: u32, kind: i16, about: u64) -> u64 {
+    let at = from
+    let base = kind + PLACES[(first * 3 + about) & 63]
+    if some == 0 {
+        t[at] = base
+        return at + 1
+    }
+    t[at] = base | ONE
+    at += 1
+    let end = 32 - some.leading_zeros().to_u64()
+    let n = first
+    while n < end {
+        let v = c[(block * 16 + n) & 511].to_i32()
+        n += 1
+        let size = if v < 0 { -v } else { v }
+        if size <= 10 {
+            let i = (v + 10).to_u64() & 31
+            let add = std.simd.i16x8.load_slice(OPEN, i * 8) & std.simd.i16x8.splat(base)
+            std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(SMALL, i * 8) + add, mut t, at)
+            at += LENGTHS[i].to_u64()
+        } else {
+            at = large(mut t, at, base, size.to_u32(), v < 0)
+        }
+        base = kind + PLACES[(n * 3 + (if size > 2 { 2u64 } else { size.to_u64() })) & 63]
+        t[at] = base | (if n < end { ONE } else { 0 })
+        if v != 0 { at += 1 }
+    }
+    // After the last place there is nothing to tell.
+    if n == 16 { at - 1 } else { at }
+}
+
+/// The same for one value above 10.
+@cold @overflow(wrap)
+fn large(mut t: [i16], from: u64, base: i16, size: u32, negative: bool) -> u64 {
+    let at = from
+    for node in [1i16, 2, 3, 6] {
+        t[at] = base + node | ONE
+        at += 1
+    }
+    // Groups of 8, 16, 32 and then all the rest.
+    let rest = size - 3
+    let group: u64 = if rest < 16 { 0 } else if rest < 32 { 1 } else if rest < 64 { 2 } else { 3 }
+    t[at] = base + 8 | (if group > 1 { ONE } else { 0 })
+    t[at + 1] = base + 9 + (group >> 1).to_i16() | (if group & 1 == 1 { ONE } else { 0 })
+    at += 2
+    rest -= 8u32 << group.to_u32()
+    let bits: u32 = if group == 3 { 11 } else { group.to_u32() + 3 }
+    for i in 0..bits {
+        t[at] = FIXED + LARGE[group][i.to_u64()].to_i16() | (if rest >> (bits - 1 - i) & 1 == 1 { ONE } else { 0 })
+        at += 1
+    }
+    t[at] = SIGN | (if negative { ONE } else { 0 })
+    at + 1
+}
+
+/// The most tokens one square can take: 400 coefficients of up to 19, and 8
+/// more that a store may go past the end.
+const SQUARE_MOST: u64 = 7633
+
+/// Write the tokens of one square. `top` and `left` say which blocks along the
+/// edges had any: 4 of luma, 2 of each difference, and the second transform.
+@overflow(wrap)
+fn square(mut t: [i16], from: u64, l: Levels, is_whole: bool, mut top: u32, mut left: u32) -> u64 {
+    let at = from
+    let first: u64 = 0
+    let kind = WHOLE
+    if is_whole {
+        at = tokens(mut t, at, l.c, 24, 0, l.some[24], Y2, ((top >> 8 & 1) + (left >> 8 & 1)).to_u64())
+        let any: u32 = if l.some[24] != 0 { 256 } else { 0 }
+        top = top & 255 | any
+        left = left & 255 | any
+        first = 1
+        kind = AFTER_Y2
+    }
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let n = y * 4 + x
+            let about = (top >> x.to_u32() & 1) + (left >> y.to_u32() & 1)
+            at = tokens(mut t, at, l.c, n, first, l.some[n], kind, about.to_u64())
+            let any: u32 = if l.some[n] != 0 { 1 } else { 0 }
+            top = top & ~(1u32 << x.to_u32()) | any << x.to_u32()
+            left = left & ~(1u32 << y.to_u32()) | any << y.to_u32()
+        }
+    }
+    for n in 16..24u64 {
+        let plane = (n - 16 >> 2).to_u32() * 2 + 4
+        let x = plane + (n & 1).to_u32()
+        let y = plane + (n >> 1 & 1).to_u32()
+        let about = (top >> x & 1) + (left >> y & 1)
+        at = tokens(mut t, at, l.c, n, 0, l.some[n], CHROMA, about.to_u64())
+        let any: u32 = if l.some[n] != 0 { 1 } else { 0 }
+        top = top & ~(1u32 << x) | any << x
+        left = left & ~(1u32 << y) | any << y
+    }
+    at
+}
+
+// ------------------------------------------------------------------------ bits
+
+/// The arithmetic coder of section 7. `low` has the bits that are not written
+/// yet, `held` and 8 more; above them is room for one to carry.
+struct Coder {
+    out: Vec<u8>
+    low: u64 = 0
+    range: u32 = 255
+    held: u32 = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn step(low: u64, range: u32, bit: bool, p: u32) -> (u64, u32, u32) {
+    let split = 1 + ((range - 1) * p >> 8)
+    let wide = if bit { range - split } else { split }
+    let more = if bit { split.to_u64() } else { 0 }
+    let shift = wide.leading_zeros() - 24
+    (low + more << shift.to_u64(), wide << shift, shift)
+}
+
+/// Write out 32 bits, and add to those before them what they carry.
+@overflow(wrap)
+fn Coder.flush(mut c: Coder) {
+    let keep = (c.held - 24).to_u64()
+    let word = c.low >> keep
+    if word >> 32 != 0 { c.carry() }
+    c.out.push_u32_be((word & 0xffff_ffff).to_u32())
+    c.low &= (1u64 << keep) - 1
+    c.held -= 32
+}
+
+@cold @overflow(wrap)
+fn Coder.carry(mut c: Coder) {
+    let i = c.out.len()
+    while i > 0 {
+        i -= 1
+        if c.out[i] != 255 {
+            c.out[i] += 1
+            return
+        }
+        c.out[i] = 0
+    }
+}
+
+@overflow(wrap)
+fn Coder.put(mut c: Coder, bit: bool, p: u32) {
+    let (low, range, shift) = step(c.low, c.range, bit, p)
+    c.low = low
+    c.range = range
+    c.held += shift
+    if c.held >= 48 { c.flush() }
+}
+
+/// A number of `count` bits that are as likely as not.
+fn Coder.number(mut c: Coder, value: u32, count: u32) {
+    for i in 0..count { c.put(value >> (count - 1 - i) & 1 == 1, 128) }
+}
+
+@overflow(wrap)
+fn Coder.tokens(mut c: Coder, t: [i16], probs: [u8; 2048]) {
+    let low = c.low
+    let range = c.range
+    let held = c.held
+    for token in t {
+        let (l, r, shift) = step(low, range, token < 0, probs[(token & 2047).to_u64()].to_u32())
+        low = l
+        range = r
+        held += shift
+        if held >= 48 {
+            c.low = low
+            c.held = held
+            c.flush()
+            low = c.low
+            held = c.held
+        }
+    }
+    c.low = low
+    c.range = range
+    c.held = held
+}
+
+/// Write out all that is left.
+@overflow(wrap)
+fn Coder.finish(mut c: Coder) {
+    while c.held >= 32 { c.flush() }
+    let bits = c.held + 8
+    if c.low >> bits.to_u64() != 0 { c.carry() }
+    let left = c.low << (40 - bits).to_u64()
+    for i in 0..(bits + 7) / 8 { c.out.push((left >> (32 - 8 * i).to_u64() & 255).to_u8()) }
+}
+
+// ----------------------------------------------------------------------- frame
+
+/// Encode `w` by `h` pixels from `px[base]` on, 4 bytes each, with quantizer
+/// `index` of 0 (the finest) to 127, as a WebP file.
+@overflow(wrap)
+pub fn encode(px: [u8], base: u64, stride: u64, w: u64, h: u64, red_first: bool, index: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > MOST || h > MOST || stride < w * 4 || index > 127 { return .None }
+    if px.len() < w * 4 || base > px.len() - w * 4 || (px.len() - w * 4 - base) / stride < h - 1 { return .None }
+    let p = Plan.new(index)
+    let colours = Colours.new(red_first)
+    let across = (w + 15) / 16
+    let squares = across * ((h + 15) / 16)
+    let s = Source { luma: [0; 256], chroma: [0; 128] }
+    let a = Around {
+        luma: Vec.filled(across * 16, 127u8), blue: Vec.filled(across * 8, 127u8), red: Vec.filled(across * 8, 127u8),
+        left: [129; 32], corner: [127; 3], has_top: false, has_left: false,
+    }
+    let l = Levels { c: [0; 512], some: [0; 25] }
+    let m = Modes { top: Vec.zeroed_u8(across * 4), left: [0; 4], here: [0; 16] }
+    let had: Vec<u32> = Vec.filled(across, 0u32)
+    // Of each square: its luma mode or 4, its colour mode times 8, and 32 when
+    // nothing else follows; then the modes of those in pieces.
+    let kinds: Vec<u8> = Vec.with_capacity(squares)
+    let inner: Vec<u8> = Vec.with_capacity(squares * 4)
+    let t: Vec<i16> = Vec.filled(squares * 100 + SQUARE_MOST, 0i16)
+    let end: u64 = 0
+    let empty: u64 = 0
+    let made: [u8; 576] = [0; 576]
+    for y in 0..(h + 15) / 16 {
+        a.left = [129; 32]
+        if y > 0 { a.corner = [129; 3] }
+        a.has_top = y > 0
+        a.has_left = false
+        m.left = [0; 4]
+        let before: u32 = 0
+        for x in 0..across {
+            s.take(px, base, stride, w, h, x, y, colours)
+            let top = std.simd.i16x16.widen_u8(std.simd.u8x16.load(a.luma, x * 16))
+            let side: u32 = 0
+            for i in 0..16u64 { side += a.left[i].to_u32() }
+            let dc = average(std.simd.i16x16.reduce_add(top).to_u32(), side, a, 4)
+            let (mode, error, cost) = whole_mode(s, top, a.left, a.corner[0], dc, p.bit)
+            let is_whole = error < p.smooth || !pieces(s, p, cost, false, mut a, x, x + 1 == across, mut m, mut l, mut made)
+            if is_whole {
+                whole(s, p, mode, error, top, dc, mut a, x, mut l)
+                m.left = [mode.to_u8(); 4]
+                for i in 0..4u64 { m.top[x * 4 + i] = mode.to_u8() }
+            } else {
+                inner.push_bytes(m.here)
+            }
+            let tint = colour(s, p, mut a, x, mut l)
+            let any: u32 = 0
+            for i in 0..25u64 { any |= l.some[i] }
+            let kind = (if is_whole { mode } else { 4 }) | tint << 3
+            if any == 0 {
+                empty += 1
+                kinds.push((kind | 32).to_u8())
+                // Only a square that has a second transform says it is empty.
+                let stays: u32 = if is_whole { 0 } else { 256 }
+                before &= stays
+                had[x] &= stays
+            } else {
+                kinds.push(kind.to_u8())
+                if end + SQUARE_MOST > t.len() {
+                    let more: Vec<i16> = Vec.filled(t.len(), 0i16)
+                    t.append_copy(more)
+                }
+                end = square(mut t, end, l, is_whole, mut had[x], mut before)
+            }
+            a.has_left = true
+        }
+    }
+    finish(p, w, h, kinds, inner, t.view_of()[..end], empty)
+}
+
+/// The probability of a zero among `zeros` and `ones`, in 256ths.
+@overflow(wrap)
+fn likely(zeros: u64, ones: u64) -> u64 { if ones == 0 { 255 } else { std.num.max(255 - ones * 255 / (zeros + ones), 1) } }
+
+/// Whether the filter is weaker for squares that stay as they were.
+@derive(Copy, Eq)
+enum Softer { Everywhere, Told, Same }
+
+/// How much weaker, as libvpx has it: what does not change is not to be
+/// smoothed again with each frame.
+const SOFTER: u32 = 12
+
+/// What all of a frame has in common: its filter and its quantizer.
+fn Coder.plan(mut c: Coder, p: Plan, softer: Softer) {
+    c.number(0, 1) // no segments
+    c.number(0, 1) // the normal filter
+    c.number(p.filter, 6)
+    c.number(0, 3) // not sharpened
+    if softer == .Everywhere { c.number(0, 1) } else { c.number(1, 1) }
+    if softer == .Same { c.number(0, 1) }
+    if softer == .Told {
+        c.number(1, 1)
+        c.number(0, 5) // for none of the four references, nor for pieces
+        c.number(1, 1)
+        c.number(SOFTER, 6)
+        c.number(1, 1)
+        c.number(0, 2) // nor for what moves
+    }
+    c.number(0, 2) // one part of tokens
+    c.number(p.index, 7)
+    c.number(0, 3) // the same index for luma
+    c.number(1, 1)
+    c.number(FINER.to_u32(), 4)
+    c.number(1, 1) // less, for the first of colour
+    c.number(0, 1) // but not for its others
+}
+
+/// Write which token probabilities change from `old` for the sake of `t`, and
+/// return all that `t` is to be written with.
+@overflow(wrap)
+fn Coder.probabilities(mut c: Coder, t: [i16], old: [u8]) -> [u8; 2048] {
+    let seen: [u32; 4096] = [0; 4096]
+    for token in t { seen[((token & 2047) | (if token < 0 { 2048i16 } else { 0 })).to_u64() & 4095] += 1 }
+    let probs: [u8; 2048] = [0; 2048]
+    for i in 1..256u64 { probs[FIXED.to_u64() + i] = i.to_u8() }
+    for i in 0..1056u64 {
+        let ones = seen[i + 2048].to_u64()
+        let zeros = seen[i].to_u64()
+        let was = old[i].to_u64()
+        let own = likely(zeros, ones)
+        let stay = UPDATES[i].to_u64()
+        let as_is = zeros * COSTS[was].to_u64() + ones * COSTS[256 - was].to_u64() + COSTS[stay].to_u64()
+        let anew = zeros * COSTS[own].to_u64() + ones * COSTS[256 - own].to_u64() + COSTS[256 - stay].to_u64() + 8 * 256
+        let change = anew < as_is
+        c.put(change, stay.to_u32())
+        if change { c.number(own.to_u32(), 8) }
+        probs[i] = (if change { own } else { was }).to_u8()
+    }
+    probs
+}
+
+/// Put a file together from what is known of its squares and their tokens.
+@overflow(wrap)
+fn finish(p: Plan, w: u64, h: u64, kinds: Vec<u8>, inner: Vec<u8>, t: [i16], empty: u64) -> Option<Vec<u8>> {
+    let c = Coder { out: Vec.with_capacity(t.len() / 6 + kinds.len() + 1024) }
+    // RIFF, its size, WEBP, VP8, its size; then the frame's tag, size in
+    // pixels, and the first of its two parts.
+    c.out.push_bytes(b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a")
+    c.out.push_u16_le(w.to_u16())
+    c.out.push_u16_le(h.to_u16())
+    let from = c.out.len()
+    c.number(0, 2) // the usual colours, clamped
+    c.plan(p, .Everywhere)
+    c.number(0, 1) // probabilities are for this frame
+
+    let probs = c.probabilities(t, DEFAULTS)
+
+    c.number(if empty > 0 { 1 } else { 0 }, 1)
+    let full = likely(kinds.len() - empty, empty).to_u32()
+    if empty > 0 { c.number(full, 8) }
+    modes(mut c, kinds, inner, w, empty > 0, full)
+    c.finish()
+    let first = c.out.len() - from
+    if first >= 1 << 19 { return .None }
+    c = Coder { out: c.out }
+    c.tokens(t, probs)
+    c.finish()
+
+    let out = c.out
+    let size = out.len() - 20
+    if size & 1 == 1 { out.push(0) }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out.put_u32_le(16, size.to_u32())
+    // A key frame, of the first version, to be shown.
+    out.put_u24_le(20, (1u32 << 4) | first.to_u32() << 5)
+    .Some(out)
+}
+
+/// What is known of each square before its tokens.
+@overflow(wrap)
+fn modes(mut c: Coder, kinds: Vec<u8>, inner: Vec<u8>, w: u64, skips: bool, full: u32) {
+    let across = (w + 15) / 16
+    let top: Vec<u8> = Vec.zeroed_u8(across * 4)
+    let left: [u8; 4] = [0; 4]
+    let next: u64 = 0
+    let x: u64 = 0
+    for kind in kinds {
+        if x == 0 { left = [0; 4] }
+        if skips { c.put(kind & 32 != 0, full) }
+        let mode = kind & 7
+        if mode == 4 {
+            c.put(false, 145)
+            for n in 0..16u64 {
+                let over = top[x * 4 + n % 4].to_u64()
+                let m = inner[next]
+                next += 1
+                for i in 0..9u64 {
+                    let (node, bit) = turn(m.to_u64(), i)
+                    if node == 9 { break }
+                    c.put(bit, MODE_PROBS[(over * 10 + left[n / 4].to_u64()) * 9 + node].to_u32())
+                }
+                top[x * 4 + n % 4] = m
+                left[n / 4] = m
+            }
+        } else {
+            c.put(true, 145)
+            // DC, TM, V, H.
+            c.put(mode & 1 == 1, 156)
+            if mode & 1 == 1 { c.put(mode == 1, 128) } else { c.put(mode == 2, 163) }
+            left = [mode; 4]
+            for i in 0..4u64 { top[x * 4 + i] = mode }
+        }
+        let tint = kind >> 3 & 3
+        c.put(tint != 0, 142)
+        if tint != 0 {
+            c.put(tint != 2, 114)
+            if tint != 2 { c.put(tint == 1, 183) }
+        }
+        x = if x + 1 == across { 0 } else { x + 1 }
+    }
+}

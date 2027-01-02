@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>peek</title>
+<link rel="preload" data-desktop href="desktop.wasm" as="fetch" crossorigin>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<style>
+  html,body { margin:0;background:#0d0d0d }
+  #stage { position:fixed;inset:0;touch-action:none }
+  #screen,#pointer { position:absolute;left:0;top:0;outline:none }
+  #pointer { pointer-events:none;filter:drop-shadow(0 1px 2px black) }
+</style>
+<body data-mode="direct">
+<main id="stage">
+  <canvas id="screen" width="16" height="9" tabindex="0" aria-label="Remote desktop"></canvas>
+  <svg id="pointer" width="16" height="22" style="visibility:hidden"><path d="M1 1v17l5-4 3 7 3-2-3-6h6Z" stroke="black" fill="white"/></svg>
+</main>
+<script type="module" src="desktop.js"></script>
+<div id="root"><!--sprite--><div id="app" data-bw-island="peek"><!--welcome--></div></div>

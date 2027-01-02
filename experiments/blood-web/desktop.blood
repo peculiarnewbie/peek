@@ -1,0 +1,32 @@
+/// A toolbar over the desktop: nothing is painted where the video shows through.
+namespace peek_ui
+
+@export("show_desktop")
+pub fn show_desktop(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.desktop = true
+    s.surface.win.invalidate()
+    true
+}
+
+pub fn draw_app(s: Peek, mut v: ui.View<Msg>) { if s.desktop { toolbar(s, mut v) } else { draw(s, mut v) } }
+
+priv fn toolbar(s: Peek, mut v: ui.View<Msg>) {
+    v.col("desk", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+        let bar = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x191918u32, 0.8)), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.10))
+            radius: 10.0, pad: ui.Insets.xy(6.0, 6.0)
+        })
+        v.row("bar", ui.Box { style: bar, w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let tool = v.style(ui.Style {
+                radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), text_align: .Some(.Center), bg: .Some(ui.Color.from_rgb(0x2c2c2au32, 1.0))
+                font: font(13.0, ui.FACE_REGULAR, 18.0), color: .Some(ui.Color.from_rgb(INK, 1.0))
+            })
+            v.button_box("keys", "Keys", .Hug, .Fixed { pt: 32.0 }, tool, .Tool)
+            v.button_box("fit", "Fit", .Hug, .Fixed { pt: 32.0 }, tool, .Tool)
+            let n = s.tools
+            v.text("count", "${n} taps", v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR, 18.0), color: .Some(ui.Color.from_rgb(INK, 1.0)) }))
+        }
+    }
+}

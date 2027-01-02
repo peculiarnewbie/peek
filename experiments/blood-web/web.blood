@@ -1,0 +1,39 @@
+/// What the screen needs of the web: the fields are ui.View's own, which ui.web puts an HTML
+/// <input> over, and there are no system bars to keep clear of.
+namespace peek_ui
+
+pub enum Msg { Host(str), Code(str), Pair, Tool }
+
+pub struct Peek {
+    pub host: str = ""
+    pub code: str = ""
+    pub paired: u32 = 0u32
+    pub desktop: bool = false
+    pub tools: u32 = 0u32
+}
+
+pub fn host_text(s: Peek) -> str { s.host.clone() }
+pub fn code_text(s: Peek) -> str { s.code.clone() }
+pub fn edges(_s: Peek) -> ui.Insets { ui.Insets.xy(0.0, 0.0) }
+
+priv fn spec(mut v: ui.View<Msg>, style: ui.Style) -> ui.FieldSpec { ui.FieldSpec { style: v.style(style) } }
+
+pub fn host_field(s: Peek, mut v: ui.View<Msg>, style: ui.Style) {
+    let f = spec(mut v, style)
+    v.field("host", "my-pc.tail1234.ts.net or pairing link", s.host, f) { move text => .Host(move text) }
+}
+
+pub fn code_field(s: Peek, mut v: ui.View<Msg>, style: ui.Style) {
+    let f = spec(mut v, style)
+    v.field("code", "Code", s.code, f) { move text => .Code(move text) }
+}
+
+pub fn on(mut s: Peek, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Host(text) => { s.host = text }
+        .Code(text) => { s.code = text }
+        .Pair => { s.paired += 1u32 }
+        .Tool => { s.tools += 1u32 }
+    }
+    cmds
+}

@@ -1,0 +1,11 @@
+.blood/
+/peek
+/peek.exe
+peek-blood
+peek-blood.exe
+*.png
+*.jpg
+k2/
+k2.init.lock
+c/embedded_data.inc
+vendor/

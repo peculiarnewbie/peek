@@ -1,0 +1,137 @@
+namespace peek_phone
+
+priv fn symbol(kit:Adapter,mut v:ui.View<Msg>,i:peek_core.Icon,size:f32) {
+    let ix = slot(i)
+    if ix < kit.icons.len() && !kit.icons[ix].is_none() {
+        v.image("symbol",ui.Size { w:size,h:size },kit.icons[ix])
+    } else { v.text("symbol",glyph(i),v.style(font(size,0xc3c2b7))) }
+}
+
+priv fn icon(kit:Adapter,mut v:ui.View<Msg>,b:peek_core.Button,i:peek_core.Icon) {
+    tool(kit,mut v,b,i,32.0,30.0,16.0)
+}
+priv fn tool(kit:Adapter,mut v:ui.View<Msg>,b:peek_core.Button,i:peek_core.Icon,w:f32,h:f32,size:f32) {
+    let style = v.style(ui.Style { radius:15.0,bg:if b.selected { .Some(color(RAISED)) } else { .None },
+        pressed_bg:.Some(color(0x383837)) })
+    v.row(b.key,ui.Box { w:.Fixed {pt:w},h:.Fixed {pt:h},align:.Center,justify:.Center,style }) { mut v =>
+        symbol(kit,mut v,i,size)
+    }
+    if b.enabled { v.on_click(.Core(b.msg.clone())) }
+    v.describe_label(if b.title.is_empty() { b.label.clone() } else { b.title.clone() })
+}
+
+priv fn glyph(i:peek_core.Icon) -> str {
+    match i {
+        .Pause => "Ⅱ", .Play => "▶", .Sliders => "☷", .Chart => "▥", .Expand => "⛶", .Shrink => "↙",
+        .Pin => "⚐", .X => "×", .Chev => "›", .Shield => "◇", .Trackpad => "▤", .Hand => "☝",
+        .Keyboard => "⌨", .Backspace => "⌫", .Enter => "↵", .Monitor => "▣", .Back => "‹", .Plus => "+",
+        .Qr => "⊞", .Copy => "▧", .Check => "✓", .Star => "☆", .Undo => "↶", .Picture => "▧", .Gear => "⚙",
+        .Puzzle => "◆", .Keys => "⌘", .Download => "↓", .Out => "↗", .Grid => "⊞", .List => "☰", .Volume => "♪", .Mute => "×", .None => "·",
+    }
+}
+
+priv fn toolbar(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.Toolbar) {
+    let bg = v.style(ui.Style { bg:.Some(color(PANEL)),radius:20.0,border:.Some(line_ink()),border_w:1.0,
+        opacity:if p.open { 1.0 } else { 0.6 },shadow_blur:24.0,shadow_dy:6.0,shadow_alpha:0.4 })
+    let width = if kit.width<350.0 { 28.0f32 } else { 31.0f32 }
+    v.row("bar",ui.Box { h:.Fixed {pt:BAR},align:.Start,pad:ui.Insets {left:0.0,right:0.0,top:8.0,bottom:0.0} }) { mut v =>
+        v.space()
+        v.row("pill",ui.Box { w:.Hug,style:bg,align:.Center,gap:2.0,pad:ui.Insets.all(5.0) }) { mut v =>
+            v.row("toggle",ui.Box { w:.Fixed {pt:if p.open {26.0} else {16.0}},h:.Fixed {pt:16.0},align:.Center,justify:.Center }) { mut v =>
+                dot(mut v,if p.state == .Live { GOOD } else if p.state == .Paused { BLUE } else { 0xfab219 })
+            }
+            v.on_click(.Core(.Control(.Bar)));v.describe_label(p.label)
+            if p.open {
+                v.row("sep",ui.Box { w:.Hug,pad:ui.Insets.xy(4.0,0.0) }) { mut v =>
+                    block(mut v,"line",.Fixed {pt:1.0},.Fixed {pt:18.0},v.style(ui.Style { bg:.Some(line_ink()) }))
+                }
+                if p.home is .Some(b) { tool(kit,mut v,b,.Back,width,30.0,16.0) }
+                for b in p.actions { tool(kit,mut v,b,b.icon,width,30.0,16.0) }
+            }
+        }
+        v.space()
+    }
+    if p.open && (!p.apps.is_empty() || !p.pins.is_empty()) {
+        v.row("pins",ui.Box { gap:2.0 }) { mut v => actions(mut v,p.apps);actions(mut v,p.pins) }
+    }
+    line(mut v,"error",p.failure,.Error)
+    if kit.overlay { return }
+    if kit.image.is_none() { v.space() }
+    else {
+        let b = kit.box
+        v.col("stage",ui.Box { h:.Fill,pad:ui.Insets { left:b.left.to_f32(),top:b.top.to_f32(),right:0.0,bottom:0.0 } }) { mut v =>
+            v.image("desktop",ui.Size { w:b.w.to_f32(),h:b.h.to_f32() },kit.image)
+        }
+    }
+}
+
+priv fn cap(code:str) -> str {
+    match code {
+        "Backspace" => "⌫", "Enter" | "NumpadEnter" => "↵", "Space" => " ",
+        "MetaLeft" | "MetaRight" => "Win", "ShiftRight" | "ShiftLeft" => "⇧",
+        "ControlLeft" | "ControlRight" => "Ctrl", "AltLeft" | "AltRight" => "Alt",
+        "CapsLock" => "Caps", "ContextMenu" => "☰", "PrintScreen" => "Prt",
+        "ScrollLock" => "Scr", "PageUp" => "Pg↑", "PageDown" => "Pg↓", "NumLock" => "Num",
+        "NumpadDivide" => "/", "NumpadMultiply" => "*", "NumpadSubtract" => "-",
+        "NumpadAdd" => "+", "NumpadDecimal" => ".", "Insert" => "Ins", "Delete" => "Del",
+        _ => if code.starts_with("Numpad") { code[6..].clone() } else { peek_stream.key_label(code,.Other) },
+    }
+}
+
+priv fn press(mut v:ui.View<Msg>,code:str) {
+    v.describe_label(peek_stream.key_label(code,.Other))
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Up).with(.Cancel)) { move e =>
+        match e.kind {
+            .Down {..} => .Send(.Hold(code.clone(),true)),
+            .Up {..} | .Cancel => .Send(.Hold(code.clone(),false)),
+            _ => .Pass,
+        }
+    }
+}
+priv fn keyboard(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.KeyboardView) {
+    let base = v.style(ui.Style { bg:.Some(color(0x141413)),opacity:if kit.sleeping { 0.4 } else { 1.0 } })
+    v.col("keyboard",ui.Box { style:base }) { mut v =>
+        rule(mut v,"edge")
+        if p.draft is .Some(e) {
+            v.row("dock",ui.Box { h:.Fixed {pt:DOCK-1.0},pad:ui.Insets.xy(6.0,0.0),gap:2.0,align:.Center }) { mut v =>
+                if p.actions.len() > 1 { tool(kit,mut v,p.actions[1],.Keyboard,42.0,38.0,22.0) }
+                v.col("field",ui.Box { w:.Fill,pad:ui.Insets.xy(4.0,0.0) }) { mut v => edit(kit,mut v,e) }
+                v.row("erase",ui.Box { w:.Fixed {pt:42.0},h:.Fixed {pt:38.0},align:.Center,justify:.Center }) { mut v =>
+                    symbol(kit,mut v,.Backspace,22.0)
+                }
+                v.on_click(.Stroke("Backspace"));press(mut v,"Backspace")
+                if !p.actions.is_empty() { tool(kit,mut v,p.actions[0],.Enter,42.0,38.0,22.0) }
+            }
+        } else {
+            v.col("keys",ui.Box { h:.Fixed {pt:kit.dock-1.0},pad:ui.Insets.all(3.0),gap:3.0 }) { mut v =>
+                for i in 0u64..p.rows.len() {
+                    let units = 0.0f32
+                    for k in p.rows[i].keys { units += k.width }
+                    let unit = (kit.width-3.0-3.0*p.rows[i].keys.len().to_f32()) / units
+                    v.row_ix(i,ui.Box { h:.Fill,gap:3.0,align:.Center }) { mut v =>
+                        for j in 0u64..p.rows[i].keys.len() {
+                            let k = p.rows[i].keys[j]
+                            let w = ui.Sizing.fixed(k.width*unit)
+                            let name = match k.kind { .Key(c) => cap(c),.Gap => "",.Function => "Fn",.Text => "✎" }
+                            let down = match k.kind { .Key(c) => kit.held==c || kit.latched.contains(c),.Function => kit.fn_keys,_ => false }
+                            let small = name.len()>2 && name.len()<=5 && !name.starts_with("⌫") && !name.starts_with("↵") && !name.starts_with("⇧")
+                            let size = if small { 8.0f32 } else if kit.width<350.0 { 11.0f32 } else { 13.0f32 }
+                            let pad = std.num.max(0.0f32,((kit.dock-19.0)/5.0-size-3.0)/2.0)
+                            let style = v.style(ui.Style { text_align:.Some(.Center),bg:.Some(color(if down { 0x454541 } else { 0x000000 })),
+                                radius:4.0,pad:ui.Insets.xy(0.0,pad),pressed_bg:.Some(color(RAISED)),..label_style(size,size+3.0,INK,false) })
+                            match k.kind {
+                                .Key(code) => {
+                                    v.button_box(code,if code.starts_with("Key") { std.text.ascii_lower_str(name) } else { name },w,.Fill,style,.Stroke(code.clone()))
+                                    press(mut v,code)
+                                },
+                                .Gap => v.spacer("gap-$j",w,.Fill),
+                                .Function => v.button_box("fn","Fn",w,.Fill,style,.Core(p.function.clone())),
+                                .Text => { v.button_box("text",name,w,.Fill,style,.Core(p.text.clone()));v.describe_label("Send text") },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

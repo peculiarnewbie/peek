@@ -1,0 +1,269 @@
+namespace peek_core
+
+/// Credentials are never part of the data passed to a Kit.
+pub struct Secret { priv raw: str }
+pub fn Secret.new(raw: str) -> Secret { Secret { raw: raw.clone() } }
+pub fn Secret.expose(s: Secret) -> str { s.raw.clone() }
+
+@derive(Copy, Eq)
+pub enum Reach { Checking, Up, Down, Stopped, Changed }
+
+pub fn reach_label(r: Reach) -> str {
+    match r {
+        .Checking => "Checking…", .Up => "Online", .Down => "Offline",
+        .Stopped => "peek stopped", .Changed => "Host changed · pair again",
+    }
+}
+
+pub struct Machine {
+    pub id: str
+    pub host: str
+    pub name: str
+    pub reach: Reach = .Checking
+    /// Everything else the client keeps, including fields from newer versions.
+    pub data: std.json.Value
+    priv token: Secret
+    pub updating: HostUpdate = HostUpdate {}
+    pub inventory: Inventory = Inventory {}
+    pub panels: Vec<Panel> = []
+    priv probe: u64 = 0
+}
+
+priv fn machine_from(value: std.json.Value) -> Option<Machine> {
+    let host = text(value, "host")
+    let id = text(value, "id")
+    let token = text(value, "token")
+    if !is_route(id) || !machine_host(host) || token.is_empty() { return .None }
+    let data = value.clone()
+    for k in ["id", "name", "host", "token"] { remove_field(mut data, k) }
+    .Some(Machine { id, host, name: text(value, "name"), data, token: Secret.new(token) })
+}
+
+/// Invalid authorities and ambiguous records stay outside the routable list.
+priv struct Unavailable {
+    key: u64
+    name: str
+    reason: str
+    id: str
+    record: Secret
+}
+
+priv enum Slot { Active(str), Unavailable(Unavailable) }
+
+priv fn restore_machines(mut s: State, raw: str) {
+    s.slots = []
+    s.machines = []
+    for value in elements(json(raw)) {
+        if !value.is_object() || !has(value,"id") || !has(value,"host") || !has(value,"token") { continue }
+        let reason = "This pairing has an invalid address, machine ID or key."
+        if machine_from(value) is .Some(m) {
+            if !(s.machines.any { o => o.id == m.id || o.host == m.host }) {
+                s.slots.push(.Active(m.id.clone()))
+                s.machines.push(m.clone())
+                continue
+            }
+            reason = "Another saved pairing already uses this machine ID or address."
+        }
+        let name = text(value,"name")
+        let key = s.issue()
+        s.slots.push(.Unavailable(Unavailable { key, id:text(value,"id"), record:Secret.new(value.encode()),
+            name:if name.is_empty() { "Saved machine" } else { name.clone() }, reason }))
+    }
+}
+
+priv fn machine_record(m: Machine) -> std.json.Value {
+    let obj = m.data.clone()
+    put(mut obj,"id",string(m.id))
+    put(mut obj,"name",string(m.name))
+    put(mut obj,"host",string(m.host))
+    put(mut obj,"token",string(m.token.raw))
+    obj
+}
+
+priv fn save_machines(s: State, mut out: Vec<Effect>) {
+    if s.direct { return }
+    let list: Vec<std.json.Value> = []
+    let saved: Vec<str> = []
+    for slot in s.slots {
+        match slot {
+            .Active(id) => {
+                let i = s.index(id) ?? continue
+                list.push(machine_record(s.machines[i]))
+                saved.push(id.clone())
+            },
+            .Unavailable(record) => list.push(json(record.record.raw)),
+        }
+    }
+    for m in s.machines { if !saved.contains(m.id) { list.push(machine_record(m)) } }
+    save(mut out,"machines",array(list.view_of()).encode())
+}
+
+priv fn learn(mut m: Machine, about: std.json.Value) {
+    let providers = elements(field(about, "providers"))
+    providers.retain { p => field(p, "name").is_str() }
+    if !providers.is_empty() || has(m.data, "providers") { put(mut m.data, "providers", array(providers.view_of())) }
+    for key in ["version", "os", "sas", "update"] {
+        let v = field(about, key)
+        if v.is_str() { put(mut m.data, key, v) }
+        else if key == "update" { put(mut m.data, key, .Null) }
+        else { remove_field(mut m.data, key) }
+    }
+}
+
+pub fn State.index(s: State, id: str) -> Option<u64> {
+    for i in 0u64..s.machines.len() { if s.machines[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn base_slug(m: Machine) -> str { std.text.ascii_lower_str(m.host.split(".")[0]) }
+
+pub fn slug(list: [Machine], m: Machine) -> str {
+    let name = base_slug(m)
+    for o in list { if o.id != m.id && base_slug(o) == name { return m.id.clone() } }
+    name
+}
+
+priv fn machine_at(s: State, name: str) -> str {
+    for m in s.machines {
+        if slug(s.machines.view_of(), m) == name || m.id == name { return m.id.clone() }
+    }
+    ""
+}
+
+pub fn providers(m: Machine) -> Vec<std.json.Value> { elements(field(m.data, "providers")) }
+pub fn plugin_items(m: Machine) -> Vec<std.json.Value> { elements(field(field(m.data, "plugins"), "items")) }
+
+pub fn shortcut_apps(m: Machine) -> Vec<str> {
+    let apps: Vec<str> = []
+    let items = plugin_items(m)
+    for p in providers(m) {
+        let name = text(p, "name")
+        if name == "plugins" || !is_provider(name) || !yes(p, "frame") { continue }
+        let available = true
+        for item in items {
+            if text(item, "name") == name {
+                available = yes(item, "on") && field(item, "missing").len() == 0
+                break
+            }
+        }
+        if available { apps.push(move name) }
+    }
+    apps
+}
+
+pub fn path_for(s: State, key: str, favorite: bool) -> str {
+    let parts = key.split("/")
+    let i = s.index(parts[0]) ?? return "/"
+    let m = s.machines[i]
+    let name = slug(s.machines.view_of(), m)
+    if !is_route(name) || machine_at(s, name) != m.id { return "/" }
+    if parts.len() == 1 { return "/screen/$name" }
+    if parts.len() > 3 || !is_provider(parts[1]) || parts[1] == "plugins" { return "/" }
+    if (!favorite || has(m.data, "providers")) && !shortcut_apps(m).contains(parts[1]) { return "/" }
+    let page = "/screen/$name/${parts[1]}"
+    if parts.len() == 2 { return page }
+    if !favorite || !is_route(parts[2]) { return "/" }
+    "$page/${parts[2]}"
+}
+
+pub fn launcher_path(s: State, search: str) -> str {
+    match search {
+        "?favorite" => path_for(s, s.pref("favorite"), true),
+        "?shortcut=a" => path_for(s, s.pref("shortcut-a"), false),
+        "?shortcut=b" => path_for(s, s.pref("shortcut-b"), false),
+        _ => "/",
+    }
+}
+
+priv fn forget(mut s: State, id: str, replacing: bool, mut out: Vec<Effect>) {
+    let i = s.index(id) ?? return
+    if s.direct { return }
+    let m = s.machines.remove(i) ?? return
+    s.slots.retain { slot => !(slot is .Active(active_id) && active_id == id) }
+    remove_field(mut s.extra_cards,id)
+    if !s.op.choices.is_empty() || !s.op.reference.is_empty() { refused(mut s,EXPIRED,mut out) }
+    if s.review == id { s.review = ""; s.confirm = ""; s.confirm_id = 0 }
+    if s.forgetting == id { s.forgetting = ""; s.confirm = ""; s.confirm_id = 0 }
+    remove_field(mut s.tile_settings,id)
+    if !m.panels.is_empty() { save_cards(s,mut out) }
+    for other in mut s.machines {
+        for p in mut other.panels { if p.peer == id { p.write = 0; p.peer = "" } }
+    }
+    out.push(.ClearTiles("wss://${m.host}/ws"))
+    if !replacing {
+        for k in ["favorite", "shortcut-a", "shortcut-b"] {
+            if s.pref(k).split("/")[0] == id { preference(mut s, k, "", mut out) }
+        }
+        if has(s.prefs, audio_key(id)) { preference(mut s, audio_key(id), "", mut out) }
+        if has(s.settings.machines, id) {
+            remove_field(mut s.settings.machines, id)
+            save(mut out, "settings", s.settings.saved())
+        }
+        if has(s.pins, id) {
+            remove_field(mut s.pins, id)
+            save(mut out, "toolbar-pins", s.pins.encode())
+        }
+    }
+    if s.current == id { visit(mut s, "/", true, true, mut out) }
+    if s.scope == id { s.scope = "" }
+}
+
+priv fn probe_all(mut s: State, mut out: Vec<Effect>) {
+    if s.direct || s.hidden { return }
+    if s.current.is_empty() {
+        s.poll = s.issue()
+        out.push(.After(s.poll, 10000))
+    } else if s.section != "machines" && s.section != "plugins" { return }
+    for i in 0u64..s.machines.len() {
+        let request = s.issue()
+        s.machines[i].probe = request
+        about(mut out, request, s.machines[i].host, 4000)
+    }
+}
+
+priv fn probed(mut s: State, i: u64, r: Reply, mut out: Vec<Effect>) {
+    s.machines[i].probe = 0
+    let info = value(r)
+    let reach: Reach = if stopped(r.status) { .Stopped }
+        else if !r.ok() || !valid_about(info) { .Down }
+        else if text(info, "id") != s.machines[i].id { .Changed } else { .Up }
+    // A timeout tells us nothing about whether the previous identity is back.
+    if s.machines[i].reach == .Changed && reach != .Up { reach = .Changed }
+    s.machines[i].reach = reach
+    if reach == .Changed { changed_identity(mut s,i,mut out) }
+    if reach == .Up {
+        let before = s.machines[i].data.clone()
+        learn(mut s.machines[i], info)
+        if before != s.machines[i].data { save_machines(s, mut out) }
+    }
+    if !s.machines[i].inventory.after.is_empty() && s.machines[i].inventory.retry == 0 {
+        reconcile_panels(mut s,i,mut out)
+        return
+    }
+    if reach == .Up { inventory(mut s,i,false,r.now,mut out); auto_check(mut s,r.now,mut out) }
+    else { s.machines[i].inventory = Inventory {} }
+    reconcile_panels(mut s,i,mut out)
+    if reach == .Up { refresh_cards(mut s,i,false,mut out) }
+    if !(s.machines.any { m => m.probe != 0 }) {
+        for j in 0u64..s.machines.len() {
+            if s.machines[j].reach == .Up { refresh_cards(mut s,j,true,mut out) }
+        }
+    }
+}
+
+
+/// Once discovery contradicts a pairing, no authenticated action may use
+/// that authority until a new public probe or pairing establishes identity.
+priv fn changed_identity(mut s: State, i: u64, mut out: Vec<Effect>) {
+    let id = s.machines[i].id.clone()
+    s.machines[i].reach = .Changed
+    s.machines[i].updating = HostUpdate {}
+    s.machines[i].inventory = Inventory {}
+    if s.review == id { confirm(mut s,s.confirm_id,false,mut out) }
+    if s.op.target == id || s.current == id { refused(mut s,EXPIRED,mut out) }
+    if s.current == id {
+        let host = s.machines[i].host.clone()
+        visit(mut s,"/",true,true,mut out)
+        s.pairing = Pairing { open:true,host,error:"Host changed · pair again" }
+    }
+}

@@ -1,0 +1,71 @@
+/// Create the same standalone counter as src/plugins.rs, including the SDKs.
+namespace peek.plugins
+
+fn create_file(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? return false
+    let wrote = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    wrote is .Ok(_) && closed is .Ok(_)
+}
+
+pub fn scaffold(name: str, dir: str, lang: str) -> Result<(), str> needs { std.sys.Fs, peek.sys.C } {
+    if !name_ok(name) { return .Err("invalid or reserved plugin name") }
+    let (runtime, script) = match lang {
+        "js" => ("node", "provider.mjs"),
+        "ts" => ("bun", "provider.ts"),
+        "py" => (if std.os.target() is .Windows { "python" } else { "python3" }, "provider.py"),
+        _ => return .Err("--lang takes js, ts or py"),
+    }
+    let files: Vec<str> = ["page/index.html", "page.d.ts", script.clone()]
+    if lang == "py" { files.push("peek.py") }
+    else {
+        files.push("peek.mjs")
+        files.push("peek.d.mts")
+        if lang == "ts" { files.push("tsconfig.json") }
+    }
+    let manifest = "{
+  \"manifest_version\": 1,
+  \"provider_protocol\": 1,
+  \"name\": \"$name\",
+  \"version\": \"0.1.0\",
+  \"description\": \"A counter with a peek page.\",
+  \"run\": [\"$runtime\", \"$script\"],
+  \"needs\": [\"$runtime\"],
+  \"settings\": { \"label\": { \"kind\": \"text\", \"label\": \"Counter label\", \"default\": \"Count\" } }
+}
+"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .Err("cannot create $dir") }
+    let entries = std.sys.Fs.list(dir) ?? return .Err("cannot read $dir")
+    if !entries.is_empty() { return .Err("$dir is not empty") }
+    if (try std.sys.Fs.create_dir_mode("$dir/page", 0o755)) is .Err(_) { return .Err("cannot create $dir/page") }
+    for file in files {
+        let template = match file {
+            "page/index.html" => "index.html",
+            "provider.ts" => "provider.mjs",
+            _ => file.clone(),
+        }
+        let data = peek.sys.embedded_asset("template/$template") ?? return .Err("missing plugin template: rebuild with bun scripts/embed.ts")
+        if !create_file("$dir/$file", data) { return .Err("cannot create $dir/$file") }
+    }
+    if !create_file("$dir/$MANIFEST", manifest) { return .Err("cannot create $dir/$MANIFEST") }
+    .Ok(())
+}
+
+test "plugin init supplies each language with its SDK and refuses overwrites" {
+    provide { std.sys.MemFs, peek.sys.C } {
+        for lang in ["js", "ts", "py"] {
+            let dir = "/$lang"
+            assert scaffold("counter", dir, lang) is .Ok(_)
+            assert std.sys.Fs.exists("$dir/page/index.html")? && std.sys.Fs.exists("$dir/page.d.ts")?
+            let command = std.json.Cursor.new(std.sys.Fs.read_text("$dir/$MANIFEST")?).field("run")?.decode<Vec<str>>()?
+            assert std.sys.Fs.exists("$dir/${command[1]}")?
+            assert std.sys.Fs.exists("$dir/peek.py")? == (lang == "py")
+            assert std.sys.Fs.exists("$dir/peek.mjs")? == (lang != "py")
+            assert std.sys.Fs.exists("$dir/tsconfig.json")? == (lang == "ts")
+            assert scaffold("other", dir, lang) is .Err(_)
+        }
+        assert scaffold("files", "/x", "js") is .Err(_)
+        assert scaffold("hello", "/x", "unknown") is .Err(_)
+        assert !std.sys.Fs.exists("/x")?
+    }
+}

@@ -1,0 +1,409 @@
+namespace peek_web
+
+extern service Browser {
+    fn selection(mut value: [u8]) -> u32 = "peek_selection"
+    fn replay(id: u64) = "peek_replay"
+    fn hide() = "peek_hide"
+    fn open(id: u64, url: [u8]) = "peek_open"
+    fn close(id: u64) = "peek_close"
+    fn write(data: [u8]) = "peek_write"
+    fn binary(data: [u8]) = "peek_binary"
+    fn schedule(id: u64, at: u64) = "peek_schedule"
+    fn animate(id: u64) = "peek_animate"
+    fn probe(id: u64) = "peek_probe"
+    fn forget() = "peek_forget"
+    fn message(kind:[u8], data:[u8]) = "peek_message"
+    fn first(elapsed:u64) = "peek_first"
+    fn since_reload() -> f64 = "peek_since_reload"
+    fn reload() = "peek_reload"
+    fn status(text: [u8], wake: bool) = "peek_status"
+    fn store(key: [u8], value: [u8]) = "peek_store"
+    fn read(key: [u8], mut value: [u8]) -> u32 = "peek_read"
+    fn strip() = "peek_strip"
+    fn clear(key: [u8], dir: [u8]) = "peek_clear"
+    fn tiles(id: u64, machine: [u8], epoch: [u8]) = "peek_tiles"
+    fn stop_tiles() = "peek_stop_tiles"
+    fn snapshot(seq: u32) = "peek_snapshot"
+    fn save(seq: u32) = "peek_save"
+    fn copy(text: [u8]) = "peek_clip"
+    fn image(data: [u8]) = "peek_image"
+    fn fetch(id: u64, url: [u8]) = "peek_fetch"
+    fn cursor(css: [u8]) = "peek_cursor"
+    fn layout(x: f64, y: f64, w: f64, h: f64) = "peek_layout"
+    fn point(x: f64, y: f64, visible: bool) = "peek_point"
+    fn vibrate() = "peek_vibrate"
+}
+
+struct Desktop {
+    s: peek_stream.Stream
+    decoder: peek_stream.Decoder = peek_stream.Decoder {}
+    pending: Vec<peek_stream.Frame> = []
+    timing: Vec<(f64,u64,f64)> = []
+    samples: Vec<peek_core.FrameSample> = []
+    free: Vec<peek_stream.Frame> = []
+    keys: peek_stream.Keyboard = peek_stream.Keyboard {}
+    pointer: peek_stream.Pointer = peek_stream.Pointer {}
+    view: peek_stream.View = peek_stream.View {}
+    images: bool = false
+    meta: str = "fullscreen"
+    watching: Vec<str> = []
+    watch: bool = false
+    touch: bool = false
+    codecs: bool = false
+    paste_until: u64 = 0
+    pause: bool = true
+    now: u64 = 0
+}
+
+priv fn read(key: str) -> str needs { Browser } {
+    let name = storage_key(key)
+    let buf = Vec.filled(256u64, 0u8)
+    let n = Browser.read(name, mut buf).to_u64()
+    if n > 1048576 { return "" }
+    if n > buf.len() {
+        buf.resize_u8(n, 0)
+        if Browser.read(name, mut buf).to_u64() != n { return "" }
+    }
+    std.bytes.to_str(buf.view_of()[0..n]) ?? ""
+}
+
+priv fn clear(base: str) needs { Browser } {
+    Browser.clear("peek-pcache:$base", "peek-tiles-${std.enc.hex_str(std.crypto.sha256(base))}")
+}
+
+priv fn status(d: Desktop) needs { Browser } {
+    let label = match d.s.phase {
+        .Idle => "Disconnected", .Connecting => "Connecting", .Waiting => "Reconnecting",
+        .Auth => "Token rejected", .Origin => "Origin rejected", .Outdated => "Update required",
+        .Open => if !d.s.active { "Paused" } else if d.s.blocked { "Blocked" } else if d.s.view_only { "View only" } else { "Connected" },
+    }
+    let mode = if d.pointer.direct { "+" } else { "-" }
+    Browser.status("$mode$label", d.s.active && d.s.phase == .Open)
+}
+
+priv fn cursor(data: str) needs { Browser } {
+    let m = std.json.Cursor.new(data)
+    if (m.str_or("t", "") ?? "") != "cur" { Browser.message("host",data); return }
+    let css = m.str_or("c", "") ?? ""
+    // A cursor from a remote machine may never initiate a URL load.
+    for i in 0..css.len() {
+        let b = css.byte(i)
+        if b != 45 && (b < 97 || b > 122) { return }
+    }
+    Browser.cursor(css)
+}
+
+priv fn flush_frames(mut d:Desktop) needs { Browser } {
+    if d.samples.is_empty() { return }
+    Browser.message("frames",std.json.encode(d.samples))
+    d.samples.clear()
+}
+
+// Only non-secret stream fields cross heaps. In particular, never pass
+// the request URL, handshake, arbitrary provider text or keyboard data.
+priv fn connection_fields(c:peek_stream.Config,scale:u8) -> str {
+    "{\"q\":\"${peek_stream.quality(c.quality)}\",\"bw\":${c.bw},\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
+}
+
+// detail is the browser's own text for an exception, never host data.
+priv fn recover_fields(reason:str, delay:u64, detail:str) -> str {
+    let extra = if detail.is_empty() { "" } else { ",\"detail\":${std.json.encode(detail)}" }
+    "{\"why\":\"$reason\",\"delay\":$delay$extra}"
+}
+
+priv fn recovery(d:Desktop, effects:Vec<peek_stream.Effect>, reason:str, detail:str) needs { Browser } {
+    let delay = 0u64
+    for e in effects {
+        if e is .Schedule(at) && at >= d.now { delay = at-d.now }
+    }
+    Browser.message("recover",recover_fields(reason,delay,detail))
+}
+
+priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8]) needs { Browser, Canvas } {
+    for e in effects {
+        match e {
+            .Open { id, request } => {
+                Browser.open(id, peek_stream.socket_url(request))
+                if d.s.config.record { Browser.message("connect",connection_fields(d.s.config,d.s.subscribed)) }
+            },
+            .Close(id) => Browser.close(id),
+            .Write(data) => Browser.write(data),
+            .Binary(bytes) => Browser.binary(bytes),
+            .Schedule(at) => Browser.schedule(d.s.id, at),
+            .Animate => Browser.animate(d.s.id),
+            .Watch(on) => { d.watch = on },
+            .ProbeH264 => Browser.probe(d.s.id),
+            .Decode(seq) => {
+                for f in d.pending { if f.head.seq == seq { jobs(f, packet); break } }
+            },
+            .Paint(seq) => {
+                for f in d.pending {
+                    if f.head.seq == seq {
+                        if f.file_hits { Canvas.recall(seq) } else { paint(f, d.codecs) }
+                        break
+                    }
+                }
+            },
+            .First { elapsed,.. } => Browser.first(elapsed),
+            .Forget => {
+                Browser.forget()
+                d.watching.clear()
+                d.pending.clear()
+                d.timing.clear()
+                d.free.clear()
+                d.paste_until = 0
+                d.decoder = peek_stream.Decoder {}
+                let _ = peek_stream.pointer(mut d.pointer, mut d.view, mut d.keys, .Reset, d.now)
+            },
+            .ClearToken => Browser.store(storage_key("token"), ""),
+            .ClearTiles(base) => clear(base),
+            .Store { key, value } => Browser.store(storage_key(key), value),
+            .OpenTiles { machine, epoch } => Browser.tiles(d.s.id, machine, epoch),
+            .CloseTiles => Browser.stop_tiles(),
+            .Snapshot(seq) => Browser.snapshot(seq),
+            .Save(seq) => Browser.save(seq),
+            .Clipboard(s) => { if d.s.active { Browser.copy(s) } },
+            .Image(bytes) => Browser.image(bytes),
+            .Fetch(url) => Browser.fetch(d.s.id, url),
+            .Host(data) => cursor(data),
+            .Reload => Browser.reload(),
+            .RenewTicket => Browser.message("renew",""),
+            .Sample(t) => {
+                // One transfer per second to the separate UI heap.
+                flush_frames(mut d)
+                Browser.message("sample","{\"received\":${t.received},\"sent\":${t.sent},\"frames\":${t.frames},\"rects\":${t.rects},\"host_ms\":${t.host_ms},\"draw_ms\":${t.draw_ms},\"rtt_ms\":${t.rtt_ms},\"pongs\":${t.pongs}}")
+            },
+            .HidePreview => Browser.hide(),
+            .Replay => Browser.replay(d.s.id),
+        }
+    }
+}
+
+priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Canvas } { send_with(mut d,move event,"") }
+
+priv fn send_with(mut d: Desktop, move event: peek_stream.Event, detail: str) needs { Browser, Canvas } {
+    let id = d.s.id
+    let scale = d.s.subscribed
+    let phase = d.s.phase
+    let settings = event is .Set(_) | .H264(_) | .Tick | .Layout(_) | .Opened | .Text(_) | .Visibility { .. }
+    let reason = match event {
+        .Fail(.Video) => "video", .Fail(.Atlas) => "atlas", .Fail(.File) | .StorageLost { .. } => "file",
+        .Closed(_) => "", _ => "frame",
+    }
+    let effects = peek_stream.update(mut d.s, peek_stream.Msg { id, now: d.now, event: move event })
+    if d.s.config.record && settings {
+        for e in effects {
+            if e is .Write(data) {
+                if data.starts_with(r#"{"t":"cfg","#) && !data.contains(r#""stat":"#) { Browser.message("cfg",data) }
+                if data.starts_with(r#"{"t":"vis","#) { Browser.message(if d.s.active { "active" } else { "inactive" },"{}") }
+            }
+        }
+    }
+    if d.s.config.record && phase != d.s.phase && d.s.phase == .Waiting && !reason.is_empty() { recovery(d,effects,reason,detail) }
+    run(mut d, move effects, [])
+    if scale != d.s.subscribed { Browser.message("scale","${d.s.subscribed}") }
+    if phase != d.s.phase { report_phase(d) }
+}
+
+priv fn report_phase(d:Desktop) needs { Browser } {
+    let value = match d.s.phase {
+        .Open => "live", .Waiting => "lost", .Origin => "origin", .Auth => "token", .Outdated => "outdated", _ => return,
+    }
+    Browser.message("phase","{\"value\":\"$value\",\"attempts\":${d.s.attempts}}")
+}
+
+priv fn place(mut d: Desktop) needs { Browser, Canvas } {
+    let b = peek_stream.shown(d.view)
+    Browser.layout(b.left, b.top, b.w, b.h)
+    let view = d.view.clone()
+    send(mut d, .Layout(move view))
+}
+
+priv fn geometry(mut d: Desktop, size: peek_stream.Size, w: f64, h: f64, ratio: f64) needs { Browser, Canvas } {
+    peek_stream.layout(mut d.view, size, w, h, ratio)
+    place(mut d)
+}
+
+priv fn login(origin: str, fragment: str, selection:str) -> Option<peek_stream.Login> needs { Browser } {
+    if selection != "" {
+        let v = std.json.Cursor.new(selection)
+        let host = v.str_or("host","") ?? return .None
+        let token = v.str_or("token","") ?? return .None
+        let plugin = v.str_or("plugin","") ?? return .None
+        let target = if host != "" { peek_stream.remote(host,token,origin,false) ?? return .None }
+            else { peek_stream.local(origin,token,plugin) ?? return .None }
+        return .Some(.Connect { target:move target,store_token:.None,clear_tiles:false,remove_fragment:false })
+    }
+    let id = Vec.filled(256u64, 0u8)
+    let n = Browser.selection(mut id).to_u64()
+    if n == 0 { return .Some(peek_stream.page_login(origin, fragment, read("token")) ?? return .None) }
+    if n > id.len() { return .None }
+    let name = std.bytes.to_str(id.view_of()[0..n]) ?? return .None
+    let .Some(target) = paired(origin, name, read("machines")) else { return .None }
+    .Some(.Connect { target: move target, store_token: .None, clear_tiles: false, remove_fragment: fragment != "" })
+}
+
+@export("peek_start")
+pub fn start(origin: [u8], hash: [u8], candidate: [u8], selection:[u8], generation:u64, started: f64, flags: u32, w: f64, h: f64, ratio: f64, now: f64) -> u64 needs { Browser, Canvas } {
+    let spec = std.bytes.to_str(selection) ?? return 0
+    let .Some(login) = login(std.bytes.to_str(origin) ?? "", std.bytes.to_str(hash) ?? "",spec) else {
+        Browser.strip()
+        Browser.status("-Invalid connection", false)
+        return 0
+    }
+    let .Connect { target, store_token, clear_tiles, remove_fragment } = login else { Browser.strip(); Browser.status("-Pairing required", false); return 0 }
+    if remove_fragment { Browser.strip() }
+    if clear_tiles { clear(peek_stream.address(target)) }
+    if store_token is .Some(token) { Browser.store(storage_key("token"), token) }
+    let c = configured(read("settings"), read("mon"), flags & 4 != 0, read("stats-record") != "0")
+    let features = peek_stream.Features {
+        atlas: flags & 1 != 0, video: if flags & 2 != 0 { 1 } else { 0 },
+        storage: flags & 8 != 0, hint: peek_stream.cache_hint(read(peek_stream.cache_key(target))),
+    }
+    let monitor = peek_stream.remembered(read(peek_stream.monitor_key(target)))
+    let d = Desktop { s: peek_stream.stream(move target, c, features), pause: read("pause") != "0", now: now.to_u64() }
+    d.images = flags & 4 != 0
+    d.s.id = generation
+    if spec != "" && (try std.json.Cursor.new(spec).field("cfg")) is .Ok(cfg) {
+        d.s.config = apply_config(mut d,cfg) ?? return 0
+    }
+    d.s.monitor = monitor
+    d.s.awake = flags & 16 != 0 && (!d.pause || flags & 32 != 0)
+    d.s.active = d.s.awake
+    d.keys.rules.mac = flags & 64 != 0
+    d.keys.rules.altgr = flags & 128 != 0
+    d.keys.rules.local_codes = ["MetaLeft", "MetaRight"]
+    d.pointer.direct = read("touch") == "direct"
+    geometry(mut d, peek_stream.Size { w: 16, h: 9 }, w, h, ratio)
+    // A Boot cannot cross wasm heaps. Reconstruct the offer from current
+    // storage and require byte-for-byte equality before adopting socket 0.
+    if candidate.len() != 0 {
+        let p = peek_stream.Profile { top_level: true, pairing: false, legacy: false, clean: true, monitor: "${c.mon}" }
+        if peek_stream.speculate(d.s, p, started.to_u64()) is .Some((b, list)) && list[0] is .Dial(r) &&
+            peek_stream.socket_url(r) == (std.bytes.to_str(candidate) ?? "") {
+            let effects = peek_stream.adopt(mut d.s, mut b, now.to_u64())
+            run(mut d, move effects, [])
+        }
+    }
+    if d.s.phase == .Idle { send(mut d, .Start) }
+    status(d)
+    std.hot.box_new<Desktop>(move d)
+}
+
+@export("peek_packet")
+pub fn packet(handle: u64, id: u64, now: f64, b: [u8]) needs { Browser, Canvas } {
+    let .Some(d) = std.hot.try_box_take<Desktop>(handle) else { return }
+    defer { std.hot.box_put<Desktop>(handle, move d) }
+    if d.s.id != id || d.s.phase != .Open { return }
+    d.now = now.to_u64()
+    let f = d.free.pop() ?? peek_stream.Frame {}
+    let effects = peek_stream.receive(mut d.s, id, d.now, mut d.decoder, b, mut f)
+    if effects.len() > 0 && effects[0] is .Decode(_) {
+        d.timing.push((now,b.len(),0.0))
+        d.pending.push(move f)
+    }
+    else { d.free.push(move f) }
+    if d.s.phase == .Waiting && d.s.config.record { recovery(d,effects,"frame","") }
+    run(mut d, move effects, b)
+    if d.s.phase != .Open { status(d); report_phase(d) }
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b)
+    move bytes
+}
+
+@export("peek_event")
+pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) needs { Browser, Canvas } {
+    let .Some(d) = std.hot.try_box_take<Desktop>(handle) else { return }
+    defer { std.hot.box_put<Desktop>(handle, move d) }
+    if id != d.s.id { return }
+    d.now = now.to_u64()
+    let before = d.s.phase
+    let blocked = d.s.blocked
+    let view_only = d.s.view_only
+    match kind {
+        1 => send(mut d, .Opened),
+        2 => send(mut d, .Text(std.bytes.to_str(data) ?? return)),
+        3 => {
+            if n == 4426 { d.s.features.reload = Browser.since_reload() > 10000.0 }
+            if d.s.config.record { Browser.message("closed","{\"code\":$n}") }
+            send(mut d, .Closed(n))
+        },
+        4 => send(mut d, .H264(n != 0)),
+        5 => {
+            for i in 0u64..d.pending.len() {
+                if d.pending[i].head.seq == n { d.timing[i].2 = now - d.timing[i].0; break }
+            }
+            send(mut d, .Ready(n))
+        },
+        6 => {
+            if d.pending.len() == 0 || d.pending[0].head.seq != n { return }
+            let f = d.pending.remove(0) ?? return
+            let size = peek_stream.Size { w: f.head.width, h: f.head.height }
+            if size != d.view.canvas {
+                let (w,h,r) = (d.view.width, d.view.height, d.view.dpr)
+                geometry(mut d, size, w, h, r)
+            }
+            let (at,len,decoded) = d.timing.remove(0) ?? return
+            let h = f.head
+            let copies = f.copies
+            let (video,webp) = (peek_stream.video_codec(f),f.moving_webp)
+            d.free.push(move f)
+            send(mut d, .Drawn(n))
+            if (d.s.config.record || d.s.config.stats) && d.samples.len() < 240 {
+                d.samples.push(peek_core.FrameSample { at,seq:n.to_u64(),bytes:len,w:h.width,h:h.height,rects:h.count,
+                    q:h.quality.to_u64(),flags:h.flags.to_u64(),copies,stretch:if h.flags & 4 == 0 { 1 } else { 2 },
+                    host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at,video,webp })
+            }
+        },
+        7 => send_with(mut d, .Fail(match n { 1 => .Video, 2 => .Atlas, 3 => .File, _ => .Frame }),std.bytes.to_str(data) ?? ""),
+        8 => send(mut d, .Tick),
+        9 => send(mut d, .Animate),
+        10 => send(mut d, .Tiles(owned(data))),
+        11 => send(mut d, .SnapshotReady(n)),
+        12 => send(mut d, .Saved),
+        13 => send(mut d, .Committed),
+        14 => send(mut d, .StorageLost { corrupt: n != 0 }),
+        15 => { if d.pending.len() > 0 && d.pending[0].head.seq == n { paint(d.pending[0], d.codecs) } },
+        16 => send(mut d, .Copied(owned(data))),
+        17 => send(mut d, .Stop),
+        18 => send(mut d, .Start),
+        19 => {
+            let c = d.s.config
+            c.mon = n.to_u64()
+            Browser.store(storage_key("mon"), "$n")
+            send(mut d, .Set(c))
+        },
+        _ => return,
+    }
+    if before != d.s.phase || blocked != d.s.blocked || view_only != d.s.view_only { status(d) }
+}
+
+/// Another tab may still hold a synchronous file handle. Stop once the
+/// preference is re-enabled, or after the bounded sequence of retries.
+@export("peek_clear_delay")
+pub fn clear_delay(attempt:u32, enabled:bool) -> i32 {
+    if enabled { return -1 }
+    match attempt { 0 => 0, 1 => 100, 2 => 300, 3 => 1000, 4 => 2500, _ => -1 }
+}
+
+test "tile deletion yields to an enabled cache and stops retrying" {
+    assert clear_delay(0,false) == 0 && clear_delay(3,false) == 1000
+    assert clear_delay(2,true) == -1 && clear_delay(5,false) == -1
+}
+
+test "connect record only contains stream settings and selected scale" {
+    let record = peek_core.json(connection_fields(peek_stream.Config { fps:30 },2))
+    assert peek_core.field(record,"fps").as_u64() == .Some(30)
+    assert peek_core.field(record,"scale").as_u64() == .Some(2)
+    assert peek_core.field(record,"bw").as_u64() == .Some(0) && record.len() == 7
+}
+
+test "a recovery carries the decoder's own message, escaped" {
+    let record = peek_core.json(recover_fields("video",0,"EncodingError: \"bad\" frame\n"))
+    assert peek_core.field(record,"why").as_str() == .Some("video")
+    assert peek_core.field(record,"detail").as_str() == .Some("EncodingError: \"bad\" frame\n")
+    assert peek_core.json(recover_fields("frame",250,"")).len() == 2
+}

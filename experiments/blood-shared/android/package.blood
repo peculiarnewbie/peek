@@ -1,0 +1,7 @@
+/// The list of machines in pkg/ui. ../core.blood and ../screen.blood are copied in by build.py.
+Package {
+    name: "peek_shared"
+    src: "."
+    toolchain: "0.0.28"
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+}

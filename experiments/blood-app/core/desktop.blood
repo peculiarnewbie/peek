@@ -1,0 +1,318 @@
+namespace peek_core
+
+pub struct Desktop {
+    pub draft: str = ""
+    pub text_dock: bool = true
+    pub fn_keys: bool = false
+    pub watching: Vec<str> = []
+    pub pages: std.json.Value = .Null
+    pub sent_scale:u64 = 1
+    pub offer_help: str = ""
+    pub offer_expired: bool = false
+    pub offer_code: str = ""
+    pub offer_left: u64 = 0
+    pub offer_id: u64 = 0
+    priv offer_until: u64 = 0
+    priv offer_timer: u64 = 0
+    pub session: u64 = 0
+    pub message: str = ""
+    pub action: str = ""
+    pub live: bool = false
+    pub ready: bool = false
+    pub blocked: bool = false
+    pub sleeping: bool = false
+    pub auto_slept: bool = false
+    pub view_only: bool = false
+    pub clipboard: bool = false
+    pub audio_available: bool = false
+    pub audio: bool = false
+    pub monitors: Vec<(u64, u64)> = []
+    pub fullscreen: bool = false
+    pub keyboard: bool = false
+    pub keys: bool = false
+    pub apps: bool = false
+    pub stats_details: bool = false
+    pub stats_plugins: bool = false
+    pub bar: bool = false
+    pub sas: str = ""
+    priv delay: u64 = 0
+    priv discover: u64 = 0
+}
+
+pub enum DesktopMsg {
+    Live
+    FirstFrame
+    Page(str,std.json.Value)
+    PairOffer { data:std.json.Value, now:u64 }
+    Lost(u64)
+    BadToken
+    BadOrigin
+    Outdated
+    Welcome { monitor: u64, monitors: Vec<(u64, u64)>, view_only: bool, clipboard: bool, audio: bool }
+    Scale(u8)
+    Blocked(bool)
+    Fullscreen(bool)
+    Sas(bool)
+}
+
+pub enum StreamCommand {
+    Release
+    Visible { active:bool, awake:bool }
+    Configure(std.json.Value)
+    Combo(std.json.Value)
+    Sas
+    Key(str, bool)
+    PairCode
+    Watch(Vec<str>)
+    Provider(str,std.json.Value)
+    Type(str)
+    Audio(bool)
+}
+
+pub enum Control {
+    Sleep(bool)
+    Focused(bool)
+    Retry
+    Repair
+    Reload
+    Dock(bool)
+    Fn
+    SendDraft
+    Monitor(u64)
+    Fullscreen
+    Keyboard
+    Keys
+    Apps
+    StatsDetails
+    StatsPlugins
+    Bar
+    Audio
+    Send(StreamCommand)
+}
+
+pub fn config(s: State) -> std.json.Value {
+    let cfg = s.settings.resolve(if s.direct { "" } else { s.current.clone() })
+    put(mut cfg, "mon", number(std.num.parse_u64(s.pref("mon")) ?? 0))
+    put(mut cfg,"stats",boolean(s.pref("stats") == "open"))
+    put(mut cfg,"record",boolean(s.pref("stats-record") != "0"))
+    put(mut cfg,"codecs",boolean(!s.android && s.pref("codec-overlay") == "1"))
+    put(mut cfg, "autoSleep", boolean(s.pref("pause") != "0"))
+    cfg
+}
+
+/// Each machine keeps its own choice: unmuting one must not make another
+/// play. Muted is the default, so it is stored as no key at all.
+priv fn audio_key(id: str) -> str { "audio:$id" }
+
+pub fn active(s: State) -> bool { !s.hidden && !s.desktop.sleeping && s.page.is_empty() }
+
+priv fn visibility(s: State, mut out: Vec<Effect>) {
+    if s.desktop.session != 0 { out.push(.Stream(s.desktop.session, .Visible { active:active(s), awake:!s.hidden && !s.desktop.sleeping })) }
+}
+
+priv fn disconnect(mut s: State, mut out: Vec<Effect>) {
+    if s.desktop.session != 0 { out.push(.Disconnect(s.desktop.session)) }
+    s.desktop = Desktop {}
+}
+
+priv fn connect(mut s: State, mut out: Vec<Effect>) {
+    let i = s.index(s.current) ?? return
+    let session = s.issue()
+    s.desktop.session = session
+    s.desktop.message = if s.direct { "Connecting…" } else { "Connecting to ${s.machines[i].name}…" }
+    out.push(.Connect { session, host: s.machines[i].host.clone(), token: s.machines[i].token.clone(),
+        cfg: config(s), active: active(s) })
+    out.push(.Focus)
+    s.desktop.delay = s.issue()
+    out.push(.After(s.desktop.delay, 400))
+}
+
+priv fn discover(mut s: State, mut out: Vec<Effect>) {
+    let i = s.index(s.current) ?? return
+    s.desktop.delay = 0
+    s.desktop.discover = s.issue()
+    about(mut out, s.desktop.discover, s.machines[i].host, 5000)
+}
+
+priv fn visit(mut s: State, path: str, navigate: bool, replace: bool, mut out: Vec<Effect>) {
+    if s.direct { return }
+    let parts = screen_parts(path)
+    let id = if parts.is_empty() { "" } else { machine_at(s, std.text.ascii_lower_str(parts[0])) }
+    if s.index(id) is .Some(target) && s.machines[target].reach == .Changed {
+        s.pairing = Pairing { open:true,host:s.machines[target].host.clone(),error:"Host changed · pair again" }
+        visit(mut s,"/",true,true,mut out)
+        return
+    }
+    let invalid = id.is_empty() && path != "/" && path != "/plugins" && path != "/plugins/"
+    let dest = if invalid { "/" } else { path.clone() }
+    let next_page = if !id.is_empty() && parts.len() >= 2 { parts[1].clone() } else { "" }
+    let changed = id != s.current || next_page != s.page
+    if changed { close_frame(mut s,mut out) }
+    if id != s.current {
+        if s.desktop.fullscreen && id.is_empty() { out.push(.Fullscreen(false)) }
+        disconnect(mut s, mut out)
+        s.section = ""
+        s.current = id.clone()
+    }
+    if s.path == "/" && dest != "/" { stop_cards(mut s) }
+    if navigate || dest != s.path { s.section = ""; s.recording = 0 }
+    s.path = dest.clone()
+    s.page = next_page
+    s.route = if !id.is_empty() && parts.len() == 3 { parts[2].clone() } else { "" }
+    if navigate || invalid { out.push(.Navigate(dest, replace || invalid)) }
+    s.poll = 0
+    if id.is_empty() { probe_all(mut s, mut out); return }
+    if !s.page.is_empty() {
+        if changed { ticket(mut s,mut out) } else { context(mut out,s) }
+    }
+    if s.desktop.session != 0 { visibility(s, mut out) }
+    else if s.page.is_empty() { connect(mut s, mut out) }
+    else { discover(mut s, mut out) }
+}
+
+priv fn desktop_event(mut s: State, move event: DesktopMsg, mut out: Vec<Effect>) {
+    let i = s.index(s.current) ?? return
+    let name = s.machines[i].name.clone()
+    if event is .Lost(_) | .BadToken | .BadOrigin | .Outdated | .Live {
+        s.desktop.live = event is .Live
+        if !s.desktop.live { s.desktop.pages = .Null }
+        s.desktop.blocked = false
+        s.desktop.action = ""
+        s.desktop.message = ""
+    }
+    match event {
+        .Live => {
+            visibility(s, mut out)
+            if !s.page.is_empty() && s.frame.request == 0 { ticket(mut s,mut out) }
+        },
+        .Page(name,data) => from_provider(mut s,name,data),
+        .PairOffer { data,now } => {
+            if s.desktop.live && !s.desktop.view_only { show_offer(mut s,name,data,now,mut out) }
+        },
+        .FirstFrame => {
+            s.desktop.ready = true
+            if !s.direct { refresh_toolbar(mut s,i,false,mut out) }
+            if s.desktop.delay != 0 { discover(mut s, mut out) }
+        },
+        .Lost(n) => {
+            s.desktop.message = if n <= 2 { "Reconnecting…" }
+                else if s.direct { "Cannot reach $name. Retrying… (Is peek running there, and this device on its network?)" }
+                else if s.denied { BLOCKED_HELP.clone() }
+                else { "Cannot reach $name. Retrying… (Is Tailscale connected on this device?)" }
+        },
+        .BadToken => {
+            if s.direct {
+                s.pairing.open = true
+                if !s.machines[i].token.raw.is_empty() { s.pairing.error = "This browser’s key no longer works here." }
+                s.machines[i].token = Secret.new("")
+                save(mut out, "token", "")
+                discover(mut s, mut out)
+            } else {
+                s.desktop.message = "This browser is no longer paired with $name. Run `peek pair` there to pair it again."
+                s.desktop.action = "Pair again"
+            }
+        },
+        .BadOrigin => {
+            s.desktop.message = if s.direct { "The host refused this address. Open it by its IP address or Tailscale name." }
+                else { "$name does not accept this site. Start peek there with --web ${s.origin}." }
+            s.desktop.action = "Retry"
+        },
+        .Outdated => {
+            s.desktop.message = if s.direct { "This page does not match the host version. Reload it." }
+                else { "$name runs a different version of peek than this site. Update peek there, or open its own page meanwhile." }
+            s.desktop.action = if s.direct { "Reload" } else { "Retry" }
+        },
+        .Welcome { monitor, monitors, view_only, clipboard, audio } => {
+            s.desktop.monitors = monitors.clone()
+            s.desktop.view_only = view_only
+            s.desktop.clipboard = clipboard
+            s.desktop.audio_available = audio
+            s.desktop.audio = audio && s.pref(audio_key(s.current)) == "1"
+            if s.desktop.audio { out.push(.Stream(s.desktop.session, .Audio(true))) }
+            if monitor < monitors.len() {
+                put(mut s.prefs,"mon",string("$monitor"))
+                remember_size(mut s,monitor,mut out)
+            }
+        },
+        .Blocked(v) => s.desktop.blocked = v,
+        .Scale(n) => s.desktop.sent_scale = if n == 2 { 2 } else { 1 },
+        .Fullscreen(v) => s.desktop.fullscreen = v,
+        .Sas(ok) => s.desktop.sas = if ok { "Sent." } else { "Not sent." },
+    }
+}
+
+priv fn sleep(mut s: State, sleeping: bool, auto: bool, mut out: Vec<Effect>) {
+    if sleeping == s.desktop.sleeping { return }
+    s.desktop.sleeping = sleeping
+    s.desktop.auto_slept = sleeping && auto
+    if sleeping { out.push(.Stream(s.desktop.session, .Release)) }
+    visibility(s, mut out)
+    if !sleeping { out.push(.Focus) }
+}
+
+priv fn control(mut s: State, move action: Control, mut out: Vec<Effect>) {
+    let i = s.index(s.current) ?? return
+    let session = s.desktop.session
+    if session == 0 { return }
+    match action {
+        .Sleep(v) => sleep(mut s, v, false, mut out),
+        .Focused(v) => {
+            if v && s.desktop.auto_slept { sleep(mut s, false, false, mut out) }
+            if !v {
+                if s.pref("pause") != "0" { sleep(mut s, true, true, mut out) }
+                else { out.push(.Stream(session, .Release)) }
+            }
+        },
+        .Retry => { disconnect(mut s, mut out); connect(mut s, mut out); s.desktop.message = "Reconnecting…" },
+        .Repair => {
+            s.pairing = Pairing { open: true, host: s.machines[i].host.clone() }
+            visit(mut s, "/", true, false, mut out)
+        },
+        .Reload => out.push(.Reload),
+        .Dock(text) => {
+            s.desktop.text_dock = text
+            if text { out.push(.Stream(session,.Release)) }
+        },
+        .Fn => s.desktop.fn_keys = !s.desktop.fn_keys,
+        .SendDraft => {
+            if !s.desktop.live || s.desktop.view_only { return }
+            if s.desktop.draft.is_empty() {
+                out.push(.Stream(session,.Key("Enter",true)))
+                out.push(.Stream(session,.Key("Enter",false)))
+            } else {
+                out.push(.Stream(session,.Type(s.desktop.draft.clone())))
+                s.desktop.draft = ""
+            }
+        },
+        .Monitor(n) => {
+            if n >= s.desktop.monitors.len() { return }
+            preference(mut s, "mon", "$n", mut out)
+            out.push(.Stream(session, .Configure(config(s))))
+        },
+        .Fullscreen => out.push(.Fullscreen(!s.desktop.fullscreen)),
+        .Keyboard => {
+            s.desktop.keyboard = !s.desktop.keyboard
+            if s.desktop.keyboard { s.desktop.text_dock = false }
+            if !s.desktop.keyboard { out.push(.Stream(session, .Release)) }
+            out.push(.Focus)
+        },
+        .Keys => { s.desktop.keys = !s.desktop.keys; if s.desktop.keys { s.desktop.apps = false }; s.desktop.sas = "" },
+        .Apps => { s.desktop.apps = !s.desktop.apps; if s.desktop.apps { s.desktop.keys = false } },
+        .StatsDetails => s.desktop.stats_details = !s.desktop.stats_details,
+        .StatsPlugins => s.desktop.stats_plugins = !s.desktop.stats_plugins,
+        .Bar => s.desktop.bar = !s.desktop.bar,
+        .Audio => {
+            if !s.desktop.audio_available { return }
+            s.desktop.audio = !s.desktop.audio
+            preference(mut s, audio_key(s.current), if s.desktop.audio { "1" } else { "" }, mut out)
+            out.push(.Stream(session, .Audio(s.desktop.audio)))
+            out.push(.Focus)
+        },
+        .Send(command) => {
+            if !s.desktop.live || s.desktop.view_only { return }
+            if command is .Sas && text(s.machines[i].data, "sas") != "ready" { return }
+            out.push(.Stream(session, command.clone()))
+            out.push(.Focus)
+        },
+    }
+}

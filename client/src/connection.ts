@@ -10,18 +10,20 @@ import { countIn, countOut, recordFirst, ping, resetTick, S, tick } from './stat
 import { logEvent, recordFrame, recordHost, setHostInfo, setRecording, type HostStat } from './statlog';
 import { areaH, areaW, cv, ctx, effectiveScale, onViewChange, resizeScreen, shownRect, stage, view } from './screen';
 import { BLOCKED_HELP, current, HOSTED, localAccess, requestRepair } from './hosted';
+import { resolve } from './settings';
 import { store } from './util';
 import { clearTiles, closeTiles, PersistentTiles } from './opfs-cache';
 import { dropPages, fromProvider } from './views';
 import type { PairOffer } from './components/PairDevice';
 import { codeInUrl, pairFromHash, pairHooks, setPairError, setPairing } from './pair-here';
 import {
-  drawPaletteBatch, FLAG_CACHE, FMT_JPEG_STRIPPED, FMT_PALETTE, FMT_WEBP,
+  drawPaletteBatch, FLAG_CACHE, FMT_JPEG_STRIPPED, FMT_PALETTE, FMT_VIDEO, FMT_WEBP,
   parseCacheDelta, primeJpegTemplate, spliceStrippedJpeg, TileAtlas, type CacheDelta, type JpegTemplate,
 } from './codecs';
+import { HotVideoDecoder, probeH264 } from './video';
 import { createViewport, gridRect, type Snapshot } from './viewport';
 import {
-  frameHeader, rectangle, hasCache, hasPalette, machineUrl, MON_KEY, remembered, socketUrl, type EarlySocket,
+  frameHeader, rectangle, hasCache, hasPalette, hasVideo, machineUrl, MON_KEY, remembered, socketUrl, type EarlySocket,
 } from '../boot-script';
 
 // On repeated frame failures, reconnect without optional encodings or
@@ -182,6 +184,10 @@ function scaleSent(scale: 1 | 2) {
   setSentScale(scale);
 }
 
+let videoPref: 1 | 2 = 1;
+let videoDisabled = false;
+function currentVid() { return extras && hasVideo() && !videoDisabled ? videoPref : 0; }
+
 /** Tells the host all of the stream settings. */
 export function sendCfg(c: Cfg) {
   const scale = wireScale(c);
@@ -192,7 +198,7 @@ export function sendCfg(c: Cfg) {
   const values = {
     q: c.quality, scale, auto: c.scale === 'auto', mon: c.mon, fps: c.fps,
     soft: c.soft, lossless: c.lossless, copy: extras, strip: extras, pal: extras && hasPalette(),
-    cache: extras && hasCache(), webp: extras,
+    cache: extras && hasCache(), webp: extras, vid: currentVid(),
   };
   if (send({ t: 'cfg', ...values })) {
     scaleSent(scale);
@@ -321,11 +327,13 @@ export function connect() {
     return;
   }
   rememberedMon = remembered(t.url);
-  const scale = wireScale();
+  // Opening a machine sets cfg to its own settings just before this, when cfg still reads as it was.
+  const c = { ...cfg, ...resolve(HOSTED ? current()?.id ?? null : null) };
+  const scale = wireScale(c);
   scaleSent(scale);
-  askedMon = cfg.mon;
+  askedMon = c.mon;
   statAsked = wantStats();
-  const url = socketUrl(t.url, t.token, cfg, scale, active(), statAsked, extras, SCREEN_PLUGIN);
+  const url = socketUrl(t.url, t.token, c, scale, active(), statAsked, extras, SCREEN_PLUGIN);
   const cacheRequest = /&pcache=([12])(?:&|$)/.exec(url)?.[1] ?? null;
   const pending = !HOSTED && !SCREEN_PLUGIN ? window.peekBoot : undefined;
   if (pending) {
@@ -352,11 +360,12 @@ export function connect() {
   firstFrameFrom = active() ? early?.started ?? performance.now() : null;
   fromPageLoad = startup || !!early;
   connState = { kind: 'connecting', url: t.url };
-  logEvent('connect', { to: t.name, q: cfg.quality, scale, auto: cfg.scale === 'auto', fps: cfg.fps, soft: cfg.soft, lossless: cfg.lossless });
+  logEvent('connect', { to: t.name, q: c.quality, scale, auto: c.scale === 'auto', fps: c.fps, soft: c.soft, lossless: c.lossless });
   const sock = ws = early?.socket ?? new WebSocket(url);
   // Start decoding on arrival, but draw and acknowledge frames in socket order.
   let chain = Promise.resolve();
   const jpegTemplates = new Map<number, JpegTemplate>();
+  const videoDec = extras && hasVideo() ? new HotVideoDecoder() : null;
   const atlas = wsAtlas = extras && hasCache() ? new TileAtlas(() => recover(sock, 'tile atlas lost')) : null;
   const tiles = wsTiles = cacheRequest ? new PersistentTiles(t.url, t.token, cacheRequest === '2', {
     inventory: bytes => { if (sock === ws) sendBinary(3, bytes); },
@@ -384,6 +393,17 @@ export function connect() {
     send({ t: 'clipimg', on: wantImages() });
     // Only if it changed: every `cfg` is a note to the host's core too.
     if (wantStats() !== statAsked) send({ t: 'cfg', stat: (statAsked = wantStats()) });
+    // Upgrade video preference to H.264 (vid=2) once asynchronously confirmed, without delaying first frame.
+    if (videoDisabled) {
+      send({ t: 'cfg', vid: 0 });
+    } else if (extras && hasVideo()) {
+      void probeH264().then(ok => {
+        if (ok && videoPref !== 2 && !videoDisabled) {
+          videoPref = 2;
+          if (ws === sock && sock.readyState === WebSocket.OPEN) send({ t: 'cfg', vid: 2 });
+        }
+      });
+    }
   };
   sock.onmessage = e => {
     if (ws !== sock) return;
@@ -410,14 +430,23 @@ export function connect() {
       const arrived = early && e.timeStamp ? e.timeStamp : performance.now();
       try {
         const preview = early?.preview;
-        const frame = decodeFrame(buf, jpegTemplates, preview?.buf === buf ? preview.image : undefined);
+        const frame = decodeFrame(buf, jpegTemplates, videoDec, preview?.buf === buf ? preview.image : undefined);
         if (preview?.buf === buf) early!.preview = undefined;
-        chain = chain.then(() => drawFrame(sock, frame, arrived, atlas, tiles)).catch(err => console.error(err));
+        chain = chain.then(() => drawFrame(sock, frame, arrived, atlas, tiles)).catch(err => {
+          if (frame.hasVideoRect && sock === ws) {
+            videoDisabled = true;
+            videoDec?.dispose();
+            recover(sock, 'video decoder error', err);
+            return;
+          }
+          console.error(err);
+        });
       } catch (err) { recover(sock, 'could not read a frame', err); }
     }
   };
   sock.onclose = e => {
     atlas?.dispose();
+    videoDec?.dispose();
     if (ws !== sock) return;
     hideEarly();
     logEvent('close', { code: e.code });
@@ -598,7 +627,7 @@ function closeParts(parts: FramePart[] | null) {
   if (parts) for (const part of parts) if (part.kind === 'img') part.bm.close();
 }
 
-function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>, preview?: Promise<ImageBitmap>) {
+function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>, videoDec: HotVideoDecoder | null, preview?: Promise<ImageBitmap>) {
   const dv = new DataView(buf);
   const { seq, W, H, n, hostUs, jpegQ, flags, off: start } = frameHeader(dv);
   const tplKey = (jpegQ << 1) | (flags & 1);
@@ -607,6 +636,7 @@ function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>,
   let cache: CacheDelta | null = null;
   let hasLossless = false;
   let hasWebpMoving = false;
+  let hasVideoRect = false;
   let off = start;
   try {
     if (flags & FLAG_COPY) {
@@ -637,6 +667,12 @@ function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>,
         jobs.push(new Response(stream).arrayBuffer().then(ab => ({ kind: 'pal' as const, data: new Uint8Array(ab) })));
         continue;
       }
+      if (format === FMT_VIDEO) {
+        if (!videoDec) throw new Error('video frame without WebCodecs decoder');
+        hasVideoRect = true;
+        jobs.push(videoDec.decode(slice).then(bm => ({ kind: 'img' as const, x, y, w, h, bm })));
+        continue;
+      }
       let blob: Blob;
       if (format === FMT_WEBP) {
         if (flags & 2) hasLossless = true;
@@ -662,7 +698,7 @@ function decodeFrame(buf: ArrayBuffer, jpegTemplates: Map<number, JpegTemplate>,
     console.error(err);
     return { parts: null, at: performance.now() };
   });
-  return { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, copies, cache, size: buf.byteLength, decoded };
+  return { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, hasVideoRect, copies, cache, size: buf.byteLength, decoded };
 }
 
 async function drawFrame(
@@ -672,7 +708,7 @@ async function drawFrame(
   atlas: TileAtlas | null,
   tiles?: PersistentTiles,
 ) {
-  const { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, copies, cache, size, decoded } = frame;
+  const { seq, W, H, n, hostUs, jpegQ, flags, hasLossless, hasWebpMoving, hasVideoRect, copies, cache, size, decoded } = frame;
   /** How far its images were stretched onto the canvas (statlog.ts). */
   let stretch = 0;
   let parts: FramePart[] | null = null;
@@ -757,6 +793,7 @@ async function drawFrame(
     (stretch > 1 ? `, ${stretch === 2 ? 'half' : `1/${stretch}`} size` : '') +
     (hasLossless ? ', lossless text' : '') +
     (hasWebpMoving ? ', webp' : '') +
+    (hasVideoRect ? ', video' : '') +
     (flags & FLAG_COPY ? ', copy' : '') +
     (cache?.hits.length ? `, ${cache.hits.length} cached` : '');
   const r1 = (v: number) => Math.round(v * 10) / 10;

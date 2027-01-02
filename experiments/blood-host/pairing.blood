@@ -1,0 +1,354 @@
+/// Pairing browsers with this host, as src/pairing.rs: a one-time code is
+/// traded for a token that only that browser holds. Here only the token's
+/// hash is kept, so each browser can be unpaired on its own.
+namespace peek.pairing
+
+/// Letters and digits that cannot be mistaken for one another.
+const ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+const CODE_LEN: u64 = 12
+const SECOND: u64 = 1_000_000_000
+pub const CODE_SECONDS: u64 = 5 * 60
+/// How long a page's ticket lasts.
+const TICKET_SECONDS: u64 = 12 * 60 * 60
+const MAX_CODES: u64 = 8
+/// Wrong codes allowed a minute, before every try is refused for a while.
+const MAX_FAILURES: u64 = 20
+
+/// A paired browser, as clients.json has it.
+@derive(std.Json)
+pub struct Browser {
+    id: str
+    label: str
+    /// SHA-256 of its token, in hexadecimal.
+    hash: str
+    /// Unix seconds.
+    created: u64
+    last_seen: u64
+}
+
+struct Code {
+    code: str
+    expires: u64
+}
+
+pub struct Pairing {
+    dir: str
+    /// Tells this machine from others in a browser's list.
+    host_id: str
+    /// Lets commands on this machine ask the running host. Only this user can read it.
+    local_secret: str
+    browsers: Vec<Browser>
+    codes: Vec<Code>
+    failures: Vec<u64>
+}
+
+pub enum Redeemed {
+    Paired { browser: str, label: str, token: str }
+    /// Unknown, used or expired.
+    Invalid
+    /// Too many wrong codes lately.
+    Busy
+}
+
+fn hashed(token: str) -> str { std.enc.hex_str(std.crypto.sha256(token)) }
+
+/// Write a file other users cannot read, replacing it in one step.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    if std.os.target() is .Windows {
+        // Same-volume rename retains the staging directory's private ACL,
+        // including when PEEK_CONFIG_DIR names an existing shared folder.
+        let slash = 0u64
+        for i in 0..path.len() { if path.byte(i) == 47 || path.byte(i) == 92 { slash = i } }
+        tmp = "${path[..slash]}/.peek-private/${path[slash + 1..]}.tmp"
+    }
+    // The mode applies only to a file it creates, not to one left over.
+    let _ = try std.sys.Fs.remove(tmp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+fn public_mode(mode: u16) -> bool { mode & 0o077 != 0 }
+
+/// Older hosts could leave the access token readable by other users.
+pub fn protect_token(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    let changed = try {
+        if public_mode(std.sys.Fs.stat_fd(fd)?.mode) { std.sys.set_file_mode(fd, 0o600)? }
+    }
+    std.sys.Fs.close(move fd)?
+    if changed is .Err(e) { fail e }
+}
+
+test "an existing public token becomes private without replacing its contents" {
+    assert public_mode(0o100644) && public_mode(0o640) && !public_mode(0o100600)
+    if std.os.target() is .Linux {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("peek-mode-")?
+            let ok: Option<bool> = try {
+                let path = "${dir.path()}/fixture"
+                protect_token(path)?
+                std.sys.write_text(path, "fixture")?
+                let fd = std.sys.Fs.open(path, .Read)?
+                assert (try std.sys.set_file_mode(fd, 0o644)) is .Ok(_)
+                std.sys.Fs.close(move fd)?
+                protect_token(path)?
+                assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+                std.sys.Fs.read_text(path)? == "fixture"
+            }
+            dir.close_quiet()
+            assert ok == .Some(true)
+        }
+    }
+}
+
+/// A secret kept in a file: made the first time, `bytes` long. One already
+/// there is kept whatever its length, as the Rust host keeps one set by hand.
+pub fn kept(path: str, bytes: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.read_text(path)?.trim().clone()
+        if old.len() > 0 { return old }
+    }
+    let made = std.enc.hex_str(std.sys.Random.bytes(bytes)?)
+    write_private(path, made)?
+    made
+}
+
+pub fn Pairing.load(dir: str) -> Pairing needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let path = "$dir/clients.json"
+    let browsers: Vec<Browser> = if std.sys.Fs.exists(path)? { std.json.decode<Vec<Browser>>(std.sys.Fs.read_text(path)?)? } else { [] }
+    Pairing { dir: dir.clone(), host_id: kept("$dir/host-id", 8)?, local_secret: kept("$dir/local-secret", 24)?, browsers: move browsers, codes: [], failures: [] }
+}
+
+fn Pairing.save(p: Pairing) needs { std.sys.Fs, std.sys.Stdio } {
+    let done = try write_private("${p.dir}/clients.json", std.json.encode(p.browsers))
+    if done is .Err(_) { std.sys.Stdio.eprintln("peek: cannot save paired browsers") }
+}
+
+/// A code as shown: XXXX-XXXX-XXXX.
+pub fn shown(code: str) -> str { "${code[..4]}-${code[4..8]}-${code[8..]}" }
+
+/// What a person typed or pasted as a code, as the code itself.
+fn normal(typed: str) -> str {
+    let out = ""
+    for c in std.text.ascii_upper_str(typed).chars() { if (c >= 48 && c < 58) || (c >= 65 && c < 91) { out.push_scalar(c) } }
+    out
+}
+
+pub fn Pairing.new_code(mut p: Pairing, now: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let code = ""
+    // 256 is a multiple of 32, so every symbol is equally likely.
+    for b in std.sys.Random.bytes(CODE_LEN)? { code.push_scalar(ALPHABET.byte((b & 31).to_u64()).to_u32()) }
+    p.codes.retain({ c => c.expires > now })
+    if p.codes.len() >= MAX_CODES { let _ = try p.codes.remove(0) }
+    p.codes.push(Code { code: code.clone(), expires: now + CODE_SECONDS * SECOND })
+    code
+}
+
+/// Spend a code: the browser gets a token of its own. `now` measures time
+/// passing, and `wall` is the date in Unix seconds.
+pub fn Pairing.redeem(mut p: Pairing, typed: str, label: str, now: u64, wall: u64) -> Redeemed needs { std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno } {
+    p.failures.retain({ at => now - at <= 60 * SECOND })
+    if p.failures.len() >= MAX_FAILURES { return .Busy }
+    p.codes.retain({ c => c.expires > now })
+    let code = normal(typed)
+    let found = false
+    for c in p.codes { if std.crypto.ct_eq(c.code, code) { found = true } }
+    if !found {
+        p.failures.push(now)
+        return .Invalid
+    }
+    p.codes.retain({ c => c.code != code })
+    let token = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    let id = std.enc.hex_str(std.sys.Random.bytes(4)?)
+    let name = ""
+    let n: u64 = 0
+    for c in label.chars() {
+        if c < 32 || (c >= 127 && c < 160) || n == 80 { continue }
+        name.push_scalar(c)
+        n += 1
+    }
+    name = name.trim().clone()
+    if name.len() == 0 { name = "browser" }
+    p.browsers.push(Browser { id: id.clone(), label: name.clone(), hash: hashed(token), created: wall, last_seen: wall })
+    p.save()
+    .Paired { browser: id, label: name, token }
+}
+
+/// The id of the paired browser this token belongs to.
+pub fn Pairing.check(mut p: Pairing, token: str, wall: u64) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if token.len() == 0 { return .None }
+    let given = hashed(token)
+    for i in 0..p.browsers.len() {
+        if !std.crypto.ct_eq(p.browsers[i].hash, given) { continue }
+        if p.browsers[i].last_seen != wall {
+            p.browsers[i].last_seen = wall
+            p.save()
+        }
+        return .Some(p.browsers[i].id.clone())
+    }
+    .None
+}
+
+/// What a ticket for a provider's page is good for: that provider, as it is
+/// installed now, on a host whose token and view-only flag are still these.
+pub struct Scope {
+    provider: str
+    installation: str
+    view_only: bool
+    token: str
+}
+
+fn Pairing.signature(p: Pairing, s: Scope, browser: str, expiry: u64) -> Option<str> {
+    let authority = "host:${hashed(s.token)}"
+    if browser != "" {
+        authority = ""
+        for b in p.browsers { if b.id == browser { authority = "client:$browser:${b.hash}" } }
+        if authority == "" { return .None }
+    }
+    .Some(std.enc.hex_str(std.crypto.hmac_sha256(p.local_secret, "peek-frame-ticket-v2\0${s.provider}\0${s.installation}\0${s.view_only}\0$authority\0$expiry")))
+}
+
+/// A ticket for a page, in place of the token of whoever asked: the paired
+/// `browser`, or nobody in particular, with the host's own token.
+pub fn Pairing.ticket(p: Pairing, s: Scope, browser: str, wall: u64) -> Option<str> {
+    let expiry = wall + TICKET_SECONDS
+    let signed = p.signature(s, browser, expiry) ?? return .None
+    .Some("$expiry.${if browser == "" { "host" } else { browser }}.$signed")
+}
+
+/// Whose ticket this is, if it is good for `s`: a paired browser's id, or empty.
+pub fn Pairing.holder(p: Pairing, s: Scope, ticket: str, wall: u64) -> Option<str> {
+    let parts = ticket.split(".")
+    if parts.len() != 3 { return .None }
+    let expiry = std.num.parse_u64(parts[0]) ?? return .None
+    if wall >= expiry { return .None }
+    let browser = if parts[1] == "host" { "" } else { parts[1].clone() }
+    let signed = p.signature(s, browser, expiry) ?? return .None
+    if std.crypto.ct_eq(signed, parts[2]) { .Some(browser) } else { .None }
+}
+
+pub fn Pairing.revoke(mut p: Pairing, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let before = p.browsers.len()
+    p.browsers.retain({ b => b.id != id })
+    if p.browsers.len() == before { return false }
+    p.save()
+    true
+}
+
+/// The browsers without their hashes, for people.
+pub fn Pairing.list(p: Pairing) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for b in p.browsers {
+        w.begin_object()
+        w.field_str("id", b.id)
+        w.field_str("label", b.label)
+        w.field_u64("created", b.created)
+        w.field_u64("last_seen", b.last_seen)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn test_pairing() -> Pairing { Pairing { dir: "/x", host_id: "h", local_secret: "s", browsers: [], codes: [], failures: [] } }
+
+test "a code works once, as typed, and gives a token that can be revoked" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let p = test_pairing()
+        let code = p.new_code(SECOND)?
+        assert code.len() == 12 && shown(code).len() == 14
+        let typed = " ${std.text.ascii_lower_str(shown(code))} "
+        assert p.redeem("nope", "x", 2 * SECOND, 50)? is .Invalid
+        match p.redeem(typed, " My\nphone ", 2 * SECOND, 50)? {
+            .Paired { browser, label, token } => {
+                assert label == "Myphone" && token.len() == 64
+                assert p.browsers[0].hash != token
+                assert (p.check(token, 60) ?? "") == browser && p.browsers[0].last_seen == 60
+                assert p.check("", 60) is .None && p.check(browser, 60) is .None
+                assert p.list().contains("Myphone") && !p.list().contains(p.browsers[0].hash)
+                assert !p.revoke("other") && p.revoke(browser) && p.check(token, 61) is .None
+            },
+            _ => assert false,
+        }
+        assert p.redeem(typed, "", 3 * SECOND, 50)? is .Invalid
+    }
+}
+
+test "a code lapses, and guessing is stopped" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let p = test_pairing()
+        let code = p.new_code(0)?
+        assert p.redeem(code, "", CODE_SECONDS * SECOND, 0)? is .Invalid
+        let later = CODE_SECONDS * SECOND + SECOND
+        code = p.new_code(later)?
+        for _ in 0..19u64 { assert p.redeem("wrong", "", later, 0)? is .Invalid }
+        assert p.redeem(code, "", later, 0)? is .Busy
+        assert p.redeem(code, "", later + 62 * SECOND, 0)? is .Paired { label, .. } && label == "browser"
+        for _ in 0..9u64 { let _ = p.new_code(later)? }
+        assert p.codes.len() == MAX_CODES
+    }
+}
+
+test "pairings outlast a restart" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/x")?
+        if std.os.target() is .Windows { std.sys.Fs.make_dir_all("/x/.peek-private")? }
+        let p = Pairing.load("/x")?
+        let code = p.new_code(0)?
+        let r = p.redeem(code, "a \"b\"", 0, 7)?
+        let again = Pairing.load("/x")?
+        assert again.host_id == p.host_id && again.local_secret == p.local_secret && again.browsers[0].label == "a \"b\""
+        assert r is .Paired { browser, token, .. } && (again.check(token, 8) ?? "") == browser
+    }
+}
+
+test "a config folder written by the Rust host keeps its identity and pairings" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/r")?
+        if std.os.target() is .Windows { std.sys.Fs.make_dir_all("/r/.peek-private")? }
+        // As src/pairing.rs writes them: a line each, and indented JSON.
+        std.sys.write_text("/r/token", "set-by-hand\n")?
+        std.sys.write_text("/r/host-id", "0123456789abcdef\n")?
+        std.sys.write_text("/r/local-secret", "00112233445566778899aabbccddeeff0011223344556677\n")?
+        std.sys.write_text("/r/clients.json", "[\n  {\n    \"id\": \"ab12cd34\",\n    \"label\": \"Pixel é\",\n    \"hash\": \"${hashed("browser token")}\",\n    \"created\": 1700000000,\n    \"last_seen\": 1700000001\n  }\n]")?
+        assert kept("/r/token", 24)? == "set-by-hand"
+        let p = Pairing.load("/r")?
+        assert p.host_id == "0123456789abcdef" && p.local_secret == "00112233445566778899aabbccddeeff0011223344556677"
+        assert p.browsers.len() == 1 && p.browsers[0].label == "Pixel é" && p.browsers[0].created == 1700000000
+        assert p.check("browser token", 1700000002) == .Some("ab12cd34")
+        assert Pairing.load("/r")?.browsers[0].last_seen == 1700000002
+    }
+}
+
+test "a page's ticket is good for its scope, until it lapses or its browser is unpaired" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let p = test_pairing()
+        let files = Scope { provider: "files", installation: "one", view_only: false, token: "t" }
+        let direct = p.ticket(files, "", 100) ?? ""
+        assert (p.holder(files, direct, 101) ?? "x") == ""
+        assert p.holder(files, direct, 100 + TICKET_SECONDS) is .None && p.holder(files, "$direct.x", 101) is .None && p.holder(files, "", 101) is .None
+        for other in [
+            Scope { provider: "jobs", installation: "one", view_only: false, token: "t" },
+            Scope { provider: "files", installation: "two", view_only: false, token: "t" },
+            Scope { provider: "files", installation: "one", view_only: true, token: "t" },
+            Scope { provider: "files", installation: "one", view_only: false, token: "u" },
+        ] { assert p.holder(other, direct, 101) is .None }
+        let r = p.redeem(p.new_code(0)?, "phone", 0, 7)?
+        let .Paired { browser, .. } = r else { return }
+        let phone = p.ticket(files, browser, 100) ?? ""
+        assert (p.holder(files, phone, 101) ?? "") == browser
+        assert p.holder(files, std.text.replace(phone, browser, "host"), 101) is .None
+        assert p.revoke(browser) && p.holder(files, phone, 101) is .None && p.ticket(files, browser, 100) is .None
+    }
+}
+
+/// A screen provider has no identity of its own and never pairs browsers.
+pub fn Pairing.offline() -> Pairing {
+    Pairing { dir: "", host_id: "", local_secret: "", browsers: [], codes: [], failures: [] }
+}

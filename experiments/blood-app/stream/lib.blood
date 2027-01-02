@@ -1,0 +1,6 @@
+/// The client half of protocol 4: see ../PLAN.md.
+namespace peek_stream
+
+pub const PROTOCOL: u32 = 4u32
+
+test "protocol" { assert PROTOCOL == 4u32 }

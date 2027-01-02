@@ -1,0 +1,28 @@
+/// The list of machines as a structure: which parts, in what order, with which words and messages.
+/// A platform draws each part (`Kit`).
+namespace peek_shared
+
+@derive(Copy, Eq)
+pub enum Icon { Plus, Sliders, Star, Close }
+
+pub trait Kit {
+    fn page(mut v: Self, body: |mut Self| -> ())
+    fn header(mut v: Self, title: str, actions: [(Icon, str)])
+    fn tabs(mut v: Self, names: [str], on: u64)
+    fn action(mut v: Self, key: str, label: str, move msg: Msg)
+    fn cards(mut v: Self, body: |mut Self| -> ())
+    fn card(mut v: Self, index: u64, m: Machine, state: str)
+    fn note(mut v: Self, text: str)
+}
+
+pub fn draw_machines<K: Kit>(s: State, mut v: K) {
+    v.page() { mut v =>
+        v.header("peek", [(Icon.Plus, "Add a machine"), (Icon.Sliders, "Settings")])
+        v.tabs(["Machines", "Plugins"], 0u64)
+        v.action("check", if s.checking { "Checking…" } else { "Check for updates" }, .CheckAll)
+        v.cards() { mut v =>
+            for i in 0u64..s.machines.len() { v.card(i, s.machines[i], said(s.machines[i].reach)) }
+        }
+        v.note("The list of machines and their keys stay in this app.")
+    }
+}

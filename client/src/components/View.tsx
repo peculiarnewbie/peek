@@ -2,6 +2,7 @@
 // Nothing here knows what any provider is for.
 import { For, Match, Show, Switch } from 'solid-js';
 import type { ButtonItem, Item } from '../views';
+import { Icon } from './Icons';
 
 /** A value with its unit set smaller, for the stat tiles. */
 export function Figure(props: { text: string }) {
@@ -34,13 +35,13 @@ export function ItemView(props: ItemActions & { item: Item }) {
       <Match when={props.item.kind === 'open' && props.onOpen && props.item}>{i => (
         <div class="vrow">
           <Show when={!props.disabled && props.href} fallback={
-            <button class="btn small alt" disabled={props.disabled} onClick={() => props.onOpen?.(i().route)}>{i().label} ↗</button>
+            <button class="btn small alt" disabled={props.disabled} onClick={() => props.onOpen?.(i().route)}>{i().label} <Icon name="out" /></button>
           }>
             <a class="btn small alt" href={props.href?.(i().route)} onClick={e => {
               if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
               props.onOpen?.(i().route);
-            }}>{i().label} ↗</a>
+            }}>{i().label} <Icon name="out" /></a>
           </Show>
         </div>
       )}</Match>

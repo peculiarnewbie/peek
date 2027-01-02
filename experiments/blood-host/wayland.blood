@@ -1,0 +1,542 @@
+/// The compositor: monitors and their pixels through wlr-screencopy, and a
+/// virtual pointer. A Wayland client of its own, with no libwayland.
+///
+/// After a monitor's first image every request asks for a copy "with
+/// damage", which the compositor holds until the screen next changes: a
+/// still desktop costs nothing.
+namespace peek.wayland
+
+pub enum Error {
+    Lost { why: str }
+}
+
+fn lost<T>(why: str) -> T fails { Error } { fail Error.Lost { why: why.clone() } }
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+/// An image the compositor offers to copy, or the buffer it is copied into.
+@derive(Copy, Eq)
+pub struct Shape {
+    format: u32
+    w: u32
+    h: u32
+    stride: u32
+}
+
+@derive(Copy)
+struct Buffer {
+    fd: i32
+    pool: u32
+    id: u32
+    shape: Shape
+    /// Which of all the buffers ever made, counted from 1.
+    serial: u64
+}
+
+pub struct Monitor {
+    global: u32
+    output: u32
+    name: str = ""
+    x: i32 = 0
+    y: i32 = 0
+    mode_w: u32 = 0
+    mode_h: u32 = 0
+    transform: i32 = 0
+    described: bool = false
+    /// One screencopy manager each: the compositor tracks damage per manager.
+    manager: u32 = 0
+    pointer: u32 = 0
+    /// The frame in flight, or 0.
+    frame: u32 = 0
+    offer: Option<Shape> = .None
+    /// Every format has been offered.
+    offered: bool = false
+    copied: bool = false
+    /// The next image goes into one, while the other shows the last.
+    buffers: [Option<Buffer>; 2] = [.None, .None]
+    back: u64 = 0
+    damage: Vec<Rect>
+    y_invert: bool = false
+    ready: bool = false
+    failed: bool = false
+    /// An image has been read since capture last started.
+    seen: bool = false
+}
+
+pub fn Monitor.width(m: Monitor) -> u32 { if m.transform % 2 == 1 { m.mode_h } else { m.mode_w } }
+pub fn Monitor.height(m: Monitor) -> u32 { if m.transform % 2 == 1 { m.mode_w } else { m.mode_h } }
+
+struct Global {
+    name: u32
+    interface: str
+    version: u32
+}
+
+pub struct Wayland {
+    fd: i32
+    scratch: peek.sys.Scratch
+    out: std.bytes.Bytes
+    rx: std.bytes.Bytes
+    next_id: u32 = 3
+    /// Buffers made so far.
+    made: u64 = 0
+    /// Ids the compositor has let go of, to use again.
+    free: Vec<u32>
+    globals: Vec<Global>
+    shm: u32 = 0
+    /// Left to right, as peek numbers them.
+    monitors: Vec<Monitor>
+    /// The `sync` whose answer is awaited, or 0.
+    sync: u32 = 0
+    /// Outputs came, went or changed: connect again.
+    changed: bool = false
+    /// Descriptors received and not claimed by an event yet, in order.
+    fds: Vec<i32>
+    seat: peek.seat.Seat
+    /// Wheel movement short of a notch, down and right.
+    wheel_rest: [i32; 2]
+}
+
+const DISPLAY: u32 = 1
+const REGISTRY: u32 = 2
+const XRGB: u32 = 1
+const ARGB: u32 = 0
+const XBGR: u32 = 0x34324258
+const ABGR: u32 = 0x34324241
+
+/// How well a pixel format suits: 0 is not usable.
+fn rank(format: u32) -> u32 {
+    if format == XRGB || format == ARGB { 2 } else if format == XBGR || format == ABGR { 1 } else { 0 }
+}
+
+pub fn Shape.swap_rb(s: Shape) -> bool { rank(s.format) == 1 }
+
+pub fn Wayland.id(mut w: Wayland) -> u32 {
+    if (try w.free.pop()).ok() is .Some(id) { return id }
+    let id = w.next_id
+    w.next_id += 1
+    id
+}
+
+pub fn Wayland.flush(mut w: Wayland) needs { std.os.Libc } fails { Error } {
+    let at: u64 = 0
+    while at < w.out.len() {
+        let n = std.os.Libc.write(w.fd, w.out.view_range(at, w.out.len())) ?? return lost("write failed")?
+        at += n.to_u64()
+    }
+    w.out.clear()
+}
+
+pub fn Wayland.bind(mut w: Wayland, name: u32, interface: str, version: u32) -> u32 {
+    let id = w.id()
+    let at = peek.wire.begin(mut w.out, REGISTRY, 0)
+    w.out.push_u32_le(name)
+    peek.wire.push_string(mut w.out, interface)
+    w.out.push_u32_le(version)
+    w.out.push_u32_le(id)
+    peek.wire.end(mut w.out, at)
+    id
+}
+
+/// The global's name and the version to bind, at most `most`.
+pub fn Wayland.find(w: Wayland, interface: str, most: u32) -> Option<(u32, u32)> {
+    for g in w.globals {
+        if g.interface == interface { return .Some((g.name, std.num.min(g.version, most))) }
+    }
+    .None
+}
+
+/// The descriptor sent with the event being read, or -1.
+pub fn Wayland.take_fd(mut w: Wayland) -> i32 {
+    if w.fds.len() == 0 { return -1 }
+    w.fds.remove(0) ?? -1
+}
+
+/// Read what has arrived without waiting. False when there was nothing.
+pub fn Wayland.receive(mut w: Wayland) -> bool needs { std.os.Libc, peek.sys.C } fails { Error } {
+    let got = try peek.sys.recv_with_fds(w.fd, mut w.rx, mut w.fds, w.scratch)
+    if got is .Err(e) && (e.code == std.os.EAGAIN || e.code == std.os.EINTR) { return false }
+    if got is .Err(_) || got is .Ok(n) && n == 0 { return lost("the compositor closed the connection")? }
+    let at: u64 = 0
+    loop {
+        match peek.wire.next(w.rx, at) {
+            .Event(e) => {
+                w.event(e)?
+                at = e.to
+                continue
+            },
+            .Partial => break,
+            .Malformed => return lost("malformed event")?,
+        }
+    }
+    w.rx.consume(at)
+    true
+}
+
+fn Wayland.event(mut w: Wayland, e: peek.wire.Event) needs { std.os.Libc, peek.sys.C } fails { Error } {
+    let a = e.args()
+    if e.object == DISPLAY {
+        if e.opcode == 0 {
+            let object = a.u32(w.rx)
+            let code = a.u32(w.rx)
+            let text = a.string(w.rx)
+            return lost("protocol error on object $object ($code): $text")?
+        }
+        w.free.push(a.u32(w.rx))
+        return
+    }
+    if e.object == REGISTRY {
+        let name = a.u32(w.rx)
+        if e.opcode == 0 {
+            let interface = a.string(w.rx)
+            let version = a.u32(w.rx)
+            if interface == "wl_output" { w.changed = true }
+            w.globals.push(Global { name, interface: move interface, version })
+        } else {
+            for m in w.monitors { if m.global == name { w.changed = true } }
+        }
+        return
+    }
+    if e.object == w.sync {
+        w.sync = 0
+        return
+    }
+    for i in 0..w.monitors.len() {
+        if e.object == w.monitors[i].output {
+            output_event(mut w.monitors[i], e, w.rx, mut w.changed)
+            return
+        }
+        if e.object == w.monitors[i].frame {
+            frame_event(mut w.monitors[i], e, w.rx)
+            return
+        }
+    }
+    if peek.seat.event(mut w, e) { return }
+    // wl_shm formats, buffer releases, and events for frames already let go.
+}
+
+fn output_event(mut m: Monitor, e: peek.wire.Event, buf: [u8], mut changed: bool) {
+    let a = e.args()
+    if e.opcode == 0 {
+        m.x = a.i32(buf)
+        m.y = a.i32(buf)
+        for _ in 0..3 { let _ = a.u32(buf) }
+        let _ = a.string(buf)
+        let _ = a.string(buf)
+        m.transform = a.i32(buf)
+    } else if e.opcode == 1 {
+        let current = a.u32(buf) & 1 != 0
+        if current {
+            m.mode_w = a.u32(buf)
+            m.mode_h = a.u32(buf)
+        }
+    } else if e.opcode == 2 {
+        if m.described { changed = true }
+        m.described = true
+    } else if e.opcode == 4 {
+        m.name = a.string(buf)
+    }
+}
+
+fn frame_event(mut m: Monitor, e: peek.wire.Event, buf: [u8]) {
+    let a = e.args()
+    if e.opcode == 0 {
+        let offer = Shape { format: a.u32(buf), w: a.u32(buf), h: a.u32(buf), stride: a.u32(buf) }
+        let best: u32 = if m.offer is .Some(o) { rank(o.format) } else { 0 }
+        if rank(offer.format) > best { m.offer = .Some(offer) }
+    } else if e.opcode == 1 {
+        m.y_invert = a.u32(buf) & 1 != 0
+    } else if e.opcode == 2 {
+        m.ready = true
+    } else if e.opcode == 3 {
+        m.failed = true
+    } else if e.opcode == 4 {
+        let x = a.u32(buf).to_u64()
+        let y = a.u32(buf).to_u64()
+        let rw = a.u32(buf).to_u64()
+        let rh = a.u32(buf).to_u64()
+        m.damage.push(Rect { x, y, w: rw, h: rh })
+    } else if e.opcode == 6 {
+        m.offered = true
+    }
+}
+
+fn Wayland.roundtrip(mut w: Wayland) needs { std.os.Libc, peek.sys.C, peek.win.Win } fails { Error } {
+    let id = w.id()
+    w.sync = id
+    peek.wire.request(mut w.out, DISPLAY, 0, [id])
+    w.flush()?
+    let tries: u32 = 0
+    while w.sync != 0 {
+        if !w.receive()? {
+            tries += 1
+            if tries > 50 { return lost("the compositor does not answer")? }
+            wait_readable(w.fd, 100)
+        }
+    }
+}
+
+pub fn wait_readable(fd: i32, ms: i32) needs { std.os.Libc, peek.win.Win } {
+    if std.os.target() is .Windows {
+        if ms > 0 { peek.win.Win.sleep_ms(ms.to_u32()) }
+        return
+    }
+    let batch = std.os.poll_batch(fd, std.os.POLLIN)
+    let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)
+}
+
+/// Connect and describe the monitors.
+pub fn Wayland.connect(path: str, clipboard: bool) -> Wayland needs { std.sys.Unix, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error } {
+    if !(std.os.target() is .Linux) { return lost("wayland is linux-only")? }
+    let sock = std.sys.Unix.connect(path) ?? return lost("no compositor at $path")?
+    let w = Wayland {
+        fd: std.os.into_raw(move sock),
+        scratch: peek.sys.Scratch.new() ?? return lost("out of memory")?,
+        out: std.bytes.Bytes.new(),
+        rx: std.bytes.Bytes.new(),
+        free: [],
+        globals: [],
+        monitors: [],
+        fds: [],
+        seat: peek.seat.Seat.new(),
+        wheel_rest: [0, 0],
+    }
+    peek.wire.request(mut w.out, DISPLAY, 1, [REGISTRY])
+    w.roundtrip()?
+    // Initial wl_output globals are bound below; only later additions trigger a reconnect.
+    w.changed = false
+    if w.find("wl_shm", 1) is .Some(g) { w.shm = w.bind(g.0, "wl_shm", g.1) }
+    peek.seat.start(mut w, clipboard)
+    let found: Vec<(u32, u32)> = []
+    for g in w.globals {
+        if g.interface == "wl_output" { found.push((g.name, std.num.min(g.version, 4))) }
+    }
+    for g in found {
+        let output = w.bind(g.0, "wl_output", g.1)
+        w.monitors.push(Monitor { global: g.0, output, damage: [] })
+    }
+    w.roundtrip()?
+    w.monitors.retain({ m => m.mode_w > 0 && m.mode_h > 0 })
+    w.monitors.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    if w.find("zwlr_screencopy_manager_v1", 3) is .None {
+        return lost("this compositor does not offer wlr-screencopy")?
+    }
+    w
+}
+
+fn Monitor.start(mut m: Monitor, frame: u32) {
+    m.frame = frame
+    m.offer = .None
+    m.offered = false
+    m.copied = false
+    m.ready = false
+    m.failed = false
+    m.damage.clear()
+}
+
+/// Ask for monitor `i`'s next image, unless one is already on its way.
+pub fn Wayland.request(mut w: Wayland, i: u64) needs { std.os.Libc } fails { Error } {
+    if w.monitors[i].frame != 0 { return }
+    if w.monitors[i].manager == 0 {
+        let .Some(g) = w.find("zwlr_screencopy_manager_v1", 3) else { return }
+        let manager = w.bind(g.0, "zwlr_screencopy_manager_v1", g.1)
+        w.monitors[i].manager = manager
+    }
+    let frame = w.id()
+    let output = w.monitors[i].output
+    peek.wire.request(mut w.out, w.monitors[i].manager, 0, [frame, 0, output])
+    w.monitors[i].start(frame)
+    w.flush()?
+}
+
+/// Move monitor `i`'s capture along after `receive`: once its formats are
+/// known, have it copied. True when an image is ready to `read`.
+pub fn Wayland.advance(mut w: Wayland, i: u64) -> bool needs { std.os.Libc, peek.sys.C } fails { Error } {
+    if w.monitors[i].frame == 0 { return false }
+    if w.monitors[i].failed {
+        w.done(i)?
+        return lost("the compositor could not copy the screen")?
+    }
+    if w.monitors[i].ready { return true }
+    if w.monitors[i].offered && !w.monitors[i].copied {
+        let .Some(shape) = w.monitors[i].offer else { return lost("no shared-memory format offered")? }
+        let buffer = w.buffer(i, shape)?
+        // copy, or copy_with_damage once there is an image to compare with
+        let opcode: u32 = if w.monitors[i].seen { 2 } else { 0 }
+        peek.wire.request(mut w.out, w.monitors[i].frame, opcode, [buffer])
+        w.monitors[i].copied = true
+        w.flush()?
+    }
+    false
+}
+
+/// The buffer for monitor `i`'s next image, kept while its shape stays the same.
+fn Wayland.buffer(mut w: Wayland, i: u64, shape: Shape) -> u32 needs { std.os.Libc, peek.sys.C } fails { Error } {
+    let back = w.monitors[i].back
+    if w.monitors[i].buffers[back] is .Some(b) && b.shape == shape { return b.id }
+    w.drop_buffer(i, back)
+    let len = shape.stride.to_u64() * shape.h.to_u64()
+    let fd = peek.sys.memfd(len) ?? return lost("cannot allocate a capture buffer")?
+    let pool = w.id()
+    w.flush()?
+    let message = std.bytes.Bytes.new()
+    peek.wire.request(mut message, w.shm, 0, [pool, len.to_u32()])
+    // The descriptor travels beside the message, so the size's place moves up.
+    try { peek.sys.send_with_fd(w.fd, message, fd, w.scratch)? } catch {
+        std.os.Errno { code } => return lost("cannot share the capture buffer (errno $code)")?,
+    }
+    let id = w.id()
+    peek.wire.request(mut w.out, pool, 0, [id, 0, shape.w, shape.h, shape.stride, shape.format])
+    w.made += 1
+    w.monitors[i].buffers[back] = .Some(Buffer { fd, pool, id, shape, serial: w.made })
+    id
+}
+
+fn Wayland.drop_buffer(mut w: Wayland, i: u64, which: u64) needs { std.os.Libc } {
+    if w.monitors[i].buffers[which] is .Some(b) {
+        peek.wire.request(mut w.out, b.id, 0, [])
+        peek.wire.request(mut w.out, b.pool, 1, [])
+        std.os.close(std.os.from_raw(b.fd)) ?? ()
+        w.monitors[i].buffers[which] = .None
+    }
+}
+
+/// Let go of monitor `i`'s frame after its image has been read.
+pub fn Wayland.done(mut w: Wayland, i: u64) needs { std.os.Libc } fails { Error } {
+    let frame = w.monitors[i].frame
+    if frame == 0 { return }
+    if w.monitors[i].ready {
+        w.monitors[i].seen = true
+        w.monitors[i].back = 1 - w.monitors[i].back
+    }
+    w.monitors[i].frame = 0
+    w.monitors[i].ready = false
+    peek.wire.request(mut w.out, frame, 1, [])
+    w.flush()?
+}
+
+/// Stop capturing monitor `i`, so the compositor no longer counts it as a
+/// screencast.
+pub fn Wayland.release(mut w: Wayland, i: u64) needs { std.os.Libc } fails { Error } {
+    w.done(i)?
+    for which in 0..2u64 { w.drop_buffer(i, which) }
+    let manager = w.monitors[i].manager
+    if manager != 0 { peek.wire.request(mut w.out, manager, 2, []) }
+    w.monitors[i].manager = 0
+    w.monitors[i].seen = false
+    w.flush()?
+}
+
+/// The virtual pointer on monitor `i`, made on first use, or 0 where the
+/// compositor has none.
+fn Wayland.pointer(mut w: Wayland, i: u64) -> u32 {
+    if w.monitors[i].pointer != 0 { return w.monitors[i].pointer }
+    let .Some(g) = w.find("zwlr_virtual_pointer_manager_v1", 2) else { return 0 }
+    // Only version 2 can be bound to an output.
+    if g.1 < 2 { return 0 }
+    let manager = w.bind(g.0, "zwlr_virtual_pointer_manager_v1", 2)
+    let id = w.id()
+    let output = w.monitors[i].output
+    peek.wire.request(mut w.out, manager, 2, [0, output, id])
+    w.monitors[i].pointer = id
+    id
+}
+
+/// Move to `(x, y)`, each 0 to 1 across monitor `i`.
+pub fn Wayland.move_to(mut w: Wayland, i: u64, x: f64, y: f64, ms: u32) needs { std.os.Libc } fails { Error } {
+    let p = w.pointer(i)
+    if p == 0 { return }
+    let mw = w.monitors[i].width()
+    let mh = w.monitors[i].height()
+    peek.wire.request(mut w.out, p, 1, [ms, within(x, mw), within(y, mh), mw, mh])
+    peek.wire.request(mut w.out, p, 4, [])
+    w.flush()?
+}
+
+/// The pixel at `at` (0 to 1) of `size`.
+priv fn within(at: f64, size: u32) -> u32 {
+    std.num.min((at * size.to_f64()).to_u32(), size - 1)
+}
+
+/// The browser's buttons: left, middle, right, back, forward.
+pub fn Wayland.button(mut w: Wayland, i: u64, button: u64, down: bool, ms: u32) needs { std.os.Libc } fails { Error } {
+    let codes: [u32; 5] = [0x110, 0x112, 0x111, 0x113, 0x114]
+    let p = w.pointer(i)
+    if p == 0 || button > 4 { return }
+    peek.wire.request(mut w.out, p, 2, [ms, codes[button], if down { 1 } else { 0 }])
+    peek.wire.request(mut w.out, p, 4, [])
+    w.flush()?
+}
+
+/// Wheel movement, 120 a notch: positive `dy` scrolls up, `dx` right.
+pub fn Wayland.wheel(mut w: Wayland, i: u64, dx: i32, dy: i32, ms: u32) needs { std.os.Libc } fails { Error } {
+    let p = w.pointer(i)
+    if p == 0 { return }
+    peek.wire.request(mut w.out, p, 5, [0])
+    // Wayland scrolls down for positive vertical values.
+    for axis in 0..2u64 {
+        let amount = if axis == 0 { 0 - dy } else { dx }
+        if amount == 0 { continue }
+        // 15 units a notch, as libinput reports, in 24.8 fixed point.
+        let value = (amount * 32).to_u32()
+        let notches = whole_notches(mut w.wheel_rest[axis], amount)
+        if notches != 0 {
+            peek.wire.request(mut w.out, p, 7, [ms, axis.to_u32(), value, notches.to_u32()])
+        } else {
+            peek.wire.request(mut w.out, p, 3, [ms, axis.to_u32(), value])
+        }
+    }
+    peek.wire.request(mut w.out, p, 4, [])
+    w.flush()?
+}
+
+/// Programs that count notches see one each time a whole one adds up.
+priv fn whole_notches(mut rest: i32, amount: i32) -> i32 {
+    rest += amount
+    let whole = rest / 120
+    rest -= whole * 120
+    whole
+}
+
+test "small wheel movements add up to notches" {
+    let rest: i32 = 0
+    assert whole_notches(mut rest, 50) == 0 && whole_notches(mut rest, 50) == 0 && whole_notches(mut rest, 50) == 1 && rest == 30
+    assert whole_notches(mut rest, -160) == -1 && rest == -10
+}
+
+test "a position stays on its monitor" {
+    assert within(0.0, 1920) == 0 && within(0.5, 1920) == 960
+    assert within(1.0, 1920) == 1919 && within(7.0, 1920) == 1919 && within(-1.0, 1920) == 0
+}
+
+test "a wl_output appearing after connecting with zero monitors marks changed" {
+    provide { std.os.Libc, peek.sys.C } {
+        let w = Wayland {
+            fd: -1,
+            scratch: peek.sys.Scratch.new() ?? fail Error.Lost { why: "scratch" },
+            out: std.bytes.Bytes.new(),
+            rx: std.bytes.Bytes.new(),
+            free: [],
+            globals: [],
+            monitors: [],
+            fds: [],
+            seat: peek.seat.Seat.new(),
+            wheel_rest: [0, 0],
+        }
+        let at = peek.wire.begin(mut w.rx, REGISTRY, 0)
+        w.rx.push_u32_le(42)
+        peek.wire.push_string(mut w.rx, "wl_output")
+        w.rx.push_u32_le(4)
+        peek.wire.end(mut w.rx, at)
+        let .Event(e) = peek.wire.next(w.rx, 0) else { assert false; return }
+        assert !w.changed
+        w.event(e)?
+        assert w.changed
+    }
+}

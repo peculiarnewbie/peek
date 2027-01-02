@@ -1,0 +1,1394 @@
+/// Which providers there are beside the screen, and which of them run, as
+/// src/plugins.rs: this program's own, commands (`providers.json`), and
+/// plugins, which are folders with a `peek-plugin.json`, in `plugins/` or
+/// linked in place. What is turned off, and settings, are in `plugins.json`.
+namespace peek.plugins
+
+pub const MANIFEST: str = "peek-plugin.json"
+const STAGING_DIR: str = ".staging"
+const STAGED_FOR_NS: u64 = 600_000_000_000
+/// The page that manages plugins, which the host serves itself.
+pub const PLUGINS: str = "plugins"
+
+/// Something there is to run.
+struct Spec {
+    name: str
+    kind: str
+    program: peek.provider.Program
+    description: str = ""
+    /// What it runs, as shown.
+    runs: str
+    version: str = ""
+    needs: Vec<str>
+    /// What settings it has, and their values, as JSON objects.
+    settings: str = "{}"
+    values: str = "{}"
+    /// It has a manifest, and so a folder for its data.
+    plugin: bool = false
+    linked: bool = false
+    on: bool
+}
+
+/// `plugins.json`.
+struct State {
+    remote_install: Option<bool> = .None
+    off: Vec<str>
+    on: Vec<str>
+    /// Settings by name, each a JSON object.
+    settings: Vec<(str, str)>
+    /// Where each installed plugin was fetched from (folder, git URL, or npm spec).
+    sources: Vec<(str, str)>
+    links: Vec<(str, str)>
+    /// Which installation each is: new when one is added again.
+    installations: Vec<(str, str)>
+}
+
+/// A plugin fetched into `.staging/<id>` to be inspected before install/update.
+@derive(std.Json)
+struct Staged {
+    id: str
+    dir: str
+    root: str
+    name: str
+    version: str
+    description: str
+    runs: str
+    first: str
+    needs: Vec<str>
+    from: str
+    until: u64
+}
+
+pub struct Plugins {
+    /// The config folder.
+    dir: str
+    view_only: bool
+    machine: str
+    service: bool = false
+    /// Executable path used to launch built-in providers.
+    self_exe: str = "/proc/self/exe"
+    links: Vec<peek.provider.Link>
+    /// Whoever was shown the page of one that is stopped: name, installation, channel.
+    priv parked: Vec<(str, str, u64)>
+    /// Plugins fetched via browser `inspect` waiting to be installed or updated.
+    priv staged: Vec<Staged>
+}
+
+pub fn Plugins.new(dir: str, view_only: bool, machine: str) -> Plugins {
+    Plugins { dir: dir.clone(), view_only, machine: machine.clone(), links: [], parked: [], staged: [] }
+}
+
+/// What a fetch left behind when the host ended in the middle of it.
+pub fn Plugins.clear_staging(p: Plugins) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("${p.dir}/plugins/$STAGING_DIR")
+}
+
+/// Stop every running provider, before restarting or exiting the host.
+pub fn Plugins.stop_all(mut p: Plugins, mut poll: std.sys.Poller) needs { std.sys.ProcSys, std.sys.Poll, std.os.Libc, peek.win.Win } {
+    for l in mut p.links { l.stop(mut poll) }
+    p.links.clear()
+}
+
+fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("peek: plugins: $what") }
+
+/// Short, lowercase letters, digits and dashes, and not one of our own.
+pub fn name_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > 32 || name == "screen" || name == "vitals" || name == "power" || name == "files" || name == "processes" || name == PLUGINS { return false }
+    for c in name.chars() { if !((c >= 97 && c < 123) || (c >= 48 && c < 58) || c == 45) { return false } }
+    true
+}
+
+fn find(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in all { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+fn put(mut all: Vec<(str, str)>, name: str, value: str) {
+    all.retain({ p => p.0 != name })
+    all.push((name.clone(), value.clone()))
+}
+
+fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field(key)? is .Some(list) {
+        let cur = list
+        while cur.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    }
+    out
+}
+
+/// An object's members, each value as text or as its JSON.
+fn members(c: std.json.Cursor, key: str, raw: bool) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if c.opt_field(key)? is .Some(all) {
+        let cur = all
+        while cur.next_field()? is .Some(f) { out.push((f.key_str()?, if raw { std.text.from_utf8_lossy(f.value.raw()?) } else { f.value.as_str()? })) }
+    }
+    out
+}
+
+fn read_state(text: str) -> State fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let remote_install = (try c.opt_bool("remote_install")).ok() ?? .None
+    State {
+        remote_install,
+        off: strings(c, "off")?,
+        on: strings(c, "on")?,
+        settings: members(c, "settings", true)?,
+        sources: members(c, "sources", false)?,
+        links: members(c, "links", false)?,
+        installations: members(c, "installations", false)?,
+    }
+}
+
+fn object(all: Vec<(str, str)>, raw: bool) -> str {
+    let out = ""
+    for p in all {
+        if out.len() > 0 { out.push(",") }
+        out.push("\n    ${std.json.encode(p.0)}: ${if raw { p.1.clone() } else { std.json.encode(p.1) }}")
+    }
+    if out.len() > 0 { "{$out\n  }" } else { "{}" }
+}
+
+fn write_state(s: State) -> str {
+    let ri = match s.remote_install {
+        .Some(v) => "  \"remote_install\": $v,\n",
+        .None => "",
+    }
+    "{\n$ri  \"off\": ${std.json.encode(s.off)},\n  \"on\": ${std.json.encode(s.on)},\n  \"settings\": ${object(s.settings, true)},\n  \"sources\": ${object(s.sources, false)},\n  \"links\": ${object(s.links, false)},\n  \"installations\": ${object(s.installations, false)}\n}\n"
+}
+
+fn spaced(words: Vec<str>) -> str {
+    let out = ""
+    for w in words { out.push(if out.len() > 0 { " $w" } else { w.clone() }) }
+    out
+}
+
+fn Plugins.state(p: Plugins) -> State needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text("${p.dir}/plugins.json") ?? "{}"
+    (try read_state(text)).ok() ?? {
+        say("plugins.json is not as it should be, and is left aside")
+        State { off: [], on: [], settings: [], sources: [], links: [], installations: [] }
+    }
+}
+
+pub fn Plugins.remote_install(p: Plugins) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    p.state().remote_install ?? !p.service
+}
+
+pub fn Plugins.set_remote_install(p: Plugins, on: bool) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let s = p.state()
+    s.remote_install = .Some(on)
+    p.save(s)
+}
+
+fn Plugins.save(p: Plugins, s: State) -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(p.dir)
+    if (try std.sys.Fs.write_atomic("${p.dir}/plugins.json", write_state(s))) is .Err(_) { "cannot write ${p.dir}/plugins.json" } else { "" }
+}
+
+fn installation(s: State, name: str) -> str { find(s.installations, name) ?? "original" }
+
+// ------------------------------------------------------------------- catalogue
+
+fn is_abs(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    p.len() >= 3 && p.byte(1) == 58 && (p.byte(2) == 92 || p.byte(2) == 47)
+}
+
+/// A setting's value checked against its kind, as JSON; or why it is refused.
+fn check_setting(key: str, about: std.json.Cursor, value: std.json.Cursor) -> Result<str, str> needs { std.sys.Fs } fails { std.json.Bad } {
+    let label = about.str_or("label", key)?
+    let kind = about.str_or("kind", "text")?
+    let is = value.kind()?
+    if kind == "switch" {
+        return if is == .Bool { .Ok("${value.as_bool()?}") } else { .Err("$label: on or off") }
+    }
+    if kind == "text" {
+        if is != .Str { return .Err("$label: text") }
+        let text = ""
+        let n = 0u64
+        for ch: u32 in value.as_str()?.chars() {
+            if n == 1000 { break }
+            text.push_scalar(ch)
+            n += 1
+        }
+        return .Ok(std.json.encode(text))
+    }
+    if kind != "folders" { return .Err("$label: peek does not know settings of the kind $kind") }
+    if is != .Array { return .Err("$label: a list of folders") }
+    let folders: Vec<str> = []
+    let list = value
+    while list.next_elem()? is .Some(e) {
+        let f = e.as_str()?.trim().clone()
+        let there = (try std.sys.Fs.stat(f)) is .Ok(st) && st.kind == .Dir
+        if !is_abs(f) || !there { return .Err("$label: $f is no folder on this machine") }
+        folders.push(f)
+    }
+    .Ok(std.json.encode(folders))
+}
+
+/// Where a plugin's program is: in its folder, or where the machine keeps them.
+fn program(name: str, dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") {
+        let path = if is_abs(name) || dir == "" { name.clone() } else { "$dir/$name" }
+        if regular(path) { return .Some(path) }
+        if std.os.target() is .Windows {
+            for ext in (std.sys.Env.var("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").split(";") {
+                if regular("$path$ext") { return .Some("$path$ext") }
+            }
+        }
+        return .None
+    }
+    std.sys.which(name, .AllowScripts)
+}
+
+/// A plugin's manifest as something to run. Fails when it is not one.
+fn read_manifest(text: str, dir: str, data: str, s: State, required: bool) -> Result<Spec, str> needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let name = c.str_or("name", "")?
+    if !name_ok(name) { return .Err("its name must be 1–32 lowercase letters, digits or dashes, and not one of peek's own") }
+    if c.u64_or("manifest_version", 1)? != 1 || c.u64_or("provider_protocol", 1)? != 1 { return .Err("this host supports version 1 of the manifest and the protocol") }
+    let words = strings(c, "run")?
+    if words.len() == 0 || words[0].trim().len() == 0 { return .Err("it needs a nonempty run command") }
+    let runs = spaced(words)
+    let version = c.str_or("version", "")?
+    let count = 0u64
+    for _: u32 in version.chars() { count += 1 }
+    if count > 64 { return .Err("$MANIFEST version is longer than 64 characters") }
+    let needed = strings(c, "needs")?
+    for n in needed {
+        if n.trim().is_empty() { return .Err("needs: expected a program name") }
+        if required && program(n, "") is .None { return .Err("it needs $n, which is not installed here") }
+    }
+    if dir != "" {
+        if program(words[0], dir) is .Some(path) { words[0] = path }
+        else if required { return .Err("there is no ${words[0]}") }
+    }
+    let settings = "{}"
+    let values = ""
+    let saved = std.json.Cursor.new(find(s.settings, name) ?? "{}")
+    if c.opt_field("settings")? is .Some(all) {
+        let cur = all
+        settings = std.text.from_utf8_lossy(cur.raw()?)
+        while cur.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let given = f.value.field("default")?
+            // The default has to be right. A folder saved earlier may be gone since.
+            if check_setting(key, f.value, given)? is .Err(why) { return .Err("settings.$key.default: $why") }
+            let clean = std.text.from_utf8_lossy(given.raw()?)
+            if saved.opt_field(key)? is .Some(v) && (try check_setting(key, f.value, v)) is .Ok(.Ok(valid)) { clean = valid }
+            if values.len() > 0 { values.push(",") }
+            values.push("${std.json.encode(key)}:$clean")
+        }
+    }
+    values = "{$values}"
+    let on = if s.off.contains(name) { false } else if s.on.contains(name) { true } else { c.bool_or("on_by_default", true)? }
+    .Ok(Spec {
+        name: name.clone(), kind: "a plugin", runs, needs: needed, settings, values: values.clone(), plugin: true, on,
+        description: c.str_or("description", "")?, version,
+        program: peek.provider.Program { words, dir: dir.clone(), env: [("PEEK_SETTINGS", values), ("PEEK_DATA_DIR", "$data/$name")] },
+    })
+}
+
+fn Plugins.add_folder(p: Plugins, mut all: Vec<Spec>, s: State, folder: str, dir: str, linked: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text("$dir/$MANIFEST") ?? {
+        say("$folder: there is no $MANIFEST in $dir")
+        return
+    }
+    let got = (try read_manifest(text, dir, "${p.dir}/plugin-data", s, linked)).ok() ?? {
+        say("$folder: $MANIFEST cannot be read")
+        return
+    }
+    match got {
+        .Err(why) => say("$folder: $why"),
+        .Ok(spec) => {
+            if spec.name != folder { say("$folder says it is ${spec.name}; skipped") } else if all.any({ o => o.name == folder }) {
+                say("$folder has the name of another provider; skipped")
+            } else {
+                let one = spec.clone()
+                one.linked = linked
+                all.push(one)
+            }
+        },
+    }
+}
+
+fn own_values(settings_json: str, saved_json: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let res = try {
+        let cur = std.json.Cursor.new(settings_json)
+        let saved = std.json.Cursor.new(saved_json)
+        while cur.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let given = f.value.field("default")?
+            let clean = std.text.from_utf8_lossy(given.raw()?)
+            if saved.opt_field(key)? is .Some(v) && (try check_setting(key, f.value, v)) is .Ok(.Ok(valid)) { clean = valid }
+            if out.len() > 0 { out.push(",") }
+            out.push("${std.json.encode(key)}:$clean")
+        }
+    }
+    let _ = res
+    "{$out}"
+}
+
+/// Everything there is, on or off.
+fn Plugins.specs(p: Plugins, s: State) -> Vec<Spec> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<Spec> = []
+    let own_defs = [
+        ("vitals", "Processor, memory and storage.", true, "{}"),
+        ("power", "Waking other machines on the network.", false, "{}"),
+        ("files", "Browse the folders you share, and download their files.", false, "{\"folders\":{\"label\":\"Shared folders\",\"kind\":\"folders\",\"default\":[]}}"),
+        ("processes", "What is running, live, and ending what should not be.", false, "{\"end_any\":{\"label\":\"Allow ending the system's and other users' processes\",\"kind\":\"switch\",\"default\":false}}"),
+    ]
+    for own in own_defs {
+        let vals = own_values(own.3, find(s.settings, own.0) ?? "{}")
+        let env: Vec<(str, str)> = [("PEEK_SETTINGS", vals.clone()), ("PEEK_DATA_DIR", "${p.dir}/plugin-data/${own.0}")]
+        all.push(Spec {
+            name: own.0.clone(), kind: "peek's own", description: own.1.clone(), runs: "peek --provider ${own.0}", needs: [], version: peek.server.VERSION,
+            settings: own.3.clone(), values: vals,
+            on: if own.2 { !s.off.contains(own.0) } else { s.on.contains(own.0) },
+            // Not its path on Linux: that may hold a newer version by now.
+            program: peek.provider.Program { words: [p.self_exe.clone(), "--provider", own.0.clone()], env },
+        })
+    }
+    for c in read_commands(p.dir) {
+        if !name_ok(c.0) || c.1.len() == 0 || all.any({ o => o.name == c.0 }) {
+            say("providers.json: skipped ${c.0}, which is no name for a provider, is taken, or has no command")
+            continue
+        }
+        all.push(Spec { name: c.0.clone(), kind: "a command", runs: spaced(c.1), needs: [], on: !s.off.contains(c.0), program: peek.provider.Program { words: c.1.clone(), env: [] } })
+    }
+    let folders = std.sys.Fs.list("${p.dir}/plugins") ?? []
+    for f in folders { if f.kind == .Dir && !f.name.starts_with(".") { p.add_folder(mut all, s, f.name, "${p.dir}/plugins/${f.name}", false) } }
+    for l in s.links { p.add_folder(mut all, s, l.0, l.1, true) }
+    all
+}
+
+fn read_commands(dir: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/providers.json") ?? return []
+    let read = try {
+        let out: Vec<(str, Vec<str>)> = []
+        let c = std.json.Cursor.new(text)
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, f.value.decode<Vec<str>>()?)) }
+        out
+    }
+    read.ok() ?? []
+}
+
+fn write_commands(dir: str, all: Vec<(str, Vec<str>)>) -> str needs { std.sys.Fs } {
+    let out = ""
+    for c in all {
+        if out.len() > 0 { out.push(",") }
+        out.push("\n  ${std.json.encode(c.0)}: ${std.json.encode(c.1)}")
+    }
+    if (try std.sys.Fs.write_atomic("$dir/providers.json", "{$out\n}\n")) is .Err(_) { "cannot write $dir/providers.json" } else { "" }
+}
+
+// ------------------------------------------------------------------- changes
+// Each gives why it cannot be done, or nothing. Commands use them too, on the
+// files alone: a running host is told to look again.
+
+fn new_installation(mut s: State, name: str) needs { std.sys.Random } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    if id.len() > 0 { put(mut s.installations, name, id) }
+}
+
+pub fn Plugins.add_command(p: Plugins, name: str, words: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if !name_ok(name) { return "a name is 1–32 lowercase letters, digits or dashes, and not one of peek's own" }
+    if words.len() == 0 { return "say what runs it: provider add $name -- COMMAND" }
+    let s = p.state()
+    if p.specs(s).any({ o => o.name == name && o.plugin }) { return "$name is already installed as a plugin" }
+    let all = read_commands(p.dir)
+    all.retain({ c => c.0 != name })
+    all.push((name.clone(), words.clone()))
+    new_installation(mut s, name)
+    let why = p.save(s)
+    if why.len() > 0 { why } else { write_commands(p.dir, all) }
+}
+
+/// Run a plugin from where it is, without copying it.
+pub fn Plugins.link(p: Plugins, dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let s = p.state()
+    let at = std.sys.Fs.resolve(dir) ?? return "there is no folder $dir"
+    let text = std.sys.Fs.read_text("$at/$MANIFEST") ?? return "there is no $MANIFEST in $at"
+    let got = (try read_manifest(text, at, "", s, true)).ok() ?? return "$at/$MANIFEST cannot be read"
+    match got {
+        .Err(why) => why.clone(),
+        .Ok(spec) => {
+            if find(s.links, spec.name) is .Some(_) || (std.sys.Fs.exists("${p.dir}/plugins/${spec.name}") ?? false) || p.specs(s).any({ o => o.name == spec.name }) { return "${spec.name} is there already" }
+            if (try std.sys.Fs.resolve("${p.dir}/plugin-data/${spec.name}")) is .Ok(root) && inside(at, root) {
+                return "the source folder for ${spec.name} is inside its plugin data folder"
+            }
+            s.on.retain({ n => n != spec.name })
+            s.off.retain({ n => n != spec.name })
+            put(mut s.sources, spec.name, at)
+            put(mut s.links, spec.name, at)
+            new_installation(mut s, spec.name)
+            p.save(s)
+        },
+    }
+}
+
+fn inside(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/") || path.starts_with("$root\\")
+}
+
+pub fn Plugins.enabled(p: Plugins, name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    p.specs(p.state()).any({ o => o.name == name && o.on })
+}
+
+/// Remove a command or a plugin; its data only with `purge`.
+pub fn Plugins.remove(p: Plugins, name: str, purge: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let s = p.state()
+    let kind = ""
+    for o in p.specs(s) { if o.name == name { kind = o.kind.clone() } }
+    // A plugin that no longer works has no kind, and has to be removable too.
+    if !name_ok(name) { return "$name cannot be removed" }
+    let link = find(s.links, name)
+    let linked = link is .Some(_)
+    let installed = std.sys.Fs.exists("${p.dir}/plugins/$name") ?? false
+    let data = "${p.dir}/plugin-data/$name"
+    let delete_data = purge && kind != "a command" && (std.sys.Fs.exists(data) ?? false)
+    if kind == "" && !linked && !installed && !delete_data { return "$name cannot be removed" }
+    if delete_data {
+        // A linked source may itself live in the retained data folder.
+        if !((try std.sys.Fs.lstat(data)) is .Ok(st) && st.kind == .Dir) { return "cannot purge $data" }
+        if link is .Some(source) {
+            let root = std.sys.Fs.resolve(data) ?? return "cannot resolve $data"
+            let path = std.sys.Fs.resolve(source) ?? return "cannot resolve $source"
+            if inside(path, root) {
+                return "cannot purge data for $name: it contains the linked source folder"
+            }
+        }
+    }
+    if kind == "a command" {
+        let all = read_commands(p.dir)
+        all.retain({ c => c.0 != name })
+        let why = write_commands(p.dir, all)
+        if why.len() > 0 { return why }
+    } else if !linked && installed && (try std.sys.Fs.remove_tree("${p.dir}/plugins/$name")) is .Err(_) {
+        return "cannot remove ${p.dir}/plugins/$name"
+    }
+    s.links.retain({ l => l.0 != name })
+    s.sources.retain({ src => src.0 != name })
+    s.installations.retain({ i => i.0 != name })
+    s.settings.retain({ v => v.0 != name })
+    if delete_data && (try std.sys.Fs.remove_tree(data)) is .Err(_) { return "cannot remove $data" }
+    for list in [true, false] { if list { s.on.retain({ n => n != name }) } else { s.off.retain({ n => n != name }) } }
+    p.save(s)
+}
+
+pub fn Plugins.set_on(p: Plugins, name: str, on: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let s = p.state()
+    if !p.specs(s).any({ o => o.name == name }) { return "$name cannot be turned on or off here" }
+    s.on.retain({ n => n != name })
+    s.off.retain({ n => n != name })
+    if on { s.on.push(name.clone()) } else { s.off.push(name.clone()) }
+    p.save(s)
+}
+
+fn Plugins.set_values(p: Plugins, name: str, values: std.json.Cursor) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.json.Bad } {
+    let s = p.state()
+    for o in p.specs(s) {
+        if o.name != name || o.settings == "{}" { continue }
+        let out = ""
+        let all = std.json.Cursor.new(o.settings)
+        while all.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let .Some(v) = values.opt_field(key)? else { continue }
+            match check_setting(key, f.value, v)? {
+                .Err(why) => return why.clone(),
+                .Ok(clean) => {
+                    if out.len() > 0 { out.push(",") }
+                    out.push("${std.json.encode(key)}:$clean")
+                },
+            }
+        }
+        put(mut s.settings, name, "{$out}")
+        return p.save(s)
+    }
+    "$name has no settings"
+}
+
+// ------------------------------------------------------------ plugin fetching
+
+fn npm_part(s: str, version: bool) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 45 || c == 46 { continue }
+        if version && ((c >= 65 && c <= 90) || c == 43) { continue }
+        if !version && c == 95 { continue }
+        return false
+    }
+    true
+}
+
+fn npm_spec_ok(s: str) -> bool {
+    let parts = s.split("/")
+    if s.starts_with("@") {
+        if parts.len() != 2 || !npm_part(parts[0][1..], false) { return false }
+    } else if parts.len() != 1 { return false }
+    let pair = parts[parts.len()-1].split("@")
+    let name = pair[0]
+    npm_part(name, false) && !name.starts_with("-") && !name.starts_with(".")
+        && (pair.len() == 1 || (pair.len() == 2 && npm_part(pair[1], true)))
+}
+
+fn git_url_ok(s: str) -> bool {
+    if !s.starts_with("https://") || s.len() <= 8 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 46 || b == 95 || b == 126 || b == 58 || b == 47 || b == 64 || b == 37 || b == 43 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+fn has_dependencies(dir: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/package.json") ?? return false
+    let c = std.json.Cursor.new(text)
+    if (try c.opt_field("dependencies")).ok() is .Some(.Some(deps)) {
+        let cur = deps
+        return (try cur.next_field()).ok() is .Some(.Some(_))
+    }
+    false
+}
+
+fn copy_dir(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, peek.sys.C, std.os.Libc } {
+    if (try std.sys.Fs.make_dir_all(dst)) is .Err(_) { return .Err("cannot make $dst") }
+    let entries = std.sys.Fs.list(src) ?? return .Err("cannot list $src")
+    for e in entries {
+        if e.name == ".git" || e.name == "target" { continue }
+        let from = "$src/${e.name}"
+        let to = "$dst/${e.name}"
+        if e.kind == .Dir {
+            if copy_dir(from, to) is .Err(why) { return .Err(why) }
+        } else if e.kind == .File {
+            let data = std.sys.Fs.read(from) ?? return .Err("cannot read $from")
+            if (try std.sys.Fs.write(to, data)) is .Err(_) { return .Err("cannot write $to") }
+            if std.os.target() is .Linux && (try std.sys.Fs.stat(from)) is .Ok(st) && (st.mode & 0o111) != 0 {
+                if (try std.sys.Fs.open(to, .Read)) is .Ok(f) {
+                    let raw = std.os.into_raw(move f)
+                    let _ = try peek.sys.C.fchmod(raw, 0o755)
+                    std.os.close(std.os.from_raw(raw)) ?? ()
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn run_tool(prog: str, args: Vec<str>, cwd: str, label: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: prog.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 120_000_000_000,
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => if out.status is .Code { code: 0 } {
+            .Ok(())
+        } else {
+            let msg = std.text.from_utf8_lossy(out.stderr).trim().clone()
+            .Err(if msg.len() > 0 { "$label failed: $msg" } else { "$label failed" })
+        },
+        .Err(_) => .Err("could not run $label"),
+    }
+}
+
+/// Fetch a plugin from a local folder, an https git repository, or npm into
+/// `plugins/.staging/<id>` for inspection or immediate install.
+fn Plugins.fetch(p: Plugins, source_raw: str, now: u64) -> Result<Staged, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, peek.sys.C } {
+    let source = source_raw.trim().clone()
+    if source.len() == 0 { return .Err("give a folder on this machine, an https address of a git repository, or an npm package") }
+    let id = std.enc.hex_str(std.sys.Random.bytes(8) ?? return .Err("no random numbers"))
+    p.fetch_into(source, id, now)
+}
+
+fn Plugins.fetch_into(p: Plugins, source: str, id: str, now: u64) -> Result<Staged, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, peek.sys.C } {
+    let staging = "${p.dir}/plugins/$STAGING_DIR/$id"
+    if (try std.sys.Fs.make_dir_all(staging)) is .Err(_) { return .Err("cannot make $staging") }
+    let is_dir = (try std.sys.Fs.stat(source)) is .Ok(st) && st.kind == .Dir
+    let is_tgz = (try std.sys.Fs.stat(source)) is .Ok(st) && st.kind == .File && source.ends_with(".tgz")
+    let from = source.clone()
+    if is_dir || is_tgz {
+        if (try std.sys.Fs.resolve(source)).ok() is .Some(abs) { from = abs }
+    }
+    let root = ""
+    let err = ""
+    if is_dir {
+        root = "$staging/plugin"
+        if copy_dir(from, root) is .Err(why) { err = why }
+    } else if from.starts_with("https://") {
+        if !git_url_ok(from) {
+            err = "that is no address of a repository"
+        } else {
+            let git = program("git", "") ?? ""
+            if git.len() == 0 {
+                err = "git is not installed here"
+            } else {
+                root = "$staging/plugin"
+                if run_tool(git, ["clone", "--depth", "1", "--", from.clone(), root.clone()], "", "git") is .Err(why) {
+                    err = why
+                } else {
+                    let _ = try std.sys.Fs.remove_tree("$root/.git")
+                }
+            }
+        }
+    } else if npm_spec_ok(from) || is_tgz {
+        let npm = program("npm", "") ?? ""
+        let tar = program("tar", "") ?? ""
+        if npm.len() == 0 { err = "npm is not installed here" }
+        else if tar.len() == 0 { err = "tar is not installed here" }
+        else {
+            if run_tool(npm, ["pack", "--ignore-scripts", from.clone(), "--pack-destination", staging.clone()], "", "npm") is .Err(why) {
+                err = why
+            } else {
+                let tgz = ""
+                for e in (std.sys.Fs.list(staging) ?? []) {
+                    if e.name.ends_with(".tgz") { tgz = "$staging/${e.name}"; break }
+                }
+                if tgz.len() == 0 {
+                    err = "npm did not fetch it"
+                } else if run_tool(tar, ["-xzf", tgz, "-C", staging.clone()], "", "tar") is .Err(why) {
+                    err = why
+                } else {
+                    root = "$staging/package"
+                }
+            }
+        }
+    } else {
+        err = "give a folder on this machine, an https address of a git repository, or an npm package"
+    }
+    if err.len() > 0 {
+        let _ = try std.sys.Fs.remove_tree(staging)
+        return .Err(err)
+    }
+    let text = std.sys.Fs.read_text("$root/$MANIFEST") ?? {
+        let _ = try std.sys.Fs.remove_tree(staging)
+        return .Err("there is no $MANIFEST in that plugin")
+    }
+    // Inspection must validate the same contract as linking, but programs
+    // and dependencies need only exist after preparation.
+    let empty = State { off: [], on: [], settings: [], sources: [], links: [], installations: [] }
+    let parsed = (try read_manifest(text, "", "", empty, false)).ok() ?? .Err("$MANIFEST cannot be read")
+    match parsed {
+        .Ok(spec) => .Ok(Staged {
+            id: id.clone(), dir: staging, root, name: spec.name.clone(), version: spec.version.clone(),
+            description: spec.description.clone(), runs: spec.runs.clone(), first: spec.program.words[0].clone(),
+            needs: spec.needs.clone(), from, until: now + STAGED_FOR_NS,
+        }),
+        .Err(why) => {
+            let _ = try std.sys.Fs.remove_tree(staging)
+            .Err(why.clone())
+        },
+    }
+}
+
+fn prepare_staged(st: Staged) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for n in st.needs {
+        if program(n, "") is .None { return .Err("it needs $n, which is not installed here") }
+    }
+    let has_nm = (try std.sys.Fs.stat("${st.root}/node_modules")) is .Ok(s) && s.kind == .Dir
+    if has_dependencies(st.root) && !has_nm {
+        let npm = program("npm", "") ?? return .Err("it has npm dependencies, and npm is not installed here")
+        if run_tool(npm, ["install", "--omit=dev", "--ignore-scripts"], st.root, "npm install") is .Err(why) { return .Err(why) }
+    }
+    let first = st.first
+    if program(first, st.root) is .None { return .Err("plugin program not found: $first") }
+    .Ok(())
+}
+
+fn Plugins.install_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    let err = ""
+    if st.until <= now {
+        err = "look at it again first: the staged plugin expired"
+    } else {
+        let s = p.state()
+        if find(s.links, st.name) is .Some(_) || p.specs(s).any({ o => o.name == st.name }) {
+            err = "${st.name} is installed already: remove it first"
+        } else if !prepared && prepare_staged(st) is .Err(why) {
+            err = why
+        } else {
+            let _ = try std.sys.Fs.make_dir_all("${p.dir}/plugins")
+            let dest = "${p.dir}/plugins/${st.name}"
+            if (try std.sys.Fs.rename(st.root, dest)) is .Err(_) {
+                err = "cannot move it into $dest"
+            } else {
+                new_installation(mut s, st.name)
+                s.off.retain({ n => n != st.name })
+                s.on.retain({ n => n != st.name })
+                put(mut s.sources, st.name, st.from)
+                err = p.save(s)
+            }
+        }
+    }
+    if !prepared { let _ = try std.sys.Fs.remove_tree(st.dir) }
+    if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
+}
+
+fn retained_settings(manifest: str, saved: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let defs = std.json.Cursor.new(manifest).opt_field("settings")? ?? return "{}"
+    let old = std.json.Cursor.new(saved)
+    let out = ""
+    while defs.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let .Some(value) = old.opt_field(key)? else { continue }
+        if (try check_setting(key, f.value, value)) is .Ok(.Ok(clean)) {
+            if out.len() > 0 { out.push(",") }
+            out.push("${std.json.encode(key)}:$clean")
+        }
+    }
+    "{$out}"
+}
+
+fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    let err = ""
+    let s = p.state()
+    let previous = p.specs(s)
+    if find(s.links, st.name) is .Some(_) {
+        err = "${st.name} is linked from its folder: update it there"
+    } else if st.until <= now {
+        err = "look at it again first: the staged plugin expired"
+    } else if !previous.any({ o => o.name == st.name && o.plugin }) {
+        err = "${st.name} is not installed: install it instead"
+    } else if !prepared && prepare_staged(st) is .Err(why) {
+        err = why
+    } else {
+        let dest = "${p.dir}/plugins/${st.name}"
+        let old = "${st.dir}/old"
+        let enabled = previous.any({ o => o.name == st.name && o.on })
+        s.on.retain({ n => n != st.name })
+        s.off.retain({ n => n != st.name })
+        if enabled { s.on.push(st.name.clone()) } else { s.off.push(st.name.clone()) }
+        if find(s.settings, st.name) is .Some(saved) {
+            let manifest = std.sys.Fs.read_text("${st.root}/$MANIFEST") ?? "{}"
+            put(mut s.settings, st.name, retained_settings(manifest, saved) ?? "{}")
+        }
+        if (try std.sys.Fs.rename(dest, old)) is .Err(_) {
+            err = "cannot move $dest"
+        } else if (try std.sys.Fs.rename(st.root, dest)) is .Err(_) {
+            if (try std.sys.Fs.rename(old, dest)) is .Err(_) {
+                return .Err("cannot restore $dest: the previous plugin is in $old")
+            }
+            err = "cannot move it into $dest"
+        } else {
+            if find(s.sources, st.name) != .Some(st.from.clone()) { new_installation(mut s, st.name) }
+            put(mut s.sources, st.name, st.from)
+            err = p.save(s)
+        }
+    }
+    if !prepared { let _ = try std.sys.Fs.remove_tree(st.dir) }
+    if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
+}
+
+/// CLI `peek plugin add SOURCE`: fetch and install a plugin immediately.
+pub fn Plugins.add(p: Plugins, source: str, now: u64) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
+    match p.fetch(source, now) {
+        .Err(why) => .Err(why),
+        .Ok(st) => p.install_from_staged(st, now, false),
+    }
+}
+
+fn update_source(name: str, requested: Option<str>, s: State) -> Result<str, str> {
+    if !name_ok(name) { return .Err("invalid or reserved plugin name") }
+    if find(s.links, name) is .Some(_) { return .Err("$name is linked from its folder: update it there") }
+    let from = requested ?? find(s.sources, name) ?? return .Err("give a source for $name")
+    if from.trim().is_empty() { return .Err("give a source for $name") }
+    .Ok(from.clone())
+}
+
+/// Re-fetch from the recorded source unless the CLI supplies a new one.
+pub fn Plugins.update_plugin(p: Plugins, name: str, requested: Option<str>, now: u64) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
+    let s = p.state()
+    let from = match update_source(name, requested, s) {
+        .Err(why) => return .Err(why),
+        .Ok(source) => source,
+    }
+    match p.fetch(from, now) {
+        .Err(why) => .Err(why),
+        .Ok(st) => {
+            if st.name != name {
+                let _ = try std.sys.Fs.remove_tree(st.dir)
+                return .Err("that source now says it is ${st.name}, not $name")
+            }
+            p.update_from_staged(st, now, false)
+        },
+    }
+}
+
+fn Plugins.take_staged(mut p: Plugins, id: str, now: u64) -> Option<Staged> needs { std.sys.Fs, peek.win.Win } {
+    let found: Option<Staged> = .None
+    let keep: Vec<Staged> = []
+    for st in p.staged {
+        if st.id == id && st.until > now {
+            found = .Some(st.clone())
+        } else if st.until > now {
+            keep.push(st.clone())
+        } else {
+            discard_stage(st.id, st.dir)
+        }
+    }
+    p.staged = move keep
+    found
+}
+
+fn Plugins.describe_staged(p: Plugins, st: Staged, mark: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let s = p.state()
+    let specs = p.specs(s)
+    let taken = find(s.links, st.name) is .Some(_) || specs.any({ o => o.name == st.name })
+    let installed_ver = ""
+    for o in specs { if o.name == st.name && o.plugin { installed_ver = o.version.clone() } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "inspected")
+    let _ = try w.field_raw("ref", mark)
+    w.field_str("id", st.id)
+    w.field_str("name", st.name)
+    w.field_str("version", st.version)
+    if installed_ver.len() > 0 || specs.any({ o => o.name == st.name && o.plugin }) {
+        w.key("installed")
+        w.begin_object()
+        w.field_str("version", installed_ver)
+        w.end_object()
+    } else {
+        w.field_null("installed")
+    }
+    w.field_bool("data", (std.sys.Fs.list("${p.dir}/plugin-data/${st.name}") ?? []).len() > 0)
+    w.field_str("description", st.description)
+    w.field_str("runs", st.runs)
+    raw(mut w, "needs", std.json.encode(st.needs))
+    w.key("missing")
+    w.begin_array()
+    for n in st.needs { if program(n, "") is .None { w.str(n) } }
+    w.end_array()
+    w.field_str("from", st.from)
+    w.field_bool("taken", taken)
+    w.field_bool("dependencies", has_dependencies(st.root))
+    w.end_object()
+    w.finish()
+}
+
+pub fn Plugins.commands(p: Plugins) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for entry in read_commands(p.dir) {
+        let name = entry.0.clone()
+        while name.len() < 16 { name.push(" ") }
+        lines.push("$name  ${spaced(entry.1)}")
+    }
+    if lines.is_empty() { lines.push("No providers are added. `peek provider add <name> -- <command>` adds one.") }
+    lines
+}
+
+test "provider list shows only explicitly added commands" {
+    provide { std.sys.MemFs } {
+        let p = Plugins.new("/c", false, "")
+        std.sys.Fs.make_dir_all("/c")?
+        assert p.commands()[0].starts_with("No providers")
+        assert write_commands("/c", [("jobs", ["node", "a b.js"])]) == ""
+        assert p.commands() == ["jobs              node a b.js"]
+    }
+}
+
+fn Plugins.kept_data(p: Plugins, s: State, specs: Vec<Spec>) -> Vec<str> needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for entry in (std.sys.Fs.list("${p.dir}/plugin-data") ?? []) {
+        let name = entry.name
+        if !name_ok(name) || find(s.links, name) is .Some(_) || specs.any({ o => o.plugin && o.name == name }) { continue }
+        if !(std.sys.Fs.list("${p.dir}/plugin-data/$name") ?? []).is_empty() { kept.push(name.clone()) }
+    }
+    kept.sort_by { a, b => a.cmp(b) }
+    kept
+}
+
+/// What there is, a line each, for a command: name, kind, what it runs, and whether it is on.
+pub fn Plugins.lines(p: Plugins) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<str> = []
+    let s = p.state()
+    let specs = p.specs(s)
+    for o in specs { out.push("${o.name}  ${if o.on { "on " } else { "off" }}  ${o.kind}: ${o.runs}${if o.linked { " (linked)" } else { "" }}") }
+    out.push("A browser ${if s.remote_install ?? !p.service { "may" } else { "may not" }} install, remove and change plugins here (`peek plugin remote-install on|off`).")
+    let kept = p.kept_data(s, specs)
+    if !kept.is_empty() { out.push("Kept data: ${spaced(kept)}. Delete with `peek plugin remove <name> --purge`.") }
+    out
+}
+
+// ------------------------------------------------------------------- running
+
+/// Where the link to `name` is.
+pub fn Plugins.at(p: Plugins, name: str) -> Option<u64> {
+    for i in 0..p.links.len() { if p.links[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Start what should run and does not, and stop what runs and should not.
+/// `again`: stop and start this one whatever it is doing.
+pub fn Plugins.apply(mut p: Plugins, mut poll: std.sys.Poller, again: str) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, peek.win.Win } {
+    let s = p.state()
+    let wanted = p.specs(s)
+    wanted.retain({ o => o.on })
+    for i in 0..p.links.len() {
+        let name = p.links[i].name.clone()
+        if name != again && p.links[i].installation == installation(s, name) && wanted.any({ o => o.name == name }) { continue }
+        say("stopping $name")
+        p.links[i].stop(mut poll)
+        for channel in p.links[i].watches() { p.parked.push((name.clone(), p.links[i].installation.clone(), channel)) }
+    }
+    p.links.retain({ l => (l.due_at() ?? 0) != std.u64.MAX })
+    for o in wanted {
+        if p.at(o.name) is .Some(_) { continue }
+        if o.plugin { std.sys.Fs.make_dir_all("${p.dir}/plugin-data/${o.name}") ?? say("cannot make a folder for the data of ${o.name}") }
+        say("starting ${o.name} (${o.runs})")
+        let l = peek.provider.Link.new(o.name, installation(s, o.name), move o.program.clone(), p.view_only)
+        for w in p.parked { if w.0 == l.name && w.1 == l.installation { l.watch(w.2) } }
+        p.parked.retain({ w => w.0 != l.name })
+        p.links.push(move l)
+    }
+}
+
+/// A connection is gone: close its channels.
+pub fn Plugins.close(mut p: Plugins, channel: u64) {
+    for l in mut p.links { l.close(channel) }
+    p.parked.retain({ w => w.2 != channel })
+}
+
+/// The providers as `/.well-known/peek` names them.
+pub fn Plugins.about(p: Plugins, manager: bool) -> str {
+    let out = "{\"name\":\"screen\"}"
+    for l in p.links {
+        out.push(",{")
+        if l.about is .Some(more) && more.len() > 0 { out.push("$more,") }
+        if l.page.len() > 0 { out.push("\"frame\":true,") }
+        out.push("\"name\":\"${l.name}\"}")
+    }
+    if manager { out.push(",{\"name\":\"plugins\",\"frame\":true}") }
+    "[$out]"
+}
+
+// ------------------------------------------------------------------- the page
+
+/// A member that is JSON already, or null if it is not.
+fn raw(mut w: std.json.Writer, key: str, json: str) { if (try w.field_raw(key, json)) is .Err(_) { w.field_null(key) } }
+
+fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("t", "list")
+    w.key("items")
+    w.begin_array()
+    if !summary { let _ = try w.raw("{\"name\":\"screen\",\"kind\":\"peek's own\",\"on\":true,\"fixed\":true,\"linked\":false,\"description\":\"The screen, keyboard and mouse.\",\"runs\":\"peek\"}") }
+    let s = p.state()
+    let specs = p.specs(s)
+    for o in specs {
+        w.begin_object()
+        w.field_str("name", o.name)
+        w.field_str("kind", o.kind)
+        w.field_str("description", o.description)
+        w.field_bool("on", o.on)
+        w.field_bool("removable", o.kind != "peek's own")
+        w.field_bool("linked", o.linked)
+        let page = false
+        if p.at(o.name) is .Some(i) {
+            let l = p.links[i]
+            page = l.page.len() > 0
+            w.key("status")
+            w.begin_object()
+            w.field_bool("running", l.running())
+            w.field_bool("ready", l.about is .Some(_))
+            w.field_u64("starts", l.starts)
+            if l.ended.len() > 0 { w.field_str("ended", l.ended) } else { w.field_null("ended") }
+            if !summary { raw(mut w, "log", std.json.encode(l.log)) }
+            w.end_object()
+        } else {
+            w.field_null("status")
+        }
+        w.field_bool("page", page)
+        if !summary { w.field_str("runs", o.runs) }
+        if o.kind != "a command" {
+            w.field_str("version", o.version)
+            match find(s.sources, o.name) {
+                .Some(src) => w.field_str("from", src),
+                .None => w.field_null("from"),
+            }
+            if !summary {
+                w.field_bool("data", (std.sys.Fs.list("${p.dir}/plugin-data/${o.name}") ?? []).len() > 0)
+                raw(mut w, "settings", o.settings)
+                raw(mut w, "values", o.values)
+                raw(mut w, "needs", std.json.encode(o.needs))
+            }
+            w.key("missing")
+            w.begin_array()
+            for n in o.needs { if program(n, "") is .None { w.str(n) } }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("remote_install", s.remote_install ?? !p.service)
+    w.field_bool("view_only", p.view_only)
+    if !summary {
+        w.field_str("machine", p.machine)
+        raw(mut w, "kept_data", std.json.encode(p.kept_data(s, specs)))
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The plugins page's requests: a view-only machine only shows.
+fn Plugins.denial(p: Plugins, t: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if t == "list" { return "" }
+    if p.view_only { return "this machine is view-only" }
+    let changes = t == "settings" || t == "remove" || t == "inspect" || t == "install" || t == "update"
+    if changes && !p.remote_install() {
+        return "Installing and changing plugins from a browser is turned off on this machine. On it, `peek plugin remote-install on` turns it on."
+    }
+    ""
+}
+
+test "browser plugin permissions for every action" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for view in [false, true] {
+            let p = Plugins.new("/c", view, "")
+            std.sys.Fs.make_dir_all("/c")?
+            for remote in [false, true] {
+                assert p.set_remote_install(remote) == ""
+                assert p.denial("list") == ""
+                for t in ["on", "restart"] { assert (p.denial(t) != "") == view }
+                for t in ["settings", "remove", "inspect", "install", "update"] {
+                    assert (p.denial(t) != "") == (view || !remote)
+                }
+            }
+        }
+    }
+}
+
+/// Windows does blocking fetch and dependency setup in a supervised copy
+/// of this executable. Only the loop owns the catalog, links and staged ids.
+pub struct Job {
+    priv id: str
+    priv handle: u64
+    priv dir: str
+    priv action: str
+    priv mark: str
+    priv until: u64
+    priv staged: Option<Staged>
+}
+
+pub fn worker(config: str, id: str, cleanup: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, peek.sys.C } {
+    if id.len() != 16 || !std.bytes.of_str(id).all({ c => (c >= 48 && c <= 57) || (c >= 97 && c <= 102) }) { return 1 }
+    let dir = "$config/plugins/$STAGING_DIR/$id"
+    if cleanup { let _ = try std.sys.Fs.remove_tree(dir); return 0 }
+    let input = std.sys.Fs.read_text("$dir/request") ?? return 1
+    let output = ""
+    if input.starts_with("{") {
+        let st = std.json.decode<Staged>(input) ?? return 1
+        if prepare_staged(st) is .Err(e) { output = e }
+    } else {
+        let source = std.json.decode<str>(input) ?? return 1
+        let p = Plugins.new(config, false, "")
+        match p.fetch_into(source, id, 0) {
+            .Ok(st) => { output = std.json.encode(st) },
+            .Err(e) => { output = std.json.encode(e) },
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return 1 }
+    if (try std.sys.Fs.write_atomic("$dir/result", output)) is .Err(_) { return 1 }
+    0
+}
+
+fn Plugins.launch(p: Plugins, mut job: Option<Job>, action: str, mark: str, source: str, staged: Option<Staged>, now: u64) -> str
+    needs { std.sys.Fs, std.sys.Random, peek.win.Win } {
+    let id = if staged is .Some(st) { st.id.clone() } else { std.enc.hex_str(std.sys.Random.bytes(8) ?? return reply(mark, "no random numbers")) }
+    let dir = "${p.dir}/plugins/$STAGING_DIR/$id"
+    let input = if staged is .Some(st) { std.json.encode(st) } else { std.json.encode(source.trim().clone()) }
+    let handle = 0u64
+    if (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) && (try std.sys.Fs.write_atomic("$dir/request", input)) is .Ok(_) {
+        let cmd = peek.win.format_cmdline([p.self_exe.clone(), "--plugin-worker", id.clone()])
+        if std.os.target() is .Windows { handle = peek.win.Win.proc_spawn(cmd, "", "") }
+    }
+    if handle == 0 {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return reply(mark, "cannot start plugin worker")
+    }
+    job = .Some(Job { handle, id, action: action.clone(), mark: mark.clone(), dir, staged: staged.clone(), until: now + 130_000_000_000 })
+    ""
+}
+
+// Old node_modules trees and partial copies can take seconds to delete.
+fn discard_stage(id: str, dir: str) needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows && peek.win.self_exe_path() is .Some(exe) {
+        if peek.win.Win.spawn_detached(peek.win.format_cmdline([exe, "--plugin-cleanup", id.clone()])) != 0 { return }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub fn Job.cancel(j: Job) needs { peek.win.Win, std.sys.Fs } {
+    if std.os.target() is .Windows { peek.win.Win.proc_close(j.handle, 1) }
+    discard_stage(j.id, j.dir)
+}
+
+pub fn Plugins.finish(mut p: Plugins, mut poll: std.sys.Poller, j: Job, now: u64) -> Option<str>
+    needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    if now >= j.until { j.cancel(); return .Some(reply(j.mark, "plugin request timed out")) }
+    if std.os.target() is .Windows {
+        let code = peek.win.Win.proc_poll_exit(j.handle)
+        if code < 0 { return .None }
+        peek.win.Win.proc_close(j.handle, 0)
+        if code != 0 { discard_stage(j.id, j.dir); return .Some(reply(j.mark, "plugin worker failed")) }
+    }
+    let why = p.denial(j.action)
+    if why == "" {
+        let read: Option<str> = try std.sys.Fs.read_text("${j.dir}/result")
+        if read is .Some(output) {
+            if j.staged is .Some(st) {
+                if output == "" { return .Some(p.commit_stage(mut poll, st, j.action, j.mark, now, true)) }
+                why = output
+            } else if (try std.json.decode<Staged>(output)) is .Ok(st) {
+                let _ = p.take_staged("", now)
+                st.until = now + STAGED_FOR_NS
+                let answer = p.describe_staged(st, j.mark)
+                p.staged.push(move st)
+                return .Some(answer)
+            } else { why = std.json.decode<str>(output) ?? "invalid plugin response" }
+        } else { why = "plugin worker failed" }
+    }
+    discard_stage(j.id, j.dir)
+    .Some(reply(j.mark, why))
+}
+
+fn Plugins.commit_stage(mut p: Plugins, mut poll: std.sys.Poller, st: Staged, action: str, mark: str, now: u64, prepared: bool) -> str
+    needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.win.Win } {
+    let target = st.name.clone()
+    let updating = action == "update"
+    if updating && p.at(target) is .Some(i) { p.links[i].stop(mut poll) }
+    let result = if updating { p.update_from_staged(st, now, prepared) } else { p.install_from_staged(st, now, prepared) }
+    if prepared && !((std.sys.Fs.exists("${st.dir}/old") ?? false) && !(std.sys.Fs.exists("${p.dir}/plugins/$target") ?? false)) {
+        discard_stage(st.id, st.dir)
+    }
+    if updating || result is .Ok(_) { p.apply(mut poll, if updating { target } else { "" }) }
+    match result {
+        .Err(e) => reply(mark, e),
+        .Ok(n) => "{\"t\":\"ok\",\"name\":${std.json.encode(n)},\"ref\":$mark}",
+    }
+}
+
+pub fn Plugins.answer(mut p: Plugins, mut poll: std.sys.Poller, mut job: Option<Job>, ask: std.json.Cursor, now: u64) -> str
+    needs { std.sys.ProcSys, std.sys.Process, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C, peek.win.Win } fails { std.json.Bad } {
+    let t = ask.str_or("t", "")?
+    if t == "list" { return p.list(ask.bool_or("summary", false)?) }
+    let mark = if ask.opt_field("ref")? is .Some(r) { std.text.from_utf8_lossy(r.raw()?) } else { "null" }
+    let name = ask.str_or("name", "")?
+    let why = p.denial(t)
+    if why != "" { return reply(mark, why) }
+    if (t == "inspect" || t == "install" || t == "update") && job is .Some(_) { return reply(mark, "plugin request already in progress") }
+    if t == "on" {
+        why = p.set_on(name, ask.bool_or("on", true)?)
+        if why.len() == 0 { p.apply(mut poll, "") }
+    } else if t == "restart" {
+        if p.at(name) is .None { why = "$name is not running" } else { p.apply(mut poll, name) }
+    } else if t == "settings" {
+        why = p.set_values(name, ask.field("values")?)?
+        if why.len() == 0 { p.apply(mut poll, name) }
+    } else if t == "remove" {
+        // Stopped before its files go.
+        if p.at(name) is .Some(i) { p.links[i].stop(mut poll) }
+        why = p.remove(name, ask.bool_or("purge", false)?)
+        p.apply(mut poll, "")
+    } else if t == "inspect" {
+        let from = ask.str_or("source", "")?
+        if std.os.target() is .Windows { return p.launch(mut job, t, mark, from, .None, now) }
+        match p.fetch(from, now) {
+            .Err(e) => { why = e },
+            .Ok(st) => {
+                let reply = p.describe_staged(st, mark)
+                p.staged.push(move st)
+                return reply
+            },
+        }
+    } else if t == "install" || t == "update" {
+        let id = ask.str_or("id", "")?
+        match p.take_staged(id, now) {
+            .None => { why = "look at it again first: that was a while ago" },
+            .Some(st) => {
+                if std.os.target() is .Windows { return p.launch(mut job, t, mark, "", .Some(st), now) }
+                return p.commit_stage(mut poll, st, t, mark, now, false)
+            },
+        }
+    } else {
+        why = "the plugins page does not know that"
+    }
+    reply(mark, why)
+}
+
+fn reply(mark: str, why: str) -> str {
+    if why.len() == 0 { "{\"t\":\"ok\",\"ref\":$mark}" } else { "{\"t\":\"error\",\"ref\":$mark,\"why\":${std.json.encode(why)}}" }
+}
+
+test "names a provider may have" {
+    for yes in ["a", "my-files2", "my-procs"] { assert name_ok(yes) }
+    for no in ["", "A", "a b", "vitals", "power", "files", "processes", "plugins", "../x", "abcdefghijklmnopqrstuvwxyz0123456"] { assert !name_ok(no) }
+}
+
+priv fn on_now(p: Plugins) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    let s = p.state()
+    for o in p.specs(s) { if o.on { out.push("${o.name} ") } }
+    out
+}
+
+test "plugins are found, turned off, set and removed" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let p = Plugins.new("/c", false, "DESK")
+        std.sys.Fs.make_dir_all("/c/plugins/notes")?
+        std.sys.Fs.make_dir_all("/shared")?
+        std.sys.Fs.make_dir_all("/else/web")?
+        std.sys.Fs.write("/c/plugins/notes/run.sh", [])?
+        std.sys.Fs.write_atomic("/c/plugins/notes/$MANIFEST", "{\"name\":\"notes\",\"run\":[\"run.sh\",\"/run.sh\"],\"settings\":{\"dirs\":{\"kind\":\"folders\",\"default\":[]},\"loud\":{\"kind\":\"switch\",\"default\":false}}}")?
+        // An installed plugin with a missing runtime remains manageable.
+        assert p.specs(p.state()).any({ o => o.name == "notes" })
+        std.sys.Fs.write_atomic("/c/plugins/notes/$MANIFEST", "{\"name\":\"notes\",\"run\":[\"./run.sh\"],\"settings\":{\"dirs\":{\"kind\":\"folders\",\"default\":[]},\"loud\":{\"kind\":\"switch\",\"default\":false}}}")?
+        std.sys.Fs.write("/else/web/run", [])?
+        std.sys.Fs.write_atomic("/else/web/$MANIFEST", "{\"name\":\"web\",\"run\":[\"./run\"],\"on_by_default\":false}")?
+        assert p.add_command("jobs", ["node", "a b.js"]) == "" && p.add_command("power", ["x"]) != "" && p.add_command("notes", ["x"]) != ""
+        assert p.link("/else/web") == "" && p.link("/else") != ""
+        assert on_now(p) == "vitals jobs notes "
+        assert p.set_on("web", true) == "" && p.set_on("jobs", false) == "" && p.set_on("none", true) != ""
+        assert on_now(p) == "vitals notes web "
+        assert installation(p.state(), "jobs") != "original" && installation(p.state(), "notes") == "original"
+
+        assert p.set_values("notes", std.json.Cursor.new("{\"dirs\":[\"/none\"]}"))? == "dirs: /none is no folder on this machine"
+        assert p.set_values("notes", std.json.Cursor.new("{\"loud\":1}"))? == "loud: on or off"
+        assert p.set_values("notes", std.json.Cursor.new("{\"dirs\":[\" /shared\"],\"x\":1}"))? == ""
+        let env = ""
+        let s = p.state()
+    for o in p.specs(s) { if o.name == "notes" { env = o.program.env[0].1.clone() } }
+        assert env == "{\"dirs\":[\"/shared\"],\"loud\":false}"
+        let list = std.json.Cursor.new(p.list(false))
+        assert list.field("items")?.index(6)?.field("values")?.field("dirs")?.index(0)?.as_str()? == "/shared"
+        assert p.set_values("files", std.json.Cursor.new("{\"folders\":[\"/shared\"]}"))? == ""
+        assert p.set_values("processes", std.json.Cursor.new("{\"end_any\":true}"))? == ""
+
+        assert p.remove("web", false) == "" && std.sys.Fs.exists("/else/web/run")? && p.remove("vitals", false) != "" && p.remove("../plugins", false) != ""
+        assert p.remove("notes", false) == "" && !std.sys.Fs.exists("/c/plugins/notes")? && p.remove("jobs", false) == ""
+        assert find(p.state().settings, "notes") is .None
+        assert on_now(p) == "vitals " && read_commands("/c").len() == 0
+    }
+}
+
+test "plugins can be fetched, installed, updated and remote-install toggled" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.SystemProcess, std.os.Libc, peek.sys.C } {
+        let p = Plugins.new("/c", false, "DESK")
+        assert p.remote_install()
+        assert p.set_remote_install(false) == "" && !p.remote_install()
+        assert p.set_remote_install(true) == "" && p.remote_install()
+        assert npm_spec_ok("@peek/files@1.0.0") && !npm_spec_ok("-bad") && !npm_spec_ok("../x")
+        for bad in ["@bad","@/bad","a/b","A","a@","a@^1","a@1@2"] { assert !npm_spec_ok(bad) }
+        assert git_url_ok("https://github.com/user/repo.git") && !git_url_ok("http://evil/repo") && !git_url_ok("https://a b")
+        std.sys.Fs.make_dir_all("/src/hello")?
+        for skip in [".git", "target"] {
+            std.sys.Fs.make_dir_all("/src/hello/nested/$skip")?
+            std.sys.write_text("/src/hello/nested/$skip/file", "ignored")?
+        }
+        std.sys.Fs.write("/src/hello/run.sh", b"#!/bin/sh\n")?
+        std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.0.0\",\"description\":\"hi\",\"run\":[\"./run.sh\"]}")?
+        std.sys.write_text("/src/hello/run me", "ok")?
+        std.sys.write_text("/src/hello/$MANIFEST", r#"{"name":"hello","run":["./run me","two words"]}"#)?
+        assert p.add("/src/hello", 1000) == .Ok("hello")
+        assert std.sys.Fs.exists("/c/plugins/hello/$MANIFEST")?
+        for skip in [".git", "target"] { assert !std.sys.Fs.exists("/c/plugins/hello/nested/$skip")? }
+        assert on_now(p).contains("hello")
+        // Update picks up version 1.1.0 from the recorded source folder.
+        std.sys.Fs.write_atomic("/src/hello/$MANIFEST", "{\"name\":\"hello\",\"version\":\"1.1.0\",\"description\":\"hi2\",\"run\":[\"./run.sh\"]}")?
+        assert p.update_plugin("hello", .None, 2000) == .Ok("hello")
+        let ver = ""
+        for o in p.specs(p.state()) { if o.name == "hello" { ver = o.version.clone() } }
+        assert ver == "1.1.0"
+        let s = p.state()
+        put(mut s.settings, "hello", r#"{"gone":42,"changed":true,"keep":"hello"}"#)
+        assert p.save(s) == ""
+        std.sys.write_text("/src/hello/$MANIFEST", r#"{"name":"hello","run":["./run.sh"],"on_by_default":false,"settings":{"changed":{"default":""},"keep":{"default":""}}}"#)?
+        assert p.update_plugin("hello", .None, 3000) == .Ok("hello")
+        assert p.enabled("hello")
+        assert find(p.state().settings, "hello") == .Some(r#"{"keep":"hello"}"#)
+    }
+}
+
+test "purge removes retained data but refuses to delete a linked source" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+        let p = Plugins.new("/c", false, "DESK")
+        let source = "/c/plugin-data/jobs/source"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text("$source/run", "fixture")?
+        std.sys.write_text("$source/$MANIFEST", r#"{"name":"jobs","run":["./run"]}"#)?
+        assert p.link(source).contains("inside")
+        // A link created by an older host must also be safe at purge time.
+        let state = p.state()
+        put(mut state.links, "jobs", source)
+        assert p.save(state) == ""
+        assert p.remove("jobs", true).contains("linked source")
+        assert std.sys.Fs.exists("$source/run")?
+        assert p.remove("jobs", false) == "" && std.sys.Fs.exists("$source/run")?
+        std.sys.Fs.make_dir_all("/c/plugin-data/other")?
+        std.sys.write_text("/c/plugin-data/other/test", "fixture")?
+        assert p.kept_data(p.state(), p.specs(p.state())) == ["jobs", "other"]
+        assert std.json.Cursor.new(p.list(true)).opt_field("kept_data")? is .None
+        assert p.remove("other", true) == "" && !std.sys.Fs.exists("/c/plugin-data/other")?
+        assert p.remove("../jobs", true) != ""
+    }
+}
+
+test "plugin update prefers a supplied source but never replaces linked or built-in plugins" {
+    let state = State { off: [], on: [], settings: [], sources: [("jobs", "old")], links: [("linked", "/src")], installations: [] }
+    assert update_source("jobs", .None, state) == .Ok("old")
+    assert update_source("jobs", .Some("new"), state) == .Ok("new")
+    assert update_source("other", .None, state) is .Err(_)
+    assert update_source("other", .Some("new"), state) == .Ok("new")
+    assert update_source("linked", .Some("new"), state) is .Err(_)
+    assert update_source("files", .Some("new"), state) is .Err(_)
+}
+
+test "inspection validates manifest defaults and link checks required programs" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Random.Fixed, std.sys.SystemProcess, std.os.Libc, peek.sys.C } {
+        let p = Plugins.new("/c", false, "")
+        std.sys.Fs.make_dir_all("/source")?
+        std.sys.write_text("/source/run", "ok")?
+        for field in [r#""settings":{"x":{"kind":"switch","default":"yes"}}"#, r#""settings":{"x":{}}"#, r#""needs":[1]"#, r#""version":"12345678901234567890123456789012345678901234567890123456789012345""#] {
+            std.sys.write_text("/source/$MANIFEST", "{\"name\":\"demo\",\"run\":[\"./run\"],$field}")?
+            assert p.fetch("/source", 1) is .Err(_)
+        }
+        std.sys.write_text("/source/$MANIFEST", r#"{"name":"demo","run":["./run"],"needs":["absent"]}"#)?
+        assert p.fetch("/source", 1) is .Ok(_)
+        assert p.link("/source").contains("absent")
+    }
+}
+
+test "text settings count Unicode scalars and invalid saved values fall back" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for _ in 0..1000u64 { text.push("界") }
+        let value = std.json.Cursor.new(std.json.encode("${text}x"))
+        assert check_setting("message", std.json.Cursor.new("{}"), value)? == .Ok(std.json.encode(text))
+        assert own_values(r#"{"x":{"kind":"switch","default":false}}"#, r#"{"x":"yes"}"#) == r#"{"x":false}"#
+    }
+}
+
+test "service catalog refuses browser installs until an administrator enables them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = Plugins.new("/service", false, "")
+        p.service = true
+        assert !p.remote_install() && p.denial("install") != "" && p.denial("settings") != ""
+        assert p.set_remote_install(true) == "" && p.denial("install") == ""
+        p.view_only = true
+        assert p.denial("install") != ""
+    }
+}

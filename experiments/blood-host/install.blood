@@ -1,0 +1,831 @@
+/// `peek install` and `peek uninstall`, matching src/install.rs: copy this
+/// executable to a fixed place and start it with the graphical session via a
+/// systemd user unit (Linux), or a logon task or service (Windows).
+///
+/// Names, folders and command lines are the Rust host's, so that installing
+/// over one of its installs takes that over, flags and pairings included.
+namespace peek.install
+
+const SERVICE: str = "peek"
+
+pub fn service_exe() -> Option<str> needs { std.sys.Env } {
+    let root = env_path("ProgramFiles") ?? return .None
+    .Some("$root\\peek\\peek.exe")
+}
+
+fn env_path(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? return .None
+    if v.len() > 0 { .Some(v) } else { .None }
+}
+
+fn home() -> Result<str, str> needs { std.sys.Env } {
+    match env_path("HOME") {
+        .Some(h) => .Ok(h),
+        .None => .Err("HOME is not set"),
+    }
+}
+
+/// Installed executable path:
+/// - Linux: $XDG_DATA_HOME/peek/peek, or ~/.local/share/peek/peek.
+/// - Windows: %LOCALAPPDATA%\Programs\peek\peek.exe.
+pub fn installed_exe() -> Result<str, str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let local = match env_path("LOCALAPPDATA") {
+            .Some(d) => d,
+            .None => match env_path("USERPROFILE") {
+                .Some(u) => "$u\\AppData\\Local",
+                .None => return .Err("LOCALAPPDATA is not set"),
+            },
+        }
+        return .Ok(peek.win.install_binary_path(local))
+    }
+    let data = match env_path("XDG_DATA_HOME") {
+        .Some(d) => d,
+        .None => match home() {
+            .Ok(h) => "$h/.local/share",
+            .Err(e) => return .Err(e),
+        },
+    }
+    .Ok("$data/$SERVICE/$SERVICE")
+}
+
+/// $XDG_CONFIG_HOME/systemd/user/peek.service, or under ~/.config.
+pub fn unit_path() -> Result<str, str> needs { std.sys.Env } {
+    let cfg = match env_path("XDG_CONFIG_HOME") {
+        .Some(c) => c,
+        .None => match home() {
+            .Ok(h) => "$h/.config",
+            .Err(e) => return .Err(e),
+        },
+    }
+    .Ok("$cfg/systemd/user/$SERVICE.service")
+}
+
+fn println(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn join_words(words: Vec<str>, sep: str) -> str {
+    let out = ""
+    for w in words {
+        if out.len() > 0 { out.push(sep) }
+        out.push(w)
+    }
+    out
+}
+
+fn systemctl(args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let full: Vec<str> = ["--user"]
+    for a in args { full.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: full,
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(_) => return .Err("could not run systemctl"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("`systemctl --user ${join_words(args, " ")}` failed")
+    }
+    .Ok(())
+}
+
+fn is_plain_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 45 || b == 95 || b == 46 || b == 47 || b == 61 || b == 58
+        || b == 44 || b == 64 || b == 43
+}
+
+/// One argument on a systemd ExecStart line.
+pub fn quote(arg: str) -> str {
+    let plain = arg.len() > 0
+    if plain {
+        for i in 0..arg.len() { if !is_plain_byte(arg.byte(i)) { plain = false } }
+    }
+    if plain { return arg.clone() }
+    let out = "\""
+    for c in arg.chars() {
+        if c == 92 { out.push("\\\\") }
+        else if c == 34 { out.push("\\\"") }
+        else if c == 37 { out.push("%%") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The words of a systemd ExecStart value, undoing `quote`.
+pub fn unquote(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quoted = false
+    let any = false
+    let esc = false
+    let pct = false
+    for c in line.chars() {
+        if esc {
+            word.push_scalar(c)
+            esc = false
+            continue
+        }
+        if pct {
+            pct = false
+            if c == 37 { continue }
+        }
+        if c == 34 {
+            quoted = !quoted
+            any = true
+        } else if c == 92 && quoted {
+            esc = true
+        } else if c == 37 {
+            word.push_scalar(37)
+            pct = true
+        } else if !quoted && (c == 32 || c == 9 || c == 13 || c == 10) {
+            if any || word.len() > 0 {
+                words.push(word.clone())
+                word = ""
+            }
+            any = false
+        } else {
+            word.push_scalar(c)
+        }
+    }
+    if any || word.len() > 0 { words.push(word) }
+    words
+}
+
+/// The flags on the ExecStart line of the unit installed now, if any.
+pub fn installed_flags(unit: str) -> Vec<str> {
+    for line in unit.lines() {
+        if line.starts_with("ExecStart=") {
+            let words = unquote(line[10..])
+            let out: Vec<str> = []
+            for i in 1..words.len() { out.push(words[i].clone()) }
+            return out
+        }
+    }
+    []
+}
+
+/// The systemd user unit text for `target` with `service_args`.
+pub fn render_unit(target: str, service_args: Vec<str>) -> str {
+    let parts: Vec<str> = [quote(target)]
+    for a in service_args { parts.push(quote(a)) }
+    let exec = join_words(parts, " ")
+    "# Written by `$SERVICE install`; run it again to change, `$SERVICE uninstall` to remove.\n[Unit]\nDescription=$SERVICE remote desktop host\nPartOf=graphical-session.target\nAfter=graphical-session.target\nRequisite=graphical-session.target\n\n[Service]\nExecStart=$exec\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=graphical-session.target\n"
+}
+
+/// Copy `from` to `to` with mode 0755, removing any stale file at `to` first.
+pub fn copy_executable(from: str, to: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, peek.sys.C } {
+    let bytes = match try std.sys.Fs.read(from) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("cannot read $from"),
+    }
+    let _ = try std.sys.Fs.remove(to)
+    if std.os.target() is .Windows {
+        if (try std.sys.Fs.write(to, bytes)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(to)
+            return .Err("cannot write $to")
+        }
+        return .Ok(())
+    }
+    if std.os.target() is .Linux {
+        let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o755) {
+            .Ok(f) => f,
+            .Err(_) => return .Err("cannot create $to"),
+        }
+        let wrote = try std.sys.Fs.write_all(fd, bytes)
+        let closed = try std.sys.Fs.close(move fd)
+        if wrote is .Err(_) || closed is .Err(_) {
+            let _ = try std.sys.Fs.remove(to)
+            return .Err("cannot write $to")
+        }
+        let _ = try peek.sys.chmod(to, 0o755)
+    }
+    .Ok(())
+}
+
+fn dir_of(path: str) -> str {
+    if std.os.target() is .Windows {
+        let sep: u64 = 0
+        let has = false
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if b == 92 || b == 47 { sep = i; has = true }
+        }
+        return if has { path[..sep].clone() } else { "." }
+    }
+    (try std.path.parent(path)).ok() ?? "."
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ra = (try std.sys.Fs.resolve(a)).ok() ?? a.clone()
+    let rb = (try std.sys.Fs.resolve(b)).ok() ?? b.clone()
+    if std.os.target() is .Windows {
+        return std.text.ascii_lower_str(ra) == std.text.ascii_lower_str(rb)
+    }
+    ra == rb
+}
+
+// -EncodedCommand takes UTF-16LE. Only base64 JSON is interpolated,
+// never user-supplied PowerShell source or a writable .ps1.
+fn base64(data: [u8]) -> str {
+    let out = Vec.zeroed_u8(((data.len() + 2) / 3) * 4)
+    let _ = std.enc.base64_encode_into(data, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// The script without indents and comments: Windows limits a command line.
+fn tight(script: str) -> str {
+    let out: Vec<str> = []
+    for line in script.split("\n") {
+        let text = line.trim().clone()
+        if text.len() > 0 && !text.starts_with("#") { out.push(text) }
+    }
+    join_words(out, "\n")
+}
+
+fn ps_params(script: str, json: str) -> str {
+    let prefix = r#"$c = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"#
+    let suffix = r#"')) | ConvertFrom-Json"#
+    let bytes = std.bytes.Bytes.new()
+    for unit in peek.win.utf16_units("$prefix${base64(json)}$suffix\n${tight(script)}") { bytes.push_u16_le(unit) }
+    "-NoProfile -NonInteractive -EncodedCommand ${base64(bytes)}"
+}
+
+fn ps_result(code: i32, detail: str) -> Result<(), str> {
+    if code == -1223 { return .Err("administrator rights were declined; nothing was changed") }
+    if code < 0 { return .Err("cannot start or wait for PowerShell (Windows error ${0 - code})") }
+    if code != 0 { return .Err("PowerShell installer failed (exit code $code): $detail") }
+    .Ok(())
+}
+
+fn run_ps(script: str, config: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, peek.win.Win } {
+    let dir = match peek.update.temp_dir() {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let output = "$dir\\error.txt"
+    let json = "{\"output\":${std.json.encode(output)},\"plan\":$config}"
+    let params = ps_params(script, json)
+    if params.len() > 32000 {
+        let _ = try std.sys.Fs.remove(dir)
+        return .Err("installer arguments are too long for Windows")
+    }
+    if peek.win.Win.is_elevated() == 0 {
+        println("Windows will ask for administrator rights for peek autostart and firewall changes.")
+    }
+    let code = peek.win.Win.elevate_ps(params)
+    let detail = (try std.sys.Fs.read_text(output)).ok() ?? ""
+    let _ = try std.sys.Fs.remove(output)
+    let _ = try std.sys.Fs.remove(dir)
+    ps_result(code, detail)
+}
+
+test "elevation distinguishes cancellation, launch errors and installer errors" {
+    assert base64("abc") == "YWJj" && base64("a") == "YQ=="
+    assert !ps_params("exit 0", "O'Brien & café").contains("O'Brien")
+    assert ps_result(-1223, "") is .Err(e) && e.contains("declined")
+    assert ps_result(-2, "") is .Err(e) && e.contains("error 2")
+    assert ps_result(1, "bad task") is .Err(e) && e.contains("bad task")
+    assert ps_result(0, "") is .Ok(())
+}
+
+@derive(std.Json)
+struct Plan {
+    service: bool = false
+    exe: str
+    source: str
+    user: str
+    caller: u64
+    remove: bool
+    reuse: bool
+    saved: str
+    arguments: str
+    legacy: str
+    /// The command line the kept flags were read from, as it was.
+    live: str = ""
+    port: u16
+    tailscale: bool
+}
+
+// Use the caller's paths and identity even when UAC uses another account.
+// Never pass flags through cmd.exe, Invoke-Expression or the PS parser.
+const SCRIPT: str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $env:PSModulePath = "$PSHOME\Modules"
+    $env:Path = [Environment]::SystemDirectory
+    $p = $c.plan
+    $name = 'peek'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $program = [Environment]::GetFolderPath('ProgramFiles') + '\peek'
+    $machine = [Environment]::GetFolderPath('CommonApplicationData') + '\peek'
+    $profileDir = [Environment]::GetFolderPath('ApplicationData') + '\peek'
+    $image = "$program\peek.exe"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='peek'"
+    $service = $p.service -and !$p.remove
+    $exe = if ($service) { $image } else { $p.exe }
+    $prefix = ('"{0}" --service --log "{1}\peek.log"' -f $image,$machine)
+    $bin = "$prefix $($p.legacy)".TrimEnd()
+    if ($svc -and (!(($svc.PathName + " ").StartsWith($prefix + " ")) -or $svc.StartName -ne 'LocalSystem')) {
+        throw 'Existing service is not ours'
+    }
+    if ($svc -and $p.reuse -and $svc.PathName -cne $bin -and $svc.PathName -cne $p.live) { throw 'Cannot verify service flags' }
+    function Plain($path) {
+        if ([IO.File]::GetAttributes($path) -band 1024) { throw "Redirected path $path" }
+    }
+    # Whether only administrators could have written here. Rust's installer
+    # left its folders so, with other rights to read than ours.
+    function AdminOnly($acl) {
+        $sid = [Security.Principal.SecurityIdentifier]
+        $admin = 'S-1-5-18','S-1-5-32-544','S-1-3-0','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        if ($acl.GetOwner($sid).Value -notin $admin[0..1]) { return $false }
+        foreach ($rule in $acl.GetAccessRules($true,$true,$sid)) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $admin -and
+                ([int]$rule.FileSystemRights -band 0x500D0156)) { return $false }
+        }
+        $true
+    }
+    function Protect($path,$extra) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$extra",'Access,Owner')
+        [void][IO.Directory]::CreateDirectory($path,$acl)
+        Plain $path
+        if (AdminOnly ([IO.Directory]::GetAccessControl($path))) { [IO.Directory]::SetAccessControl($path,$acl) }
+        $actual = [IO.Directory]::GetAccessControl($path)
+        if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
+            !$actual.AreAccessRulesProtected -or $actual.GetSecurityDescriptorSddlForm('Access').Replace('D:PAI','D:P') -ne $acl.GetSecurityDescriptorSddlForm('Access')) {
+            throw "Unsafe permissions on $path"
+        }
+    }
+    if ($service -or $svc) {
+        if ($p.exe -ne ([Environment]::GetFolderPath('LocalApplicationData') + '\Programs\peek\peek.exe')) { throw 'Unexpected task path' }
+        if ($me.Name -ne $p.user) { throw 'Use the same administrator account for elevation' }
+        Protect $program '(A;OICI;0x1200a9;;;BU)'
+        Protect $machine ''
+    }
+    # CreateNew under the destination ACL. Do not import source permissions,
+    # alternate streams, or links into an executable or identity file.
+    function FreshCopy($from,$to) {
+        $r = [IO.File]::OpenRead($from)
+        try {
+            $w = [IO.File]::Open($to,'CreateNew','Write')
+            try { $r.CopyTo($w) } finally { $w.Dispose() }
+        } finally { $r.Dispose() }
+    }
+    function Identity($src,$dst) {
+        if (![IO.File]::Exists("$src\host-id")) { return }
+        Plain $src
+        Plain $dst
+        foreach ($item in 'token','host-id','clients.json') {
+            $from = "$src\$item"
+            $to = "$dst\$item"
+            if ([IO.File]::Exists($from)) {
+                Plain $from
+                $tmp = "$dst\$([guid]::NewGuid()).tmp"
+                FreshCopy $from $tmp
+                [IO.File]::Delete($to)
+                [IO.File]::Move($tmp,$to)
+            } else { [IO.File]::Delete($to) }
+        }
+    }
+    # One live copy. A browser unpaired in one must not return with the other.
+    function DropIdentity($dir,$kept) {
+        if (![IO.File]::Exists("$kept\host-id") -or ![IO.Directory]::Exists($dir)) { return }
+        Plain $dir
+        foreach ($item in 'clients.json','token','host-id') { [IO.File]::Delete("$dir\$item") }
+    }
+    function RemoveService {
+        if ((Invoke-CimMethod -InputObject $svc -MethodName Delete).ReturnValue) { throw 'Cannot delete service' }
+        foreach ($f in 'peek.exe','peek.old.exe','peek.prev.exe','peek.new.exe','install-flags.txt') {
+            $path = "$program\$f"
+            if ($f -eq 'peek.exe' -and $p.source -eq $path) {
+                [IO.File]::Move($path,"$program\$([guid]::NewGuid()).old")
+            } else { [IO.File]::Delete($path) }
+        }
+        DropIdentity $machine $profileDir
+    }
+    # After a failure, start what this PC had before.
+    function Restore {
+        if ($newSvc) {
+            Stop-Service -Name $name -ErrorAction SilentlyContinue
+            $made = Get-CimInstance Win32_Service -Filter "Name='peek'"
+            if ($made) { [void](Invoke-CimMethod -InputObject $made -MethodName Delete) }
+        }
+        if ($svcWas -and (Get-Service $name -ErrorAction SilentlyContinue)) {
+            if ($newTask) { Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue }
+            Start-Service $name
+        } elseif ($taskWas -or $newTask) {
+            Enable-ScheduledTask -TaskName $name -TaskPath '\' | Out-Null
+            Start-ScheduledTask -TaskName $name -TaskPath '\'
+        }
+        if ($wall) {
+            Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+            New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -Profile Any @wall | Out-Null
+        }
+    }
+    $dir = [IO.Path]::GetDirectoryName($exe)
+    $flags = [IO.Path]::Combine($dir, 'install-flags.txt')
+    $old = [IO.Path]::Combine($dir, 'peek.old.exe')
+    $new = [IO.Path]::Combine($dir, 'peek.new.exe')
+    $task = Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $name }
+    if ($task) {
+        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $p.exe) {
+            throw 'The existing task does not belong to this peek installation.'
+        }
+        if ($p.reuse -and $task.Actions[0].Arguments -cne $p.arguments -and
+            $task.Actions[0].Arguments -cne $p.legacy -and $task.Actions[0].Arguments -cne $p.live) {
+            throw 'Cannot verify saved flags. Supply flags or use install --defaults.'
+        }
+    }
+    if ([IO.Directory]::Exists($dir) -and
+        ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Refusing to modify a redirected installation folder.'
+    }
+    if (!$p.remove) {
+        [void][IO.Directory]::CreateDirectory($dir)
+        if ($p.source -ne $exe) {
+            [IO.File]::Delete($new)
+            FreshCopy $p.source $new
+        }
+    }
+    if ($svc) {
+        $svcWas = $svc.State -ne 'Stopped'
+        Stop-Service -Name $name
+        (Get-Service $name).WaitForStatus('Stopped','00:00:30')
+    }
+    if ($task) {
+        $taskWas = $task.State -ne 'Disabled'
+        $task | Disable-ScheduledTask | Out-Null
+        $task | Stop-ScheduledTask
+    }
+    # The task detaches. Only stop instances at our exact path, never the caller.
+    Get-Process -Name $name -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -ne $p.caller -and $_.Path -eq $p.exe } |
+        ForEach-Object {
+            # Providers end with their host, perhaps just now.
+            if (!$_.HasExited) { try { $_.Kill() } catch {} }
+            if (!$_.WaitForExit(10000)) { throw 'Timed out stopping peek.' }
+        }
+    if ($service -and !$svc) { Identity $profileDir $machine }
+    if ($svc -and !$service) {
+        if (!$p.remove -or [IO.File]::Exists("$machine\host-id")) {
+            $acl = New-Object Security.AccessControl.DirectorySecurity
+            $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$($me.User.Value))",'Access')
+            [void][IO.Directory]::CreateDirectory($profileDir,$acl)
+            Plain $profileDir
+            [IO.Directory]::SetAccessControl($profileDir,$acl)
+            Identity $machine $profileDir
+        }
+        if ($p.remove) { RemoveService }
+    }
+    if ($task -and $p.remove) { $task | Unregister-ScheduledTask -Confirm:$false }
+    if ($p.remove -and [IO.Directory]::Exists($dir)) {
+        foreach ($file in @($flags, $old, $new, [IO.Path]::Combine($dir, 'peek.prev.exe'))) {
+            [IO.File]::Delete($file)
+        }
+        if ([IO.File]::Exists($exe)) {
+            try { [IO.File]::Delete($exe) } catch { [IO.File]::Move($exe, $old) }
+        }
+    } elseif (!$p.remove -and $p.source -ne $exe) {
+        [IO.File]::Delete($old)
+        if ([IO.File]::Exists($exe)) { [IO.File]::Move($exe, $old) }
+        try { [IO.File]::Move($new, $exe) }
+        catch {
+            if ([IO.File]::Exists($old)) { [IO.File]::Move($old, $exe) }
+            throw
+        }
+    }
+    # Rust's rule has only the display name in common with ours.
+    $rule = Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue |
+        Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -in $p.exe,$image } | Select-Object -First 1
+    if ($rule) {
+        $wall = @{
+            Program = ($rule | Get-NetFirewallApplicationFilter).Program
+            LocalPort = ($rule | Get-NetFirewallPortFilter).LocalPort
+            RemoteAddress = ($rule | Get-NetFirewallAddressFilter).RemoteAddress
+        }
+    }
+    # Every rule for our own copy goes, the block rules too: Windows adds those
+    # when nobody answers its prompt, and they win over an allow rule.
+    Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Program -in $p.exe,$image } |
+        Get-NetFirewallRule | Remove-NetFirewallRule
+    # Old netsh installs had no program filter. Another program's rule of the
+    # same name stays.
+    foreach ($rule in @(Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
+        if ($rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') { continue }
+        $for = ($rule | Get-NetFirewallApplicationFilter).Program
+        if ($for -eq 'Any' -and $rule.Profile -eq 'Private') {
+            $rule | Remove-NetFirewallRule
+        }
+    }
+    if (!$p.remove) {
+        $remote = if ($p.tailscale) { @('100.64.0.0/10', 'fd7a:115c:a1e0::/48') }
+            else { @('LocalSubnet', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16') }
+        New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Program $exe -Protocol TCP -LocalPort $p.port -Profile Any -RemoteAddress $remote | Out-Null
+        [IO.File]::Delete($flags)
+        $stream = [IO.File]::Open($flags, 'CreateNew', 'Write')
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($p.saved)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        if ($service) {
+            if ($svc) {
+                $argsMap = @{PathName=$bin;StartMode='Automatic'}
+                if ((Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments $argsMap).ReturnValue) { throw 'Cannot change service' }
+            } else {
+                New-Service -Name $name -BinaryPathName $bin -StartupType Automatic | Out-Null
+                $newSvc = $true
+            }
+            & "$env:SystemRoot\System32\sc.exe" failure $name reset= 86400 actions= restart/2000/restart/5000/restart/30000 | Out-Null
+            if ($LASTEXITCODE) { throw 'Cannot set recovery' }
+            Start-Service $name
+            $done = $true
+            if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }
+            DropIdentity $profileDir $machine
+        } else {
+            $action = New-ScheduledTaskAction -Execute $exe -Argument $p.arguments
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $p.user
+            $principal = New-ScheduledTaskPrincipal -UserId $p.user -LogonType Interactive -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+            Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+            $newTask = !$task
+            if ($svc) { RemoveService }
+            Start-ScheduledTask -TaskName $name -TaskPath '\'
+        }
+    }
+    # Else PowerShell exits with 1 when the last lookup found nothing.
+    exit 0
+} catch {
+    $why = $_.Exception.Message
+    if (!$done -and !$p.remove -and ($svcWas -or $taskWas -or $newSvc -or $newTask)) {
+        try { Restore } catch { $why += ". Could not put back what ran before: $($_.Exception.Message)" }
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($why)
+    $stream = [IO.File]::Open($c.output, 'CreateNew', 'Write')
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    exit 1
+}
+"#
+
+/// Prints the command line of what is installed, in base64, or nothing.
+const LIVE: str = r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+$line = if ($c.service) { (Get-CimInstance Win32_Service -Filter "Name='peek'").PathName }
+    else { (Get-ScheduledTask -TaskName 'peek' -TaskPath '\').Actions[0].Arguments }
+[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$line)))
+"#
+
+/// The command line of the service, or the arguments of the logon task,
+/// installed now. Reading it needs no administrator rights.
+fn live_command(service: bool) -> Option<str> needs { std.sys.Env, peek.win.Win } {
+    let root = env_path("SystemRoot") ?? return .None
+    let shell = "$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    let out = peek.update.tool_output("${peek.win.format_cmdline([shell])} ${ps_params(LIVE, "{\"service\":$service}")}", 30000).ok() ?? return .None
+    let bytes = (try std.enc.base64_decode_vec(out, std.enc.Base64.Standard)).ok() ?? return .None
+    let line = std.bytes.to_str(bytes) ?? return .None
+    if line.len() > 0 { .Some(line.clone()) } else { .None }
+}
+
+/// The host flags in a command line that an installer wrote, this one or
+/// Rust's: what follows `--service --log FILE` or `--detach --log FILE`.
+fn live_flags(line: str, service: bool) -> Option<Vec<str>> {
+    let words = peek.win.split_cmdline(line)
+    let at = if service { 1u64 } else { 0u64 }
+    let mode = if service { "--service" } else { "--detach" }
+    if words.len() < at + 3 || words[at] != mode || words[at + 1] != "--log" { return .None }
+    let out: Vec<str> = []
+    for i in at + 3..words.len() { out.push(words[i].clone()) }
+    .Some(out)
+}
+
+test "flags are kept from the service and the logon task that Rust installs" {
+    let service = "\"C:\\Program Files\\peek\\peek.exe\" --service --log \"C:\\ProgramData\\peek\\peek.log\""
+    assert live_flags(service, true) is .Some(none) && none.is_empty()
+    assert live_flags("$service --view-only --port 9000", true) == .Some(["--view-only", "--port", "9000"])
+    let task = "--detach --log \"C:\\Users\\A B\\AppData\\Roaming\\peek\\peek.log\""
+    assert live_flags(task, false) is .Some(bare) && bare.is_empty()
+    assert live_flags("$task --no-token --web \"https://a.example\"", false) == .Some(["--no-token", "--web", "https://a.example"])
+    // Our own, and anything else is not guessed at.
+    assert live_flags("--detach --log D:\\peek.log --fps 30", false) == .Some(["--fps", "30"])
+    for other in ["", "--view-only", "--log x --detach", "--detach --log"] { assert live_flags(other, false) is .None }
+    assert live_flags(task, true) is .None && live_flags(service, false) is .None
+}
+
+fn windows(exe: str, service: bool, remove: bool, reuse: bool, live: str, flags: Vec<str>, port: u16, tailscale: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, peek.win.Win } {
+    let source = peek.win.self_exe_path() ?? return .Err("cannot find the running executable")
+    let user = env_path("USERNAME") ?? return .Err("USERNAME is not set")
+    if env_path("USERDOMAIN") is .Some(domain) { user = "$domain\\$user" }
+    let app = env_path("APPDATA") ?? return .Err("APPDATA is not set")
+    let plan = match make_plan(exe, source, user, app, std.sys.Process.pid().to_u64(), remove, reuse, flags, port, tailscale) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    plan.service = service
+    plan.live = live.clone()
+    run_ps(SCRIPT, std.json.encode(plan))
+}
+
+fn make_plan(exe: str, source: str, user: str, app: str, caller: u64, remove: bool, reuse: bool, flags: Vec<str>, port: u16, tailscale: bool) -> Result<Plan, str> {
+    let words: Vec<str> = []
+    let saved: Vec<str> = []
+    for flag in flags { saved.push(quote(flag)); words.push(flag.clone()) }
+    // Quoted whatever it is, as Rust's installer writes it and reads it back.
+    let arguments = "--detach --log \"$app\\peek\\peek.log\""
+    for word in words { arguments.push(" ${peek.win.format_cmdline([word.clone()])}") }
+    if !remove && (arguments.contains(r#"$(Arg"#) || exe.contains(r#"$(Arg"#)) {
+        return .Err("task parameters cannot contain Task Scheduler substitutions")
+    }
+    if !remove && (arguments.contains("%") || exe.contains("%") || arguments.contains("\r") || arguments.contains("\n")) {
+        return .Err("task paths and arguments cannot contain environment substitutions (%) or line breaks")
+    }
+    .Ok(Plan { exe: exe.clone(), source: source.clone(), user: user.clone(), caller, remove, reuse,
+        saved: join_words(saved, " "), arguments, legacy: peek.win.format_cmdline(flags), port, tailscale })
+}
+
+test "installer keeps flags literal across task and elevation boundaries" {
+    let args: Vec<str> = ["--client", "D:\\O'Brien\\東京 & \"hi\"\\", "--view-only"]
+    let exe = peek.win.install_binary_path("D:\\A B")
+    let .Ok(p) = make_plan(exe, "D:\\source.exe", "A B", "D:\\A B", 7, false, true, args, 9182, false) else { assert false; return }
+    assert unquote(p.saved) == args
+    assert p.arguments == "--detach --log \"D:\\A B\\peek\\peek.log\" ${peek.win.format_cmdline(args)}"
+    assert make_plan(exe, "", "", "D:\\A", 7, false, false, [], 9182, false) is .Ok(bare) && bare.arguments == "--detach --log \"D:\\A\\peek\\peek.log\""
+    assert live_flags(p.arguments, false) == .Some(args)
+    let params = ps_params(SCRIPT, std.json.encode(p))
+    assert params.len() < 30000 && !params.contains("O'Brien")
+    assert tight("  a 'b  c'\n\n    # note\n  }") == "a 'b  c'\n}"
+    assert SCRIPT.contains("-RunLevel Highest") && SCRIPT.contains("-Profile Any") && SCRIPT.contains(r#"-LocalPort $p.port"#)
+    assert make_plan(exe, "", "", "", 7, false, false, ["%PATH%"], 9182, false) is .Err(_)
+}
+
+/// Install `peek` as a systemd user service (Linux) or Windows logon task
+/// + private-network firewall rule. With `.None`, keeps the flags of the last
+/// install (re-validating them with `check`).
+pub fn install(mode: Option<bool>, service_args: Option<Vec<str>>, check: (Vec<str>) -> Result<(u16, bool, bool), str>) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } {
+    if std.os.target() is .Windows {
+        let target = match installed_exe() {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let machine = service_exe() ?? return .Err("ProgramFiles is not set")
+        let installed = peek.win.Win.has_service()
+        if installed < 0 { return .Err("cannot query peek service") }
+        let service = mode ?? (installed == 1 && service_args is .None)
+        let previous = if installed == 1 { machine.clone() } else { target.clone() }
+        let path = "${dir_of(previous)}\\install-flags.txt"
+        let live = ""
+        let flags = match service_args {
+            .Some(list) => list.clone(),
+            // What runs now says it best: Rust's installer saves no flags,
+            // and leaves ours behind when it takes over.
+            .None => if live_command(installed == 1) is .Some(line) && live_flags(line, installed == 1) is .Some(found) {
+                live = line
+                found
+            } else {
+                if (try std.sys.Fs.exists(path)).ok() ?? false {
+                    let text = (try std.sys.Fs.read_text(path)).ok() ?? return .Err("cannot read $path")
+                    unquote(text.trim())
+                } else { [] }
+            },
+        }
+        let (port, tailscale, client) = match check(flags) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$e. Supply new flags or use install --defaults"),
+        }
+        // Before the old host stops: the service would refuse it at start.
+        if service && client { return .Err("the service uses the client built into it: leave out --client") }
+        if windows(target, service, false, service_args is .None, live, flags, port, tailscale) is .Err(e) { return .Err(e) }
+        if service { println("$SERVICE runs as SYSTEM from $machine on port $port. Trusted viewers can reach sign-in, lock and UAC desktops.") }
+        else { println("$SERVICE now starts at logon from $target on port $port.") }
+        println("Flags: ${peek.win.format_cmdline(flags)}")
+        return .Ok(())
+    }
+    let path = match unit_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let kept = service_args is .None
+    let flags: Vec<str> = match service_args {
+        .Some(list) => list.clone(),
+        .None => {
+            let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            let old = installed_flags(existing)
+            if check(old) is .Err(e) {
+                return .Err("the flags of the last install (${join_words(old, " ")}) no longer work: $e.\nGive new ones after `$SERVICE install`, or `$SERVICE install --defaults` for none")
+            }
+            old
+        },
+    }
+    let source = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => return .Err("cannot find the running executable"),
+    }
+    let target = match installed_exe() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let dir = dir_of(target)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Err("cannot create $dir")
+    }
+    if !same_file(source, target) {
+        // Copy beside it and rename over it: a running peek keeps its
+        // old inode, which writing directly onto it would fail on (ETXTBSY).
+        let staged = "$dir/.$SERVICE.new"
+        if copy_executable(source, staged) is .Err(e) { return .Err("cannot copy $SERVICE to $dir: $e") }
+        if (try std.sys.Fs.rename(staged, target)) is .Err(_) {
+            let _ = try std.sys.Fs.remove(staged)
+            return .Err("cannot place $target")
+        }
+    }
+    let unit = render_unit(target, flags)
+    let unit_dir = dir_of(path)
+    if (try std.sys.Fs.make_dir_all(unit_dir)) is .Err(_) {
+        return .Err("cannot create $unit_dir")
+    }
+    if (try std.sys.write_text(path, unit)) is .Err(_) {
+        return .Err("cannot write $path")
+    }
+    if systemctl(["daemon-reload"]) is .Err(e) { return .Err(e) }
+    if systemctl(["enable", SERVICE]) is .Err(e) { return .Err(e) }
+    if systemctl(["restart", SERVICE]) is .Err(e) { return .Err(e) }
+
+    println("$SERVICE now starts with the graphical session, from $target.")
+    let quoted: Vec<str> = []
+    for a in flags { quoted.push(quote(a)) }
+    let shown = join_words(quoted, " ")
+    if flags.len() == 0 {
+        println("It runs with no flags.")
+    } else if kept {
+        println("It runs with the flags of the last install: $shown")
+    } else {
+        println("It runs with: $shown")
+    }
+    println("`journalctl --user -u $SERVICE` shows its output. Run `$SERVICE install` again after updating $SERVICE:")
+    println("it keeps these flags. Flags after it replace them, and `$SERVICE install --defaults` drops them.")
+    .Ok(())
+}
+
+/// Remove the systemd unit / Windows logon task and installed binary. Returns
+/// false when nothing was installed.
+pub fn uninstall() -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, peek.win.Win } {
+    if std.os.target() is .Windows {
+        let target = match installed_exe() {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        if peek.win.Win.has_service() == 0 && !((try std.sys.Fs.exists(target)).ok() ?? true) {
+            let root = env_path("SystemRoot") ?? return .Err("SystemRoot is not set")
+            let query = std.sys.Command {
+                program: "$root\\System32\\schtasks.exe", args: ["/Query", "/TN", SERVICE],
+                cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 15_000_000_000,
+            }
+            let out = (try std.sys.Process.run_status(query)).ok() ?? return .Err("cannot query the peek task")
+            if out.status is .Code { code: 1 } { return .Ok(false) }
+        }
+        if windows(target, false, true, false, "", [], 0, false) is .Err(e) { return .Err(e) }
+        println("Removed $SERVICE autostart, firewall rule and installed images.")
+        return .Ok(true)
+    }
+    let path = match unit_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let target = match installed_exe() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let has_unit = (try std.sys.Fs.exists(path)).ok() ?? false
+    let has_target = (try std.sys.Fs.exists(target)).ok() ?? false
+    if !has_unit && !has_target { return .Ok(false) }
+    if has_unit {
+        let _ = systemctl(["disable", "--now", SERVICE])
+        if (try std.sys.Fs.remove(path)) is .Err(_) { return .Err("cannot remove $path") }
+        let _ = systemctl(["daemon-reload"])
+    }
+    if has_target {
+        if (try std.sys.Fs.remove(target)) is .Err(_) { return .Err("cannot remove $target") }
+        let prev = "$target.prev"
+        if (try std.sys.Fs.exists(prev)).ok() ?? false { let _ = try std.sys.Fs.remove(prev) }
+        let _ = try std.sys.Fs.remove(dir_of(target))
+    }
+    println("Removed the $SERVICE service and $target.")
+    .Ok(true)
+}
+
+test "unit flags survive a round trip through quote and unquote" {
+    let flags: Vec<str> = ["--view-only", "--port", "9321", "--client", "/tmp/a b/café/dist", "--web", "100%\\\"x"]
+    let unit = render_unit("/home/u/.local/share/peek/peek", flags)
+    assert installed_flags(unit) == flags
+    assert installed_flags("[Service]\nExecStart=%h/.local/bin/peek\n").len() == 0
+    assert installed_flags("").len() == 0
+    // The unit that Rust's `peek install` writes.
+    let rust = "# Written by `peek install`; run it again to change, `peek uninstall` to remove.\n[Unit]\nDescription=peek remote desktop host\n\n[Service]\nExecStart=/home/u/.local/share/peek/peek --no-token --log \"/tmp/a b/peek.log\" --fps 30\nRestart=on-failure\n"
+    assert installed_flags(rust) == ["--no-token", "--log", "/tmp/a b/peek.log", "--fps", "30"]
+}
