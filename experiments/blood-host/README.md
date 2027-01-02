@@ -260,7 +260,7 @@ The Windows updater requires a Blood build identifying itself as
 Use `PEEK_UPDATE_URL` with a Blood release directory containing
 `version.json`, `SHA256SUMS` and `peek-win32-x64.exe`.
 
-Build the static encoders once with `python scripts/win-codecs.py` before
+Build the static VP8 encoder once with `python scripts/win-codecs.py` before
 running Blood on Windows. [WINDOWS.md](WINDOWS.md) covers the tools,
 notices and Media Foundation fallback. The first-run results below predate
 this change.

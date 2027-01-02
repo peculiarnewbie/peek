@@ -1,4 +1,4 @@
-"""Build static x64 encoder libraries with the same clang as Blood. No installs."""
+"""Build the static x64 VP8 encoder library with the same clang as Blood. No installs."""
 import concurrent.futures
 import hashlib
 import os
@@ -33,9 +33,9 @@ def build(name, root, sources, headers):
     def compile_one(source):
         obj = objects / (str(source.relative_to(root)).replace('\\', '_') + '.obj')
         if source.suffix == '.asm':
-            cmd = ['../nasm-2.16.03/nasm.exe', '-f', 'win64']
+            cmd = [Path('nasm-2.16.03/nasm.exe').absolute(), '-f', 'win64']
         else:
-            cmd = ['clang', '-O3', '-c', '-I.', '-Ic/include', '-ffunction-sections',
+            cmd = ['clang', '-O3', '-c', '-I.', '-ffunction-sections',
                    '-fdata-sections', '-D_CRT_SECURE_NO_WARNINGS']
             for suffix, flag in [('_avx2', '-mavx2'), ('_sse4', '-msse4.1'), ('_ssse3', '-mssse3')]:
                 if suffix in source.stem:
@@ -50,13 +50,7 @@ def build(name, root, sources, headers):
 
 
 def prepare():
-    webp = Path('libwebp-1.6.0')
-    brotli = Path('brotli-1.2.0')
     vpx = Path('libvpx-1.16.0')
-    fetch('https://codeload.github.com/webmproject/libwebp/tar.gz/refs/tags/v1.6.0',
-          '93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136')
-    fetch('https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.2.0',
-          '816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec')
     fetch('https://codeload.github.com/webmproject/libvpx/tar.gz/refs/tags/v1.16.0',
           '7a479a3c66b9f5d5542a4c6a1b7d3768a983b1e5c14c60a9396edc9b649e015c')
     fetch('https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip',
@@ -76,11 +70,7 @@ def prepare():
     files = (vpx / 'libvpx_srcs.txt').read_text().splitlines()
     build('vpx', vpx, [vpx / f for f in files if f.endswith(('.c', '.asm'))
                        and not f.endswith('x86_abi_support.asm')], 'vpx')
-    build('webp', webp, [src for d in ['src/enc', 'src/dsp', 'src/utils', 'sharpyuv']
-                         for src in (webp / d).glob('*.c')], 'src/webp')
-    build('brotli', brotli, [*(brotli / 'c/enc').glob('*.c'), *(brotli / 'c/common').glob('*.c')],
-          'c/include/brotli')
-    notices = [webp / 'COPYING', webp / 'PATENTS', brotli / 'LICENSE', vpx / 'LICENSE', vpx / 'PATENTS']
+    notices = [vpx / 'LICENSE', vpx / 'PATENTS']
     text = '\n'.join(f'{f}\n{f.read_text(encoding="utf-8")}' for f in notices)
     asm = vpx / 'third_party/x86inc/x86inc.asm'
     text += f'\n{asm}\n' + asm.read_text(encoding='utf-8').split('\n\n', 1)[0] + '\n'

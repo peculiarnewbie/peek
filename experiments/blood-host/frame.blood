@@ -285,10 +285,10 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
     // What is to stay gets the slower encoder, for its better rounding.
     let quick = if p.refine || p.webp_lossy { Option<u64>.None } else { shared.for_quality(p.quality) }
     let tables = table_key(p)
-    // Like Rust, split large Windows WebP rectangles across the pool.
+    // Split large WebP rectangles across the pool.
     // Each rectangle is encoded on one thread, even a screen-sized one.
     let do_coalesce = !v.strip || p.webp_lossy || !flat.contains(true)
-    let parallel = if p.webp_lossy { std.os.target() is .Windows } else { v.strip }
+    let parallel = p.webp_lossy || v.strip
     let split_tall: u64 = if parallel { CHUNK_TILES * ((p.factor + 1) / 2) } else { 0 }
     let lossy_spans = merge_spans(lossy, s.cols, s.rows, do_coalesce, split_tall)
     for r in lossy_spans {
@@ -884,6 +884,48 @@ test "moving photos use lossy WebP when the viewer asks for it" {
         let m = b.bytes.view_of()
         assert m[16] == FORMATS && m[17 + 8] == FMT_WEBP && m[17 + 13..17 + 17] == b"RIFF"
         assert (try image.decode(m[17 + 13..17 + 13 + std.bytes.load_u32_le(m, 17 + 9).to_u64()], image.Caps {})) is .Ok(_)
+    }
+}
+
+test "a tall moving photo is split into lossy WebP pieces that cover it" {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
+        let (w, h) = (130u64, 1100u64)
+        let s = peek.screen.Screen.new(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                s.own[at] = (20 + y / 5).to_u8()
+                s.own[at + 1] = (30 + x).to_u8()
+                s.own[at + 2] = (240 - y / 5).to_u8()
+            }
+        }
+        // Heights in tiles: four rows a piece, and eight at quarter size.
+        for (factor, tall) in [(1u64, 256u64), (2, 256), (4, 512)] {
+            let shared = Shared.new()
+            let video = peek.video.Stream.new()
+            let p = peek.link.Params { quality: 70, full_chroma: false, refine: false, soft: factor > 1, lossless: false, webp_lossy: true, factor }
+            let b = build(s, s.own, plain(s), p, peek.link.View { webp: true }, mut shared, mut video, 1)
+            let m = b.bytes.view_of()
+            let pieces = up(h, tall)
+            assert std.bytes.load_u16_le(m, 9).to_u64() == pieces
+            let at = HEADER
+            for i in 0..pieces {
+                let high = std.num.min(tall, h - i * tall)
+                assert std.bytes.load_u16_le(m, at) == 0 && std.bytes.load_u16_le(m, at + 2).to_u64() == i * tall
+                assert std.bytes.load_u16_le(m, at + 4).to_u64() == w && std.bytes.load_u16_le(m, at + 6).to_u64() == high
+                assert m[at + 8] == FMT_WEBP
+                let size = std.bytes.load_u32_le(m, at + 9).to_u64()
+                let back = image.decode(m[at + 13..at + 13 + size], image.Caps {})?
+                let (bw, bh) = (back.w.to_u64(), back.h.to_u64())
+                assert bw == up(w, factor) && bh == up(high, factor)
+                // Each piece holds its own part of the picture.
+                let blue = back.pixels[(bh / 2 * bw + bw / 2) * 4 + 2].to_i64()
+                let want = (20 + (i * tall + high / 2) / 5).to_i64()
+                assert blue - want <= 8 && want - blue <= 8
+                at += 13 + size
+            }
+            assert at == m.len()
+        }
     }
 }
 

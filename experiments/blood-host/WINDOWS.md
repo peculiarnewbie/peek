@@ -17,9 +17,9 @@ Stop what you start by its PID, not by name.
 
 ## Tools
 
-- Blood **0.0.28**, not newer: the workspaces pin it, and blood-web is
-  pinned to a commit that goes with it. Blood's `tools/install/install.ps1`
-  takes `-Version 0.0.28`. Read it before running it.
+- Blood **0.0.30** for `experiments/blood-host` (`blood-app` still pins
+  0.0.28). Blood's `tools/install/install.ps1` takes `-Version 0.0.30`.
+  Read it before running it.
 - LLVM with `clang.exe`, `lld-link.exe` and `wasm-ld.exe`
   (`winget install LLVM.LLVM`).
 - Visual Studio Build Tools: C++ desktop workload and a Windows SDK.
@@ -58,8 +58,8 @@ Copy that folder over and run its `bootstrap.ps1`, which needs only
 The x64 codec build uses Python 3.12, Git for Windows (standard install),
 Windows tar and LLVM (clang, llvm-lib). It downloads SHA-256 pinned sources
 from the upstream GitHub archives, plus temporary NASM and MSYS2 make tools.
-It builds libwebp 1.6.0 and libvpx 1.16.0 (BSD-3-Clause, ISC assembly macros) and Brotli 1.2.0
-(MIT) under ignored `vendor/`. Ship `vendor/CODECS.txt` with the executable.
+It builds only libvpx 1.16.0 (BSD-3-Clause, ISC assembly macros) under ignored
+`vendor/`: WebP and Brotli are written in Blood. Ship `vendor/CODECS.txt` with the executable.
 No codec DLLs or separate installs are needed on the viewer or host.
 
 ## Run
