@@ -1,7 +1,7 @@
 # peek's host in Blood
 
 An experimental protocol 4 host written in [Blood](https://github.com/anomalyco/blood)
-0.0.28. It embeds the [Blood browser client](../blood-app/web/README.md).
+0.0.30. It embeds the [Blood browser client](../blood-app/web/README.md).
 It supports Linux (Wayland `wlr-screencopy` on niri, sway and others)
 and has a Windows implementation (DXGI Desktop Duplication + GDI fallback, `SendInput`,
 Win32 clipboard, native vitals/power/files/processes, logon task + firewall

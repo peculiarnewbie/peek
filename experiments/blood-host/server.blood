@@ -188,7 +188,7 @@ fn Server.accept(mut s: Server, listener: i32, now: u64) needs { std.sys.Net, st
 }
 
 /// Take in what a connection sent.
-fn Server.read(mut s: Server, i: u64, now: u64) needs { std.sys.Net } {
+fn Server.read(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.os.Libc } {
     if s.clients[i].inbox.len() == 0 && s.clients[i].pending is .None { s.clients[i].waiting_since = now }
     let f = std.os.from_raw(s.clients[i].fd)
     let got = try std.sys.Net.recv_upto(f, mut s.clients[i].inbox, 65536)
