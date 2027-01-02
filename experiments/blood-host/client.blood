@@ -61,9 +61,9 @@ pub struct Client {
     video: peek.video.Stream
     /// Consecutive moving frames per tile, for hot-region video detection.
     hot_streak: Vec<u8>
-    /// Active smoothed hot-region bounding box and consecutive quiet-frame count.
+    /// The region the open stream covers, and when most of it last moved.
     hot_box: Option<peek.frame.Span> = .None
-    hot_miss: u8 = 0
+    hot_at: u64 = 0
     /// The screen the lists below are about.
     w: u64 = 0
     h: u64 = 0
@@ -164,10 +164,14 @@ pub struct Upload {
 }
 
 pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
+    // However the viewer came, over a socket or the service's screen pipe,
+    // no frame waits for an encoder to start.
+    let video = peek.video.Stream.new()
+    video.nonblocking_open = true
     Client {
         fd, ip, heard_at: now, waiting_since: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
         link: peek.link.Link.new(peek.link.View {}, now), shared: peek.frame.Shared.new(),
-        video: peek.video.Stream.new(), hot_streak: [],
+        video: move video, hot_streak: [],
         dirty: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
     }
 }
@@ -176,7 +180,6 @@ pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
 pub fn Client.close_video(mut c: Client) needs { peek.video.Codec } {
     c.video.stop()
     c.hot_box = .None
-    c.hot_miss = 0
 }
 
 /// A socket is open: a viewer's, or that of a provider's page.
@@ -530,80 +533,95 @@ fn detect_hot_region(s: peek.screen.Screen, px: [u8], streak: Vec<u8>) -> Option
     .Some(peek.frame.Span { x: c0, y: r0, w: c1 - c0, h: r1 - r0 })
 }
 
-/// Smooth the hot-region box across frames so small 1-tile contractions or
-/// brief quiet frames inside a video player keep emitting cheap P-frames
-/// instead of reopening the encoder and sending a full IDR keyframe.
-fn smooth_hot_region(
-    s: peek.screen.Screen,
-    px: [u8],
-    dirty: Vec<bool>,
-    streak: Vec<u8>,
-    active: bool,
-    mut prev: Option<peek.frame.Span>,
-    mut miss: u8,
-) -> Option<peek.frame.Span> {
-    let raw = detect_hot_region(s, px, streak)
-    if !active || prev is .None {
-        miss = 0
-        prev = raw
+/// How long an open stream outlives its region's motion. Closing costs a new
+/// encoder and a whole key frame, and a 24 fps video shares a 60 fps screen
+/// with frames that leave it alone.
+const VIDEO_IDLE: u64 = 250 * MS
+
+fn Client.video_idle(c: Client, now: u64) -> bool { !c.video.active() || c.hot_box is .None || now > c.hot_at + VIDEO_IDLE }
+
+/// The region to send as video in a frame that changes `dirty`, if any. The
+/// open stream keeps its region while that still moves, or moved a moment
+/// ago: a pause, a cursor elsewhere or a smaller motion inside it is no
+/// reason to start over.
+fn Client.hot_region(mut c: Client, s: peek.screen.Screen, px: [u8], dirty: Vec<bool>, now: u64) -> Option<peek.frame.Span> needs { peek.video.Codec } {
+    let held: Option<peek.frame.Span> = if c.video.active() { c.hot_box } else { .None }
+    let area: u64 = 0
+    let moved: u64 = 0
+    if held is .Some(old) {
+        area = old.w * old.h
+        for ty in old.y..old.y + old.h {
+            for tx in old.x..old.x + old.w { if dirty[ty * s.cols + tx] { moved += 1 } }
+        }
+    }
+    let used = held is .Some(_) && moved * 100 >= area * 40
+    for t in 0..dirty.len() {
+        if dirty[t] {
+            if c.hot_streak[t] < 255 { c.hot_streak[t] += 1 }
+        } else if used || !(held is .Some(old) && old.has(t, s.cols)) {
+            c.hot_streak[t] = 0
+        }
+    }
+    let raw = detect_hot_region(s, px, c.hot_streak)
+    let old = held ?? {
+        c.close_video()
+        c.hot_box = raw
+        c.hot_at = now
         return raw
     }
-    let old = prev ?? return raw
-    match raw {
-        .Some(next) => {
-            miss = 0
-            let inside = next.x >= old.x && next.y >= old.y && next.x + next.w <= old.x + old.w && next.y + next.h <= old.y + old.h
-            if inside {
-                let hot_in: u64 = 0
-                for ty in old.y..old.y + old.h {
-                    for tx in old.x..old.x + old.w {
-                        if streak[ty * s.cols + tx] >= HOT_STREAK { hot_in += 1 }
-                    }
-                }
-                if hot_in * 100 >= old.w * old.h * 40 {
-                    return .Some(old)
-                }
-                prev = .Some(next)
-                return .Some(next)
+    if raw is .Some(next) {
+        // Grow to the union when motion spreads past the edge. Streaks kept
+        // through a pause do not count, or a video that was moved would take
+        // in all between its two places.
+        let x0 = std.num.min(old.x, next.x)
+        let y0 = std.num.min(old.y, next.y)
+        let x1 = std.num.max(old.x + old.w, next.x + next.w)
+        let y1 = std.num.max(old.y + old.h, next.y + next.h)
+        let grown = peek.frame.Span { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        let overlaps = next.x < old.x + old.w && old.x < next.x + next.w && next.y < old.y + old.h && old.y < next.y + next.h
+        if overlaps && grown != old {
+            let hot_in: u64 = 0
+            for t in 0..dirty.len() { if dirty[t] && c.hot_streak[t] >= HOT_STREAK && grown.has(t, s.cols) { hot_in += 1 } }
+            if hot_in * 100 >= grown.w * grown.h * 50 {
+                c.hot_box = .Some(grown)
+                c.hot_at = now
+                return .Some(grown)
             }
-            // Grow to union if the new box overlaps the active one, preventing jitter.
-            let overlaps = next.x < old.x + old.w && old.x < next.x + next.w && next.y < old.y + old.h && old.y < next.y + next.h
-            if overlaps {
-                let x0 = std.num.min(old.x, next.x)
-                let y0 = std.num.min(old.y, next.y)
-                let x1 = std.num.max(old.x + old.w, next.x + next.w)
-                let y1 = std.num.max(old.y + old.h, next.y + next.h)
-                let grown = peek.frame.Span { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-                let hot_in: u64 = 0
-                for ty in grown.y..grown.y + grown.h {
-                    for tx in grown.x..grown.x + grown.w {
-                        if streak[ty * s.cols + tx] >= HOT_STREAK { hot_in += 1 }
-                    }
-                }
-                if hot_in * 100 >= grown.w * grown.h * 50 {
-                    prev = .Some(grown)
-                    return .Some(grown)
-                }
-            }
-            prev = .Some(next)
-            .Some(next)
-        },
-        .None => {
-            let dirty_in: u64 = 0
-            for ty in old.y..old.y + old.h {
-                for tx in old.x..old.x + old.w {
-                    if dirty[ty * s.cols + tx] { dirty_in += 1 }
-                }
-            }
-            if dirty_in >= 2 && miss < 2 {
-                miss += 1
-                return .Some(old)
-            }
-            prev = .None
-            miss = 0
-            .None
-        },
+        }
     }
+    // Text that took the video's place does not count as its motion.
+    if used && !mostly_flat(s, px, dirty, old, moved) { c.hot_at = now }
+    if !c.video_idle(now) {
+        // A lone tile is cheaper, and sharper, by itself.
+        return if moved >= 2 { .Some(old) } else { .None }
+    }
+    // Look again at what moves now, without the streaks kept for the old region.
+    for t in 0..dirty.len() { if !dirty[t] { c.hot_streak[t] = 0 } }
+    let fresh = detect_hot_region(s, px, c.hot_streak)
+    if fresh != .Some(old) { c.close_video() }
+    c.hot_box = fresh
+    c.hot_at = now
+    fresh
+}
+
+/// Whether most of the `moved` changed tiles inside `r` look like text or plain UI.
+fn mostly_flat(s: peek.screen.Screen, px: [u8], dirty: Vec<bool>, r: peek.frame.Span, moved: u64) -> bool {
+    let samples = std.num.min(moved, 8)
+    let seen: u64 = 0
+    let taken: u64 = 0
+    let flat: u64 = 0
+    for ty in r.y..r.y + r.h {
+        for tx in r.x..r.x + r.w {
+            let t = ty * s.cols + tx
+            if !dirty[t] { continue }
+            if taken < samples && seen == taken * moved / samples {
+                taken += 1
+                if peek.frame.looks_flat(s, px, t) { flat += 1 }
+            }
+            seen += 1
+        }
+    }
+    flat * 2 > samples
 }
 
 /// Build the next frame owed to this viewer, if one is due: what changed, or
@@ -652,8 +670,13 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
         tiles = move ready
         count = n
         pass = .Refine
-        c.close_video()
-        for st in mut c.hot_streak { st = 0 }
+        // Sharpening elsewhere leaves a playing video alone.
+        let inside = false
+        if c.hot_box is .Some(r) { for t in 0..total { if tiles[t] && r.has(t, s.cols) { inside = true } } }
+        if inside || c.video_idle(now) {
+            c.close_video()
+            for st in mut c.hot_streak { st = 0 }
+        }
     }
     let p = c.link.params(pass, count, total)
     let work = peek.frame.Work { moves: std.mem.take(mut c.moves), hits: [], tiles: move tiles, hashes: Vec.filled(total, 0u64), video_bps: c.link.bps }
@@ -661,22 +684,8 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
     if view.cache && (pass != .Fresh || c.shared.which(view) == 1) { c.recall(s, px, mut work) }
     if pass == .Moving && view.video > 0 && work.moves.len() == 0 {
         if c.hot_streak.len() != total { c.hot_streak = Vec.filled(total, 0u8) }
-        for t in 0..total {
-            if work.tiles[t] {
-                if c.hot_streak[t] < 255 { c.hot_streak[t] += 1 }
-            } else {
-                c.hot_streak[t] = 0
-            }
-        }
-        if smooth_hot_region(s, px, work.tiles, c.hot_streak, c.video.active(), mut c.hot_box, mut c.hot_miss) is .Some(vr) {
-            work.video_rect = .Some(vr)
-            for ty in vr.y..vr.y + vr.h {
-                for tx in vr.x..vr.x + vr.w { work.tiles[ty * s.cols + tx] = false }
-            }
-        } else {
-            c.close_video()
-        }
-    } else if pass == .Moving {
+        work.video_rect = c.hot_region(s, px, work.tiles, now)
+    } else if pass == .Moving && (view.video == 0 || c.video_idle(now)) {
         for st in mut c.hot_streak { st = 0 }
         c.close_video()
     }
@@ -715,17 +724,21 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
     }
     c.link.seq = c.link.seq.wrapping_add(1)
     let built = peek.frame.build(s, px, work, p, view, mut c.shared, mut c.video, c.link.seq)
+    c.link.note_video(built.video, c.video.reopens, built.webp)
+    c.video.reopens = 0
+    let over: Option<peek.frame.Span> = if built.video is .Some(_) { work.video_rect } else { .None }
 
     if pass == .Moving { c.carry(s, work, before, now) }
     for t in 0..total {
-        let touched = work.tiles[t] || built.lossy[t] || (work.video_rect is .Some(vr) && t / s.cols >= vr.y && t / s.cols < vr.y + vr.h && t % s.cols >= vr.x && t % s.cols < vr.x + vr.w)
+        let touched = work.tiles[t] || built.lossy[t] || (over is .Some(vr) && vr.has(t, s.cols))
         if touched {
             c.lossy[t] = built.lossy[t] && !p.refine
             c.exact[t] = !built.lossy[t]
             if c.lossy[t] && pass == .Moving { c.moved_at[t] = now }
         }
     }
-    for op in work.hits { c.lossy[op.tile] = false }
+    // The video is drawn over what was recalled under it.
+    for op in work.hits { if !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
     if pass != .Refine {
         for d in mut c.dirty { d = false }
         c.canvas = .Some(s.generation)
@@ -856,6 +869,7 @@ const MS: u64 = 1_000_000
 priv fn test_client() -> Client {
     let c = Client.new(3, .V4(std.sys.Ipv4Addr.UNSPECIFIED), 0)
     c.live = true
+    c.video.nonblocking_open = false // so that what a frame holds is certain
     c.link.view = peek.link.View { copy: true, cache: true, palette: true, lossless: true, strip: true }
     c
 }
@@ -1061,6 +1075,143 @@ test "sustained moving photo region switches to VP8/H.264 video with hysteresis 
             for t in 0..20u64 { assert !c.lossy[t] }
             c.close_video()
         }
+    }
+}
+
+/// Change the top left `cols` by 3 tiles of a screen 5 tiles wide, as a video would.
+priv fn play(mut s: peek.screen.Screen, step: u64, cols: u64) {
+    for ch in mut s.changed { ch = false }
+    for ty in 0..3u64 {
+        for tx in 0..cols {
+            photo(mut s, ty * 5 + tx, step * 7)
+            s.changed[ty * 5 + tx] = true
+        }
+    }
+    s.generation += 1
+}
+
+priv fn only(mut s: peek.screen.Screen, t: u64, step: u64) {
+    for ch in mut s.changed { ch = false }
+    photo(mut s, t, step * 11)
+    s.changed[t] = true
+    s.generation += 1
+}
+
+test "an open stream outlives frames that leave its region alone, and ends when the motion does" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
+        let t0 = std.sys.Clock.now() - 5_000 * MS
+        let s = peek.screen.Screen.new(320, 256)
+        for t in 0..20u64 { photo(mut s, t, 1) }
+        s.generation = 1
+        let c = test_client()
+        c.link.view.video = 1
+        c.link.view.webp = true
+        c.link.view.quality = 0
+        c.link.view.soft = true
+        assert c.next_frame(s, s.own, 0, t0)
+        drawn(mut c, t0 + MS)
+        let at = t0
+        let id: u16 = 0
+        // Every other frame is a cursor in the far corner.
+        for step in 1..40u64 {
+            at = t0 + step * 20 * MS
+            if step > 3 && step % 2 == 0 { only(mut s, 19, step) } else { play(mut s, step, if step > 3 && step % 3 == 0 { 2 } else { 4 }) }
+            c.note(s, s.generation - 1)
+            assert c.next_frame(s, s.own, 0, at)
+            drawn(mut c, at + MS)
+            if id == 0 && c.video.active() { id = c.video.stream_id }
+            if id != 0 { assert c.video.active() && c.video.stream_id == id }
+        }
+        assert id != 0 && c.link.diag.video_keys == 1 && c.link.diag.video_reopens == 0 && c.link.diag.video_frames > 15
+        // Only the cursor goes on: the encoder is let go, and the video's last
+        // picture is still owed a sharp one.
+        for step in 40..60u64 {
+            at = t0 + step * 20 * MS
+            only(mut s, 19, step)
+            c.note(s, s.generation - 1)
+            if c.next_frame(s, s.own, 0, at) { drawn(mut c, at + MS) }
+        }
+        assert !c.video.active()
+        let later = std.sys.Clock.now() + 600 * MS
+        assert c.next_frame(s, s.own, 0, later)
+        for t in 0..20u64 { assert !c.lossy[t] }
+        // It plays again: that is a reopen.
+        for step in 60..66u64 {
+            at = later + (step - 59) * 20 * MS
+            drawn(mut c, at - MS)
+            play(mut s, step, 4)
+            c.note(s, s.generation - 1)
+            assert c.next_frame(s, s.own, 0, at)
+        }
+        assert c.video.active() && c.link.diag.video_reopens == 1 && c.link.diag.video_keys == 2
+        c.close_video()
+    }
+}
+
+test "a video that moves takes its stream along, without what lies between" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
+        let t0 = std.sys.Clock.now() - 5_000 * MS
+        let s = peek.screen.Screen.new(960, 192) // 15x3 tiles
+        for t in 0..45u64 { photo(mut s, t, 1) }
+        s.generation = 1
+        let c = test_client()
+        c.link.view.video = 1
+        c.link.view.webp = true
+        assert c.next_frame(s, s.own, 0, t0)
+        drawn(mut c, t0 + MS)
+        for step in 1..50u64 {
+            let at = t0 + step * 20 * MS
+            let left = if step < 15 { 0u64 } else { 8 }
+            for t in 0..45u64 {
+                s.changed[t] = t % 15 >= left && t % 15 < left + 6
+                if s.changed[t] { photo(mut s, t, step * 7) }
+            }
+            s.generation += 1
+            c.note(s, s.generation - 1)
+            assert c.next_frame(s, s.own, 0, at)
+            drawn(mut c, at + MS)
+            if step == 14 { assert c.hot_box == .Some(peek.frame.Span { x: 0, y: 0, w: 6, h: 3 }) }
+            if c.hot_box is .Some(r) { assert r.w == 6 }
+        }
+        assert c.video.active() && c.hot_box == .Some(peek.frame.Span { x: 8, y: 0, w: 6, h: 3 })
+        assert c.link.diag.video_reopens == 1 && c.link.diag.video_keys == 2
+        c.close_video()
+    }
+}
+
+@target(os: "windows")
+test "no frame waits for an encoder to open, whichever way the viewer came" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec, peek.win.Win } {
+        let s = peek.screen.Screen.new(320, 256)
+        for t in 0..20u64 { photo(mut s, t, 1) }
+        s.generation = 1
+        let c = Client.new(-1, .V4(std.sys.Ipv4Addr.UNSPECIFIED), 0)
+        c.live = true
+        c.link.view = peek.link.View { copy: true, palette: true, lossless: true, strip: true, webp: true, video: 2 }
+        assert c.next_frame(s, s.own, 0, std.sys.Clock.now())
+        drawn(mut c, std.sys.Clock.now())
+        let longest: u64 = 0
+        let waited = false
+        for step in 1..400u64 {
+            peek.win.Win.sleep_ms(8)
+            play(mut s, step, 4)
+            // A tile of the region that did not change, while tiles stand in.
+            if step == 4 { s.changed[0] = false }
+            c.note(s, s.generation - 1)
+            let now = std.sys.Clock.now()
+            assert c.next_frame(s, s.own, 0, now)
+            let took = std.sys.Clock.now() - now
+            if c.video.opening {
+                waited = true
+                longest = std.num.max(longest, took)
+                assert c.link.diag.video_frames == 0
+            }
+            drawn(mut c, std.sys.Clock.now())
+            if c.link.diag.video_frames >= 5 { break }
+        }
+        assert waited && c.link.diag.video_frames >= 5 && c.link.diag.webp > 0
+        assert longest < 60 * MS
+        c.close_video()
     }
 }
 

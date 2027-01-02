@@ -48,6 +48,7 @@ pub struct Work {
     /// `peek.cache.hash` of those where it is known, else 0.
     hashes: Vec<u64>
     /// Optional sustained moving hot region to encode as inter-frame video.
+    /// Its changed tiles stay in `tiles`, and go as such if no video does.
     video_rect: Option<Span> = .None
     /// Measured link throughput in bytes/sec for video bitrate capping.
     video_bps: Option<f64> = .None
@@ -80,6 +81,23 @@ pub struct Built {
     bytes: std.bytes.Bytes
     /// Tiles drawn with loss, which owe a sharp pass.
     lossy: Vec<bool>
+    /// The inter-frame packet it carries over `Work.video_rect`.
+    video: Option<Packet> = .None
+    /// It carries moving tiles as lossy WebP.
+    webp: bool = false
+}
+
+/// What the stats count of an inter-frame packet.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    codec: u8
+    key: bool
+    bytes: u64
+}
+
+pub fn Span.has(r: Span, t: u64, cols: u64) -> bool {
+    let (x, y) = (t % cols, t / cols)
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
 @derive(Copy)
@@ -240,29 +258,28 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
     let whole = p.factor == v.scale
     let lossy = work.tiles.clone()
     let video_part: Option<(u64, u64, u64, u64, Vec<u8>)> = .None
+    let sent: Option<Packet> = .None
     if work.video_rect is .Some(vr) && !p.refine {
         let (vx, vy, vw_raw, vh_raw) = pixels(s, vr)
         let vw = vw_raw & ~1u64
         let vh = vh_raw & ~1u64
-        if vw >= 16 && vh >= 16 && video.ensure(vx, vy, vw, vh, p.factor, p.quality, v.video, work.video_bps) {
-            let encoded: Option<Vec<u8>> = if p.factor == 1 {
+        let factor = video.hold_factor(vx, vy, vw, vh, p.factor)
+        if vw >= 16 && vh >= 16 && video.ensure(vx, vy, vw, vh, factor, p.quality, v.video, work.video_bps) {
+            let encoded: Option<Vec<u8>> = if factor == 1 {
                 video.encode_pixels(px, vy * s.stride + vx * 4, s.stride, s.swap_rb, p.quality, work.video_bps, false)
             } else {
-                let small = if p.factor == 2 { halved(s, px, vx, vy, vw, vh) } else { quartered(s, px, vx, vy, vw, vh) }
+                let small = if factor == 2 { halved(s, px, vx, vy, vw, vh) } else { quartered(s, px, vx, vy, vw, vh) }
                 let sw = small.w.to_u64()
                 video.encode_pixels(small.pixels, 0, sw * 4, true, p.quality, work.video_bps, false)
             }
+            // Otherwise, while the encoder opens or after it refused this
+            // frame, what changed goes as ordinary tiles.
             if encoded is .Some(vbytes) {
+                sent = .Some(Packet { codec: video.codec, key: (vbytes[0] & 1) != 0, bytes: vbytes.len() })
                 video_part = .Some((vx, vy, vw, vh, move vbytes))
-            } else {
-                // Fall back to ordinary tile encoding if VP8 refused this frame.
                 for ty in vr.y..vr.y + vr.h {
-                    for tx in vr.x..vr.x + vr.w { lossy[ty * s.cols + tx] = true }
+                    for tx in vr.x..vr.x + vr.w { lossy[ty * s.cols + tx] = false }
                 }
-            }
-        } else {
-            for ty in vr.y..vr.y + vr.h {
-                for tx in vr.x..vr.x + vr.w { lossy[ty * s.cols + tx] = true }
             }
         }
     }
@@ -316,7 +333,11 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
         // The persistent file holds only exact pixels, across all settings.
         let allow_jpeg = which == 0 && p.refine
         let keep: Vec<u64> = []
-        for t in 0..work.tiles.len() { if work.tiles[t] && (!lossy[t] || allow_jpeg) { keep.push(t) } }
+        let under: Option<Span> = if sent is .Some(_) { work.video_rect } else { .None }
+        for t in 0..work.tiles.len() {
+            if under is .Some(vr) && vr.has(t, s.cols) { continue }
+            if work.tiles[t] && (!lossy[t] || allow_jpeg) { keep.push(t) }
+        }
         let hashes = std.tasks.par_map_dynamic(keep, 32, { t => if work.hashes[t] != 0 { work.hashes[t] } else { peek.cache.hash(s, px, t) } })
         for i in 0..keep.len() {
             let key = if lossy[keep[i]] { peek.cache.as_jpeg(hashes[i], p.quality, p.full_chroma) } else { hashes[i] }
@@ -388,7 +409,9 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
         out.push_u32_le(batch.len().to_u32())
         out.push_bytes(batch)
     }
-    Built { bytes: move out, lossy: move lossy }
+    let webp = false
+    if p.webp_lossy { for i in 0..parts.len() { if !jobs[i].exact && parts[i].fmt == FMT_WEBP { webp = true } } }
+    Built { bytes: move out, lossy: move lossy, video: sent, webp }
 }
 
 /// A message with its header written.

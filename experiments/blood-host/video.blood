@@ -84,7 +84,8 @@ pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
 
 pub struct Stream {
     handle: u64 = 0
-    /// Live viewers send ordinary tiles while a Windows encoder opens.
+    /// Send ordinary tiles while a Windows encoder opens, which takes 100 to
+    /// 300 ms. `Client.new` sets it for every viewer; only tests wait.
     nonblocking_open: bool = false
     opening: bool = false
     requested: u8 = CODEC_VP8
@@ -101,7 +102,18 @@ pub struct Stream {
     factor: u64 = 1
     ts_us: u32 = 0
     frames: u64 = 0
+    /// Consecutive frames that wanted another `factor`.
+    factor_off: u8 = 0
+    /// An encoder was open before, and how often one opened again since the
+    /// last look at this count.
+    opened: bool = false
+    reopens: u32 = 0
 }
+
+/// Frames in a row that must want another resolution before the encoder is
+/// opened again for it. One small change elsewhere asks for full size, and
+/// each switch costs a whole key frame.
+const FACTOR_HOLD: u8 = 30
 
 pub fn Stream.new() -> Stream { Stream {} }
 
@@ -114,6 +126,23 @@ pub fn Stream.stop(mut s: Stream) needs { Codec } {
         s.handle = 0
         s.frames = 0
     }
+}
+
+/// The resolution to encode `(x, y, w, h)` at when the frame wants `want`:
+/// that of the open stream, until enough frames in a row disagree.
+pub fn Stream.hold_factor(mut s: Stream, x: u64, y: u64, w: u64, h: u64, want: u64) -> u64 {
+    let same = s.handle != 0 && s.x == x && s.y == y && s.w == w && s.h == h
+    if same && s.factor != want && s.factor_off < FACTOR_HOLD {
+        s.factor_off += 1
+        return s.factor
+    }
+    s.factor_off = 0
+    want
+}
+
+fn Stream.note_open(mut s: Stream) {
+    if s.opened { s.reopens += 1 }
+    s.opened = true
 }
 
 /// Open or reuse an encoder matching region `(x, y, w, h)`, scale `factor`,
@@ -143,6 +172,7 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
     }
     if hdl == 0 { return false }
     s.handle = hdl
+    s.note_open()
     s.opening = std.os.target() is .Windows
     s.requested = if std.os.target() is .Windows { want_codec } else { chosen }
     s.codec = chosen
@@ -167,6 +197,7 @@ fn Stream.failed_windows(mut s: Stream, jpeg_q: u32, kbps: u32) needs { Codec } 
         s.codec = CODEC_VP8
         s.handle = Codec.vp8_open(s.coded_w.to_u32(), s.coded_h.to_u32(), cq_for_quality(jpeg_q), kbps)
         s.opening = s.handle != 0
+        if s.opening { s.note_open() }
         s.stream_id = s.stream_id.wrapping_add(1)
         s.ts_us = 0
     }
@@ -258,6 +289,26 @@ test "VP8 and H.264 streams emit keyframes then tiny delta frames, and cap bitra
             st.stop()
             assert !st.active()
         }
+    }
+}
+
+test "one small change does not reopen a stream at another resolution" {
+    provide { Codec } {
+        let st = Stream.new()
+        assert st.hold_factor(0, 0, 320, 240, 4) == 4
+        assert st.ensure(0, 0, 320, 240, 4, 30, 1, .None) && st.reopens == 0
+        let id = st.stream_id
+        for i in 0..99u64 {
+            let factor = st.hold_factor(0, 0, 320, 240, if i % 3 == 0 { 1 } else { 4 })
+            assert factor == 4 && st.ensure(0, 0, 320, 240, factor, 30, 1, .None) && st.stream_id == id
+        }
+        // The same wish for long enough is granted, and another region at once.
+        let held = 0u64
+        while st.hold_factor(0, 0, 320, 240, 1) == 4 { held += 1 }
+        assert held == FACTOR_HOLD.to_u64()
+        assert st.hold_factor(64, 0, 320, 240, 2) == 2
+        assert st.ensure(0, 0, 320, 240, 1, 30, 1, .None) && st.stream_id != id && st.reopens == 1
+        st.stop()
     }
 }
 

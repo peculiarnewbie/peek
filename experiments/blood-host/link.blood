@@ -113,6 +113,14 @@ pub struct Diag {
     refused: [u32; 4]
     /// Why moving quality last stepped.
     why: str = ""
+    /// Inter-frame packets sent, by codec last used, and encoders opened again.
+    video_codec: Option<u8> = .None
+    video_frames: u32 = 0
+    video_keys: u32 = 0
+    video_reopens: u32 = 0
+    video_bytes: u64 = 0
+    /// Frames with moving tiles as lossy WebP.
+    webp: u32 = 0
 }
 
 fn Diag.new() -> Diag { Diag { acks: [0; 4], frames: [0; 3], bytes: [0; 3], refused: [0; 4] } }
@@ -534,6 +542,19 @@ pub fn Link.check_stall(mut l: Link, now: u64) {
     l.diag.why = "stall"
 }
 
+/// Count what a frame carried as video or moving WebP, and encoders opened
+/// again for it.
+pub fn Link.note_video(mut l: Link, packet: Option<peek.frame.Packet>, reopens: u32, webp: bool) {
+    l.diag.video_reopens += reopens
+    if webp { l.diag.webp += 1 }
+    if packet is .Some(v) {
+        l.diag.video_codec = .Some(v.codec)
+        l.diag.video_frames += 1
+        if v.key { l.diag.video_keys += 1 }
+        l.diag.video_bytes += v.bytes
+    }
+}
+
 /// Count from now on, when `stat` was just asked for.
 pub fn Link.count_afresh(mut l: Link) { l.diag = Diag.new() }
 
@@ -565,8 +586,10 @@ pub fn Link.stat(mut l: Link, now: u64) -> str {
     let budget = l.refine_budget()
     let limit = if budget == 0xffff_ffff { "null" } else { "$budget" }
     let scroll = "{\"missed\":${d.missed},\"small\":${d.too_little},\"found\":${d.found},\"copied\":${d.copied},\"dropped\":${d.dropped},\"off\":${d.refused[0]},\"behind\":${d.refused[1]},\"pending\":${d.refused[2]},\"scale\":${d.refused[3]},\"superseded\":0}"
+    let codec = match d.video_codec { .Some(1) => "\"h264\"", .Some(_) => "\"vp8\"", .None => "null" }
+    let video = "{\"codec\":$codec,\"frames\":${d.video_frames},\"keys\":${d.video_keys},\"reopens\":${d.video_reopens},\"bytes\":${d.video_bytes},\"webp\":${d.webp}}"
     let shown = "{\"q\":\"${NAMES[v.quality]}\",\"scale\":${v.scale},\"auto\":${v.auto_scale},\"fps\":${v.fps},\"soft\":${v.soft},\"lossless\":${v.lossless},\"copy\":${v.copy}}"
-    let message = "{\"t\":\"stat\",\"bo\":${l.backoff},\"max\":${l.max_backoff()},\"why\":$why,\"cong\":${l.congested},\"bw\":${rounded(l.bps)},\"rtt0\":$rtt0,\"hold\":${ms(l.recover_hold)},\"inflight\":${l.max_inflight()},\"budget\":$limit,\"tile\":${rounded(l.tile_bytes)},\"acks\":[${d.acks[0]},${d.acks[1]},${d.acks[2]},${d.acks[3]}],\"xmax\":${ms(d.max_excess)},\"frames\":[${d.frames[0]},${d.frames[1]},${d.frames[2]}],\"bytes\":[${d.bytes[0]},${d.bytes[1]},${d.bytes[2]}],\"scroll\":$scroll,\"view\":$shown}"
+    let message = "{\"t\":\"stat\",\"bo\":${l.backoff},\"max\":${l.max_backoff()},\"why\":$why,\"cong\":${l.congested},\"bw\":${rounded(l.bps)},\"rtt0\":$rtt0,\"hold\":${ms(l.recover_hold)},\"inflight\":${l.max_inflight()},\"budget\":$limit,\"tile\":${rounded(l.tile_bytes)},\"acks\":[${d.acks[0]},${d.acks[1]},${d.acks[2]},${d.acks[3]}],\"xmax\":${ms(d.max_excess)},\"frames\":[${d.frames[0]},${d.frames[1]},${d.frames[2]}],\"bytes\":[${d.bytes[0]},${d.bytes[1]},${d.bytes[2]}],\"scroll\":$scroll,\"video\":$video,\"view\":$shown}"
     l.diag = Diag.new()
     message
 }
@@ -733,4 +756,19 @@ test "a stat is JSON, and starts the count again" {
     let c = std.json.Cursor.new(l.stat(30 * MS))
     assert (c.str_or("t", "") ?? "") == "stat" && (c.f64_or("rtt0", 0.0) ?? 0.0) == 20.0
     assert l.stat_at(40 * MS) is .None
+}
+
+test "a stat counts video and moving WebP since the last one" {
+    let l = test_link(0)
+    let none = "\"video\":{\"codec\":null,\"frames\":0,\"keys\":0,\"reopens\":0,\"bytes\":0,\"webp\":0}"
+    assert l.stat(MS).contains(none)
+    l.note_video(.Some(peek.frame.Packet { codec: peek.video.CODEC_H264, key: true, bytes: 900 }), 1, false)
+    l.note_video(.Some(peek.frame.Packet { codec: peek.video.CODEC_H264, key: false, bytes: 100 }), 0, true)
+    l.note_video(.None, 0, true)
+    let said = l.stat(2 * MS)
+    assert said.contains("\"video\":{\"codec\":\"h264\",\"frames\":2,\"keys\":1,\"reopens\":1,\"bytes\":1000,\"webp\":2}")
+    assert (std.json.Cursor.new(said).str_or("t", "") ?? "") == "stat"
+    l.note_video(.Some(peek.frame.Packet { codec: peek.video.CODEC_VP8, key: false, bytes: 5 }), 0, false)
+    assert l.stat(3 * MS).contains("\"codec\":\"vp8\",\"frames\":1,\"keys\":0")
+    assert l.stat(4 * MS).contains(none)
 }

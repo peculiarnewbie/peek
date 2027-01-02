@@ -196,7 +196,6 @@ fn Server.accept(mut s: Server, listener: i32, now: u64) needs { std.sys.Net, st
                     let c = peek.client.Client.new(fd, peer, now)
                     s.last_id += 1
                     c.id = s.last_id
-                    if std.os.target() is .Windows { c.video.nonblocking_open = true }
                     s.clients.push(move c)
                 }
             },
@@ -1868,6 +1867,16 @@ test "POST /api/update is refused by a host that is not installed, and discovery
         s.respond(0, peek.http.Request { method: "GET", path: "/.well-known/peek", query: "", body: [] }, 10)
         let about = std.text.from_utf8_lossy(s.clients[0].out)
         assert about.contains("\"update_check\":true,\"update\":null")
+    }
+}
+
+@target(os: "windows")
+test "a viewer that comes through the screen pipe never waits for a video encoder" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
+        let s = screen_server(60, false, true, false, false)?
+        let open = "{\"vid\":\"2\",\"vis\":\"1\"}"
+        s.provider_message(peek.pipe.Message { kind: peek.pipe.OPEN, channel: 5, payload: std.bytes.of_str(open) }, 10)
+        assert s.clients.len() == 1 && s.clients[0].link.view.video == 2 && s.clients[0].video.nonblocking_open
     }
 }
 
