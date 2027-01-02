@@ -7,11 +7,7 @@ namespace peek.webp
 /// that pictures are as good as, and smaller than, those of libwebp's method 0
 /// at what src/webp_lossy.rs::quality_for_moving asks of it.
 pub fn index_for_moving(jpeg_q: u32) -> u32 {
-    if jpeg_q <= 20 { 59 }
-    else if jpeg_q <= 30 { 54 }
-    else if jpeg_q <= 45 { 50 }
-    else if jpeg_q <= 70 { 47 }
-    else { 33 }
+    (peek.video.between(jpeg_q, [59.0, 54.0, 50.0, 47.0, 33.0]) + 0.5).to_u32()
 }
 
 /// Encode a `w x h` rectangle at `px[base..]` (row stride `stride`, BGRX when

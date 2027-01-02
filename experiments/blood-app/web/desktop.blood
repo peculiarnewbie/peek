@@ -49,6 +49,7 @@ struct Desktop {
     watching: Vec<str> = []
     watch: bool = false
     touch: bool = false
+    codecs: bool = false
     paste_until: u64 = 0
     pause: bool = true
     now: u64 = 0
@@ -101,16 +102,21 @@ priv fn flush_frames(mut d:Desktop) needs { Browser } {
 // Only non-secret stream fields cross heaps. In particular, never pass
 // the request URL, handshake, arbitrary provider text or keyboard data.
 priv fn connection_fields(c:peek_stream.Config,scale:u8) -> str {
-    let quality = match c.quality { .Lowest => "lowest",.Low => "low",.Med => "med",.High => "high" }
-    "{\"q\":\"$quality\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
+    "{\"q\":\"${peek_stream.quality(c.quality)}\",\"bw\":${c.bw},\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
 }
 
-priv fn recovery(d:Desktop, effects:Vec<peek_stream.Effect>, reason:str) needs { Browser } {
+// detail is the browser's own text for an exception, never host data.
+priv fn recover_fields(reason:str, delay:u64, detail:str) -> str {
+    let extra = if detail.is_empty() { "" } else { ",\"detail\":${std.json.encode(detail)}" }
+    "{\"why\":\"$reason\",\"delay\":$delay$extra}"
+}
+
+priv fn recovery(d:Desktop, effects:Vec<peek_stream.Effect>, reason:str, detail:str) needs { Browser } {
     let delay = 0u64
     for e in effects {
         if e is .Schedule(at) && at >= d.now { delay = at-d.now }
     }
-    Browser.message("recover","{\"why\":\"$reason\",\"delay\":$delay}")
+    Browser.message("recover",recover_fields(reason,delay,detail))
 }
 
 priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8]) needs { Browser, Canvas } {
@@ -133,7 +139,7 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .Paint(seq) => {
                 for f in d.pending {
                     if f.head.seq == seq {
-                        if f.file_hits { Canvas.recall(seq) } else { paint(f) }
+                        if f.file_hits { Canvas.recall(seq) } else { paint(f, d.codecs) }
                         break
                     }
                 }
@@ -173,7 +179,9 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
     }
 }
 
-priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Canvas } {
+priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Canvas } { send_with(mut d,move event,"") }
+
+priv fn send_with(mut d: Desktop, move event: peek_stream.Event, detail: str) needs { Browser, Canvas } {
     let id = d.s.id
     let scale = d.s.subscribed
     let phase = d.s.phase
@@ -191,7 +199,7 @@ priv fn send(mut d: Desktop, move event: peek_stream.Event) needs { Browser, Can
             }
         }
     }
-    if d.s.config.record && phase != d.s.phase && d.s.phase == .Waiting && !reason.is_empty() { recovery(d,effects,reason) }
+    if d.s.config.record && phase != d.s.phase && d.s.phase == .Waiting && !reason.is_empty() { recovery(d,effects,reason,detail) }
     run(mut d, move effects, [])
     if scale != d.s.subscribed { Browser.message("scale","${d.s.subscribed}") }
     if phase != d.s.phase { report_phase(d) }
@@ -295,7 +303,7 @@ pub fn packet(handle: u64, id: u64, now: f64, b: [u8]) needs { Browser, Canvas }
         d.pending.push(move f)
     }
     else { d.free.push(move f) }
-    if d.s.phase == .Waiting && d.s.config.record { recovery(d,effects,"frame") }
+    if d.s.phase == .Waiting && d.s.config.record { recovery(d,effects,"frame","") }
     run(mut d, move effects, b)
     if d.s.phase != .Open { status(d); report_phase(d) }
 }
@@ -350,7 +358,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
                     host:h.host_us.to_f64()/1000.0,decoded,drawn:now-at,video,webp })
             }
         },
-        7 => send(mut d, .Fail(match n { 1 => .Video, 2 => .Atlas, 3 => .File, _ => .Frame })),
+        7 => send_with(mut d, .Fail(match n { 1 => .Video, 2 => .Atlas, 3 => .File, _ => .Frame }),std.bytes.to_str(data) ?? ""),
         8 => send(mut d, .Tick),
         9 => send(mut d, .Animate),
         10 => send(mut d, .Tiles(owned(data))),
@@ -358,7 +366,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
         12 => send(mut d, .Saved),
         13 => send(mut d, .Committed),
         14 => send(mut d, .StorageLost { corrupt: n != 0 }),
-        15 => { if d.pending.len() > 0 && d.pending[0].head.seq == n { paint(d.pending[0]) } },
+        15 => { if d.pending.len() > 0 && d.pending[0].head.seq == n { paint(d.pending[0], d.codecs) } },
         16 => send(mut d, .Copied(owned(data))),
         17 => send(mut d, .Stop),
         18 => send(mut d, .Start),
@@ -390,5 +398,12 @@ test "connect record only contains stream settings and selected scale" {
     let record = peek_core.json(connection_fields(peek_stream.Config { fps:30 },2))
     assert peek_core.field(record,"fps").as_u64() == .Some(30)
     assert peek_core.field(record,"scale").as_u64() == .Some(2)
-    assert record.len() == 6
+    assert peek_core.field(record,"bw").as_u64() == .Some(0) && record.len() == 7
+}
+
+test "a recovery carries the decoder's own message, escaped" {
+    let record = peek_core.json(recover_fields("video",0,"EncodingError: \"bad\" frame\n"))
+    assert peek_core.field(record,"why").as_str() == .Some("video")
+    assert peek_core.field(record,"detail").as_str() == .Some("EncodingError: \"bad\" frame\n")
+    assert peek_core.json(recover_fields("frame",250,"")).len() == 2
 }

@@ -143,6 +143,8 @@ pub struct Stream {
     due: u64 = 0
     delay: u64 = 0
     recovered: Option<u64> = .None
+    /// H.264 failed here: do not probe for it again.
+    h264_failed: bool = false
     started: Option<u64> = .None
     scale_due: Option<u64> = .None
     generation: u64 = 0
@@ -263,7 +265,11 @@ priv fn recover(mut s: Stream, reason: Failure, mut out: Vec<Effect>) {
     if s.phase != .Open && s.phase != .Connecting { return }
     if reason == .File { s.extras = false }
     let video = reason == .Video && s.features.video != 0
-    if video { s.features.video = 0 }
+    if video {
+        // H.264, then VP8, then pictures only. Each step is taken once.
+        if s.features.video == 2 { s.h264_failed = true }
+        s.features.video -= 1
+    }
     if !video && s.recovered is .Some(at) && elapsed(s.now, at) <= 10000 {
         s.delay = std.num.clamp(s.delay * 2, 250, 3000)
         s.extras = false
@@ -349,7 +355,7 @@ priv fn opened(mut s: Stream, mut out: Vec<Effect>) {
     visible(mut s, mut out)
     send(mut s, mut out, "{\"t\":\"clipimg\",\"on\":${s.config.images}}")
     subscriptions(mut s, mut out)
-    if s.extras && s.features.video == 1 { out.push(.ProbeH264) }
+    if s.extras && s.features.video == 1 && !s.h264_failed { out.push(.ProbeH264) }
 }
 
 priv fn tick(mut s: Stream, mut out: Vec<Effect>) {

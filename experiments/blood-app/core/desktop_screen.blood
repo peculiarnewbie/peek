@@ -8,6 +8,8 @@ pub struct Toolbar {
     pub label:str
     pub open:bool
     pub home:Option<Button> = .None
+    pub apps_open:bool = false
+    pub apps_toggle:Option<Button> = .None
     pub apps:Vec<Button> = []
     pub pins:Vec<Button> = []
     pub actions:Vec<Button> = []
@@ -31,6 +33,10 @@ pub struct StatsView {
     pub pin:Button
     pub close:Button
     pub download:Button
+    /// Outlines what each codec painted. Only the web client draws it.
+    pub codecs:Option<Button> = .None
+    pub details_toggle:Button
+    pub plugins_toggle:Button
     pub summary:str
     pub figures:Vec<Figure>
     pub details:Vec<(str,str)>
@@ -93,9 +99,12 @@ pub fn toolbar_view(s:State, m:Machine) -> Toolbar {
     let mon = std.num.parse_u64(s.pref("mon")) ?? 0
     if d.live && mon < d.monitors.len() { label.push(" · ${d.monitors[mon].0}×${d.monitors[mon].1}") }
     if d.view_only { label.push(" · view only") }
-    let bar = Toolbar { state,label,open:pinned_bar || d.bar || d.keys || !s.section.is_empty() }
+    let bar = Toolbar { state,label,open:pinned_bar || d.bar || d.keys || d.apps || !s.section.is_empty(),apps_open:d.apps }
     if !s.direct { bar.home = .Some(Button { icon:.Back,title:"All machines",..destination("/",m.name,false) }) }
     for app in shortcut_apps(m) { bar.apps.push(Button { kind:.Quiet,..button(app,app,.Frame(.Open(app.clone(),""))) }) }
+    if !bar.apps.is_empty() {
+        bar.apps_toggle = .Some(Button { selected:d.apps,..icon_button("apps","Plugins",.Puzzle,.Control(.Apps)) })
+    }
     for p in m.panels {
         if !p.toolbar || p.view.is_null() || !pinned(s,m.id,p.name) || !advertised(m,p.name,"toolbar") { continue }
         let disabled = text(p.view,"disabled")
@@ -105,19 +114,23 @@ pub fn toolbar_view(s:State, m:Machine) -> Toolbar {
             enabled:!d.view_only && p.write == 0 && disabled.is_empty(),..button(p.name,text(p.view,"label"),.Provider(.Press(p.version,0))) })
         if !p.error.is_empty() { bar.failure = "${p.name} · ${p.error}" }
     }
-    bar.actions.push(Button { kind:.Quiet,icon:if d.sleeping { .Play } else { .Pause },
-        title:if d.sleeping { "Resume the picture" } else { "Pause the picture in this browser, keeping the connection" },
-        ..button("sleep",if d.sleeping { "Resume" } else { "Pause" },.Control(.Sleep(!d.sleeping))) })
+    bar.actions.push(Button { title:if d.sleeping { "Resume the picture" } else { "Pause the picture in this browser, keeping the connection" },
+        ..icon_button("sleep",if d.sleeping { "Resume" } else { "Pause" },if d.sleeping { .Play } else { .Pause },.Control(.Sleep(!d.sleeping))) })
+    if d.audio_available {
+        bar.actions.push(Button { selected:d.audio,
+            title:if d.audio { "Mute desktop audio" } else { "Stream desktop audio" },
+            ..icon_button("audio",if d.audio { "Mute" } else { "Audio" },if d.audio { .Volume } else { .Mute },.Control(.Audio)) })
+    }
     let section = if s.section.is_empty() { "stream" } else { "" }
-    bar.actions.push(Button { kind:.Quiet,icon:.Sliders,selected:!s.section.is_empty(),
-        ..button("settings","Settings",.Settings(section,if s.direct { "" } else { s.current.clone() })) })
+    bar.actions.push(Button { selected:!s.section.is_empty(),
+        ..icon_button("settings","Settings",.Sliders,.Settings(section,if s.direct { "" } else { s.current.clone() })) })
     let open = s.pref("stats") == "open"
-    bar.actions.push(Button { kind:.Quiet,icon:.Chart,selected:open,..button("stats","Stats",.Preference("stats",if open { "off" } else { "open" })) })
+    bar.actions.push(Button { selected:open,..icon_button("stats","Stats",.Chart,.Preference("stats",if open { "off" } else { "open" })) })
     if !d.view_only {
-        bar.actions.push(Button { kind:.Quiet,icon:.Keys,title:"Send keys: Ctrl+Alt+Del, Alt+Tab, Win…",selected:d.keys,..button("keys","Keys",.Control(.Keys)) })
+        bar.actions.push(Button { title:"Send keys: Ctrl+Alt+Del, Alt+Tab, Win…",selected:d.keys,..icon_button("keys","Keys",.Keys,.Control(.Keys)) })
     }
     if !s.touch {
-        bar.actions.push(Button { kind:.Quiet,icon:.Keyboard,title:"On-screen keyboard",selected:d.keyboard,..button("kbd","Keyboard",.Control(.Keyboard)) })
+        bar.actions.push(Button { title:"On-screen keyboard",selected:d.keyboard,..icon_button("kbd","Keyboard",.Keyboard,.Control(.Keyboard)) })
     } else {
         let direct = s.pref("touch") == "direct"
         bar.actions.push(icon_button("touch",if direct { "Direct" } else { "Trackpad" },if direct { .Hand } else { .Trackpad },
@@ -206,13 +219,20 @@ pub fn stats_view(s:State) -> StatsView {
     let delay = milliseconds(latency(s.stats))
     let view = StatsView { position:s.chart.position,dragging:s.chart.drag is .Some(_),
         pin:Button { selected:pin,..icon_button("stats-pin",if pin { "Unpin" } else { "Pin" },.Pin,.Preference("stats-pin",if pin { "0" } else { "1" })) },
-        close:icon_button("close","Close",.X,.Preference("stats","off")),
+        close:icon_button("stats-close","Close",.X,.Preference("stats","off")),
         download:Button { enabled:s.stats.recording,icon:.Download,..button("download","Download",.Stats(s.desktop.session,.Download)) },
+        details_toggle:Button { selected:s.desktop.stats_details,..button("stats-details","Details",.Control(.StatsDetails)) },
+        plugins_toggle:Button { selected:s.desktop.stats_plugins,..button("stats-plugins","Plugins",.Control(.StatsPlugins)) },
         summary:"${t.frames} fps · $rate · $delay",chart:rate_chart(s),
         figures:[Figure { label:"Frames",value:"${t.frames} fps" },Figure { label:"Receiving",value:rate },Figure { label:"Latency",value:delay }],
         details:[("Host",milliseconds(s.stats.host)),("Round trip",milliseconds(s.stats.rtt)),("Client",milliseconds(s.stats.client)),
             ("Received",bytes_label(s.stats.total_in)),("Sent",bytes_label(s.stats.total_out)),("First frame",milliseconds(s.stats.first)),
             ("Sending",per_sec(t.bytes_out.to_f64()/1024.0))] }
+    if !s.android {
+        let on = s.pref("codec-overlay") == "1"
+        view.codecs = .Some(Button { selected:on,title:"Outline each region by the codec that painted it",
+            ..button("codec-overlay","Codec overlay",.Preference("codec-overlay",if on { "0" } else { "1" })) })
+    }
     let sum = 0.0f64
     let peak = 0.0f64
     for kb in s.stats.rate { sum += kb; if kb > peak { peak = kb } }

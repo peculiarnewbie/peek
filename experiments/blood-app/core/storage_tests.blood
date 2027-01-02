@@ -77,7 +77,7 @@ test "editing a preset keeps cleaned partial presets and other machine settings"
 }
 
 test "raw preferences keep the exact key, casing and unrelated values" {
-    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"] {
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"] {
         let s = restored([("peek-$k","Existing"),("peek-shortcut-a","b1")])
         assert s.pref(k) == "Existing"
         let effects = update(mut s,.Preference(k.clone(),"New"))
@@ -100,4 +100,74 @@ test "Stats clips only for display, ignores foreign drags and selects a right-al
     assert rate_chart(s).selected == .Some(1) && rate_chart(s).max == 1536.0
     let _ = update(mut s,.Chart(.Hover(100.0,334.0)))
     assert rate_chart(s).selected is .None
+}
+
+priv const PAIR: str = r#"[{"id":"a1","name":"A","host":"a.x.ts.net","token":"t1","added":1},{"id":"b1","name":"B","host":"b.x.ts.net","token":"t2","added":2}]"#
+
+priv fn saved_screen(path: str, values: Vec<(str,str)>) -> State {
+    let s = State {}
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:values.clone(),path:path.clone(),search:"",hash:"" })
+    s
+}
+
+priv fn welcome(mut s: State, audio: bool) -> Vec<Effect> {
+    update(mut s,.Desktop(s.desktop.session,.Welcome { monitor:0,monitors:[(800,600)],view_only:false,clipboard:true,audio }))
+}
+
+/// How often these effects turn the stream's audio on and off.
+priv fn audio_commands(effects: Vec<Effect>) -> (u64,u64) {
+    let on: u64 = 0
+    let off: u64 = 0
+    for e in effects { if e is .Stream(_,.Audio(v)) { if v { on += 1 } else { off += 1 } } }
+    (on,off)
+}
+
+test "audio starts muted and a choice survives a reconnect and a refresh" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone())])
+    assert audio_commands(welcome(mut s,true)) == (0,0) && !s.desktop.audio && s.desktop.audio_available
+    let on = update(mut s,.Control(.Audio))
+    assert saved_value(on,"audio:a1") == "1" && audio_commands(on) == (1,0)
+    // The socket drops and returns within one session.
+    let _ = update(mut s,.Desktop(s.desktop.session,.Lost(1)))
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+    // Retry starts a new session.
+    let _ = update(mut s,.Control(.Retry))
+    assert !s.desktop.audio
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+    // A refresh starts from storage alone.
+    let fresh = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    assert audio_commands(welcome(mut fresh,true)) == (1,0) && fresh.desktop.audio
+    let off = update(mut fresh,.Control(.Audio))
+    assert off.any { e => e is .Remove("peek-audio:a1") } && audio_commands(off) == (0,1)
+    let _ = update(mut fresh,.Control(.Retry))
+    assert audio_commands(welcome(mut fresh,true)) == (0,0) && !fresh.desktop.audio
+}
+
+test "a host without audio stays silent and keeps the saved choice" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    let hello = welcome(mut s,false)
+    assert audio_commands(hello) == (0,0) && !s.desktop.audio && !s.desktop.audio_available
+    assert !(hello.any { e => e is .Remove("peek-audio:a1") })
+    assert update(mut s,.Control(.Audio)).is_empty() && s.pref("audio:a1") == "1"
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
+}
+
+test "audio is remembered per machine and forgotten with it" {
+    let s = saved_screen("/screen/a",[("peek-machines",PAIR.clone()),("peek-audio:a1","1")])
+    let _ = welcome(mut s,true)
+    let _ = update(mut s,.Go("/screen/b"))
+    assert audio_commands(welcome(mut s,true)) == (0,0) && !s.desktop.audio
+    let _ = update(mut s,.Go("/screen/a"))
+    assert audio_commands(welcome(mut s,true)) == (1,0)
+    let _ = update(mut s,.Forget("a1"))
+    let gone = update(mut s,.Confirm(s.confirm_id,true))
+    assert gone.any { e => e is .Remove("peek-audio:a1") } && s.pref("audio:a1").is_empty()
+}
+
+test "a machine's own page remembers audio too" {
+    let s = State.new(.Direct,false,"http://192.168.0.2:9182","")
+    let _ = update(mut s,.Start)
+    let _ = update(mut s,.Loaded { id:1,values:[("peek-token","key"),("peek-audio:own","1")],path:"/",search:"",hash:"" })
+    assert audio_commands(welcome(mut s,true)) == (1,0) && s.desktop.audio
 }

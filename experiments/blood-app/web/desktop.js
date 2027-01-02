@@ -1,3 +1,4 @@
+import {codecs,mark,place} from './codecs.js';
 // Imported slices are borrowed until the call returns. No JS exception may
 // escape an import and no wasm export may re-enter a borrowed Desktop.
 const canvas = document.querySelector('#screen'), stage = canvas.parentNode;
@@ -23,7 +24,9 @@ function reply(id,kind,n=0,data) {
   const len = data ? load(data) : 0;
   wasm.peek_event(handle,id,performance.now(),kind,n,scratch,len);
 }
-function later(id,kind,n) { queueMicrotask(() => reply(id,kind,n)); }
+function later(id,kind,n,data) { queueMicrotask(() => reply(id,kind,n,data)); }
+// What went wrong, for the recover event in Stats.
+const detail = e => e ? String(e.name ? e.name+': '+e.message : e).slice(0,200) : '';
 function input(kind,flags=0,data=null,pid=0,x=0,y=0,buttons=0,id=generation) {
   if (!handle || id !== generation) return;
   const len = data ? load(data) : 0;
@@ -79,6 +82,75 @@ async function wakeLock() {
   } catch {} finally { pendingWake = false; }
 }
 const avc = 'avc1.42E01F';
+let audioOn = false, audioCtx = null, audioNode = null, audioDec = null, audioWait = null;
+// A saved choice turns audio on before any gesture, and the browser may
+// then hold the context suspended. Wait for input that lets it play. Not
+// every event does (Escape, or a finger going down rather than up), so
+// keep listening until the context runs.
+function unlockAudio(ctx) {
+  const wait = new AbortController(), options = { capture: true, passive: true, signal: wait.signal };
+  const resume = () => { ctx.resume().catch(() => {}); };
+  audioWait = wait;
+  ctx.addEventListener('statechange', () => { if (ctx.state === 'running') wait.abort(); }, { signal: wait.signal });
+  for (const type of ['pointerdown', 'pointerup', 'keydown']) document.addEventListener(type, resume, options);
+  resume();
+}
+async function setAudio(on) {
+  if (on === audioOn) return;
+  audioOn = on;
+  if (!on) {
+    const ctx = audioCtx, node = audioNode, dec = audioDec;
+    // Clear these before waiting: audio may be turned on again meanwhile.
+    audioDec = audioNode = audioCtx = null;
+    audioWait?.abort();
+    audioWait = null;
+    try { dec?.close(); } catch {}
+    try { node?.disconnect(); } catch {}
+    try { await ctx?.close(); } catch {}
+    return;
+  }
+  if (typeof AudioDecoder !== 'function' || typeof AudioContext !== 'function') { audioOn = false; return; }
+  let ctx;
+  try {
+    ctx = audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    // Do not await resume(): without a gesture it stays pending.
+    if (ctx.state !== 'running') unlockAudio(ctx);
+    await ctx.audioWorklet.addModule(new URL("audio.js", import.meta.url));
+    if (audioCtx !== ctx) return;
+    const node = audioNode = new AudioWorkletNode(ctx, 'peek-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    node.connect(ctx.destination);
+    const dec = audioDec = new AudioDecoder({
+      output(frame) {
+        if (!audioOn || !audioNode) { frame.close(); return; }
+        const n = frame.numberOfFrames;
+        const l = new Float32Array(n), r = new Float32Array(n);
+        if (frame.format === 'f32-planar') {
+          frame.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
+          frame.copyTo(r, { planeIndex: frame.numberOfChannels > 1 ? 1 : 0, format: 'f32-planar' });
+        } else {
+          const inter = new Float32Array(n * Math.max(1, frame.numberOfChannels));
+          frame.copyTo(inter, { planeIndex: 0, format: 'f32' });
+          if (frame.numberOfChannels > 1) {
+            for (let i = 0; i < n; i++) { l[i] = inter[i * 2]; r[i] = inter[i * 2 + 1]; }
+          } else { l.set(inter); r.set(inter); }
+        }
+        audioNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+        frame.close();
+      },
+      error() {},
+    });
+    dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  } catch { if (!ctx || audioCtx === ctx) void setAudio(false); }
+}
+function playAudio(view) {
+  // While suspended, drop packets instead of queueing old sound.
+  if (!audioOn || audioCtx?.state !== 'running' || audioDec?.state !== 'configured') return;
+  const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+  const ptsMs = dv.getUint32(5, true);
+  try {
+    audioDec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ptsMs * 1000, data: view.subarray(9) }));
+  } catch {}
+}
 let overlay, reused, previewPacket, previewImage;
 function attach(ws,id) {
   generation=id; socket=ws; ws.binaryType='arraybuffer';
@@ -86,8 +158,10 @@ function attach(ws,id) {
   ws.onmessage = ({data}) => {
     if (ws !== socket) return;
     if (typeof data === 'string') return reply(id,2,0,data);
+    const view = new Uint8Array(data);
+    if (view.length > 9 && view[0] === 3) { playAudio(view); return; }
     reused = data === previewPacket ? previewImage : null;
-    const len = load(new Uint8Array(data));
+    const len = load(view);
     wasm.peek_packet(handle,id,performance.now(),scratch,len);
     if (reused) reused.then(bm=>bm.close(),()=>{});
     reused = previewPacket = previewImage = null;
@@ -173,7 +247,10 @@ const browser = {
   },
   peek_layout(x,y,w,h) {
     Object.assign(canvas.style,{width:w+'px',height:h+'px',transform:'translate('+x+'px,'+y+'px)'});
+    place(x,y,w,h);
   },
+  peek_codecs(on) { codecs(canvas,!!on); },
+  peek_mark(x,y,w,h,codec) { mark(x,y,w,h,codec); },
   peek_point(x,y,on) {
     pointer.style.visibility = on ? 'visible' : 'hidden';
     if (on) pointer.style.transform = 'translate('+x+'px,'+y+'px)';
@@ -215,27 +292,31 @@ const browser = {
   },
 };
 
-let frame, atlas, decoder, pasted, worker;
-const frames = new Map(), pool = [], waiting = [];
+let frame, atlas, video, pasted, worker;
+const frames = new Map(), pool = [], videos = new Set();
 function discard(f) {
   for (const image of f.images) image?.close();
   f.recalls?.close(); f.recalls = null;
   f.images.length = f.gets.length = f.puts.length = 0;
   frames.delete(f.seq);
 }
-function stopVideo() {
-  if (decoder && decoder.state !== 'closed') decoder.close();
-  decoder = null;
-  for (const pending of waiting.splice(0)) pending.reject();
+function closeVideo(v,e) {
+  videos.delete(v);
+  if (v.decoder.state !== 'closed') v.decoder.close();
+  for (const pending of v.waiting.splice(0)) pending.reject(e);
 }
-function decode(promise,video) {
+function stopVideo() {
+  for (const v of videos) closeVideo(v);
+  video = null;
+}
+function decode(promise,moving) {
   const f = frame, i = f.images.length;
   f.images.push(null); f.left++;
   promise.then(image => {
     if (frames.get(f.seq) !== f) { image.close(); return; }
     f.images[i] = image;
     if (!--f.left) reply(f.id,5,f.seq);
-  }, () => { if (frames.get(f.seq) === f) reply(f.id,7,+video); });
+  }, e => { if (frames.get(f.seq) === f) reply(f.id,7,+moving,detail(e)); });
 }
 const paint = {
   peek_begin(seq,w,h) {
@@ -249,20 +330,23 @@ const paint = {
   },
   peek_video(p,n,reset,h264,w,h,key,timestamp) {
     if (reset) {
-      stopVideo();
-      const id = generation;
-      const current = decoder = new VideoDecoder({
+      // Frames of the old stream may still be decoding: let them finish.
+      const old = video, id = generation, v = video = {waiting:[]};
+      if (old) old.decoder.flush().then(() => closeVideo(old),e => closeVideo(old,e));
+      v.decoder = new VideoDecoder({
         output(vf) {
-          const job = decoder === current && waiting.shift();
+          const job = v.waiting.shift();
           // Canvas accepts VideoFrame directly. discard() closes it after
           // paint, including cancellation and stale generations.
           if (job) job.resolve(vf);
           else vf.close();
         },
-        error() { if (decoder === current) reply(id,7,1); },
+        error(e) { if (videos.has(v)) reply(id,7,1,detail(e)); },
       });
-      decoder.configure({codec:h264?avc:'vp8',codedWidth:w,codedHeight:h,optimizeForLatency:true});
+      videos.add(v);
+      v.decoder.configure({codec:h264?avc:'vp8',codedWidth:w,codedHeight:h,optimizeForLatency:true});
     }
+    const {decoder,waiting} = video;
     decode(new Promise((resolve,reject) => {
       waiting.push({resolve,reject});
       decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:timestamp>>>0,data:bytes(p,n)}));
@@ -422,7 +506,7 @@ async function start() {
   for (const [key,fn] of Object.entries({...paint,...files})) {
     env[key] = (...args) => {
       try { return fn(...args); }
-      catch { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0); }
+      catch(e) { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0,detail(e)); }
     };
   }
   const src = document.querySelector('link[data-desktop]')?.href ?? new URL('desktop.wasm',import.meta.url);
@@ -449,6 +533,7 @@ function open(selection,hash,active) {
 }
 export function stop(id) {
   if (id !== session) return;
+  void setAudio(false);
   session = undefined;
   if (handle) wasm.peek_stop(handle);
   handle = 0n;
@@ -459,6 +544,7 @@ export function stop(id) {
 }
 export function stream(id,cmd) {
   if (session !== id || !handle) return;
+  if (cmd && cmd.t === 'audio') void setAudio(!!cmd.on);
   const n = load(JSON.stringify(cmd));
   wasm.peek_command(handle,performance.now(),scratch,n);
 }

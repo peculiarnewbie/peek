@@ -201,7 +201,7 @@ priv fn stats_event(mut s: State, move event: StatMsg, mut out: Vec<Effect>) {
         .First { started,live,boot } => s.stats.first = .Some((boot ?? live)-started),
         .Event(at,name,data) => {
             if !s.stats.recording || !one_of(name,["cfg","recover","connect","open","close","hello","active","inactive"]) { return }
-            let rec = selected_fields(data,["q","scale","auto","fps","soft","lossless","why","delay","to","code","version","mon","monitor"])
+            let rec = selected_fields(data,["q","bw","scale","auto","fps","soft","lossless","why","detail","delay","to","code","version","mon","monitor"])
             put(mut rec,"at",rounded(at))
             put(mut rec,"e",string(name))
             append(mut s.stats.events,move rec)
@@ -242,6 +242,7 @@ test "snapshot round trip, host figures and last quality step" {
     let session = s.desktop.session
     let _ = update(mut s,.Stats(session,.Info(json(r#"{"version":"0.4.7","mon":0,"monitors":[],"viewOnly":false}"#))))
     let _ = update(mut s,.Stats(session,.Event(0.1,"cfg",json(r#"{"q":"low","token":"private"}"#))))
+    let _ = update(mut s,.Stats(session,.Event(0.2,"recover",json(r#"{"why":"video","delay":0,"detail":"EncodingError: bad"}"#))))
     record_host(mut s.stats,1.0,json(r#"{"t":"stat","bo":1,"why":"moderate","bw":2000000}"#))
     record_host(mut s.stats,2.0,json(r#"{"t":"stat","bo":1,"why":null,"bw":2000000}"#))
     assert !has(s.stats.latest,"t") && text(s.stats.step,"why") == "moderate"
@@ -251,7 +252,8 @@ test "snapshot round trip, host figures and last quality step" {
     let snap = json(raw)
     assert !raw.contains("private") && text(snap,"peek") == "stats" && field(snap,"browser").is_null()
     assert text(field(snap,"host"),"version") == "0.4.7" && field(snap,"frames").len() == 1
-    assert text(field(snap,"events").at(0)?,"q") == "low" && field(field(snap,"hostStats").at(1)?,"bw") == number(2000000)
+    assert text(field(snap,"events").at(0)?,"q") == "low" && text(field(snap,"events").at(1)?,"detail") == "EncodingError: bad"
+    assert field(field(snap,"hostStats").at(1)?,"bw") == number(2000000)
 }
 
 test "video and moving WebP reach the snapshot, per frame and from the host" {

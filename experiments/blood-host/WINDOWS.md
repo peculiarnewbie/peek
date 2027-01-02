@@ -59,10 +59,12 @@ If the native build fails, there is a second way. On Linux, after the embed step
 Copy that folder over and run its `bootstrap.ps1`, which needs only
 `clang.exe` and the Build Tools. It names the result `blood0.exe`.
 
-There are zero vendored C codec libraries: VP8, WebP, JPEG, Brotli and
-software H.264 are written in Blood, and hardware H.264 is reached through
-Windows' own Media Foundation. No codec build,
-notices, DLLs or separate installs are needed on the viewer or host.
+VP8, WebP, JPEG, Brotli and software H.264 are written in Blood, and hardware
+H.264 is reached through Windows' own Media Foundation. The x64 codec script
+(`scripts/win-codecs.py`) uses Python 3.12, Windows tar and LLVM (`clang`,
+`llvm-lib`) to build only libopus 1.5.2 (BSD-3-Clause) under ignored `vendor/`
+for WASAPI desktop audio. Ship `vendor/CODECS.txt` with the executable.
+No codec DLLs or separate installs are needed on the viewer or host.
 
 ## Run
 

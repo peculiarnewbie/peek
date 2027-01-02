@@ -1,11 +1,26 @@
 namespace peek_core
 
 pub const MAX_SEND_KEYS: u64 = 32
-pub const DEFAULTS: str = r#"{"quality":"med","scale":"auto","soft":false,"lossless":true,"fps":60,"clipImages":true,"lockKeys":true,"metaKey":"fullscreen","keyMap":[],"shortcuts":[],"sendKeys":[],"hideKeys":[]}"#
-pub const PRESETS: str = r#"[{"name":"Saver","values":{"quality":"low","scale":"auto","soft":true,"fps":30}},{"name":"Balanced","values":{"quality":"med","scale":"auto","soft":false,"fps":60}},{"name":"Crisp","values":{"quality":"high","scale":1,"soft":false,"fps":60}}]"#
+pub const DEFAULTS: str = r#"{"quality":"lowest","bw":0,"scale":"auto","soft":true,"lossless":true,"fps":60,"clipImages":true,"lockKeys":true,"metaKey":"fullscreen","keyMap":[],"shortcuts":[],"sendKeys":[],"hideKeys":[]}"#
+pub const PRESETS: str = r#"[{"name":"Fast","values":{"quality":"lowest","scale":"auto","soft":true,"fps":60}},{"name":"Saver","values":{"quality":"lowest","scale":"auto","soft":true,"fps":30}},{"name":"Balanced","values":{"quality":"med","scale":"auto","soft":false,"fps":60}},{"name":"Crisp","values":{"quality":"high","scale":1,"soft":false,"fps":60}}]"#
 
-pub fn quality_pair(quality: str) -> (u64, u64) {
-    match quality { "lowest" => (30, 65), "low" => (45, 75), "high" => (85, 95), _ => (70, 90) }
+/// How many of the presets above lead `Settings.presets`.
+pub const BUILT_IN_PRESETS: u64 = 4
+/// The named qualities while changing, and once still.
+const QUALITIES: [(str, u64, u64); 4] = [("lowest", 30, 65), ("low", 45, 75), ("med", 70, 90), ("high", 85, 95)]
+pub const MIN_QUALITY: u64 = 20
+pub const MAX_QUALITY: u64 = 85
+
+/// A saved quality, a name or a number, while changing and once still. A
+/// number is still as sharp as the named quality below it.
+pub fn quality_pair(quality: std.json.Value) -> (u64, u64) {
+    if quality.as_u64() is .Some(n) {
+        let still = QUALITIES[0].2
+        for q in QUALITIES { if q.1 <= n { still = q.2 } }
+        return (n, still)
+    }
+    for q in QUALITIES { if quality == string(q.0) { return (q.1, q.2) } }
+    (QUALITIES[0].1, QUALITIES[0].2)
 }
 
 priv fn one_of(s: str, choices: [str]) -> bool {
@@ -45,7 +60,12 @@ priv fn valid_rules(key: str, value: std.json.Value) -> bool {
 
 priv fn valid_setting(key: str, v: std.json.Value) -> bool {
     match key {
-        "quality" => one_of(v.as_str() ?? "", ["lowest", "low", "med", "high"]),
+        "quality" => match v.as_u64() {
+            .Some(n) => n >= MIN_QUALITY && n <= MAX_QUALITY,
+            .None => one_of(v.as_str() ?? "", ["lowest", "low", "med", "high"]),
+        },
+        // In kbit/s, or 0 for no limit.
+        "bw" => match v.as_u64() { .Some(n) => n == 0 || (n >= 200 && n <= 100_000), .None => false },
         "scale" => v == string("auto") || v == number(1) || v == number(2),
         "soft" | "lossless" | "clipImages" | "lockKeys" => v.is_bool(),
         "fps" => match v.as_u64() ?? 0 { 60 | 30 | 15 | 10 => true, _ => false },
@@ -64,6 +84,10 @@ pub fn clean_settings(raw: std.json.Value) -> std.json.Value {
             let items = elements(v)
             items.truncate(MAX_SEND_KEYS)
             v = array(items.view_of())
+        }
+        // One spelling for each quality that has a name.
+        if k == "quality" && v.as_u64() is .Some(n) {
+            for q in QUALITIES { if q.1 == n { v = string(q.0) } }
         }
         out.push(k, v)
     }
@@ -138,13 +162,12 @@ pub fn Settings.resolve(s: Settings, id: str) -> std.json.Value {
 /// Empty scope is All. A null value restores inheritance.
 pub fn Settings.change(mut s: Settings, id: str, key: str, value: std.json.Value) {
     if !has(json(DEFAULTS), key) { return }
-    let reset = value.is_null() || (id.is_empty() && field(json(DEFAULTS), key) == value)
+    let clean = clean_settings(object([(key.clone(), value.clone())]))
+    if !value.is_null() && !has(clean, key) { return }
+    let next = field(clean, key)
+    let reset = value.is_null() || (id.is_empty() && field(json(DEFAULTS), key) == next)
     let layer = if id.is_empty() { s.all.clone() } else { field(s.machines, id) }
-    if reset { remove_field(mut layer, key) } else {
-        let clean = clean_settings(object([(key.clone(), value.clone())]))
-        if !has(clean, key) { return }
-        put(mut layer, key, field(clean, key))
-    }
+    if reset { remove_field(mut layer, key) } else { put(mut layer, key, next) }
     if id.is_empty() { s.all = move layer }
     else if layer.len() == 0 { remove_field(mut s.machines, id) }
     else { put(mut s.machines, id, layer) }
@@ -207,11 +230,11 @@ test "migrate, override even an equal value, reset, prune and save a preset" {
     let s = settings_from(json(r#"{"peek-q":"low","peek-scale":"1","peek-lossless":"0","peek-fps":"60"}"#))
     assert s.source("", "fps") == .Default && s.source("m", "quality") == .All
     s.change("m", "quality", string("low"))
-    s.change("", "quality", string("med"))
+    s.change("", "quality", string("lowest"))
     assert s.source("", "quality") == .Default && s.overrides("quality") == ["m"]
     assert text(s.resolve("m"), "quality") == "low"
     s.preset("m", " My preset ", false)
-    assert s.presets().len() == 4 && field(s.own[0], "values").len() == 5
+    assert s.presets().len() == BUILT_IN_PRESETS + 1 && field(s.own[0], "values").len() == 5
     s.change("m", "quality", .Null)
     assert s.machines.len() == 0
     s.preset("", "My preset", true)
@@ -255,11 +278,26 @@ priv fn apple_editing(current: std.json.Value) -> std.json.Value {
     array(rules.view_of())
 }
 
+test "quality is a name or a number, and bandwidth is kbit/s" {
+    let s = settings_from(object([("peek-settings",string(r#"{"all":{"quality":"med","bw":5000},"machines":{"a":{"quality":52},"b":{"quality":19,"bw":100}}}"#))]))
+    assert text(s.resolve(""),"quality") == "med" && field(s.resolve("a"),"quality") == number(52)
+    assert s.source("b","quality") == .All && field(s.resolve("b"),"bw") == number(5000)
+    // A number with a name is saved as that name, which an older client reads.
+    s.change("a","quality",number(45))
+    assert text(s.resolve("a"),"quality") == "low"
+    s.change("","quality",number(30))
+    s.change("","bw",number(0))
+    assert s.all.len() == 0
+    s.change("","bw",string("fast"))
+    assert s.all.len() == 0
+    assert quality_pair(string("high")) == (85,95) && quality_pair(number(69)) == (69,75) && quality_pair(number(20)) == (20,65)
+}
+
 test "preset matching ignores settings a preset does not set and editing shortcuts preserve existing choices" {
     let s = settings_from(.Null)
-    assert matching_preset(s,"") == .Some(1)
+    assert s.presets().len() == BUILT_IN_PRESETS && matching_preset(s,"") == .Some(0)
     s.change("m","lossless",boolean(false))
-    assert matching_preset(s,"m") == .Some(1)
+    assert matching_preset(s,"m") == .Some(0)
     let existing = json(r#"[{"from":{"key":"KeyC","mods":["meta"]},"to":{"key":"KeyX","mods":["ctrl"]}}]"#)
     let editing = apple_editing(existing)
     assert editing.len() == 14 && text(field(editing.at(0)?,"to"),"key") == "KeyX"

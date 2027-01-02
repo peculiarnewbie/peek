@@ -163,7 +163,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
         .Closed(code) => { if s.phase == .Open || s.phase == .Connecting { closed(mut s, code, mut out) } },
         .Fail(reason) => { recover(mut s, reason, mut out) },
         .H264(ok) => {
-            if ok && s.phase == .Open && s.extras && s.features.video == 1 {
+            if ok && s.phase == .Open && s.extras && s.features.video == 1 && !s.h264_failed {
                 s.features.video = 2
                 send(mut s, mut out, "{\"t\":\"cfg\",\"vid\":2}")
             }
@@ -188,7 +188,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
                 if old.images != c.images { send(mut s, mut out, "{\"t\":\"clipimg\",\"on\":${c.images}}") }
                 if c.stats && !old.stats { out.push(.Schedule(later(s.now, 500))) }
                 subscriptions(mut s, mut out)
-                if old.mon != c.mon || old.quality != c.quality || old.resolution != c.resolution ||
+                if old.mon != c.mon || old.quality != c.quality || old.bw != c.bw || old.resolution != c.resolution ||
                     old.fps != c.fps || old.lossless != c.lossless || old.soft != c.soft { configure(mut s, mut out) }
             }
         },

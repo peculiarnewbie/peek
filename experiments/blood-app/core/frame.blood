@@ -115,7 +115,7 @@ priv fn open_page(mut s: State, name: str, route: str, replace: bool, mut out: V
 
 priv fn frame(mut s: State, move msg: FrameMsg, mut out: Vec<Effect>) {
     match msg {
-        .Open(name,route) => open_page(mut s,name,route,false,mut out),
+        .Open(name,route) => { s.desktop.apps = false; open_page(mut s,name,route,false,mut out) },
         .Renew => ticket(mut s,mut out),
         .Loaded(id) => {
             if id == 0 || id != s.frame.id { return }

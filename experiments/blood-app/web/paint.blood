@@ -18,6 +18,8 @@ extern service Canvas {
     fn pixels(x: u32, y: u32, w: u32, h: u32, rgba: [u32]) = "peek_pixels"
     fn recalled(x: u32, y: u32, w: u32, h: u32) = "peek_recalled"
     fn done() = "peek_done"
+    fn codecs(on: bool) = "peek_codecs"
+    fn mark(x: u32, y: u32, w: u32, h: u32, codec: u32) = "peek_mark"
 }
 
 priv fn disk(t: peek_stream.Tile, put: bool) needs { Canvas } {
@@ -57,7 +59,37 @@ priv fn tile(t: peek_stream.Tile, put: bool) needs { Canvas } {
     } else if !put { Canvas.recalled(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()) }
 }
 
-priv fn paint(f: peek_stream.Frame) needs { Canvas } {
+/// The codec overlay's index for an image, in the order of codecs.js.
+priv fn painted_by(f: peek_stream.Frame, image: u64) -> u32 {
+    match f.images[image].source {
+        .Video { codec, .. } => if codec.h264 { 0 } else { 1 },
+        .Webp => if f.moving_webp { 2 } else { 3 },
+        .Jpeg | .Spliced => 3,
+    }
+}
+
+/// Runs only while the overlay is on. Copies and cached tiles decoded
+/// nothing, so they get no mark. Palette tiles join into rows.
+priv fn mark(f: peek_stream.Frame) needs { Canvas } {
+    let row = peek_stream.Rect { x: 0, y: 0, w: 0, h: 0 }
+    for op in f.ops {
+        match op {
+            .Draw { dst: r, image } => Canvas.mark(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), painted_by(f, image)),
+            .Fill { dst: r, .. } | .Pixels { dst: r, .. } => {
+                if row.w != 0 && r.y == row.y && r.h == row.h && r.x == row.x + row.w { row.w += r.w }
+                else { lossless(row); row = r }
+            },
+            _ => {},
+        }
+    }
+    lossless(row)
+}
+
+priv fn lossless(r: peek_stream.Rect) needs { Canvas } {
+    if r.w != 0 { Canvas.mark(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32(), 3) }
+}
+
+priv fn paint(f: peek_stream.Frame, codecs: bool) needs { Canvas } {
     Canvas.surface(f.head.seq)
     for op in f.ops {
         match op {
@@ -72,4 +104,5 @@ priv fn paint(f: peek_stream.Frame) needs { Canvas } {
         }
     }
     Canvas.done()
+    if codecs { mark(f) }
 }

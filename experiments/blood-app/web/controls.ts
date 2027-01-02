@@ -33,6 +33,23 @@ try {
       const scan=Bun.spawnSync(['zbarimg','--quiet','--raw','-'],{stdin:Buffer.from(bitmap,'base64')});
       assert(scan.success && scan.stdout.toString().trim()===own);
       console.log('pairing URL round-trip with zbar');
+      await click('.s-tab:nth-child(1)');
+      await click('[data-action="advanced"]');
+      const slide=(key:string,value:number,event:string)=>js(`(()=>{
+        const range=document.querySelector('[data-setting="${key}"] input[type=range]');
+        range.value='${value}';range.dispatchEvent(new Event('${event}',{bubbles:true}));
+      })()`);
+      const shows=(key:string,text:string)=>p.until(`document.querySelector('[data-setting="${key}"] .slide .val')?.textContent===${JSON.stringify(text)}`,2500);
+      await shows('bw','Auto');
+      await slide('bw',3500,'input');
+      await shows('bw','3.5 Mbps');
+      assert(!t.inputs.some(m=>m.t==='cfg' && m.bw),'a held slider must not reach the host');
+      await slide('bw',3500,'change');
+      await until('bandwidth cap',()=>t.inputs.some(m=>m.t==='cfg' && m.bw===3500));
+      await slide('quality',52,'change');
+      await until('numeric quality',()=>t.inputs.some(m=>m.t==='cfg' && m.q==='52' && m.bw===3500));
+      await shows('quality','52');
+      console.log('sliders show their value while held and reach the host once let go');
       await click('.s-tab:nth-child(2)');
       await click('[data-action="add-keyMap"]');
       await p.key('a','KeyA',65);

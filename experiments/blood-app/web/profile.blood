@@ -7,14 +7,14 @@ priv fn configured(raw: str, mon: str, images: bool, record: bool) -> peek_strea
     let n = std.num.parse_u64(mon) ?? 0
     if n <= 9007199254740991 { c.mon = n }
     let layer = std.json.Cursor.new(raw).field("all") ?? return c
-    c.quality = match layer.str_or("quality", "") ?? "" {
-        "lowest" => .Lowest, "low" => .Low, "high" => .High, _ => .Med,
-    }
+    c.quality = peek_stream.quality_of(layer.str_or("quality", "") ?? "", layer.u64_or("quality", 0) ?? 0)
+    let bw = layer.u64_or("bw", 0) ?? 0
+    if bw >= 200 && bw <= 100_000 { c.bw = bw }
     let scale = layer.u64_or("scale", 0) ?? 0
     if scale <= 2 { c.resolution = scale.to_u8() }
     let fps = layer.u64_or("fps", 60) ?? 60
     if fps == 10 || fps == 15 || fps == 30 || fps == 60 { c.fps = fps }
-    c.soft = layer.bool_or("soft", false) ?? false
+    c.soft = layer.bool_or("soft", true) ?? true
     c.lossless = layer.bool_or("lossless", true) ?? true
     c.images = images && (layer.bool_or("clipImages", true) ?? true)
     c
@@ -23,7 +23,9 @@ priv fn configured(raw: str, mon: str, images: bool, record: bool) -> peek_strea
 test "stream settings use machine defaults and validate each saved field" {
     let c = configured(r#"{"all":{"quality":"high","scale":2,"fps":30,"clipImages":false}}"#, "1", true, false)
     assert c.mon == 1 && c.resolution == 2 && c.quality == .High && c.fps == 30 && !c.images && !c.record
-    assert configured(r#"{"all":{"scale":"auto","fps":999}}"#, "-1", false, true) == peek_stream.Config {}
+    let n = configured(r#"{"all":{"quality":52,"bw":3500,"soft":false}}"#, "", true, true)
+    assert n.quality == .Moving(52) && n.bw == 3500 && !n.soft
+    assert configured(r#"{"all":{"scale":"auto","fps":999,"bw":50,"quality":12}}"#, "-1", false, true) == peek_stream.Config {}
 }
 
 /// util.ts prefixes store keys, while opfs-policy.ts uses localStorage

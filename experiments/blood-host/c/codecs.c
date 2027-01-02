@@ -25,6 +25,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 
 // Headers are used only for ABI constants and struct layouts; all functions are
 // resolved dynamically via dlopen/dlsym so none of these libraries are linked.
@@ -411,9 +412,57 @@ typedef struct {
     uint32_t w;
     uint32_t h;
     uint32_t crf;
-    uint32_t kbps;
+    uint32_t kbps;       // what ctx was opened for
+    uint32_t fps;
+    int guessed;         // fps is VAAPI_FIRST_FPS, not yet measured
+    uint64_t opened_ms;
+    uint64_t start_ms;   // of pts
+    uint64_t last_ms;    // previous frame
+    uint32_t span_ms;    // frames and time since the rate was last looked at
+    uint32_t span_frames;
     int64_t pts;
 } PeekH264Vaapi;
+
+// libavcodec hands the driver a bitrate and a frame rate once, when it opens.
+// It ignores both later changes to ctx->bit_rate and the time stamps, so the
+// driver spends bitrate / framerate on each frame whatever the clock says: an
+// encoder opened for 60 fps gives a 30 fps video half its bitrate. Measure the
+// rate, and open the encoder again when its bits per frame are well off. That
+// costs a key frame, so raising them waits for the last one to pay off.
+#define VAAPI_FIRST_FPS 30u
+#define VAAPI_MIN_FPS 20u  // below this a frame would grow too large to be prompt
+#define VAAPI_MAX_FPS 60u
+#define VAAPI_PAUSE_MS 250u // a longer gap is a pause, not a frame rate
+#define VAAPI_RAISE_MS 4000u
+
+static uint64_t monotonic_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+// Count a frame at now_ms. The frame rate to open the encoder again with, or 0.
+static uint32_t vaapi_retune(PeekH264Vaapi *s, uint32_t kbps, uint64_t now_ms) {
+    uint64_t gap = now_ms - s->last_ms;
+    int first = s->last_ms == 0;
+    s->last_ms = now_ms;
+    if (first) s->opened_ms = now_ms;
+    if (first || gap > VAAPI_PAUSE_MS) return 0;
+    s->span_ms += (uint32_t)gap;
+    s->span_frames++;
+    if (s->span_ms < (s->guessed ? 500u : 1000u)) return 0;
+    uint32_t fps = (s->span_frames * 1000u + s->span_ms / 2u) / s->span_ms;
+    if (fps < VAAPI_MIN_FPS) fps = VAAPI_MIN_FPS;
+    if (fps > VAAPI_MAX_FPS) fps = VAAPI_MAX_FPS;
+    int guessed = s->guessed;
+    s->span_ms = s->span_frames = 0;
+    s->guessed = 0;
+    // Bits per frame, kbps / fps, compared without dividing.
+    uint64_t want = (uint64_t)kbps * s->fps, have = (uint64_t)s->kbps * fps;
+    if (want * 5u <= have * 4u) return fps;
+    if (want * 5u >= have * 6u && (guessed || now_ms - s->opened_ms >= VAAPI_RAISE_MS)) return fps;
+    return 0;
+}
 
 static void vaapi_h264_close(PeekH264Vaapi *s) {
     if (!s) return;
@@ -425,10 +474,51 @@ static void vaapi_h264_close(PeekH264Vaapi *s) {
     free(s);
 }
 
+// Open a codec context for this rate, replacing the one in use. That one stays
+// if the new one does not open. The next frame is a key frame.
+static int vaapi_h264_start(PeekH264Vaapi *s, uint32_t kbps, uint32_t fps) {
+    AVCodecContext *ctx = g_vaapi.alloc_context3(g_vaapi.codec);
+    if (!ctx) return 0;
+    ctx->width = (int)s->w;
+    ctx->height = (int)s->h;
+    ctx->time_base.num = 1;
+    ctx->time_base.den = 1000;
+    ctx->framerate.num = (int)fps; // never unset: 1 / time_base would be used
+    ctx->framerate.den = 1;
+    ctx->pix_fmt = AV_PIX_FMT_VAAPI;
+    ctx->max_b_frames = 0;
+    ctx->gop_size = 60000;
+    ctx->bit_rate = (int64_t)kbps * 1000;
+    ctx->rc_max_rate = (int64_t)kbps * 1000;
+    ctx->rc_buffer_size = (int)(kbps > 400u ? (kbps * 500u) : 200000u);
+    ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    ctx->hw_frames_ctx = g_vaapi.buffer_ref(s->hw_frames_ctx);
+    if (!ctx->hw_frames_ctx) { g_vaapi.free_context(&ctx); return 0; }
+
+    g_vaapi.opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
+    g_vaapi.opt_set(ctx->priv_data, "coder", "cavlc", 0);
+    g_vaapi.opt_set(ctx->priv_data, "rc_mode", "VBR", 0);
+    g_vaapi.opt_set_int(ctx->priv_data, "async_depth", 1, 0);
+    g_vaapi.opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
+    g_vaapi.opt_set_int(ctx->priv_data, "aud", 0, 0);
+    g_vaapi.opt_set_int(ctx->priv_data, "sei", 0, 0);
+
+    if (g_vaapi.open2(ctx, g_vaapi.codec, NULL) < 0) { g_vaapi.free_context(&ctx); return 0; }
+    if (s->ctx) g_vaapi.free_context(&s->ctx);
+    s->ctx = ctx;
+    s->kbps = kbps;
+    s->fps = fps;
+    s->pts = -1;
+    return 1;
+}
+
 static uint64_t vaapi_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
     if (!load_vaapi()) return 0;
     PeekH264Vaapi *s = (PeekH264Vaapi *)calloc(1, sizeof(PeekH264Vaapi));
     if (!s) return 0;
+    s->w = w;
+    s->h = h;
+    s->crf = crf;
 
     s->hw_frames_ctx = g_vaapi.hwframe_ctx_alloc(g_vaapi.dev_ctx);
     if (!s->hw_frames_ctx) { vaapi_h264_close(s); return 0; }
@@ -443,38 +533,9 @@ static uint64_t vaapi_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t k
         return 0;
     }
 
-    s->ctx = g_vaapi.alloc_context3(g_vaapi.codec);
-    if (!s->ctx) { vaapi_h264_close(s); return 0; }
-
     uint32_t target = kbps > 0 ? kbps : 4000u;
-    s->ctx->width = (int)w;
-    s->ctx->height = (int)h;
-    s->ctx->time_base.num = 1;
-    s->ctx->time_base.den = 60;
-    s->ctx->framerate.num = 60;
-    s->ctx->framerate.den = 1;
-    s->ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    s->ctx->max_b_frames = 0;
-    s->ctx->gop_size = 60000;
-    s->ctx->bit_rate = (int64_t)target * 1000;
-    s->ctx->rc_max_rate = (int64_t)target * 1000;
-    s->ctx->rc_buffer_size = (int)(target > 400u ? (target * 500u) : 200000u);
-    s->ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
-    s->ctx->hw_frames_ctx = g_vaapi.buffer_ref(s->hw_frames_ctx);
-    if (!s->ctx->hw_frames_ctx) { vaapi_h264_close(s); return 0; }
-
-    g_vaapi.opt_set(s->ctx->priv_data, "profile", "constrained_baseline", 0);
-    g_vaapi.opt_set(s->ctx->priv_data, "coder", "cavlc", 0);
-    g_vaapi.opt_set(s->ctx->priv_data, "rc_mode", "VBR", 0);
-    g_vaapi.opt_set_int(s->ctx->priv_data, "async_depth", 1, 0);
-    g_vaapi.opt_set_int(s->ctx->priv_data, "idr_interval", 0, 0);
-    g_vaapi.opt_set_int(s->ctx->priv_data, "aud", 0, 0);
-    g_vaapi.opt_set_int(s->ctx->priv_data, "sei", 0, 0);
-
-    if (g_vaapi.open2(s->ctx, g_vaapi.codec, NULL) < 0) {
-        vaapi_h264_close(s);
-        return 0;
-    }
+    if (!vaapi_h264_start(s, target, VAAPI_FIRST_FPS)) { vaapi_h264_close(s); return 0; }
+    s->guessed = 1;
 
     s->sw_frame = g_vaapi.frame_alloc();
     s->hw_frame = g_vaapi.frame_alloc();
@@ -492,11 +553,6 @@ static uint64_t vaapi_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t k
         return 0;
     }
 
-    s->w = w;
-    s->h = h;
-    s->crf = crf;
-    s->kbps = target;
-    s->pts = 0;
     return (uint64_t)(uintptr_t)s;
 }
 
@@ -518,14 +574,12 @@ static int64_t vaapi_h264_encode(
     uint64_t need = base + (uint64_t)(s->h - 1u) * (uint64_t)stride + (uint64_t)s->w * 4u;
     if (need > px_len) return -1;
 
-    if (kbps > 0) {
-        uint32_t diff = kbps > s->kbps ? (kbps - s->kbps) : (s->kbps - kbps);
-        if (diff * 5u >= s->kbps) {
-            s->ctx->bit_rate = (int64_t)kbps * 1000;
-            s->ctx->rc_max_rate = (int64_t)kbps * 1000;
-            s->ctx->rc_buffer_size = (int)(kbps > 400u ? (kbps * 500u) : 200000u);
-            s->kbps = kbps;
-        }
+    uint64_t now_ms = monotonic_ms();
+    if (kbps == 0) kbps = s->kbps;
+    uint32_t fps = vaapi_retune(s, kbps, now_ms);
+    if (fps) {
+        vaapi_h264_start(s, kbps, fps);
+        s->opened_ms = now_ms; // even if it failed, so that it is not tried every second
     }
 
     convert_to_nv12_planes(
@@ -538,8 +592,13 @@ static int64_t vaapi_h264_encode(
     if (g_vaapi.hwframe_get_buffer(s->hw_frames_ctx, s->hw_frame, 0) < 0) return -1;
     if (g_vaapi.hwframe_transfer_data(s->hw_frame, s->sw_frame, 0) < 0) return -1;
 
-    s->hw_frame->pts = s->pts++;
-    s->hw_frame->pict_type = (force_kf || s->hw_frame->pts == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    // Real time, but never the same twice.
+    int first = s->pts < 0;
+    if (first) s->start_ms = now_ms;
+    int64_t pts = (int64_t)(now_ms - s->start_ms);
+    s->pts = pts > s->pts ? pts : s->pts + 1;
+    s->hw_frame->pts = s->pts;
+    s->hw_frame->pict_type = (force_kf || first) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 
     if (g_vaapi.send_frame(s->ctx, s->hw_frame) < 0) return -1;
     g_vaapi.packet_unref(s->pkt);

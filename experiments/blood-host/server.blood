@@ -4,8 +4,8 @@ namespace peek.server
 
 const PROTOCOL: str = "4"
 /// What a viewer may set, on connecting and in a `cfg` message: numbers and
-/// names first, then switches.
-const SETTINGS: [str; 14] = ["mon", "scale", "fps", "q", "auto", "soft", "lossless", "copy", "strip", "pal", "cache", "webp", "vid", "stat"]
+/// the quality first, then switches.
+const SETTINGS: [str; 15] = ["mon", "scale", "fps", "bw", "q", "auto", "soft", "lossless", "copy", "strip", "pal", "cache", "webp", "vid", "stat"]
 pub const VERSION: str = peek.update.VERSION
 const LISTENER: u64 = 1u64 << 63
 const COMPOSITOR: u64 = 1u64 << 62
@@ -15,6 +15,8 @@ const PIPE: u64 = 1u64 << 61
 const PROVIDER: u64 = 1u64 << 60
 /// Marks the signalfd for graceful SIGINT/SIGTERM shutdown.
 const SIGNAL: u64 = 1u64 << 59
+/// Marks the Linux audio capture pipe.
+const AUDIO: u64 = 1u64 << 58
 const MS: u64 = 1_000_000
 const IDLE_RELEASE: u64 = 5000 * MS
 const RECENT: u64 = 20 * MS
@@ -98,6 +100,7 @@ pub struct Server {
     keyboard: i32 = -1
     pairing: peek.pairing.Pairing
     clipboard: peek.clipboard.Clipboard
+    audio: peek.audio.Audio
     plugins: peek.plugins.Plugins
     operations: peek.operations.Grants
     updater: peek.update.Updater
@@ -804,7 +807,7 @@ fn Server.hello(mut s: Server, i: u64) needs { peek.win.Win } {
     if s.clients[i].link.view.mon >= count { s.clients[i].link.view.mon = 0 }
     let mon = s.clients[i].link.view.mon
     let files = if s.clients[i].offers || s.clients[i].shared.caches.len() == 2 { ",\"pcache\":1" } else { "" }
-    s.clients[i].text("{\"t\":\"hello\",\"monitors\":[$list],\"mon\":$mon,\"viewOnly\":${s.config.view_only},\"clipboard\":$clipboard,\"viewport\":2,\"version\":\"$VERSION\"$files$extra}")
+    s.clients[i].text("{\"t\":\"hello\",\"monitors\":[$list],\"mon\":$mon,\"viewOnly\":${s.config.view_only},\"clipboard\":$clipboard,\"audio\":${s.audio.available},\"viewport\":2,\"version\":\"$VERSION\"$files$extra}")
 }
 
 // ------------------------------------------------------------------- messages
@@ -983,10 +986,11 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
         let before = s.clients[i].link.view
         for n in 0..SETTINGS.len() {
             let name = SETTINGS[n]
-            if n < 3 {
+            if n < 4 {
                 if m.opt_u64(name)? is .Some(v) { s.clients[i].set(name, "$v") }
-            } else if n == 3 {
-                s.clients[i].set(name, m.str_or(name, "")?)
+            } else if n == 4 {
+                if (try m.opt_u64(name)).ok() is .Some(.Some(v)) { s.clients[i].set(name, "$v") }
+                else { s.clients[i].set(name, m.str_or(name, "")?) }
             } else if name == "vid" {
                 if (try m.opt_u64(name)).ok() is .Some(.Some(v)) { s.clients[i].set(name, "$v") }
                 else if (try m.opt_bool(name)).ok() is .Some(.Some(on)) { s.clients[i].set(name, if on { "1" } else { "0" }) }
@@ -1004,6 +1008,8 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
         if s.clients[i].settle(before, now) { s.hello(i) }
     } else if t == "clipimg" {
         s.clients[i].images = m.bool_or("on", false)?
+    } else if t == "audio" {
+        s.clients[i].audio = m.bool_or("on", false)?
     } else if t == "viewport" {
         let mon = m.u64_or("mon", s.clients[i].link.view.mon)?
         let w = m.u64_or("w", 0)?
@@ -1458,6 +1464,7 @@ fn Server.wait_for(s: Server, now: u64) -> Option<u64> {
             if watched { at = std.num.min(at, now + WIN_LOOK_EVERY) }
         }
         for l in s.plugins.links { if l.running() { at = std.num.min(at, now + 20 * MS) } }
+        if s.audio.running() { at = std.num.min(at, now + 10 * MS) }
         if s.clients.len() > 0 { at = std.num.min(at, now + 50 * MS) }
         if s.win_held { at = std.num.min(at, std.num.max(s.win_release_at(), now + MS)) }
         if s.owes() { at = std.num.min(at, std.num.max(s.check_at, now + MS)) }
@@ -1569,7 +1576,7 @@ fn Server.warm_previews(mut s: Server, film: peek.film.Film, now: u64) {
 }
 
 /// Serve until SIGINT/SIGTERM, a restart is scheduled, or waiting fails.
-pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { std.sys.IoError } {
     let sig_fd = peek.sys.signal_fd()
     let film = peek.film.Film.new()
     let ended = try s.turn(mut film, listener, sig_fd)
@@ -1591,6 +1598,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
         close(s.clients[i].fd)
     }
     s.clients.clear()
+    s.audio.stop(mut s.poll)
     for l in mut s.console { l.stop(mut s.poll) }
     s.plugins.stop_all(mut s.poll)
     s.lose("")
@@ -1609,7 +1617,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
     }
 }
 
-fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i32) -> bool needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i32) -> bool needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Poll.register(mut s.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     if sig_fd >= 0 {
         std.sys.Poll.register(mut s.poll, sig_fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) ?? ()
@@ -1632,6 +1640,8 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
                 s.accept(listener, now)
             } else if ev.token.raw == COMPOSITOR {
                 from_compositor = true
+            } else if ev.token.raw == AUDIO {
+                // Drained below alongside Windows audio polling.
             } else if ev.token.raw & PIPE != 0 {
                 if s.clipboard.moved(mut s.poll, (ev.token.raw ^ PIPE).to_i32()) is .Some(news) { s.spread(news, now) }
             } else if ev.token.raw & PROVIDER != 0 {
@@ -1687,6 +1697,12 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
                 s.wayland = .Some(move w)
                 if failed.len() > 0 { s.lose(failed) }
             }
+        }
+        if s.console.len() == 0 {
+            let want_audio = false
+            for c in s.clients { if c.audio && c.watching() { want_audio = true } }
+            s.audio.tend(mut s.poll, want_audio, AUDIO, now)
+            if !s.audio.drain(mut s.poll, mut s.clients, now) { s.log.note("audio capture stopped") }
         }
         for i in 0..s.clients.len() {
             if s.console.len() == 0 { s.queue_frame(i, film, now) }
@@ -1778,6 +1794,7 @@ fn Server.provider_message(mut s: Server, m: peek.pipe.Message, now: u64) needs 
     for key in SETTINGS { c.set(key, (try q.str_or(key, "")).ok() ?? "") }
     c.offers = c.link.view.cache && (try q.str_or("pcache", "")).ok() == .Some("1")
     c.set("img", (try q.str_or("img", "")).ok() ?? "")
+    c.audio = (try q.str_or("audio", "0")).ok() == .Some("1")
     // The parent has no access to this process's HTTP clipboard store.
     c.clip_url = false
     let page = (try q.str_or("from", "")).ok() == .Some("page")
@@ -1794,14 +1811,16 @@ fn screen_server(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: boo
             web: [], assets: [], manager: std.bytes.Bytes.new() },
         log: Log.new(""), poll: std.sys.Poll.open()?, clients: [], screens: [], captured_at: [], watched_at: [], asked_at: [],
         pairing: peek.pairing.Pairing.offline(), clipboard: peek.clipboard.Clipboard.new(clipboard),
+        audio: peek.audio.Audio.offline(),
         plugins: peek.plugins.Plugins.new("", view, ""), operations: peek.operations.Grants.new(),
         updater: peek.update.Updater { args: [], instance: "" }, preview_tables: [], win_mons: [], win_back: [], win_still: [],
     }
 }
 
 /// Windows screen plugin. No listener, token, pairing store or nested providers.
-pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.audio.Capture, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let s = screen_server(fps, keep, view, clipboard, verbose)?
+    s.audio = peek.audio.Audio.new()
     let _ = peek.win.Win.watch_desktop()
     let host = peek.pipe.Host.new()
     let film = peek.film.Film.new()
@@ -1813,7 +1832,7 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
         if msg is .Some(m) {
             let t = if m.kind == peek.pipe.TEXT { (try std.json.Cursor.new(m.payload).str_or("t", "")).ok() ?? "" } else { "" }
             s.provider_message(m, now)
-            if m.kind == peek.pipe.OPEN || t == "vis" || t == "cfg" || t == "clipimg" {
+            if m.kind == peek.pipe.OPEN || t == "vis" || t == "cfg" || t == "clipimg" || t == "audio" {
                 for c in s.clients { if c.id == m.channel { let _ = try peek.pipe.say(peek.pipe.STATE, c.id, screen_state(c)) } }
             }
         }
@@ -1822,6 +1841,10 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
             if s.win_cap != 0 { film.clear() }
         }
         s.capture_win(mut film, now)
+        let want_audio = false
+        for c in s.clients { if c.audio && c.watching() { want_audio = true } }
+        s.audio.tend(mut s.poll, want_audio, AUDIO, now)
+        let _ = s.audio.drain(mut s.poll, mut s.clients, now)
         let closed = false
         for i in 0..s.clients.len() {
             s.queue_frame(i, film, now)
@@ -1834,6 +1857,7 @@ pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbos
         s.warm_previews(film, now)
     }
     for i in 0..s.clients.len() { s.release_held(i, std.sys.Clock.now()); s.clients[i].close_video() }
+    s.audio.stop(mut s.poll)
     s.lose("")
     film.close()
 }
@@ -1923,13 +1947,14 @@ fn screen_state(c: peek.client.Client) -> str {
     w.begin_object()
     w.field_str("mon", "${v.mon}")
     w.field_str("scale", "${v.scale}")
-    w.field_str("q", peek.link.NAMES[v.quality])
+    w.field_str("q", v.quality_name())
+    w.field_str("bw", "${v.bw}")
     w.field_str("fps", "${v.fps}")
     w.field_str("vid", "${v.video}")
     w.field_str("pcache", if c.offers { "1" } else { "0" })
     for item in [("auto", v.auto_scale), ("lossless", v.lossless), ("copy", v.copy), ("strip", v.strip),
         ("pal", v.palette), ("cache", v.cache), ("webp", v.webp), ("soft", v.soft), ("stat", v.stat),
-        ("img", c.images), ("vis", c.visible), ("clipurl", c.clip_url)] {
+        ("img", c.images), ("audio", c.audio), ("vis", c.visible), ("clipurl", c.clip_url)] {
         w.field_str(item.0, if item.1 { "1" } else { "0" })
     }
     w.end_object()

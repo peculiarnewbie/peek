@@ -20,17 +20,20 @@ Package {
             "peek_proc_info", "peek_path_uid", "peek_path_mtime_ms", "peek_signal_process",
             "peek_peer_ip", "peek_local_ip",
             "peek_h264_open", "peek_h264_encode", "peek_h264_close",
+            "peek_audio_available", "peek_audio_open", "peek_audio_fd", "peek_audio_read", "peek_audio_close",
             "peek_win_*",
         ]
         linux: Link {
-            c_sources: ["c/codecs.c", "c/embedded_assets.c"]
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c"]
             c_flags: ["-O3"]
             libs: []
         }
         windows: Link {
-            c_sources: ["c/codecs.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
-            c_flags: ["-O3"]
-            libs: ["ole32", "mfuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+            c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
+            c_flags: ["-O3", "-DPEEK_HAVE_OPUS"]
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["peek_opus", "ole32", "mfuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
         }
     }
 }

@@ -1,13 +1,11 @@
 namespace peek_phone
 
 priv fn configuration(cfg:std.json.Value) -> peek_stream.Config {
-    let quality:peek_stream.Quality = match peek_core.text(cfg,"quality") {
-        "lowest" => .Lowest, "low" => .Low, "high" => .High, _ => .Med,
-    }
+    let quality = peek_stream.quality_of(peek_core.text(cfg,"quality"),peek_core.field(cfg,"quality").as_u64() ?? 0)
     let resolution:u8 = match peek_core.field(cfg,"scale").as_u64() ?? 0 {
         1 => 1, 2 => 2, _ => 0,
     }
-    peek_stream.Config { quality,resolution,
+    peek_stream.Config { quality,resolution,bw:peek_core.field(cfg,"bw").as_u64() ?? 0,
         mon:peek_core.field(cfg,"mon").as_u64() ?? 0,
         fps:peek_core.field(cfg,"fps").as_u64() ?? 60,
         soft:peek_core.yes(cfg,"soft"), lossless:peek_core.yes(cfg,"lossless"),
@@ -92,6 +90,10 @@ priv fn control(mut s: Screen, c: peek_core.StreamCommand) needs { Host, ui.Wind
             for n in names { send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"view\",\"place\":\"page\"}}")) }
         },
         .Provider(n,data) => send(mut s,.Input("{\"t\":\"to\",\"p\":${std.json.encode(n)},\"m\":{\"t\":\"do\",\"do\":${data.encode()}}}")),
+        .Audio(on) => {
+            command(s,28,if on { 1 } else { 0 })
+            send(mut s,.Input("{\"t\":\"audio\",\"on\":$on}"))
+        },
     }
 }
 
@@ -105,7 +107,7 @@ priv fn host_message(mut s: Screen, body: str) needs { Host } {
                 monitors.push((peek_core.field(screen,"w").as_u64() ?? 0,peek_core.field(screen,"h").as_u64() ?? 0))
             }
             post(mut s,.Desktop(id,.Welcome { monitor:peek_core.field(m,"mon").as_u64() ?? 0,monitors:move monitors,
-                view_only:s.stream.view_only,clipboard:s.stream.clipboard }))
+                view_only:s.stream.view_only,clipboard:s.stream.clipboard,audio:peek_core.yes(m,"audio") }))
             post(mut s,.Stats(id,.Info(move m)))
         },
         "cur" => command(s,25,match peek_core.text(m,"c") { "text" => 1,"none" => 2,_ => 0 }),

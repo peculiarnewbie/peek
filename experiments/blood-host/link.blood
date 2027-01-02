@@ -23,6 +23,10 @@ pub struct View {
     mon: u64 = 0
     /// 0 lowest to 3 high.
     quality: u64 = 2
+    /// Out of 100 for what moves, in place of that level's own, or 0.
+    moving: u32 = 0
+    /// The most to send, in kbit/s, or 0.
+    bw: u64 = 0
     /// 1, or 2 for half resolution.
     scale: u64 = 1
     /// It chose Auto resolution: motion may go at a quarter.
@@ -76,6 +80,8 @@ const MIN_REFINE_TILES: u64 = 16
 const LARGE_MOTION_REFINE_HOLD: u64 = 80 * MS
 pub const STALL: u64 = 8 * SECOND
 const STAT_EVERY: u64 = SECOND
+const MIN_CAP: u64 = 200
+const MAX_CAP: u64 = 1_000_000
 
 const MOVING: [u32; 4] = [30, 45, 70, 85]
 const STILL: [u32; 4] = [65, 75, 90, 95]
@@ -86,6 +92,29 @@ pub fn quality(name: str) -> Option<u64> {
     for i in 0..4u64 { if NAMES[i] == name { return .Some(i) } }
     .None
 }
+
+/// Take a quality as a viewer spells it: a name, or a number from 20 to 85
+/// for what moves. A number has the level of the name below it, which says how
+/// sharp it is once still and how it steps down. False for anything else.
+pub fn View.set_quality(mut v: View, value: str) -> bool {
+    let level: u64 = 0
+    let moving: u32 = 0
+    if quality(value) is .Some(q) { level = q }
+    else if (try std.num.parse_u64(value)).ok() is .Some(n) && n >= 20 && n <= 85 {
+        moving = n.to_u32()
+        for i in 0..4u64 { if MOVING[i] <= moving { level = i } }
+        if MOVING[level] == moving { moving = 0 }
+    } else { return false }
+    v.quality = level
+    v.moving = moving
+    true
+}
+
+/// That quality again, spelled as `set_quality` takes it.
+pub fn View.quality_name(v: View) -> str { if v.moving > 0 { "${v.moving}" } else { NAMES[v.quality].clone() } }
+
+/// Take a cap in kbit/s. One too small to show anything is raised.
+pub fn View.set_cap(mut v: View, kbps: u64) { v.bw = if kbps == 0 { 0 } else { std.num.clamp(kbps, MIN_CAP, MAX_CAP) } }
 
 @derive(Copy)
 struct Sent {
@@ -149,6 +178,8 @@ pub struct Link {
     bps: Option<f64> = .None
     /// When everything sent will have been delivered.
     link_free: Option<u64> = .None
+    /// When the viewer's own cap has room again for what was sent.
+    cap_free: u64 = 0
     /// Smoothed bytes per tile: sharp, and moving at full, half and quarter size.
     tile_bytes: Option<f64> = .None
     motion_bytes: [Option<f64>; 3]
@@ -225,8 +256,26 @@ fn Link.paced_at(l: Link, now: u64) -> Option<u64> {
     }
 }
 
+/// The viewer's cap, in bytes a second.
+fn Link.cap(l: Link) -> Option<f64> { if l.view.bw > 0 { .Some(l.view.bw.to_f64() * 125.0) } else { .None } }
+
+/// Bytes a second to send at most: what the link was measured to carry, or
+/// the viewer's cap if that is less.
+pub fn Link.rate(l: Link) -> Option<f64> {
+    let cap = l.cap() ?? return l.bps
+    .Some(std.num.min(l.bps ?? cap, cap))
+}
+
+/// When the cap lets another frame go. A quick link answers before the cap
+/// has room, so this holds whatever is in flight.
+fn Link.cap_at(l: Link, now: u64) -> u64 {
+    if l.view.bw > 0 && l.cap_free > now + PACE_LEAD { l.cap_free - PACE_LEAD } else { now }
+}
+
 /// When a frame may next go: `now`, or later.
-pub fn Link.ready_at(l: Link, now: u64) -> u64 {
+pub fn Link.ready_at(l: Link, now: u64) -> u64 { std.num.max(l.link_ready_at(now), l.cap_at(now)) }
+
+fn Link.link_ready_at(l: Link, now: u64) -> u64 {
     if l.in_flight() < l.max_inflight() { return now }
     let stall = l.last_send + STALL
     match l.paced_at(now) {
@@ -237,7 +286,8 @@ pub fn Link.ready_at(l: Link, now: u64) -> u64 {
 
 /// When a sharp frame may go, unless only an answer can make room for it.
 pub fn Link.refine_room_at(l: Link, now: u64) -> Option<u64> {
-    if l.in_flight() == 0 { .Some(now) } else { l.paced_at(now) }
+    let room = if l.in_flight() == 0 { now } else { l.paced_at(now) ?? return .None }
+    .Some(std.num.max(room, l.cap_at(now)))
 }
 
 fn Link.wire_time(l: Link, bytes: u64) -> u64 {
@@ -289,8 +339,8 @@ pub fn Link.refine_hold(l: Link) -> u64 {
 
 /// Most tiles in one sharp frame, so it never holds up motion for long.
 pub fn Link.refine_budget(l: Link) -> u64 {
-    if !l.congested && l.backoff == 0 && (l.bps ?? FAST_LINK_BPS) >= FAST_LINK_BPS { return 0xffff_ffff }
-    let target = match l.bps {
+    if !l.congested && l.backoff == 0 && (l.rate() ?? FAST_LINK_BPS) >= FAST_LINK_BPS { return 0xffff_ffff }
+    let target = match l.rate() {
         .Some(bw) => std.num.clamp(bw * REFINE_WIRE_SECS, REFINE_MIN_BYTES, REFINE_MAX_BYTES),
         .None => REFINE_MIN_BYTES,
     }
@@ -322,7 +372,7 @@ fn Link.motion_tile_bytes(l: Link, halvings: u64) -> Option<f64> {
 /// How many times to halve a moving frame of `dirty` tiles for the link to
 /// carry `MOTION_FPS` of them: 0, 1, or 2 in Auto resolution.
 fn Link.fit_halvings(l: Link, dirty: u64) -> u64 {
-    let bw = l.bps ?? return 0
+    let bw = l.rate() ?? return 0
     let base = l.view.scale - 1
     let budget = bw / MOTION_FPS
     let full = l.motion_tile_bytes(std.num.min(base, 2)) ?? return 0
@@ -365,7 +415,7 @@ pub fn Link.params(l: Link, pass: Pass, dirty: u64, total: u64) -> Params {
         factor = std.num.min(factor * 2, 4)
     }
     Params {
-        quality: if extra_low { 20 } else { MOVING[level] },
+        quality: if extra_low { 20 } else if v.moving > 0 && level == v.quality { v.moving } else { MOVING[level] },
         full_chroma: false,
         refine: false,
         soft,
@@ -385,6 +435,7 @@ pub fn Link.sent(mut l: Link, now: u64, bytes: u64, pass: Pass, tiles: u64, tota
     l.sent_at[(l.seq % SENT_RING).to_u64()] = .Some(Sent { seq: l.seq, at: now, bytes, pass, behind_fresh })
     l.last_send = now
     l.inflight_bytes += bytes
+    if l.cap() is .Some(cap) { l.cap_free = std.num.max(l.cap_free, now) + (bytes.to_f64() / cap * 1e9).to_u64() }
     if l.bps is .Some(_) { l.link_free = .Some(std.num.max(l.link_free ?? now, now) + l.wire_time(bytes)) }
     if pass == .Moving {
         if tiles >= MOTION_SAMPLE_TILES {
@@ -588,7 +639,7 @@ pub fn Link.stat(mut l: Link, now: u64) -> str {
     let scroll = "{\"missed\":${d.missed},\"small\":${d.too_little},\"found\":${d.found},\"copied\":${d.copied},\"dropped\":${d.dropped},\"off\":${d.refused[0]},\"behind\":${d.refused[1]},\"pending\":${d.refused[2]},\"scale\":${d.refused[3]},\"superseded\":0}"
     let codec = match d.video_codec { .Some(1) => "\"h264\"", .Some(_) => "\"vp8\"", .None => "null" }
     let video = "{\"codec\":$codec,\"frames\":${d.video_frames},\"keys\":${d.video_keys},\"reopens\":${d.video_reopens},\"bytes\":${d.video_bytes},\"webp\":${d.webp}}"
-    let shown = "{\"q\":\"${NAMES[v.quality]}\",\"scale\":${v.scale},\"auto\":${v.auto_scale},\"fps\":${v.fps},\"soft\":${v.soft},\"lossless\":${v.lossless},\"copy\":${v.copy}}"
+    let shown = "{\"q\":\"${v.quality_name()}\",\"bw\":${v.bw},\"scale\":${v.scale},\"auto\":${v.auto_scale},\"fps\":${v.fps},\"soft\":${v.soft},\"lossless\":${v.lossless},\"copy\":${v.copy}}"
     let message = "{\"t\":\"stat\",\"bo\":${l.backoff},\"max\":${l.max_backoff()},\"why\":$why,\"cong\":${l.congested},\"bw\":${rounded(l.bps)},\"rtt0\":$rtt0,\"hold\":${ms(l.recover_hold)},\"inflight\":${l.max_inflight()},\"budget\":$limit,\"tile\":${rounded(l.tile_bytes)},\"acks\":[${d.acks[0]},${d.acks[1]},${d.acks[2]},${d.acks[3]}],\"xmax\":${ms(d.max_excess)},\"frames\":[${d.frames[0]},${d.frames[1]},${d.frames[2]}],\"bytes\":[${d.bytes[0]},${d.bytes[1]},${d.bytes[2]}],\"scroll\":$scroll,\"video\":$video,\"view\":$shown}"
     l.diag = Diag.new()
     message
@@ -736,6 +787,51 @@ test "motion is sized to the link, and typing stays crisp" {
     l.view.auto_scale = true
     assert l.params(.Moving, 100, 510).factor == 4 && l.params(.Moving, 16, 510).factor == 1
     assert l.params(.Refine, 100, 510).quality == 90 && l.params(.Refine, 100, 510).factor == 1
+}
+
+test "a viewer's cap holds on a link that could carry more" {
+    let l = test_link(0)
+    l.view.set_cap(2000)
+    // The first picture goes at once, and 50 KB take 200 ms of 2 Mbit/s.
+    assert l.ready_at(0) == 0 && (l.rate() ?? 0.0) == 250_000.0
+    round_trip(mut l, 0, 5, 50_000, .Fresh)
+    assert l.in_flight() == 0 && l.ready_at(10 * MS) == 180 * MS && (l.refine_room_at(10 * MS) ?? 0) == 180 * MS
+    l.bps = .Some(20_000_000.0)
+    let sent: u64 = 50_000
+    let at: u64 = 10
+    while at < 5000 {
+        if l.ready_at(at * MS) <= at * MS {
+            round_trip(mut l, at, 1, 9000, .Moving)
+            sent += 9000
+        }
+        at += 2
+    }
+    assert sent > 1_200_000 && sent < 1_270_000
+    // Motion and sharp passes are sized to it, and without it all is as before.
+    l.motion_bytes[0] = .Some(1000.0)
+    assert l.params(.Moving, 100, 510).factor == 2 && l.refine_budget() != 0xffff_ffff
+    l.view.set_cap(0)
+    assert l.params(.Moving, 100, 510).factor == 1 && l.refine_budget() == 0xffff_ffff
+    assert l.ready_at(at * MS) == at * MS && (l.rate() ?? 0.0) == 20_000_000.0
+    // A slower link still counts for itself.
+    l.view.set_cap(8000)
+    l.bps = .Some(100_000.0)
+    assert (l.rate() ?? 0.0) == 100_000.0
+    l.view.set_cap(1)
+    assert l.view.bw == MIN_CAP
+}
+
+test "a quality can be a number, and steps down by the names below it" {
+    let l = test_link(2)
+    for bad in ["", "19", "86", "best", "-30", "5e1"] { assert !l.view.set_quality(bad) && l.view.quality == 2 }
+    assert l.view.set_quality("52") && l.view.quality == 1 && l.view.quality_name() == "52"
+    assert l.params(.Moving, 100, 510).quality == 52 && l.params(.Refine, 100, 510).quality == 75
+    l.backoff = 1
+    assert l.params(.Moving, 100, 510).quality == 30
+    l.backoff = 0
+    assert l.view.set_quality("20") && l.view.quality == 0 && l.params(.Moving, 100, 510).quality == 20
+    assert l.view.set_quality("70") && l.view.quality_name() == "med"
+    assert l.view.set_quality("low") && l.params(.Moving, 100, 510).quality == 45
 }
 
 test "sharp passes are one frame on a fast link, and pieces on a slow one" {

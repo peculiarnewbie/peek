@@ -98,7 +98,7 @@ test "remember the active monitor size on its own socket and discard stale messa
     let _ = update(mut s,.Start)
     let _ = update(mut s,.Loaded { id:1,values:[("peek-token","old")],path:"/",search:"",hash:"" })
     let session = s.desktop.session
-    let hello = update(mut s,.Desktop(session,.Welcome { monitor:1,monitors:[(800,600),(1920,1080)],view_only:true,clipboard:false }))
+    let hello = update(mut s,.Desktop(session,.Welcome { monitor:1,monitors:[(800,600),(1920,1080)],view_only:true,clipboard:false,audio:false }))
     assert hello[0] is .Save("peek-mon-size:ws://192.168.0.2:9182/ws",size) && size.expose() == "1920x1080"
     let effects = update(mut s,.Fragment("#new"))
     assert effects[0] is .Navigate("/",true) && effects[1] is .Disconnect(_) && effects[2] is .ClearTiles("")
@@ -134,4 +134,23 @@ test "pairing help distinguishes missing Serve, the machine page, the site and f
     assert update(mut s,.Timer(prior,91000)).is_empty() && s.desktop.offer_left == 90
     let _ = update(mut s,.Desktop(id,.PairOffer { data:json(r#"{"error":"secret"}"#),now:92000 }))
     assert s.desktop.offer_left == 0 && !s.desktop.offer_help.contains("secret")
+}
+
+test "the codec overlay is off by default, toggles from Stats and reaches the live page" {
+    let s = loaded("/screen/desk")
+    assert !yes(config(s),"codecs")
+    assert stats_view(s).codecs is .Some(off) && !off.selected
+    for on in [true,false] {
+        let b = stats_view(s).codecs ?? { assert false; return }
+        let out = update(mut s,b.msg)
+        let sent = false
+        for e in out { if e is .Stream(id,.Configure(cfg)) && id == s.desktop.session { sent = yes(cfg,"codecs") == on && has(cfg,"codecs") } }
+        assert sent && saved_value(out,"codec-overlay") == (if on { "1" } else { "0" })
+        assert yes(config(s),"codecs") == on
+        assert stats_view(s).codecs is .Some(now) && now.selected == on
+    }
+    assert yes(config(restored([("peek-codec-overlay","1")])),"codecs")
+    s.android = true
+    let _ = update(mut s,.Preference("codec-overlay","1"))
+    assert !yes(config(s),"codecs") && stats_view(s).codecs is .None
 }

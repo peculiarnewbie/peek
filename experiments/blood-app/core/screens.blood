@@ -5,7 +5,8 @@ namespace peek_core
 pub enum Icon {
     None, Pause, Play, Sliders, Chart, Expand, Shrink, Pin, X, Chev, Shield,
     Trackpad, Hand, Keyboard, Backspace, Enter, Monitor, Back, Plus, Qr, Copy,
-    Check, Star, Undo, Picture, Gear, Puzzle, Keys, Download, Out, Grid, List
+    Check, Star, Undo, Picture, Gear, Puzzle, Keys, Download, Out, Grid, List,
+    Volume, Mute
 }
 
 @derive(Copy,Eq)

@@ -1,0 +1,141 @@
+/// Desktop audio capture and Opus packet framing.
+///
+/// Zero CPU and zero threads when no viewer has audio enabled: `Audio.tend`
+/// opens capture on the first visible audio-enabled viewer and closes it as
+/// soon as the last one turns audio off, hides, or disconnects.
+namespace peek.audio
+
+/// Binary WebSocket message tag for Opus audio packets (screen = 1, clip PNG = 2).
+pub const BIN_AUDIO: u8 = 3
+/// Duration of one Opus frame in milliseconds (48 kHz, 960 samples).
+pub const FRAME_MS: u32 = 20
+/// Maximum Opus packet payload size in bytes.
+pub const MAX_PACKET: u64 = 1276
+/// Drop audio frames for a client whose outbound buffer exceeds this limit so
+/// audio never queues behind screen tiles or adds latency.
+pub const MAX_QUEUED: u64 = 16384
+
+pub extern service Capture {
+    fn available() -> u32 = "peek_audio_available";
+    fn open() -> u64 = "peek_audio_open";
+    fn fd(handle: u64) -> i32 = "peek_audio_fd";
+    fn read(handle: u64, mut out: [u8]) -> i32 = "peek_audio_read";
+    fn close(handle: u64) = "peek_audio_close";
+}
+
+pub struct Audio {
+    pub available: bool
+    handle: u64 = 0
+    fd: i32 = -1
+    seq: u32 = 0
+    pts_ms: u32 = 0
+    retry_at: u64 = 0
+    buf: Vec<u8>
+}
+
+pub fn Audio.new() -> Audio needs { Capture } {
+    Audio {
+        available: Capture.available() != 0,
+        buf: Vec.zeroed_u8(MAX_PACKET),
+    }
+}
+
+pub fn Audio.offline() -> Audio {
+    Audio {
+        available: false,
+        buf: Vec.zeroed_u8(MAX_PACKET),
+    }
+}
+
+pub fn Audio.running(a: Audio) -> bool { a.handle != 0 }
+
+/// Start capture when at least one visible viewer wants audio, stop when none do.
+pub fn Audio.tend(mut a: Audio, mut poll: std.sys.Poller, want: bool, token: u64, now: u64) needs { Capture, std.sys.Poll } {
+    if !a.available { return }
+    if want && a.handle == 0 {
+        if now < a.retry_at { return }
+        let h = Capture.open()
+        if h == 0 {
+            a.retry_at = now + 2_000_000_000
+            return
+        }
+        a.handle = h
+        a.fd = Capture.fd(h)
+        a.seq = 0
+        a.pts_ms = 0
+        if a.fd >= 0 {
+            std.sys.Poll.register(mut poll, a.fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) ?? ()
+        }
+    } else if !want && a.handle != 0 {
+        a.stop(mut poll)
+    }
+}
+
+pub fn Audio.stop(mut a: Audio, mut poll: std.sys.Poller) needs { Capture, std.sys.Poll } {
+    if a.handle == 0 { return }
+    if a.fd >= 0 {
+        std.sys.Poll.deregister(mut poll, a.fd) ?? ()
+        a.fd = -1
+    }
+    Capture.close(a.handle)
+    a.handle = 0
+}
+
+/// Encode one binary WebSocket audio frame into `out`:
+/// `[BIN_AUDIO: u8][seq: u32 LE][pts_ms: u32 LE][opus bytes]`.
+pub fn push_packet(mut out: std.bytes.Bytes, seq: u32, pts_ms: u32, opus: [u8]) {
+    if out.len() > MAX_QUEUED { return }
+    peek.ws.push_head(mut out, peek.ws.BINARY, 9 + opus.len())
+    out.push_byte(BIN_AUDIO)
+    out.push_u32_le(seq)
+    out.push_u32_le(pts_ms)
+    out.push_bytes(opus)
+}
+
+/// Drain all ready Opus packets from capture and fan them out to audio-enabled
+/// visible viewers. Returns `false` if capture failed and was stopped.
+pub fn Audio.drain(mut a: Audio, mut poll: std.sys.Poller, mut clients: Vec<peek.client.Client>, now: u64) -> bool needs { Capture, std.sys.Poll } {
+    if a.handle == 0 { return true }
+    let n: u64 = 0
+    while n < 16 {
+        let got = Capture.read(a.handle, mut a.buf)
+        if got == 0 { break }
+        if got < 0 {
+            a.stop(mut poll)
+            a.retry_at = now + 2_000_000_000
+            return false
+        }
+        a.seq += 1
+        let pts = a.pts_ms
+        a.pts_ms += FRAME_MS
+        let opus = a.buf.view_of()[..got.to_u64()]
+        for c in mut clients {
+            if c.audio && c.watching() {
+                push_packet(mut c.out, a.seq, pts, opus)
+            }
+        }
+        n += 1
+    }
+    true
+}
+
+test "audio packet framing writes tag, seq, pts_ms and opus payload" {
+    let out = std.bytes.Bytes.new()
+    push_packet(mut out, 7, 140, [0xf8u8, 0xffu8, 0xfeu8])
+    // Unmasked server->client binary frame: [0x82, len=12, BIN_AUDIO, seq(4), pts_ms(4), opus(3)]
+    assert out.len() == 14
+    assert out.byte(0) == (0x80 | peek.ws.BINARY)
+    assert out.byte(1) == 12
+    assert out.byte(2) == BIN_AUDIO
+    assert std.bytes.load_u32_le(out, 3) == 7
+    assert std.bytes.load_u32_le(out, 7) == 140
+    assert out.byte(11) == 0xf8 && out.byte(12) == 0xff && out.byte(13) == 0xfe
+}
+
+test "audio packet drops when client outbound buffer exceeds MAX_QUEUED" {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..(MAX_QUEUED + 1) { out.push_byte(0) }
+    let before = out.len()
+    push_packet(mut out, 1, 0, [0xf8u8])
+    assert out.len() == before
+}

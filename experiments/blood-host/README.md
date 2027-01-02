@@ -109,7 +109,11 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
 - Networking & assets: IPv4 and IPv6 (`::1`, `::`, ULA/Tailscale `fc00::/7`,
   link-local `fe80::/10`, IPv4-mapped `::ffff:...`), Brotli, gzip, wasm MIME and
   conditional GETs for client files.
-- Several monitors and viewers, with quality, scale and frame limit each.
+- Several monitors and viewers, with quality, scale, frame limit and bandwidth
+  cap each. A viewer sets them in the query or a `cfg` message: `q` is a name
+  (`lowest`, `low`, `med`, `high`) or a number from 20 to 85 for what moves,
+  and `bw` is the most to send in kbit/s, 0 for no cap. Other hosts pass over
+  `bw` and a `q` that is a number.
 - Mouse, wheel and keys, let go of when a viewer leaves. Typing text (phone
   keyboards) whatever the layout here.
 - Clipboard both ways, text and images.
@@ -228,6 +232,7 @@ bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
 bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin fetching
 bun tests/bandwidth.ts        # H.264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
 bun tests/compare.ts          # beside target/release/peek, a minute
+cc -O2 tests/vaapi_rate.c -o /tmp/vaapi_rate && /tmp/vaapi_rate  # VA-API bitrate at 24, 30 and 60 fps
 python3 tests/twins.py        # vitals and power, beside Rust's
 bun ../../bench/plugin-dev.ts ./peek  # plugin dev, the same test as Rust's
 ```

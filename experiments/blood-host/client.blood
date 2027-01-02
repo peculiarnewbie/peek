@@ -53,6 +53,8 @@ pub struct Client {
     back: bool = false
     /// It takes images copied on this machine.
     images: bool = false
+    /// It wants desktop audio streamed as Opus packets.
+    audio: bool = false
     /// It fetches them over HTTP.
     clip_url: bool = false
     link: peek.link.Link
@@ -285,7 +287,7 @@ pub fn Client.reset(mut c: Client, now: u64) {
 /// Active viewport hint when the link has measured below 80 Mbit/s.
 fn Client.effective_viewport(c: Client) -> Option<Viewport> {
     let v = c.viewport ?? return .None
-    let bw = c.link.bps ?? return .None
+    let bw = c.link.rate() ?? return .None
     if bw < VP_FAST_LINK_BPS { .Some(v) } else { .None }
 }
 
@@ -315,7 +317,8 @@ pub fn Client.set(mut c: Client, name: str, value: str) {
     let n = (try std.num.parse_u64(value)).ok()
     match name {
         "mon" => { if n is .Some(mon) { c.link.view.mon = mon } },
-        "q" => { if peek.link.quality(value) is .Some(q) { c.link.view.quality = q } },
+        "q" => { let _ = c.link.view.set_quality(value) },
+        "bw" => { if n is .Some(kbps) { c.link.view.set_cap(kbps) } },
         "scale" => { if n is .Some(by) && (by == 1 || by == 2) { c.link.view.scale = by } },
         "fps" => { if n is .Some(fps) { c.link.view.fps = std.num.min(fps, 1000) } },
         "auto" => { c.link.view.auto_scale = on },
@@ -339,6 +342,8 @@ pub fn Client.settle(mut c: Client, before: peek.link.View, now: u64) -> bool ne
     let v = c.link.view
     if !v.copy { c.drop_moves() }
     if v.video == 0 { c.close_video() }
+    // What went out before counted against another cap.
+    if v.bw != before.bw { c.link.cap_free = 0 }
     if v.stat && !before.stat { c.link.count_afresh() }
     let again = v.mon != before.mon || v.quality != before.quality || v.scale != before.scale || v.lossless != before.lossless
     if again || v.auto_scale != before.auto_scale { c.link.start_over() }
@@ -679,7 +684,7 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
         }
     }
     let p = c.link.params(pass, count, total)
-    let work = peek.frame.Work { moves: std.mem.take(mut c.moves), hits: [], tiles: move tiles, hashes: Vec.filled(total, 0u64), video_bps: c.link.bps }
+    let work = peek.frame.Work { moves: std.mem.take(mut c.moves), hits: [], tiles: move tiles, hashes: Vec.filled(total, 0u64), video_bps: c.link.rate() }
     let view = c.link.view
     if view.cache && (pass != .Fresh || c.shared.which(view) == 1) { c.recall(s, px, mut work) }
     if pass == .Moving && view.video > 0 && work.moves.len() == 0 {
