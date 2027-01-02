@@ -23,6 +23,15 @@
 .sgroup-toggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; padding:6px 0; cursor:pointer; font:inherit; color:var(--muted); text-align:left }
 .sgroup-toggle:hover { color:var(--ink) }
 .sgroup-chev { display:inline-block; width:12px }
-.stats-toggle { display:flex; align-items:center; gap:6px; width:100%; background:none; border:0; padding:4px 0; cursor:pointer; font:inherit; color:var(--muted); text-align:left }
+.stats-toggle { display:flex; justify-content:flex-start; align-items:center; gap:4px; width:100%; background:none; border:0; padding:4px 0; cursor:pointer; font:inherit; color:var(--ink-2); text-align:left }
 .stats-toggle:hover { color:var(--ink) }
+.stats-toggle svg.i { transition:transform .15s }
+.stats-toggle[aria-expanded="false"] svg.i { transform:rotate(-90deg) }
 .stats-plugin { margin-top:8px }
+#btn-tip { position:fixed; left:0; top:0; z-index:20; pointer-events:none; max-width:260px;
+  padding:5px 9px; border-radius:8px; font:500 12px/1.35 var(--sans); text-align:center;
+  background:var(--surface); color:var(--ink); border:1px solid var(--line);
+  box-shadow:0 6px 20px rgba(0,0,0,.45); backdrop-filter:blur(10px);
+  opacity:0; transform:translateY(-2px); transition:opacity .12s ease, transform .12s ease; visibility:hidden }
+#btn-tip[data-open] { opacity:1; transform:none; visibility:visible }
+#btn-tip[data-instant] { transition:none }

@@ -71,6 +71,8 @@ pub struct Client {
     h: u64 = 0
     /// Tiles it lacks the current content of.
     dirty: Vec<bool>
+    /// Dirty tiles that only saw subtle (±4/255) RGB changes since last sent.
+    subtle: Vec<bool>
     /// Tiles it has only with loss, and when each last moved.
     lossy: Vec<bool>
     moved_at: Vec<u64>
@@ -174,7 +176,7 @@ pub fn Client.new(fd: i32, ip: std.sys.IpAddr, now: u64) -> Client {
         fd, ip, heard_at: now, waiting_since: now, asked_at: now, inbox: std.bytes.Bytes.new(), pieces: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
         link: peek.link.Link.new(peek.link.View {}, now), shared: peek.frame.Shared.new(),
         video: move video, hot_streak: [],
-        dirty: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
+        dirty: [], subtle: [], lossy: [], moved_at: [], exact: [], moves: [], fallback: [], buttons: [], keys: [], win_keys: [], opened: [],
     }
 }
 
@@ -394,7 +396,13 @@ pub fn Client.note(mut c: Client, s: peek.screen.Screen, before: u64) {
         }
         c.link.diag.refused[why] += 1
     }
-    add(mut c.dirty, s.changed)
+    for t in 0..c.dirty.len() {
+        if s.changed[t] {
+            if !c.dirty[t] { c.subtle[t] = s.subtle[t] }
+            else if !s.subtle[t] { c.subtle[t] = false }
+            c.dirty[t] = true
+        }
+    }
 }
 
 /// Per-tile refine deadline, respecting drag deferral for background tiles
@@ -429,7 +437,7 @@ const VIDEO_REFINE_AFTER: u64 = 250 * MS
 
 fn Client.refine_delay(c: Client) -> u64 {
     let base = c.link.refine_after()
-    if c.video.active() { std.num.max(base, VIDEO_REFINE_AFTER) } else { base }
+    if c.video.active() || c.link.backoff > 0 { std.num.max(base, VIDEO_REFINE_AFTER) } else { base }
 }
 
 /// Tiles of a sharp frame: those still for long enough, whole rows from the
@@ -649,6 +657,7 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
         c.w = s.w
         c.h = s.h
         c.dirty = Vec.filled(total, false)
+        c.subtle = Vec.filled(total, false)
         c.lossy = Vec.filled(total, false)
         c.moved_at = Vec.filled(total, 0u64)
         c.exact = Vec.filled(total, false)
@@ -690,9 +699,47 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
     if pass == .Moving && view.video > 0 && work.moves.len() == 0 {
         if c.hot_streak.len() != total { c.hot_streak = Vec.filled(total, 0u8) }
         work.video_rect = c.hot_region(s, px, work.tiles, now)
+        // Do not open a brand-new video encoder when every changed tile inside
+        // the candidate box is only ±4 RGB codec jitter.
+        if !c.video.active() && work.video_rect is .Some(vr) {
+            let real = false
+            for ty in vr.y..vr.y + vr.h {
+                for tx in vr.x..vr.x + vr.w {
+                    let t = ty * s.cols + tx
+                    if work.tiles[t] && !c.subtle[t] { real = true }
+                }
+            }
+            if !real {
+                work.video_rect = .None
+                c.hot_box = .None
+            }
+        }
     } else if pass == .Moving && (view.video == 0 || c.video_idle(now)) {
         for st in mut c.hot_streak { st = 0 }
         c.close_video()
+    }
+    // Outside an active video region, do not overwrite already-sharp tiles with
+    // lossy Moving WebP/JPEG for imperceptible ±4 RGB video-codec jitter.
+    if pass == .Moving && work.moves.len() == 0 {
+        let dropped = false
+        for t in 0..total {
+            if work.tiles[t] && c.subtle[t] && !c.lossy[t] && !(work.video_rect is .Some(vr) && vr.has(t, s.cols)) {
+                work.tiles[t] = false
+                dropped = true
+            }
+        }
+        if dropped {
+            count = 0
+            for t in 0..total { if work.tiles[t] { count += 1 } }
+            if work.video_rect is .None && count == 0 && work.hits.len() == 0 {
+                for d in mut c.dirty { d = false }
+                for sb in mut c.subtle { sb = false }
+                c.canvas = .Some(s.generation)
+                c.pending_since = .None
+                return false
+            }
+            p = c.link.params(pass, count, total)
+        }
     }
     // What its disk still has comes back at once, and sharp. The rest starts
     // as a preview, unless there is little of it.
@@ -742,10 +789,11 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
             if c.lossy[t] && pass == .Moving { c.moved_at[t] = now }
         }
     }
-    // The video is drawn over what was recalled under it.
-    for op in work.hits { if !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
+    // Video and coalesced lossy rectangles are drawn over recalled tiles.
+    for op in work.hits { if !built.lossy[op.tile] && !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
     if pass != .Refine {
         for d in mut c.dirty { d = false }
+        for sb in mut c.subtle { sb = false }
         c.canvas = .Some(s.generation)
     }
     let done = std.sys.Clock.now()

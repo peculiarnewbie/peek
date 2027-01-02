@@ -31,10 +31,14 @@ priv fn host(mut s: Stream, data: str, mut out: Vec<Effect>) fails { std.json.Ba
         out.push(.Store { key: monitor_key(s.target), value: "${size.w}x${size.h}" })
         check_scale(mut s, mut out, true)
     } else if kind == "pong" {
-        if s.stats.pending && m.field("n")?.as_u64()? == s.stats.ping.to_u64() {
-            s.stats.current.rtt_ms += elapsed(s.now, s.stats.sent_at).to_f64()
-            s.stats.current.pongs += 1
-            s.stats.pending = false
+        if s.stats.pending {
+            let field = m.field("n")?
+            let n = try { field.as_u64()? } catch { std.json.Bad { .. } => field.as_f64()?.to_u64() }
+            if n == s.stats.ping.to_u64() {
+                s.stats.current.rtt_ms += elapsed(s.now, s.stats.sent_at).to_f64()
+                s.stats.current.pongs += 1
+                s.stats.pending = false
+            }
         }
         return
     } else if kind == "blocked" {

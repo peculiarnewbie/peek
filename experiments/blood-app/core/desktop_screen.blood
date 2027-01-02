@@ -39,6 +39,8 @@ pub struct StatsView {
     pub plugins_toggle:Button
     pub summary:str
     pub figures:Vec<Figure>
+    pub latency:Option<(f64,f64,f64)> = .None
+    pub open_for:str = "0s"
     pub details:Vec<(str,str)>
     pub chart:Chart
     pub providers:Vec<ProviderView> = []
@@ -217,6 +219,10 @@ pub fn stats_view(s:State) -> StatsView {
     let pin = s.pref("stats-pin") == "1"
     let rate = per_sec(t.bytes_in.to_f64()/1024.0)
     let delay = milliseconds(latency(s.stats))
+    let parts: Option<(f64,f64,f64)> = if s.stats.host is .Some(h) && s.stats.rtt is .Some(r) && s.stats.client is .Some(c) {
+        .Some((h,r/2.0,c))
+    } else { .None }
+    let open_ms = if s.stats.opened_at is .Some(start) && t.at >= start { t.at - start } else { 0u64 }
     let view = StatsView { position:s.chart.position,dragging:s.chart.drag is .Some(_),
         pin:Button { selected:pin,..icon_button("stats-pin",if pin { "Unpin" } else { "Pin" },.Pin,.Preference("stats-pin",if pin { "0" } else { "1" })) },
         close:icon_button("stats-close","Close",.X,.Preference("stats","off")),
@@ -225,6 +231,7 @@ pub fn stats_view(s:State) -> StatsView {
         plugins_toggle:Button { selected:s.desktop.stats_plugins,..button("stats-plugins","Plugins",.Control(.StatsPlugins)) },
         summary:"${t.frames} fps · $rate · $delay",chart:rate_chart(s),
         figures:[Figure { label:"Frames",value:"${t.frames} fps" },Figure { label:"Receiving",value:rate },Figure { label:"Latency",value:delay }],
+        latency:parts,open_for:duration(open_ms),
         details:[("Host",milliseconds(s.stats.host)),("Round trip",milliseconds(s.stats.rtt)),("Client",milliseconds(s.stats.client)),
             ("Received",bytes_label(s.stats.total_in)),("Sent",bytes_label(s.stats.total_out)),("First frame",milliseconds(s.stats.first)),
             ("Sending",per_sec(t.bytes_out.to_f64()/1024.0))] }

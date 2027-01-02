@@ -62,6 +62,7 @@ pub struct Stats {
     /// The last frame that carried video or moving WebP.
     pub coded: Option<FrameSample> = .None
     pub shown: Tick = Tick { at:0 }
+    pub opened_at: Option<u64> = .None
     pub total_in: u64 = 0
     pub total_out: u64 = 0
     pub host: Option<f64> = .None
@@ -113,6 +114,7 @@ pub fn latency(stats: Stats) -> Option<f64> {
 }
 
 priv fn tick(mut stats: Stats, t: Tick) {
+    if stats.opened_at is .None { stats.opened_at = .Some(t.at) }
     let kb = t.bytes_in.to_f64()/1024.0
     stats.total_in += t.bytes_in
     stats.total_out += t.bytes_out
