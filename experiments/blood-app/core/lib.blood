@@ -9,6 +9,7 @@ pub struct State {
     pub touch: bool = false
     pub can_scan: bool = false
     pub preset_name: str = ""
+    pub sliding: Option<(str,str,u64)> = .None
     pub plugin_source: str = ""
     pub copied: bool = false
     pub naming: bool = false
@@ -156,6 +157,8 @@ pub enum Msg {
     Confirm(u64,bool)
     Settings(str, str)
     Change(str, str, std.json.Value)
+    /// A slider held at a value, by scope and key. No key: let go without picking.
+    Slide(str, str, u64)
     Preset(str, bool)
     Apply(u64)
     Preference(str, str)
@@ -461,6 +464,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Confirm(id,ok) => confirm(mut s,id,ok,mut out),
         .Settings(section, scope) => {
             s.recording = 0
+            s.sliding = .None
             s.section = section.clone()
             s.scope = scope.clone()
             if section == "machines" || section == "plugins" { probe_all(mut s,mut out) }
@@ -475,7 +479,8 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
                 out.push(.Focus)
             }
         },
-        .Change(scope, key, v) => change(mut s, scope, object([(key.clone(), v.clone())]), mut out),
+        .Slide(scope, key, at) => s.sliding = if key.is_empty() { .None } else { .Some((scope.clone(),key.clone(),at)) },
+        .Change(scope, key, v) => { s.sliding = .None; change(mut s, scope, object([(key.clone(), v.clone())]), mut out) },
         .Preset(name, delete) => {
             s.naming = false
             s.settings.preset(s.scope, name, delete)

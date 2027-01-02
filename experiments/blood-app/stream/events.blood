@@ -188,7 +188,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
                 if old.images != c.images { send(mut s, mut out, "{\"t\":\"clipimg\",\"on\":${c.images}}") }
                 if c.stats && !old.stats { out.push(.Schedule(later(s.now, 500))) }
                 subscriptions(mut s, mut out)
-                if old.mon != c.mon || old.quality != c.quality || old.resolution != c.resolution ||
+                if old.mon != c.mon || old.quality != c.quality || old.bw != c.bw || old.resolution != c.resolution ||
                     old.fps != c.fps || old.lossless != c.lossless || old.soft != c.soft { configure(mut s, mut out) }
             }
         },

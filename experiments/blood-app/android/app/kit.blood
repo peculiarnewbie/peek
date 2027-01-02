@@ -215,6 +215,36 @@ priv fn rule_row(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.RuleEditor) {
     if r.later is .Some(b) { tap(mut v,b) }
     tap(mut v,r.remove)
 }
+const KNOB:f32 = 20.0
+priv fn slide(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.Slider) {
+    let wide = std.num.clamp(kit.width-32.0-76.0,120.0f32,420.0)
+    v.row("slide",ui.Box { gap:12.0,align:.Center }) { mut v =>
+        v.stack("range",ui.Box { w:.Fixed {pt:wide},h:.Fixed {pt:36.0} }) { mut v =>
+            v.canvas("track",ui.Size { w:wide,h:36.0 }) { mut pen,_time =>
+                let x = KNOB/2.0+(wide-KNOB)*r.along().to_f32()
+                pen.line(at(KNOB/2.0,18.0),at(wide-KNOB/2.0,18.0),stroke(RAISED,4.0))
+                if x > KNOB/2.0 { pen.line(at(KNOB/2.0,18.0),at(x,18.0),stroke(BLUE,4.0)) }
+                pen.line(at(x,18.0),at(x+0.01,18.0),stroke(INK,KNOB))
+            }
+            // Over the track, for its focus and keys.
+            let up = std.num.min(r.value+r.step,r.max)
+            let down = if r.value > r.min+r.step { r.value-r.step } else { r.min }
+            v.button_box("value","",.Fill,.Fill,v.style(ui.Style { bg:.Some(clear()),pad:ui.Insets.zero() }),.Core(r.picked(up)))
+            v.describe_label("${r.label}, ${r.text}")
+            v.on_drag { e =>
+                let n = r.at(((e.x-e.rect.x-KNOB/2.0)/(wide-KNOB)).to_f64())
+                match e.kind {
+                    .Start | .Move => .Some(.Core(r.moved(n))),
+                    .End => .Some(.Core(r.picked(n))),
+                    .Cancel => .Some(.Core(.Slide("","",0))),
+                }
+            }
+            v.on_key(.Left,ui.Mods {},.Core(r.picked(down)))
+            v.on_key(.Right,ui.Mods {},.Core(r.picked(up)))
+        }
+        copy(mut v,"now",r.text,13.0,18.0,INK,true)
+    }
+}
 priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
     v.col(r.key,ui.Box { gap:8.0,pad:ui.Insets.xy(0.0,10.0) }) { mut v =>
         if r.title != "peek" || !r.value.is_empty() {
@@ -234,6 +264,7 @@ priv fn setting(kit:Adapter,mut v:ui.View<Msg>,r:peek_core.SettingsRow) {
             .Choice(options) => select(kit,mut v,r.key,options,0.0),
             .Actions(options) => chips(mut v,options,kit.width-32.0,false),
             .Segmented(options) => segmented(mut v,options),
+            .Slider(range) => slide(kit,mut v,range),
             .Switch(b) => segmented(mut v,[peek_core.Button { key:"off",label:"Off",selected:!b.selected,enabled:b.enabled && b.selected,..b.clone() },
                 peek_core.Button { key:"on",label:"On",enabled:b.enabled && !b.selected,..b.clone() }]),
             .PairCode { id,code,duration,.. } => {

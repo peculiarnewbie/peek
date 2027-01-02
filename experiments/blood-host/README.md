@@ -107,7 +107,11 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
 - Networking & assets: IPv4 and IPv6 (`::1`, `::`, ULA/Tailscale `fc00::/7`,
   link-local `fe80::/10`, IPv4-mapped `::ffff:...`), Brotli, gzip, wasm MIME and
   conditional GETs for client files.
-- Several monitors and viewers, with quality, scale and frame limit each.
+- Several monitors and viewers, with quality, scale, frame limit and bandwidth
+  cap each. A viewer sets them in the query or a `cfg` message: `q` is a name
+  (`lowest`, `low`, `med`, `high`) or a number from 20 to 85 for what moves,
+  and `bw` is the most to send in kbit/s, 0 for no cap. Other hosts pass over
+  `bw` and a `q` that is a number.
 - Mouse, wheel and keys, let go of when a viewer leaves. Typing text (phone
   keyboards) whatever the layout here.
 - Clipboard both ways, text and images.

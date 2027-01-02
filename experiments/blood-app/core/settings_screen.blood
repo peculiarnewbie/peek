@@ -3,12 +3,40 @@ namespace peek_core
 pub enum RowControl {
     Value
     Segmented(Vec<Button>)
+    Slider(Slider)
     Switch(Button)
     Choice(Vec<Button>)
     Presets(PresetPicker)
     Rules(Rules)
     Actions(Vec<Button>)
     PairCode { id:u64, code:str, left:u64, duration:str }
+}
+
+/// A whole number to drag. Send `moved` while it is held, and `picked` once
+/// it is let go: each change that is picked reaches the machine.
+pub struct Slider {
+    pub scope:str
+    pub key:str
+    pub label:str
+    pub min:u64
+    pub max:u64
+    pub step:u64
+    pub value:u64
+    /// The value in words.
+    pub text:str
+}
+
+/// The nearest step to a fraction of the way along.
+pub fn Slider.at(r:Slider, along:f64) -> u64 {
+    let steps = (r.max-r.min)/r.step
+    r.min + r.step*(std.num.clamp(along,0.0,1.0)*steps.to_f64()+0.5).to_u64()
+}
+pub fn Slider.along(r:Slider) -> f64 {
+    (std.num.clamp(r.value,r.min,r.max)-r.min).to_f64()/(r.max-r.min).to_f64()
+}
+pub fn Slider.moved(r:Slider, n:u64) -> Msg { .Slide(r.scope.clone(),r.key.clone(),std.num.clamp(n,r.min,r.max)) }
+pub fn Slider.picked(r:Slider, n:u64) -> Msg {
+    .Change(r.scope.clone(),r.key.clone(),number(std.num.clamp(n,r.min,r.max)))
 }
 
 pub struct PresetPicker {
@@ -91,31 +119,29 @@ priv fn toggle(s:State, key:str, title:str, desc:str, default_on:bool) -> Settin
     SettingsRow { key:key.clone(),title:title.clone(),description:desc.clone(),control:.Switch(action) }
 }
 
+priv fn slider(s:State, key:str, title:str, desc:str, range:(u64,u64,u64), value:u64) -> SettingsRow {
+    let held = value
+    if s.sliding is .Some(at) && at.0 == s.scope && at.1 == key { held = at.2 }
+    let said = if key == "bw" { bandwidth(held) } else { "$held" }
+    row(s,key,title,desc,.Slider(Slider { scope:s.scope.clone(),key:key.clone(),label:title.clone(),
+        min:range.0,max:range.1,step:range.2,value:held,text:said }))
+}
+
+priv fn bandwidth(kbps:u64) -> str {
+    if kbps == 0 { return "Auto" }
+    "${std.text.fmt_f64_fixed(kbps.to_f64()/1000.0,if kbps % 1000 == 0 { 0 } else { 1 })} Mbps"
+}
+
 priv fn stream_group(s:State, device:str) -> Group {
     let group = Group {}
-    let presets = s.settings.presets()
-    let selected = matching_preset(s.settings,s.scope)
-    let picker = PresetPicker {}
-    if selected is .None { picker.choices.push(Button { enabled:false,selected:true,..button("custom","Custom",.Nothing) }) }
-    for i in 0u64..presets.len() {
-        let name = text(presets[i],"name")
-        picker.choices.push(Button { selected:selected == .Some(i),..button("preset-$i",name,.Apply(i)) })
-    }
-    if s.naming {
-        picker.name = .Some(Editor { input:.Preset,label:"Name",value:s.preset_name.clone() })
-        picker.actions = [Button { kind:.Primary,enabled:!s.preset_name.trim().is_empty(),..button("save","Save",.Preset(s.preset_name.clone(),false)) },
-            button("cancel","Cancel",.NamePreset(false))]
-    } else if selected is .Some(i) && i >= 3 {
-        let name = text(presets[i],"name")
-        picker.actions.push(icon_button("delete","Delete the preset $name",.X,.Preset(name.clone(),true)))
-    } else if selected is .None { picker.actions.push(button("name","Save as preset",.NamePreset(true))) }
-    group.rows.push(SettingsRow { key:"presets",title:"Preset",control:.Presets(picker),
-        description:"Quality, resolution, motion and frame rate together. Yours are kept in this $device." })
     let cfg = s.settings.resolve(s.scope)
-    let quality = quality_pair(text(cfg,"quality"))
+    let cap = field(cfg,"bw").as_u64() ?? 0
+    let band = choice(s,"bw","Bandwidth","At most, in Mbps. Auto: as much as the connection carries.",
+        [("Auto",number(0)),("2",number(2000)),("5",number(5000)),("10",number(10000)),("20",number(20000))])
+    // Set in Advanced to something between these.
+    if !one_of(bandwidth(cap),["Auto","2 Mbps","5 Mbps","10 Mbps","20 Mbps"]) { band.value = bandwidth(cap) }
+    group.rows.push(move band)
     group.rows.push(choice(s,"fps","Frame rate","At most, per second.",[("60",number(60)),("30",number(30)),("15",number(15)),("10",number(10))]))
-    group.rows.push(choice(s,"quality","Quality","Out of 100: ${quality.0} while changing, ${quality.1} once still.",
-        [("Fastest",string("lowest")),("Fast",string("low")),("Medium",string("med")),("High",string("high"))]))
     let scale = choice(s,"scale","Resolution","Auto: half where the window shows the screen much smaller than it is.",
         [("Auto",string("auto")),("Half",number(2)),("Full",number(1))])
     let mon = std.num.parse_u64(s.pref("mon")) ?? 0
@@ -128,8 +154,6 @@ priv fn stream_group(s:State, device:str) -> Group {
         if auto && factor == 2 { scale.value.push(" (half)") }
     }
     group.rows.push(move scale)
-    group.rows.push(choice(s,"soft","Motion","Soft: changing parts at half resolution.",[("Sharp",boolean(false)),("Soft",boolean(true))]))
-    group.rows.push(choice(s,"lossless","Lossless text","Text and flat UI exact; photos stay lossy.",[("Off",boolean(false)),("On",boolean(true))]))
     if current && s.desktop.monitors.len() > 1 {
         let options:Vec<Button> = []
         for i in 0u64..s.desktop.monitors.len() { options.push(Button { selected:mon == i,..button("mon-$i","${i+1}",.Control(.Monitor(i))) }) }
@@ -138,6 +162,48 @@ priv fn stream_group(s:State, device:str) -> Group {
             description:"This ${device}'s choice, kept for each machine. ${size.0} × ${size.1}." })
     }
     group
+}
+
+priv fn preset_row(s:State, device:str) -> SettingsRow {
+    let presets = s.settings.presets()
+    let selected = matching_preset(s.settings,s.scope)
+    let picker = PresetPicker {}
+    if selected is .None { picker.choices.push(Button { enabled:false,selected:true,..button("custom","Custom",.Nothing) }) }
+    for i in 0u64..presets.len() {
+        let name = text(presets[i],"name")
+        picker.choices.push(Button { selected:selected == .Some(i),..button("preset-$i",name,.Apply(i)) })
+    }
+    if s.naming {
+        picker.name = .Some(Editor { input:.Preset,label:"Name",value:s.preset_name.clone() })
+        picker.actions = [Button { kind:.Primary,enabled:!s.preset_name.trim().is_empty(),..button("save","Save",.Preset(s.preset_name.clone(),false)) },
+            button("cancel","Cancel",.NamePreset(false))]
+    } else if selected is .Some(i) && i >= BUILT_IN_PRESETS {
+        let name = text(presets[i],"name")
+        picker.actions.push(icon_button("delete","Delete the preset $name",.X,.Preset(name.clone(),true)))
+    } else if selected is .None { picker.actions.push(button("name","Save as preset",.NamePreset(true))) }
+    SettingsRow { key:"presets",title:"Preset",control:.Presets(picker),
+        description:"Quality, resolution, motion and frame rate together. Yours are kept in this $device." }
+}
+
+priv fn advanced(s:State, device:str) -> Vec<Group> {
+    let cfg = s.settings.resolve(s.scope)
+    let quality = quality_pair(field(cfg,"quality"))
+    let g = Group { rows:[preset_row(s,device)] }
+    g.rows.push(slider(s,"quality","Moving quality","Out of 100, for what is changing. Once still it goes up to ${quality.1}.",
+        (MIN_QUALITY,MAX_QUALITY,1),quality.0))
+    g.rows.push(slider(s,"bw","Bandwidth cap","The most to send, video included. Auto: as much as the connection carries.",
+        (0,20_000,500),field(cfg,"bw").as_u64() ?? 0))
+    g.rows.push(choice(s,"soft","Motion","Soft: changing parts at half resolution.",[("Sharp",boolean(false)),("Soft",boolean(true))]))
+    g.rows.push(choice(s,"lossless","Lossless text","Text and flat UI exact; photos stay lossy.",[("Off",boolean(false)),("On",boolean(true))]))
+    let desc = "Images copied on either side, up to 8 MB."
+    if !s.origin.starts_with("https://") { desc.push(" Pasting only: this page is not HTTPS.") }
+    if s.android { desc.push(" Paste one into Send text.") }
+    if !s.current.is_empty() && !s.desktop.clipboard { desc.push(" The machine shown has the clipboard turned off.") }
+    g.rows.push(choice(s,"clipImages","Clipboard images",desc,[("Off",boolean(false)),("On",boolean(true))]))
+    if s.android { return [g] }
+    let own = Group { title:"This $device",note:"the same for every machine" }
+    own.rows.push(toggle(s,"pause","Pause when unfocused","Stop the picture while this window is in the background.",true))
+    [g,own]
 }
 
 priv fn keyboard_group(s:State) -> Group {
@@ -162,13 +228,7 @@ priv fn keyboard_group(s:State) -> Group {
 }
 
 priv fn general(s:State, device:str) -> Vec<Group> {
-    let desc = "Images copied on either side, up to 8 MB."
-    if !s.origin.starts_with("https://") { desc.push(" Pasting only: this page is not HTTPS.") }
-    if s.android { desc.push(" Paste one into Send text.") }
-    if !s.current.is_empty() && !s.desktop.clipboard { desc.push(" The machine shown has the clipboard turned off.") }
-    let clip = choice(s,"clipImages","Clipboard images",desc,[("Off",boolean(false)),("On",boolean(true))])
     let g = Group { title:"This $device",note:"the same for every machine" }
-    if !s.android { g.rows.push(toggle(s,"pause","Pause when unfocused","Stop the picture while this window is in the background.",true)) }
     g.rows.push(toggle(s,"pin","Pin the toolbar","Keep it open instead of a dot until hovered.",false))
     g.rows.push(toggle(s,"stats-pin","Pin the stats","Keep the stats panel open over the screen.",false))
     g.rows.push(toggle(s,"stats-record","Keep a stats record","The last few minutes of the stream in detail, for Download in Stats. Off: nothing is kept, and the machine sends its own figures only while Stats is open.",true))
@@ -179,7 +239,7 @@ priv fn general(s:State, device:str) -> Vec<Group> {
                 Button { selected:direct,..button("direct","Direct",.Preference("touch","direct")) }]) })
         if !s.desktop.view_only { g.rows.push(toggle(s,"scroll-strip","Scroll strip","One finger scrolls at the right edge.",false)) }
     }
-    [Group { rows:[clip] },g]
+    [g]
 }
 
 priv fn shortcut_groups(s:State, device:str) -> Vec<Group> {
@@ -291,7 +351,7 @@ priv fn machine_groups(s:State) -> Vec<Group> {
 
 pub fn settings_view(s:State) -> SettingsPage {
     let page = SettingsPage { close:icon_button("close","Close settings",.X,.Settings("","")) }
-    for (key,title,icon) in [("stream","Stream",Icon.Picture),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
+    for (key,title,icon) in [("stream","Stream",Icon.Picture),("advanced","Advanced",Icon.Sliders),("keyboard","Keyboard",Icon.Keyboard),("general","General",Icon.Gear),
         ("toolbar","Shortcuts",Icon.Star),("plugins","Plugins",Icon.Puzzle),("machines",if s.direct { "This machine" } else { "Machines" },Icon.Monitor)] {
         if s.direct && key == "toolbar" { continue }
         if key == s.section { page.crumb = title.clone() }
@@ -306,6 +366,7 @@ pub fn settings_view(s:State) -> SettingsPage {
     let device = if s.android { "app" } else { "browser" }
     match s.section {
         "stream" => page.groups.push(stream_group(s,device)),
+        "advanced" => page.groups = advanced(s,device),
         "keyboard" => page.groups.push(keyboard_group(s)),
         "general" => page.groups = general(s,device),
         "toolbar" => page.groups = shortcut_groups(s,device),

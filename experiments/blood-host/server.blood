@@ -4,8 +4,8 @@ namespace peek.server
 
 const PROTOCOL: str = "4"
 /// What a viewer may set, on connecting and in a `cfg` message: numbers and
-/// names first, then switches.
-const SETTINGS: [str; 14] = ["mon", "scale", "fps", "q", "auto", "soft", "lossless", "copy", "strip", "pal", "cache", "webp", "vid", "stat"]
+/// the quality first, then switches.
+const SETTINGS: [str; 15] = ["mon", "scale", "fps", "bw", "q", "auto", "soft", "lossless", "copy", "strip", "pal", "cache", "webp", "vid", "stat"]
 pub const VERSION: str = peek.update.VERSION
 const LISTENER: u64 = 1u64 << 63
 const COMPOSITOR: u64 = 1u64 << 62
@@ -986,10 +986,11 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
         let before = s.clients[i].link.view
         for n in 0..SETTINGS.len() {
             let name = SETTINGS[n]
-            if n < 3 {
+            if n < 4 {
                 if m.opt_u64(name)? is .Some(v) { s.clients[i].set(name, "$v") }
-            } else if n == 3 {
-                s.clients[i].set(name, m.str_or(name, "")?)
+            } else if n == 4 {
+                if (try m.opt_u64(name)).ok() is .Some(.Some(v)) { s.clients[i].set(name, "$v") }
+                else { s.clients[i].set(name, m.str_or(name, "")?) }
             } else if name == "vid" {
                 if (try m.opt_u64(name)).ok() is .Some(.Some(v)) { s.clients[i].set(name, "$v") }
                 else if (try m.opt_bool(name)).ok() is .Some(.Some(on)) { s.clients[i].set(name, if on { "1" } else { "0" }) }
@@ -1946,7 +1947,8 @@ fn screen_state(c: peek.client.Client) -> str {
     w.begin_object()
     w.field_str("mon", "${v.mon}")
     w.field_str("scale", "${v.scale}")
-    w.field_str("q", peek.link.NAMES[v.quality])
+    w.field_str("q", v.quality_name())
+    w.field_str("bw", "${v.bw}")
     w.field_str("fps", "${v.fps}")
     w.field_str("vid", "${v.video}")
     w.field_str("pcache", if c.offers { "1" } else { "0" })

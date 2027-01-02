@@ -112,7 +112,7 @@ priv fn settings(kit:Adapter,mut v:ui.View<Msg>,p:peek_core.SettingsPage) {
             let style = v.style(ui.Style { radius:8.0,bg:if b.selected { .Some(color(RAISED)) } else { .Some(clear()) } })
             v.col(b.key,ui.Box { w:.Fill,align:.Center,gap:2.0,style,pad:ui.Insets.xy(0.0,6.0) }) { mut v =>
                 symbol(kit,mut v,b.icon,16.0)
-                let size = if kit.width < 365.0 { 9.0f32 } else { 11.0f32 }
+                let size = if kit.width < 5.0+60.0*p.sections.len().to_f32() { 9.0f32 } else { 11.0f32 }
                 v.text("label",b.label,v.style(label_style(size,16.0,if b.selected { INK } else { INK_2 },b.selected)))
             }
             v.on_click(action(b));v.describe_label(b.label);v.describe_radio(b.selected)

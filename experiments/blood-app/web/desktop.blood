@@ -102,8 +102,7 @@ priv fn flush_frames(mut d:Desktop) needs { Browser } {
 // Only non-secret stream fields cross heaps. In particular, never pass
 // the request URL, handshake, arbitrary provider text or keyboard data.
 priv fn connection_fields(c:peek_stream.Config,scale:u8) -> str {
-    let quality = match c.quality { .Lowest => "lowest",.Low => "low",.Med => "med",.High => "high" }
-    "{\"q\":\"$quality\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
+    "{\"q\":\"${peek_stream.quality(c.quality)}\",\"bw\":${c.bw},\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless}}"
 }
 
 // detail is the browser's own text for an exception, never host data.
@@ -399,7 +398,7 @@ test "connect record only contains stream settings and selected scale" {
     let record = peek_core.json(connection_fields(peek_stream.Config { fps:30 },2))
     assert peek_core.field(record,"fps").as_u64() == .Some(30)
     assert peek_core.field(record,"scale").as_u64() == .Some(2)
-    assert record.len() == 6
+    assert peek_core.field(record,"bw").as_u64() == .Some(0) && record.len() == 7
 }
 
 test "a recovery carries the decoder's own message, escaped" {

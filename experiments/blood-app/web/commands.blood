@@ -13,7 +13,7 @@ priv fn stroke_combo(v:std.json.Cursor) -> peek_stream.Combo fails { std.json.Ba
 
 priv fn apply_config(mut d:Desktop,c:std.json.Cursor) -> peek_stream.Config needs { Canvas } fails { std.json.Bad } {
     let cfg = peek_stream.Config {
-        quality: match c.str_or("quality","med")? { "lowest" => .Lowest,"low" => .Low,"high" => .High,_ => .Med },
+        quality: peek_stream.quality_of(c.str_or("quality","") ?? "",c.u64_or("quality",0) ?? 0),bw:c.u64_or("bw",0)?,
         resolution: match c.u64_or("scale",0) ?? 0 { 1 => 1,2 => 2,_ => 0 },
         mon:c.u64_or("mon",0)?, fps:c.u64_or("fps",60)?,soft:c.bool_or("soft",false)?,
         lossless:c.bool_or("lossless",true)?, images:d.images && c.bool_or("clipImages",true)?,

@@ -37,7 +37,7 @@ pub fn sample(page:str) -> peek_core.State {
         s.desktop.keyboard = page == "dock"
         if page == "stats" { let _ = peek_core.update(mut s,.Preference("stats","open")) }
     }
-    if (["stream","keyboard","general","toolbar","machines-settings","plugins-settings"].any { name => name == page }) {
+    if (["stream","advanced","keyboard","general","toolbar","machines-settings","plugins-settings"].any { name => name == page }) {
         let key = page.strip_suffix("-settings") ?? page.clone()
         let _ = peek_core.update(mut s,.Settings(key,""))
     }
@@ -66,13 +66,11 @@ priv fn fixture_picker(mut s:peek_core.State,approve:bool) {
 }
 
 priv fn configuration(cfg:std.json.Value) -> peek_stream.Config {
-    let quality:peek_stream.Quality = match peek_core.text(cfg,"quality") {
-        "lowest" => .Lowest, "low" => .Low, "high" => .High, _ => .Med,
-    }
+    let quality = peek_stream.quality_of(peek_core.text(cfg,"quality"),peek_core.field(cfg,"quality").as_u64() ?? 0)
     let resolution:u8 = match peek_core.field(cfg,"scale").as_u64() ?? 0 {
         1 => 1, 2 => 2, _ => 0,
     }
-    peek_stream.Config { quality,resolution,
+    peek_stream.Config { quality,resolution,bw:peek_core.field(cfg,"bw").as_u64() ?? 0,
         mon:peek_core.field(cfg,"mon").as_u64() ?? 0,
         fps:peek_core.field(cfg,"fps").as_u64() ?? 60,
         soft:peek_core.yes(cfg,"soft"), lossless:peek_core.yes(cfg,"lossless"),
@@ -131,7 +129,7 @@ pub fn html(page:str) -> str {
     }
 }
 test "hosted screens via blood-web" {
-    for (page,word) in [("welcome","Add a machine"),("machines","Desk"),("plugins","vitals"),("stream","Frame rate"),("keyboard","Key remaps"),("desktop","Connecting to Desk")] {
+    for (page,word) in [("welcome","Add a machine"),("machines","Desk"),("plugins","vitals"),("stream","Frame rate"),("advanced","type=\"range\""),("keyboard","Key remaps"),("desktop","Connecting to Desk")] {
         let rendered = html(page)
         assert rendered.contains(word) && !rendered.contains("0000000000000000")
     }

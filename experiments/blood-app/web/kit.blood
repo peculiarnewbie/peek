@@ -321,6 +321,16 @@ priv fn settings_row(mut v:web.View<peek_core.Msg>, r:peek_core.SettingsRow) {
                 .Segmented(opts) => v.div(class:"seg",role:"radiogroup") { v =>
                     for b in opts { v.el("button",role:"radio") { v => v.aria(.Checked(b.selected));v.on_click(b.msg.clone());v.text(b.label) } }
                 },
+                .Slider(range) => v.div(class:"slide") { v =>
+                    v.el("input",label:range.label) { v =>
+                        v.attr("type","range");v.attr("min","${range.min}");v.attr("max","${range.max}");v.attr("step","${range.step}")
+                        v.attr("aria-valuetext",range.text)
+                        v.value("${range.value}")
+                        v.on(web.INPUT) { e => .Some(range.moved(std.num.parse_u64(e.value) ?? range.value)) }
+                        v.on_change { move raw => range.picked(std.num.parse_u64(raw) ?? range.value) }
+                    }
+                    v.cls_text("span","val",range.text)
+                },
                 .Presets(p) => v.div(class:"preset-pick") { v =>
                     if p.name is .Some(e) { editor(mut v,e,"sinput") } else { choose(mut v,p.choices) }
                     for b in p.actions { action(mut v,b,if b.kind == .Icon { "tb icon" } else { "btn small alt" }) }

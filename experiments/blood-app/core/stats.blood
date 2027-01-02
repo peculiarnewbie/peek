@@ -201,7 +201,7 @@ priv fn stats_event(mut s: State, move event: StatMsg, mut out: Vec<Effect>) {
         .First { started,live,boot } => s.stats.first = .Some((boot ?? live)-started),
         .Event(at,name,data) => {
             if !s.stats.recording || !one_of(name,["cfg","recover","connect","open","close","hello","active","inactive"]) { return }
-            let rec = selected_fields(data,["q","scale","auto","fps","soft","lossless","why","detail","delay","to","code","version","mon","monitor"])
+            let rec = selected_fields(data,["q","bw","scale","auto","fps","soft","lossless","why","detail","delay","to","code","version","mon","monitor"])
             put(mut rec,"at",rounded(at))
             put(mut rec,"e",string(name))
             append(mut s.stats.events,move rec)
