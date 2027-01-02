@@ -61,9 +61,10 @@ Copy that folder over and run its `bootstrap.ps1`, which needs only
 
 The x64 codec build uses Python 3.12, Git for Windows (standard install),
 Windows tar and LLVM (clang, llvm-lib). It downloads SHA-256 pinned sources
-from the upstream GitHub archives, plus temporary NASM and MSYS2 make tools.
-It builds only libvpx 1.16.0 (BSD-3-Clause, ISC assembly macros) under ignored
-`vendor/`: WebP and Brotli are written in Blood. Ship `vendor/CODECS.txt` with the executable.
+from upstream archives, plus temporary NASM and MSYS2 make tools.
+It builds libvpx 1.16.0 (BSD-3-Clause, ISC assembly macros) and libopus 1.5.2
+(BSD-3-Clause) under ignored `vendor/`: WebP and Brotli are written in Blood.
+Ship `vendor/CODECS.txt` with the executable.
 No codec DLLs or separate installs are needed on the viewer or host.
 
 ## Run

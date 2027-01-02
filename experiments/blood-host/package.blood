@@ -31,10 +31,10 @@ Package {
         }
         windows: Link {
             c_sources: ["c/codecs.c", "c/audio.c", "c/embedded_assets.c", "c/win_platform.c", "c/win_install.c"]
-            c_flags: ["-O3"]
+            c_flags: ["-O3", "-DPEEK_HAVE_OPUS"]
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]
-            libs: ["peek_vpx", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+            libs: ["peek_vpx", "peek_opus", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
         }
     }
 }
