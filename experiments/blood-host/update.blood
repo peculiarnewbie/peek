@@ -5,7 +5,7 @@
 /// `--channel` picks them.
 namespace peek.update
 
-pub const VERSION: str = "0.6.0-blood.3"
+pub const VERSION: str = "0.6.0-blood.4"
 pub const CHANNEL: str = "blood"
 const RELEASES: str = "https://github.com/peculiarnewbie/peek/releases"
 

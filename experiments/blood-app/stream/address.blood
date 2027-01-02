@@ -86,14 +86,28 @@ pub fn remembered(s: str) -> Size {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Quality { Lowest, Low, Med, High }
+pub enum Quality {
+    Lowest, Low, Med, High
+    /// How good a moving picture is, out of 100.
+    Moving(u8)
+}
+
+/// A saved quality: a name, or else a number from 20 to 85.
+pub fn quality_of(name: str, n: u64) -> Quality {
+    match name {
+        "lowest" => .Lowest, "low" => .Low, "med" => .Med, "high" => .High,
+        _ => if n >= 20 && n <= 85 { .Moving(n.to_u8()) } else { .Lowest },
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub struct Config {
-    pub quality: Quality = .Med
+    pub quality: Quality = .Lowest
+    /// The most to send, in kbit/s, or 0.
+    pub bw: u64 = 0
     pub resolution: u8 = 0
     pub fps: u64 = 60
-    pub soft: bool = false
+    pub soft: bool = true
     pub lossless: bool = true
     pub mon: u64 = 0
     pub images: bool = false
@@ -125,15 +139,17 @@ pub struct Request {
 pub fn socket_url(request: Request) -> str { request.wire.clone() }
 
 priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
-priv fn quality(q: Quality) -> str {
-    match q { .Lowest => "lowest", .Low => "low", .Med => "med", .High => "high" }
+/// As the host reads it. A number goes as text too: a host that knows only
+/// the names then passes over it, and still takes the rest of the message.
+pub fn quality(q: Quality) -> str {
+    match q { .Lowest => "lowest", .Low => "low", .Med => "med", .High => "high", .Moving(n) => "$n" }
 }
 
 priv fn options(t: Target, c: Config, cap: Features, scale: u8, active: bool, extras: bool) -> Request {
     let field = if t.plugin { "ticket" } else { "token" }
     let token = ""
     std.enc.push_percent(mut token, t.secret, .Form)
-    let wire = "${t.base}?v=$PROTOCOL&$field=$token&q=${quality(c.quality)}&scale=$scale&auto=${flag(c.resolution == 0)}&fps=${c.fps}&soft=${flag(c.soft)}&lossless=${flag(c.lossless)}&mon=${c.mon}&vis=${flag(active)}"
+    let wire = "${t.base}?v=$PROTOCOL&$field=$token&q=${quality(c.quality)}&bw=${c.bw}&scale=$scale&auto=${flag(c.resolution == 0)}&fps=${c.fps}&soft=${flag(c.soft)}&lossless=${flag(c.lossless)}&mon=${c.mon}&vis=${flag(active)}"
     wire.push("&copy=${flag(extras)}&strip=${flag(extras)}&pal=${flag(extras && cap.palette)}&cache=${flag(extras && cap.atlas)}&webp=${flag(extras)}&vid=${if extras { cap.video } else { 0 }}&stat=${flag(c.stats || c.record)}")
     let persistent: u8 = if !t.plugin && extras && t.secret != "" && scale == 1 && cap.storage && cap.atlas && cap.hint <= 2 { cap.hint } else { 0 }
     if persistent != 0 { wire.push("&pcache=$persistent") }
@@ -143,7 +159,7 @@ priv fn options(t: Target, c: Config, cap: Features, scale: u8, active: bool, ex
 
 priv fn cfg(c: Config, cap: Features, scale: u8, extras: bool) -> str {
     let vid = if extras { cap.video } else { 0 }
-    "{\"t\":\"cfg\",\"q\":\"${quality(c.quality)}\",\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless},\"mon\":${c.mon},\"copy\":$extras,\"strip\":$extras,\"pal\":${extras && cap.palette},\"cache\":${extras && cap.atlas},\"webp\":$extras,\"vid\":$vid}"
+    "{\"t\":\"cfg\",\"q\":\"${quality(c.quality)}\",\"bw\":${c.bw},\"scale\":$scale,\"auto\":${c.resolution == 0},\"fps\":${c.fps},\"soft\":${c.soft},\"lossless\":${c.lossless},\"mon\":${c.mon},\"copy\":$extras,\"strip\":$extras,\"pal\":${extras && cap.palette},\"cache\":${extras && cap.atlas},\"webp\":$extras,\"vid\":$vid}"
 }
 
 test "only the selected authority receives a percent-encoded token" {
@@ -191,7 +207,7 @@ pub fn cache_hint(value: str) -> u8 {
 pub enum Preset { Saver, Balanced, Crisp }
 
 pub fn preset(mut c: Config, level: Preset) {
-    c.quality = match level { .Saver => .Low, .Balanced => .Med, .Crisp => .High }
+    c.quality = match level { .Saver => .Lowest, .Balanced => .Med, .Crisp => .High }
     c.resolution = flag(level == .Crisp)
     c.soft = level == .Saver
     c.fps = if c.soft { 30 } else { 60 }
@@ -203,6 +219,14 @@ test "pairing code never becomes a token and a new token clears old tiles" {
     assert login is .Connect { clear_tiles, remove_fragment, .. } && clear_tiles && remove_fragment
     let empty = page_login("http://localhost:9182", "", "")?
     assert empty is .Connect { store_token, .. } && store_token is .None
+}
+
+test "a quality with no name and a bandwidth cap reach the host" {
+    let t = local("http://127.0.0.1:9333","key","")?
+    let c = Config { quality:quality_of("",52),bw:3500 }
+    assert options(t,c,Features {},1,true,true).wire.contains("&q=52&bw=3500&")
+    assert cfg(c,Features {},1,true).contains(r#""q":"52","bw":3500,"#)
+    assert quality_of("med",0) == .Med && quality_of("",19) == .Lowest && quality_of("",86) == .Lowest
 }
 
 test "the browser can grant storage to a secure loopback context" {

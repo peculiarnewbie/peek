@@ -10,7 +10,10 @@ pub fn sample(page:str) -> peek_core.State {
         values:[("peek-machines",r#"[{"name":"Desk","id":"desk","host":"desk.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}},{"name":"Laptop","id":"laptop","host":"laptop.home.ts.net","token":"0000000000000000000000000000000000000000000000000000000000000000","added":1,"providers":[{"name":"files","frame":true},{"name":"plugins","frame":true}],"plugins":{"items":[{"name":"files","kind":"peek's own","description":"Browse folders shared by this machine.","on":true,"missing":[],"linked":false},{"name":"vitals","kind":"peek's own","description":"Memory, processor and disk usage.","on":true,"missing":[],"linked":false}],"at":10,"remoteInstall":false,"viewOnly":false}}]"#),("peek-cards",r#"{"desk":{"vitals":{"items":[{"kind":"tiles","tiles":[{"label":"CPU","value":"8 %"},{"label":"Memory","value":"4 GB"}]}]}}}"#),("peek-pin","1"),("peek-favorite","desk")] })
     s.machines[0].reach = .Up
     s.machines[1].reach = .Down
-    if page.starts_with("settings-") { let _ = peek_core.update(mut s,.Settings(page[9..].clone(),"")) }
+    if page == "settings-advanced" {
+        let _ = peek_core.update(mut s,.Settings("stream",""))
+        let _ = peek_core.update(mut s,.ToggleAdvanced)
+    } else if page.starts_with("settings-") { let _ = peek_core.update(mut s,.Settings(page[9..].clone(),"")) }
     match page {
         "scan" => { s.pairing.scan = 1; s.pairing.refused = true },
         "add" => s.pairing.open = true,
@@ -43,7 +46,7 @@ test "phone and tablet headless layout" {
         scene.prefer(.Instant)
         let shell = ui.Window.headless(.Dark)
         for page in ["welcome","machines","plugins","scan","add","confirm",
-            "settings-stream","settings-keyboard","settings-general","settings-toolbar","settings-plugins","settings-machines",
+            "settings-stream","settings-advanced","settings-keyboard","settings-general","settings-toolbar","settings-plugins","settings-machines",
             "desktop","desktop-menu","desktop-full","desktop-paused","desktop-blocked","desktop-provider",
             "desktop-picker","desktop-approve","desktop-stats","updates","download","ready","error"] {
             let state = sample(page)

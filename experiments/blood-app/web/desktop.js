@@ -1,3 +1,4 @@
+import {codecs,mark,place} from './codecs.js';
 // Imported slices are borrowed until the call returns. No JS exception may
 // escape an import and no wasm export may re-enter a borrowed Desktop.
 const canvas = document.querySelector('#screen'), stage = canvas.parentNode;
@@ -23,7 +24,9 @@ function reply(id,kind,n=0,data) {
   const len = data ? load(data) : 0;
   wasm.peek_event(handle,id,performance.now(),kind,n,scratch,len);
 }
-function later(id,kind,n) { queueMicrotask(() => reply(id,kind,n)); }
+function later(id,kind,n,data) { queueMicrotask(() => reply(id,kind,n,data)); }
+// What went wrong, for the recover event in Stats.
+const detail = e => e ? String(e.name ? e.name+': '+e.message : e).slice(0,200) : '';
 function input(kind,flags=0,data=null,pid=0,x=0,y=0,buttons=0,id=generation) {
   if (!handle || id !== generation) return;
   const len = data ? load(data) : 0;
@@ -244,7 +247,10 @@ const browser = {
   },
   peek_layout(x,y,w,h) {
     Object.assign(canvas.style,{width:w+'px',height:h+'px',transform:'translate('+x+'px,'+y+'px)'});
+    place(x,y,w,h);
   },
+  peek_codecs(on) { codecs(canvas,!!on); },
+  peek_mark(x,y,w,h,codec) { mark(x,y,w,h,codec); },
   peek_point(x,y,on) {
     pointer.style.visibility = on ? 'visible' : 'hidden';
     if (on) pointer.style.transform = 'translate('+x+'px,'+y+'px)';
@@ -286,27 +292,31 @@ const browser = {
   },
 };
 
-let frame, atlas, decoder, pasted, worker;
-const frames = new Map(), pool = [], waiting = [];
+let frame, atlas, video, pasted, worker;
+const frames = new Map(), pool = [], videos = new Set();
 function discard(f) {
   for (const image of f.images) image?.close();
   f.recalls?.close(); f.recalls = null;
   f.images.length = f.gets.length = f.puts.length = 0;
   frames.delete(f.seq);
 }
-function stopVideo() {
-  if (decoder && decoder.state !== 'closed') decoder.close();
-  decoder = null;
-  for (const pending of waiting.splice(0)) pending.reject();
+function closeVideo(v,e) {
+  videos.delete(v);
+  if (v.decoder.state !== 'closed') v.decoder.close();
+  for (const pending of v.waiting.splice(0)) pending.reject(e);
 }
-function decode(promise,video) {
+function stopVideo() {
+  for (const v of videos) closeVideo(v);
+  video = null;
+}
+function decode(promise,moving) {
   const f = frame, i = f.images.length;
   f.images.push(null); f.left++;
   promise.then(image => {
     if (frames.get(f.seq) !== f) { image.close(); return; }
     f.images[i] = image;
     if (!--f.left) reply(f.id,5,f.seq);
-  }, () => { if (frames.get(f.seq) === f) reply(f.id,7,+video); });
+  }, e => { if (frames.get(f.seq) === f) reply(f.id,7,+moving,detail(e)); });
 }
 const paint = {
   peek_begin(seq,w,h) {
@@ -320,20 +330,23 @@ const paint = {
   },
   peek_video(p,n,reset,h264,w,h,key,timestamp) {
     if (reset) {
-      stopVideo();
-      const id = generation;
-      const current = decoder = new VideoDecoder({
+      // Frames of the old stream may still be decoding: let them finish.
+      const old = video, id = generation, v = video = {waiting:[]};
+      if (old) old.decoder.flush().then(() => closeVideo(old),e => closeVideo(old,e));
+      v.decoder = new VideoDecoder({
         output(vf) {
-          const job = decoder === current && waiting.shift();
+          const job = v.waiting.shift();
           // Canvas accepts VideoFrame directly. discard() closes it after
           // paint, including cancellation and stale generations.
           if (job) job.resolve(vf);
           else vf.close();
         },
-        error() { if (decoder === current) reply(id,7,1); },
+        error(e) { if (videos.has(v)) reply(id,7,1,detail(e)); },
       });
-      decoder.configure({codec:h264?avc:'vp8',codedWidth:w,codedHeight:h,optimizeForLatency:true});
+      videos.add(v);
+      v.decoder.configure({codec:h264?avc:'vp8',codedWidth:w,codedHeight:h,optimizeForLatency:true});
     }
+    const {decoder,waiting} = video;
     decode(new Promise((resolve,reject) => {
       waiting.push({resolve,reject});
       decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:timestamp>>>0,data:bytes(p,n)}));
@@ -493,7 +506,7 @@ async function start() {
   for (const [key,fn] of Object.entries({...paint,...files})) {
     env[key] = (...args) => {
       try { return fn(...args); }
-      catch { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0); }
+      catch(e) { later(generation,7,key === 'peek_video'?1:key === 'peek_tile'?2:key in files?3:0,detail(e)); }
     };
   }
   const src = document.querySelector('link[data-desktop]')?.href ?? new URL('desktop.wasm',import.meta.url);

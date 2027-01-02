@@ -9,6 +9,7 @@ pub struct State {
     pub touch: bool = false
     pub can_scan: bool = false
     pub preset_name: str = ""
+    pub sliding: Option<(str,str,u64)> = .None
     pub plugin_source: str = ""
     pub copied: bool = false
     pub naming: bool = false
@@ -37,6 +38,7 @@ pub struct State {
     pub settings: Settings = Settings {}
     pub section: str = ""
     pub scope: str = ""
+    pub advanced: bool = false
     pub tile_settings: std.json.Value = .Null
     pub pairing: Pairing = Pairing {}
     pub checks: std.json.Value = .Null
@@ -155,7 +157,10 @@ pub enum Msg {
     DropSaved(u64)
     Confirm(u64,bool)
     Settings(str, str)
+    ToggleAdvanced
     Change(str, str, std.json.Value)
+    /// A slider held at a value, by scope and key. No key: let go without picking.
+    Slide(str, str, u64)
     Preset(str, bool)
     Apply(u64)
     Preference(str, str)
@@ -196,7 +201,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     let raw = storage.finish()
     s.settings = settings_from(raw)
     s.prefs = object([])
-    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","mon","machines-view",
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
@@ -461,6 +466,7 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
         .Confirm(id,ok) => confirm(mut s,id,ok,mut out),
         .Settings(section, scope) => {
             s.recording = 0
+            s.sliding = .None
             s.section = section.clone()
             s.scope = scope.clone()
             if section == "machines" || section == "plugins" { probe_all(mut s,mut out) }
@@ -470,12 +476,18 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
                 }
             }
             s.desktop.keys = false
+            s.desktop.apps = false
             if s.desktop.session != 0 {
                 if !section.is_empty() { out.push(.Stream(s.desktop.session, .Release)) }
                 out.push(.Focus)
             }
         },
-        .Change(scope, key, v) => change(mut s, scope, object([(key.clone(), v.clone())]), mut out),
+        .ToggleAdvanced => {
+            s.sliding = .None
+            s.advanced = !s.advanced
+        },
+        .Slide(scope, key, at) => s.sliding = if key.is_empty() { .None } else { .Some((scope.clone(),key.clone(),at)) },
+        .Change(scope, key, v) => { s.sliding = .None; change(mut s, scope, object([(key.clone(), v.clone())]), mut out) },
         .Preset(name, delete) => {
             s.naming = false
             s.settings.preset(s.scope, name, delete)
@@ -486,10 +498,10 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
         },
         .Preference(key, v) => {
-            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
+            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
                 if key == "stats-record" { set_recording(mut s.stats,v != "0") }
-                if one_of(key,["pause","stats","stats-record"]) && s.desktop.session != 0 {
+                if one_of(key,["pause","stats","stats-record","codec-overlay"]) && s.desktop.session != 0 {
                     out.push(.Stream(s.desktop.session,.Configure(config(s))))
                 }
             }
