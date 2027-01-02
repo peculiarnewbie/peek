@@ -820,7 +820,7 @@ fn Server.provider_moved(mut s: Server, fd: i32, now: u64) needs { std.sys.ProcS
 /// let go of requests and pages whose provider is gone.
 fn Server.tend_providers(mut s: Server, now: u64) needs { std.sys.ProcSys, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win } {
     let watched = false
-    for c in s.clients { if c.watching() { watched = true } }
+    for c in s.clients { if c.watching() || (c.arriving && !c.closing && !c.dead) { watched = true } }
     if watched != s.watched {
         s.watched = watched
         for l in mut s.plugins.links { l.screen(watched) }
