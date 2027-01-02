@@ -2008,6 +2008,10 @@ fn Server.service_screen(mut s: Server, now: u64) needs { std.sys.ProcSys, std.s
     let said: Vec<peek.provider.Said> = []
     s.console[0].flush(mut s.poll, 0)
     s.console[0].poll_win(mut s.poll, false, now, mut said)
+    if s.console[0].log.len() > 0 {
+        for line in s.console[0].log { s.log.note("screen: $line") }
+        s.console[0].log.clear()
+    }
     if current != peek.win.Win.console() { s.discard_pictures(); return }
     for msg in said {
         match msg {

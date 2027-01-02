@@ -137,6 +137,13 @@ static void win_ring_push(PeekWinAudio *a, const uint8_t *data, uint16_t len) {
     LeaveCriticalSection(&a->lock);
 }
 
+static void win_audio_log(const char *msg) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, msg, (DWORD)strlen(msg), &written, NULL);
+}
+
 static DWORD WINAPI win_audio_thread(LPVOID arg) {
     PeekWinAudio *a = (PeekWinAudio *)arg;
     // When running as the Windows SYSTEM service screen child in Session 1,
@@ -144,13 +151,24 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
     // audio playback endpoint instead of LocalSystem's.
     HANDLE user_tok = NULL;
     int impersonated = 0;
+    DWORD wts_err = 0;
     DWORD sid = WTSGetActiveConsoleSessionId();
-    if (sid != 0xFFFFFFFFu && WTSQueryUserToken(sid, &user_tok)) {
-        if (ImpersonateLoggedOnUser(user_tok)) impersonated = 1;
+    if (sid != 0xFFFFFFFFu) {
+        if (WTSQueryUserToken(sid, &user_tok)) {
+            if (ImpersonateLoggedOnUser(user_tok)) impersonated = 1;
+            else wts_err = GetLastError();
+        } else {
+            wts_err = GetLastError();
+        }
     }
 
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int com_init = SUCCEEDED(hr);
+    // Allow COM/RPC calls (e.g. to Audiosrv) to use the impersonated console user token.
+    (void)CoInitializeSecurity(NULL, -1, NULL, NULL,
+                               RPC_C_AUTHN_LEVEL_DEFAULT,
+                               RPC_C_IMP_LEVEL_IMPERSONATE,
+                               NULL, EOAC_DYNAMIC_CLOAKING, NULL);
 
     int oerr = 0;
     OpusEncoder *enc = g_opus.create(PEEK_AUDIO_RATE, PEEK_AUDIO_CHANNELS,
@@ -170,12 +188,18 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
     IAudioClient *client = NULL;
     IAudioCaptureClient *capture = NULL;
 
+    const char *step = "ok";
     hr = CoCreateInstance(&PEEK_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                           &PEEK_IID_IMMDeviceEnumerator, (void **)&enumerator);
-    if (SUCCEEDED(hr) && enumerator)
+    if (FAILED(hr)) step = "CoCreateInstance";
+    if (SUCCEEDED(hr) && enumerator) {
         hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device);
-    if (SUCCEEDED(hr) && device)
+        if (FAILED(hr)) step = "GetDefaultAudioEndpoint";
+    }
+    if (SUCCEEDED(hr) && device) {
         hr = IMMDevice_Activate(device, &PEEK_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+        if (FAILED(hr)) step = "Activate";
+    }
 
     WAVEFORMATEX wfx;
     memset(&wfx, 0, sizeof(wfx));
@@ -190,17 +214,25 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
                   AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                   AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     // 60 ms shared buffer
-    if (SUCCEEDED(hr) && client)
+    if (SUCCEEDED(hr) && client) {
         hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, flags,
                                      600000, 0, &wfx, NULL);
-    if (SUCCEEDED(hr) && client)
+        if (FAILED(hr)) step = "Initialize";
+    }
+    if (SUCCEEDED(hr) && client) {
         hr = IAudioClient_GetService(client, &PEEK_IID_IAudioCaptureClient, (void **)&capture);
-    if (SUCCEEDED(hr) && client)
+        if (FAILED(hr)) step = "GetService";
+    }
+    if (SUCCEEDED(hr) && client) {
         hr = IAudioClient_Start(client);
+        if (FAILED(hr)) step = "Start";
+    }
 
     if (FAILED(hr) || !capture) {
-        fprintf(stderr, "peek: audio wasapi init failed (hr=0x%08lx)\n", (unsigned long)hr);
-        fflush(stderr);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "audio: wasapi %s failed (hr=0x%08lx imp=%d wts_err=%lu)\n",
+                 step, (unsigned long)hr, impersonated, (unsigned long)wts_err);
+        win_audio_log(msg);
         InterlockedExchange(&a->failed, 1);
     } else {
         int16_t accum[PEEK_AUDIO_SAMPLES * PEEK_AUDIO_CHANNELS];
