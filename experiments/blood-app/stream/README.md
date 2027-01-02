@@ -19,7 +19,8 @@ The two TypeScript files here are for measurement only.
   ProbeH264 returns H264(bool). Fetch uses no-store and returns Copied.
 - Pass capabilities as data. For example, Android can use video 2, viewport 1,
   reload false, storage false and Decoder with argb and wait_for_key. Video 1
-  starts VP8 and probes H.264. For early startup use `speculate` and `early`.
+  starts VP8 and probes H.264. Fail(Video) steps H.264 down to VP8 and VP8 to
+  none, and H.264 is not probed for again. For early startup use `speculate` and `early`.
   Queue original events on socket 0, without ACKs. Decode Preview once and
   report Painted. On `adopt`, Replay transfers the socket to s.id and drains the
   queue once, reusing the preview decode. HidePreview removes the overlay.

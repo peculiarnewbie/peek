@@ -66,11 +66,47 @@ test "failed picture invalidates queued work, first clock survives and retries c
     assert step(mut s, 10770, .Tick).len() == 0 && s.extras
 }
 
-test "close codes, paused retry and video fallback" {
+priv fn probes(out: Vec<Effect>) -> bool {
+    for e in out { if e is .ProbeH264 { return true } }
+    false
+}
+
+priv fn requested(out: Vec<Effect>, part: str) -> bool {
+    for e in out { if e is .Open { request, .. } { return socket_url(request).contains(part) } }
+    false
+}
+
+test "video steps down from H.264 to VP8 to off, without waiting or probing again" {
     let s = session(0)?
-    assert writes(step(mut s, 2, .H264(true)), "\"vid\":2")
+    assert writes(step(mut s, 2, .H264(true)), "\"vid\":2") && s.features.video == 2
     let _ = step(mut s, 3, .Fail(.Video))
-    assert s.features.video == 0 && s.extras
+    assert s.features.video == 1 && s.extras && s.phase == .Waiting && s.delay == 0
+    // A second report of the same failure does not take another step.
+    let _ = step(mut s, 3, .Fail(.Video))
+    assert s.features.video == 1
+    assert requested(step(mut s, 4, .Tick), "vid=1")
+    assert !probes(step(mut s, 5, .Opened))
+    assert step(mut s, 6, .H264(true)).len() == 0 && s.features.video == 1
+    let _ = step(mut s, 7, .Fail(.Video))
+    assert s.features.video == 0 && s.extras && s.delay == 0
+    assert !requested(step(mut s, 8, .Tick), "vid=1")
+    assert !probes(step(mut s, 9, .Opened))
+    // Video that was not asked for is an ordinary failure, and cools down.
+    let _ = step(mut s, 10, .Fail(.Video))
+    assert s.features.video == 0 && !s.extras && s.delay == 250
+}
+
+test "VP8 failing before the H.264 probe answers turns video off" {
+    let s = session(0)?
+    let _ = step(mut s, 2, .Fail(.Video))
+    assert s.features.video == 0
+    let _ = step(mut s, 3, .Tick)
+    assert !probes(step(mut s, 4, .Opened))
+}
+
+test "close codes and paused retry" {
+    let s = session(0)?
+    let _ = step(mut s, 3, .Fail(.Video))
     let _ = step(mut s, 4, .Tick)
     let _ = step(mut s, 5, .Closed(1006))
     assert s.due == 255

@@ -224,6 +224,7 @@ bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
 bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin fetching
 bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
 bun tests/compare.ts          # beside target/release/peek, a minute
+cc -O2 tests/vaapi_rate.c -o /tmp/vaapi_rate && /tmp/vaapi_rate  # VA-API bitrate at 24, 30 and 60 fps
 python3 tests/twins.py        # vitals and power, beside Rust's
 bun ../../bench/plugin-dev.ts ./peek  # plugin dev, the same test as Rust's
 ```

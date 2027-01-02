@@ -163,7 +163,7 @@ pub fn update(mut s: Stream, move msg: Msg) -> Vec<Effect> {
         .Closed(code) => { if s.phase == .Open || s.phase == .Connecting { closed(mut s, code, mut out) } },
         .Fail(reason) => { recover(mut s, reason, mut out) },
         .H264(ok) => {
-            if ok && s.phase == .Open && s.extras && s.features.video == 1 {
+            if ok && s.phase == .Open && s.extras && s.features.video == 1 && !s.h264_failed {
                 s.features.video = 2
                 send(mut s, mut out, "{\"t\":\"cfg\",\"vid\":2}")
             }

@@ -95,15 +95,50 @@ try {
       await js("(delete document.hidden,document.dispatchEvent(new Event('visibilitychange')))");
       await wait('reconnect',()=>t.counts.opens===n+1); await connected();
       if(!ff && !Bun.argv.includes('rust')) {
+        // A slow decoder still holds frames when the region, and with it the
+        // stream, changes. They finish: nothing reconnects or loses video.
+        await js(`(()=>{
+          const {decode,flush}=VideoDecoder.prototype;
+          window.decoders=new Set(); window.pendingAtReset=0;
+          let chain=Promise.resolve(), left=0;
+          VideoDecoder.prototype.decode=function(chunk){
+            decoders.add(this); left++;
+            chain=chain.then(()=>new Promise(r=>setTimeout(r,60))).then(()=>{left--;if(this.state==='configured')decode.call(this,chunk);});
+          };
+          VideoDecoder.prototype.flush=function(){if(left)window.pendingAtReset++;return chain.then(()=>flush.call(this));};
+          window.restoreDecoder=()=>{Object.assign(VideoDecoder.prototype,{decode,flush});};
+        })()`);
+        const calm=t.counts.opens;
+        for(let i=1;i<160 && !(await js('pendingAtReset'));i++) {
+          t.r.tell(i%80<40?'anim 128 128 960 540 '+i:'anim 704 448 960 540 '+i);
+          await sleep(20);
+        }
+        assert(await js('decoders.size>1 && pendingAtReset>0'),'no stream change with a frame in flight');
+        await sleep(600);
+        assert.equal(t.counts.opens,calm,'a stream change reconnected');
+        console.log('stream change with frames in flight passed');
         const before=t.counts;
-        await js("(VideoDecoder.prototype.decode=function(){throw Error('injected decode failure')},true)");
+        await js(`(()=>{
+          restoreDecoder();
+          const parse=JSON.parse; window.recovered=[];
+          JSON.parse=(s,...r)=>{const v=parse(s,...r);if(v?.why)recovered.push(v);return v;};
+          VideoDecoder.prototype.decode=function(){throw Error('injected decode failure')};
+        })()`);
         for(let i=1;i<35 && t.counts.opens===before.opens;i++) {
           t.r.tell('anim 128 128 960 540 '+i);
           await sleep(20);
         }
-        await wait('video fallback',()=>t.counts.opens>before.opens);
+        // H.264 steps down to VP8 before video goes off. Without H.264 here
+        // the first failure is already VP8's.
+        for(let i=35;i<150 && t.videos.at(-1)!==0;i++) {
+          t.r.tell('anim 128 128 960 540 '+i);
+          await sleep(20);
+        }
+        await wait('video fallback',()=>t.videos.at(-1)===0);
+        assert(t.counts.opens-before.opens<=2);
         assert(t.counts.video>before.video);
-        assert.equal(t.videos.at(-1),0);
+        const recovered=await js('recovered');
+        assert(recovered.length && recovered.every((r:any)=>r.why==='video' && r.detail==='Error: injected decode failure'),JSON.stringify(recovered));
         await connected();
         console.log('video fallback passed');
       }

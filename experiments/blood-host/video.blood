@@ -66,6 +66,9 @@ pub fn crf_for_quality(jpeg_q: u32) -> u32 {
 
 /// Bitrate ceiling in kbps for a coded area at quality `jpeg_q`, capped by
 /// the measured link bandwidth (`link_bps` in bytes/sec) when available.
+/// The low qualities are tuned for JPEG, where each frame stands alone. Video
+/// that starved turns to mush, so it has a floor: 1.2 Mbit/s at 960x540 and
+/// 1.8 at 1920x1080, less for a small region. Only a slow link goes below it.
 pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
     let mp = (w * h).to_f64() / 1_000_000.0
     let base = if jpeg_q <= 20 { 600.0 }
@@ -73,7 +76,8 @@ pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
         else if jpeg_q <= 45 { 1800.0 }
         else if jpeg_q <= 70 { 3000.0 }
         else { 5000.0 }
-    let target = std.num.clamp((base * std.num.max(mp, 0.25)).to_u64(), 400, 12000)
+    let floor = std.num.min(mp * 2400.0, 1000.0 + mp * 400.0)
+    let target = std.num.clamp(std.num.max(base * std.num.max(mp, 0.25), floor).to_u64(), 400, 12000)
     if link_bps is .Some(bps) && bps > 0.0 {
         // Reserve ~28% headroom for protocol framing, audio/UI tiles and acks.
         let cap = std.num.clamp((bps * 8.0 * 0.72 / 1000.0).to_u64(), 180, 12000)
@@ -243,6 +247,23 @@ pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red
     s.ts_us = s.ts_us.wrapping_add(16667)
     s.frames += 1
     .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+test "low JPEG quality leaves video a usable bitrate, and a slow link still caps it" {
+    for q in [20u32, 30u32] {
+        for link in [Option<f64>.None, .Some(5_000_000.0)] {
+            let (small, large) = (kbps_for(960, 540, q, link), kbps_for(1920, 1080, q, link))
+            assert small >= 1200 && small <= 1300
+            assert large >= 1800 && large <= 2100
+        }
+        // 72% of 1 Mbit/s, and never below 180 kbit/s.
+        assert kbps_for(960, 540, q, .Some(125_000.0)) == 720
+        assert kbps_for(1920, 1080, q, .Some(125_000.0)) == 720
+        assert kbps_for(1920, 1080, q, .Some(10_000.0)) == 180
+    }
+    // A small region needs no more than before, nor does a higher quality.
+    assert kbps_for(320, 240, 20, .None) == 400
+    assert kbps_for(1920, 1080, 70, .None) == 6220
 }
 
 test "VP8 and H.264 streams emit keyframes then tiny delta frames, and cap bitrate on slow links" {
