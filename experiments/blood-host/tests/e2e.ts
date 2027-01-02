@@ -279,7 +279,7 @@ async function pairing(r: Rig, check: Check) {
   v.send({ t: 'paircode' });
   const offer = await until('a code', () => v.messages.find(m => m.t === 'paircode'), 2000).catch(() => undefined);
   check('a viewer can ask for a code', /^[2-9A-Z-]{14}$/.test(offer?.code ?? '') && offer.expires === 300, offer);
-  check('the list has it, without secrets', run('clients').out === `${paired.client}  my "phone"`, run('clients'));
+  check('the list has it, without secrets', new RegExp(`^${paired.client}  my "phone" +paired \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d  last seen \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d$`).test(run('clients').out), run('clients'));
   check('others cannot ask for the list', (await fetch(`${r.base}/api/clients`)).status === 403 && (await post('/api/pair-code', '')).status === 403);
   const gone = run('unpair', paired.client);
   check('unpairing ends its connection and its token', gone.code === 0 && (await v.closed) === 4403 && (await view(r.base, paired.token).closed) === 4403, gone);
@@ -369,7 +369,7 @@ async function providers(r: Rig, check: Check) {
   const got = async (path: string) => (await fetch(r.base + path)).status;
   const page = await fetch(`${r.base}${t.path}`);
   const statuses = await Promise.all(['/p/web/app.js', '/p/web/leak', '/p/web/%2e%2e/secret', '/p/web/none', '/p/_sdk.js', '/p/plugins/', '/p/vitals/'].map(got));
-  check('its page is served, and nothing outside its folder', page.headers.get('content-security-policy') === "frame-ancestors 'self' https://peek.peculiarnewbie.com" && (await page.text()).includes('app.js') && statuses.join() === '200,404,404,404,200,200,404', [page.headers.get('content-security-policy'), statuses]);
+  check('its page is served, and nothing outside its folder', page.headers.get('content-security-policy') === "frame-ancestors 'self' https://next.peek.peculiarnewbie.com https://peek.peculiarnewbie.com https://dev.peek.peculiarnewbie.com" && (await page.text()).includes('app.js') && statuses.join() === '200,404,404,404,200,200,404', [page.headers.get('content-security-policy'), statuses]);
 
   const socket = (name: string, ticket: string, origin = r.base) => {
     const ws = new WebSocket(`${r.base.replace('http', 'ws')}/api/frame/${name}/ws?ticket=${ticket}`, { headers: { Origin: origin } } as any);

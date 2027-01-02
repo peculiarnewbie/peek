@@ -636,7 +636,7 @@ pub fn worker(action: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
 }
 
 pub fn Updater.stop_worker(mut u: Updater) needs { peek.win.Win } {
-    if u.worker != 0 {
+    if std.os.target() is .Windows && u.worker != 0 {
         peek.win.Win.proc_close(u.worker, 1)
         u.worker = 0
     }
@@ -650,6 +650,7 @@ pub fn Updater.begin(mut u: Updater, action: str, requester: u64, now: u64) -> R
         u.requester = requester
         return .Ok(())
     }
+    if !(std.os.target() is .Windows) { return .Err("update workers are for Windows") }
     let cmd = peek.win.format_cmdline([u.exe.clone(), "--blood-update-worker", action.clone()])
     u.worker = peek.win.Win.proc_spawn(cmd, "", "")
     if u.worker == 0 { return .Err("cannot start update worker") }
@@ -661,6 +662,7 @@ pub fn Updater.begin(mut u: Updater, action: str, requester: u64, now: u64) -> R
 }
 
 pub fn Updater.poll_worker(mut u: Updater, now: u64) -> Option<(i32, str)> needs { peek.win.Win } {
+    if !(std.os.target() is .Windows) { return .None }
     let code = peek.win.Win.proc_poll_exit(u.worker)
     if code < 0 {
         u.poll_at = now + SECOND / 10
