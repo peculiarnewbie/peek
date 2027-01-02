@@ -548,14 +548,12 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                 let peak = "–"
                 let rx = "–"
                 let tx = "–"
-                let sending = "–"
                 let first = "–"
                 for (k,val) in p.details {
                     if k == "Average" { avg = val.clone() }
                     else if k == "Peak" { peak = val.clone() }
                     else if k == "Received" { rx = val.clone() }
                     else if k == "Sent" { tx = val.clone() }
-                    else if k == "Sending" { sending = val.clone() }
                     else if k == "First frame" { first = val.clone() }
                 }
                 let chart = p.chart
@@ -596,11 +594,33 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                     }
                 }
                 v.div(class:"section") { v =>
+                    v.div(class:"section-title") { v => v.text("Latency"); v.cls_text("span","aside","screen change → drawn here") }
+                    let (lh,ln,lb) = match p.latency { .Some(parts) => parts, .None => (0.0f64,0.0f64,0.0f64) }
+                    let tot = lh + ln + lb
+                    let fh = if tot > 0.0 { lh / tot } else { 0.0 }
+                    let fn_ = if tot > 0.0 { ln / tot } else { 0.0 }
+                    let fb = if tot > 0.0 { lb / tot } else { 0.0 }
+                    let has_lat = p.latency is .Some(_)
+                    let sh = if !has_lat { "–" } else { "${std.text.fmt_f64_fixed(lh,if lh < 10.0 { 1 } else { 0 })} ms" }
+                    let sn = if !has_lat { "–" } else { "${std.text.fmt_f64_fixed(ln,if ln < 10.0 { 1 } else { 0 })} ms" }
+                    let sb = if !has_lat { "–" } else { "${std.text.fmt_f64_fixed(lb,if lb < 10.0 { 1 } else { 0 })} ms" }
+                    v.div(id:"lat-bar") { v =>
+                        v.div { v => v.attr("style","background:var(--s1);flex:$fh 1 0") }
+                        v.div { v => v.attr("style","background:var(--s2);flex:$fn_ 1 0") }
+                        v.div { v => v.attr("style","background:var(--s3);flex:$fb 1 0") }
+                    }
+                    v.div(class:"legend") { v =>
+                        v.span { v => v.el("i") { v => v.attr("style","background:var(--s1)") }; v.text("Host "); v.el("b") { v => v.text(sh) } }
+                        v.span { v => v.el("i") { v => v.attr("style","background:var(--s2)") }; v.text("Network "); v.el("b") { v => v.text(sn) } }
+                        v.span { v => v.el("i") { v => v.attr("style","background:var(--s3)") }; v.text("Browser "); v.el("b") { v => v.text(sb) } }
+                    }
+                }
+                v.div(class:"section") { v =>
                     v.div(class:"section-title") { v => v.text("This session"); v.cls_text("span","aside","resets on reload") }
                     v.div(class:"session") { v =>
                         v.div { v => v.cls_text("div","k","Received"); v.cls_text("div","v",rx) }
                         v.div { v => v.cls_text("div","k","Sent"); v.cls_text("div","v",tx) }
-                        v.div { v => v.cls_text("div","k","Sending"); v.cls_text("div","v",sending) }
+                        v.div { v => v.cls_text("div","k","Open for"); v.cls_text("div","v",p.open_for) }
                         v.div { v => v.cls_text("div","k","First frame"); v.cls_text("div","v",first) }
                     }
                 }
@@ -610,7 +630,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                         v.attr("type","button"); v.attr("data-action",dt.key)
                         v.attr("aria-expanded",if dt.selected { "true" } else { "false" })
                         v.on_click(dt.msg.clone())
-                        v.cls_text("span","sgroup-chev",if dt.selected { "▾" } else { "▸" })
+                        icon(mut v,.Chev)
                         v.text(dt.label)
                     }
                     if dt.selected {
@@ -626,7 +646,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                             v.attr("type","button"); v.attr("data-action",pt.key)
                             v.attr("aria-expanded",if pt.selected { "true" } else { "false" })
                             v.on_click(pt.msg.clone())
-                            v.cls_text("span","sgroup-chev",if pt.selected { "▾" } else { "▸" })
+                            icon(mut v,.Chev)
                             v.text(pt.label)
                         }
                         if pt.selected {
