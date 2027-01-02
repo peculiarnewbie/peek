@@ -1,5 +1,6 @@
 /// Stateful real-time VP8 (`peek.vp8_enc`) and H.264 Constrained Baseline
-/// inter-frame encoders for sustained moving hot regions. Static UI/text stays
+/// inter-frame encoders for sustained moving hot regions. H.264 is by hardware
+/// where there is some, and otherwise by `peek.h264_enc`. Static UI/text stays
 /// on tile cache, palette and lossless WebP; hot regions stream as tiny
 /// inter-frame P-frames with live link-adaptive bitrate capping and sharpen
 /// once still.
@@ -42,10 +43,22 @@ pub fn index_for_quality(jpeg_q: u32) -> u32 {
     else { 20 }
 }
 
+/// Map peek's moving JPEG quality (20..=85) to the finest H.264 quantizer that
+/// our own encoder is to use, 0 to 51 (lower = sharper). About as sharp as the
+/// VP8 index for the same quality.
+pub fn qp_for_quality(jpeg_q: u32) -> u32 {
+    if jpeg_q <= 20 { 36 }
+    else if jpeg_q <= 30 { 33 }
+    else if jpeg_q <= 45 { 30 }
+    else if jpeg_q <= 70 { 27 }
+    else { 24 }
+}
+
 /// Frames a second that a bitrate is shared between.
 const RATE: u64 = 60
 
-/// Map peek's moving JPEG quality (20..=85) to libx264 CRF (lower = sharper).
+/// Map peek's moving JPEG quality (20..=85) to the CRF a hardware encoder is
+/// opened with (lower = sharper).
 pub fn crf_for_quality(jpeg_q: u32) -> u32 {
     if jpeg_q <= 20 { 36 }
     else if jpeg_q <= 30 { 32 }
@@ -73,11 +86,12 @@ pub fn kbps_for(w: u64, h: u64, jpeg_q: u32, link_bps: Option<f64>) -> u32 {
 }
 
 pub struct Stream {
-    /// The H.264 encoder, or the one for VP8, which is none or one. At most one
-    /// of them is open.
+    /// The hardware H.264 encoder, our own, or the one for VP8. At most one of
+    /// them is open.
     handle: u64 = 0
+    h264: Vec<peek.h264_enc.Video> = []
     vp8: Vec<peek.vp8_enc.Video> = []
-    /// Send ordinary tiles while an H.264 encoder opens on Windows, which takes
+    /// Send ordinary tiles while a hardware encoder opens on Windows, which takes
     /// 100 to 300 ms. `Client.new` sets it for every viewer; only tests wait.
     nonblocking_open: bool = false
     opening: bool = false
@@ -110,12 +124,13 @@ const FACTOR_HOLD: u8 = 30
 
 pub fn Stream.new() -> Stream { Stream {} }
 
-pub fn Stream.active(s: Stream) -> bool { s.handle != 0 || s.vp8.len() > 0 }
+pub fn Stream.active(s: Stream) -> bool { s.handle != 0 || s.h264.len() > 0 || s.vp8.len() > 0 }
 
 /// Release the underlying video encoder if open.
 pub fn Stream.stop(mut s: Stream) needs { Codec } {
     if s.handle != 0 { Codec.h264_close(s.handle) }
     s.handle = 0
+    s.h264.clear()
     s.vp8.clear()
     s.opening = false
     s.frames = 0
@@ -138,8 +153,22 @@ fn Stream.note_open(mut s: Stream) {
     s.opened = true
 }
 
+/// Open an encoder of our own for `s.coded_w` by `s.coded_h`: for H.264 if that
+/// is wanted and the size allows it, and otherwise for VP8.
+fn Stream.open_own(mut s: Stream, want_codec: u8) {
+    if want_codec == CODEC_H264 {
+        if peek.h264_enc.Video.new(s.coded_w, s.coded_h) is .Some(encoder) {
+            s.h264.push(encoder)
+            s.codec = CODEC_H264
+            return
+        }
+    }
+    if peek.vp8_enc.Video.new(s.coded_w, s.coded_h) is .Some(encoder) { s.vp8.push(encoder) }
+    s.codec = CODEC_VP8
+}
+
 /// Open or reuse an encoder matching region `(x, y, w, h)`, scale `factor`,
-/// and requested codec (`vid_pref`: 1 = VP8, 2 = H.264 with VP8 fallback).
+/// and requested codec (`vid_pref`: 1 = VP8, 2 = H.264, by hardware if it opens).
 pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64, jpeg_q: u32, vid_pref: u8, link_bps: Option<f64>) -> bool needs { Codec } {
     let cw = (w / factor) & ~1u64
     let ch = (h / factor) & ~1u64
@@ -152,15 +181,14 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
         return true
     }
     s.stop()
+    s.coded_w = cw
+    s.coded_h = ch
     if want_codec == CODEC_H264 {
         s.handle = Codec.h264_open(cw.to_u32(), ch.to_u32(), crf_for_quality(jpeg_q), kbps_for(cw, ch, jpeg_q, link_bps))
         s.codec = CODEC_H264
         s.opening = s.handle != 0 && std.os.target() is .Windows
     }
-    if s.handle == 0 {
-        if peek.vp8_enc.Video.new(cw, ch) is .Some(encoder) { s.vp8.push(encoder) }
-        s.codec = CODEC_VP8
-    }
+    if s.handle == 0 { s.open_own(want_codec) }
     if !s.active() { return false }
     s.note_open()
     s.requested = want_codec
@@ -169,23 +197,20 @@ pub fn Stream.ensure(mut s: Stream, x: u64, y: u64, w: u64, h: u64, factor: u64,
     s.y = y
     s.w = w
     s.h = h
-    s.coded_w = cw
-    s.coded_h = ch
     s.factor = factor
     s.ts_us = 0
     s.frames = 0
     true
 }
 
-/// Never transmit a delta after losing a reference: start again, and with VP8
-/// if H.264 failed. Keep the requested preference so ensure() reuses a fallback
-/// until the region changes.
+/// Never transmit a delta after losing a reference: start again, with our own
+/// encoder if it was the hardware that failed. Keep the requested preference so
+/// ensure() reuses a fallback until the region changes.
 fn Stream.failed(mut s: Stream) needs { Codec } {
-    let again = s.codec == CODEC_H264
+    let again = s.handle != 0
     s.stop()
     if !again { return }
-    if peek.vp8_enc.Video.new(s.coded_w, s.coded_h) is .Some(encoder) { s.vp8.push(encoder) }
-    s.codec = CODEC_VP8
+    s.open_own(CODEC_H264)
     if s.active() { s.note_open() }
     s.stream_id = s.stream_id.wrapping_add(1)
     s.ts_us = 0
@@ -206,8 +231,14 @@ pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red
         s.opening = false
     }
     let want_key = force_kf || s.frames == 0
-    let (raw, n, is_kf) = if s.vp8.len() > 0 {
-        let .Some((made, is_key)) = s.vp8[0].encode(px, base, stride, red_first, index_for_quality(jpeg_q), kbps.to_u64() * 1000 / 8 / RATE, want_key) else {
+    let (raw, n, is_kf) = if s.handle == 0 {
+        let most = kbps.to_u64() * 1000 / 8 / RATE
+        let coded = if s.codec == CODEC_H264 {
+            s.h264[0].encode(px, base, stride, red_first, qp_for_quality(jpeg_q), most, want_key)
+        } else {
+            s.vp8[0].encode(px, base, stride, red_first, index_for_quality(jpeg_q), most, want_key)
+        }
+        let .Some((made, is_key)) = coded else {
             s.failed()
             return .None
         }
@@ -216,7 +247,7 @@ pub fn Stream.encode_pixels(mut s: Stream, px: [u8], base: u64, stride: u64, red
         let room: Vec<u8> = Vec.zeroed_u8(s.coded_w * s.coded_h + 65536)
         let res = Codec.h264_encode(s.handle, px, base, stride.to_u32(), if red_first { 1 } else { 0 }, crf_for_quality(jpeg_q), kbps, if want_key { 1 } else { 0 }, mut room)
         if res <= 0 {
-            if std.os.target() is .Windows { s.failed() }
+            s.failed()
             return .None
         }
         (room, (res >> 1).to_u64(), res & 1 != 0)
@@ -281,6 +312,40 @@ test "VP8 and H.264 streams emit keyframes then tiny delta frames, and cap bitra
     }
 }
 
+test "without hardware H.264 comes from our own encoder, and VP8 only where that cannot" {
+    provide { Codec } {
+        let (w, h) = (322u64, 182u64)
+        let px = Vec.filled(w * h * 4, 90u8)
+        let st = Stream.new()
+        assert st.ensure(0, 0, w, h, 1, 70, 2, .None) && st.codec == CODEC_H264
+        // Where there is hardware it has to fail first.
+        if st.handle != 0 { st.failed() }
+        assert st.active() && st.handle == 0 && st.h264.len() == 1 && st.vp8.len() == 0 && st.codec == CODEC_H264
+        let id = st.stream_id
+        for step in 0..4u64 {
+            for i in 0..4000u64 { px[(40 * w + step * 20) * 4 + i] = (i * 7 + step & 255).to_u8() }
+            // The same stream goes on, at another rate and on a slow link too.
+            assert st.ensure(0, 0, w, h, 1, 30, 2, .Some(40_000.0)) && st.stream_id == id
+            let .Some(packet) = st.encode_pixels(px, 0, w * 4, false, if step < 2 { 70 } else { 20 }, .Some(40_000.0), step == 3) else { assert false; return }
+            let key = step == 0 || step == 3
+            assert packet[0] == (if key { 3u8 } else { 2 }) && packet.view_of()[HEADER..HEADER + 4] == b"\0\0\0\x01"
+            assert peek.h264_enc.units(packet.view_of()[HEADER..]).len() == (if key { 3u64 } else { 1 })
+            assert std.bytes.load_u16_le(packet, 3) == 322 && std.bytes.load_u16_le(packet, 5) == 182
+        }
+        // Too few pixels: nothing is sent, and the next frame is a key frame.
+        assert st.encode_pixels(px, 4, w * 4, false, 70, .None, false) is .None && !st.active()
+        assert st.ensure(0, 0, w, h, 1, 70, 2, .None) && st.stream_id != id && st.codec == CODEC_H264
+        st.stop()
+        // More squares than any level of H.264 has.
+        st.coded_w = 8192
+        st.coded_h = 4416
+        st.open_own(CODEC_H264)
+        assert st.codec == CODEC_VP8 && st.vp8.len() == 1 && st.h264.len() == 0
+        st.stop()
+        assert !st.active()
+    }
+}
+
 test "one small change does not reopen a stream at another resolution" {
     provide { Codec } {
         let st = Stream.new()
@@ -320,17 +385,14 @@ test "Windows polling, cancelled opens and fallback start a fresh reference chai
         }
         assert st.frames == 1
         // A truncated source fails before it can touch pixels. The next
-        // frame must reset the decoder, even for the same region.
+        // frame must reset the decoder, even for the same region, and it comes
+        // at once: our own encoder needs no time to open.
         assert st.encode_pixels(px, 1, 1280, false, 70, .None, false) is .None
         assert st.ensure(0, 0, 320, 240, 1, 70, 2, .None)
-        assert st.codec == CODEC_VP8 && st.stream_id != first
-        for _ in 0..500u64 {
-            if st.encode_pixels(px, 0, 1280, false, 70, .None, false) is .Some(packet) {
-                assert packet[0] == 1
-                break
-            }
-            peek.win.Win.sleep_ms(10)
-        }
+        assert st.codec == CODEC_H264 && st.stream_id != first && st.reopens == 2
+        assert st.handle == 0 && st.h264.len() == 1 && st.vp8.len() == 0
+        let .Some(packet) = st.encode_pixels(px, 0, 1280, false, 70, .None, false) else { assert false; return }
+        assert packet[0] == 3 && peek.h264_enc.units(packet.view_of()[HEADER..]).len() == 3
         assert st.frames == 1
         st.stop()
     }

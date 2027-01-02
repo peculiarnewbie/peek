@@ -573,7 +573,7 @@ priv fn wave(v: u64, size: u64) -> u64 { if v / size % 2 == 0 { v % size } else 
 /// A frame of `w` by `h` of a picture that goes on for ever, from `x`, `y`
 /// quarters of a pixel on: waves and letters, or grain.
 @overflow(wrap)
-priv fn view(w: u64, h: u64, x: u64, y: u64, grain: bool) -> Vec<u8> {
+fn view(w: u64, h: u64, x: u64, y: u64, grain: bool) -> Vec<u8> {
     let px = Vec.zeroed_u8(w * h * 4)
     for j in 0..h {
         for i in 0..w {

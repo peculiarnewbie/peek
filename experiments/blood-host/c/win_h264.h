@@ -5,7 +5,7 @@
 #include <mferror.h>
 #include <mftransform.h>
 #include <codecapi.h>
-#include <wmcodecdsp.h>
+#include <strmif.h>
 
 typedef struct {
     HMODULE module;
@@ -260,11 +260,10 @@ static bool h264_open(H264 *s, const Video *v) {
             RELEASE(list[i]);
         }
         CoTaskMemFree(list);
-        if (s->encoder) return true;
     }
-    CHECK(CoCreateInstance(&CLSID_CMSH264EncoderMFT, NULL, CLSCTX_INPROC_SERVER,
-                           &IID_IMFTransform, (void **)&s->encoder));
-    return h264_configure(s, v);
+    // Without a hardware encoder h264_enc.blood takes over, not Microsoft's
+    // software transform.
+    return s->encoder != NULL;
 fail:
     return false;
 }

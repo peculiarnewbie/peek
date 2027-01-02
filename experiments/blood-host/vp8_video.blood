@@ -104,12 +104,12 @@ priv fn Video.places(v: Video, x: u64, y: u64) -> (u64, u64) {
 priv fn wide(p: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(p, at)) }
 
 @inline(always) @overflow(wrap)
-priv fn both(p: [u8], at: u64, row: u64) -> simd<i16, 16> {
+fn both(p: [u8], at: u64, row: u64) -> simd<i16, 16> {
     std.simd.i16x16.widen_u8(std.simd.u64x2.to_u8_bits(std.simd.u64x2.from_array([std.bytes.load_u64_le(p, at), std.bytes.load_u64_le(p, at + row / 2)])))
 }
 
 @inline(always) @overflow(wrap)
-priv fn put_both(v: simd<u8, 16>, mut p: [u8], at: u64, row: u64) {
+fn put_both(v: simd<u8, 16>, mut p: [u8], at: u64, row: u64) {
     let halves = std.simd.u64x2.from_u8_bits(v).to_array()
     std.bytes.store_u64_le_slice(mut p, at, halves[0])
     std.bytes.store_u64_le_slice(mut p, at + row / 2, halves[1])
@@ -162,7 +162,7 @@ fn store_chroma(g: Source, mut to: Picture, tint_at: u64, row: u64) {
 // ------------------------------------------------------------------- what moved
 
 @inline(always) @overflow(wrap)
-priv fn moved(at: u64, row: u64, x: i32, y: i32) -> u64 { (at.to_i64() + y.to_i64() * row.to_i64() + x.to_i64()).to_u64() }
+fn moved(at: u64, row: u64, x: i32, y: i32) -> u64 { (at.to_i64() + y.to_i64() * row.to_i64() + x.to_i64()).to_u64() }
 
 /// What lies between six pixels. The sums take 16 bits, but not signed ones:
 /// 128 times 128 less makes them so.
@@ -233,11 +233,11 @@ priv fn Near.add(mut xs: [i32; 4], mut ys: [i32; 4], mut much: [u64; 4], n: u64,
     i
 }
 
-/// How far the square `x`, `y` may be from where it is, in quarters of a pixel:
-/// left, right, up and down.
+/// How far the square `x`, `y` of `across` by `down` may be from where it is, in
+/// quarters of a pixel: left, right, up and down.
 @inline(always) @overflow(wrap)
-priv fn Video.reach(v: Video, x: u64, y: u64) -> [i32; 4] {
-    [-(x.to_i32() * 64) - 64, (v.across - x).to_i32() * 64, -(y.to_i32() * 64) - 64, (v.down - y).to_i32() * 64]
+fn reach(across: u64, down: u64, x: u64, y: u64) -> [i32; 4] {
+    [-(x.to_i32() * 64) - 64, (across - x).to_i32() * 64, -(y.to_i32() * 64) - 64, (down - y).to_i32() * 64]
 }
 
 @inline(always)
@@ -266,14 +266,14 @@ fn Video.near(v: Video, x: u64, y: u64) -> Near {
         much[2] = much[1]
         much[1] = more
     }
-    let reach = v.reach(x, y)
+    let reach = reach(v.across, v.down, x, y)
     let best = if much[1] >= much[0] { a } else { 0 }
     Near { nearest: within(xs[a], ys[a], reach), near: within(xs[b], ys[b], reach), best: within(xs[best], ys[best], reach), much }
 }
 
 /// About how many bits it takes to tell a motion.
 @inline(always) @overflow(wrap)
-priv fn bits_for(x: i32, y: i32) -> u32 {
+fn bits_for(x: i32, y: i32) -> u32 {
     let a = (if x < 0 { -x } else { x }).to_u32()
     let b = (if y < 0 { -y } else { y }).to_u32()
     (64 - a.leading_zeros() - b.leading_zeros()) * 2 + 4
@@ -310,7 +310,7 @@ fn apart(own: [u8; 256], p: [u8], at: u64, row: u64) -> u32 {
 /// Look `x`, `y` away, both whole pixels, with `free` bits for what is cheaply
 /// told.
 @inline(always) @overflow(wrap)
-priv fn Search.look(mut s: Search, p: [u8], x: i32, y: i32, free: u32) {
+fn Search.look(mut s: Search, p: [u8], x: i32, y: i32, free: u32) {
     if !s.may(x, y) { return }
     let bits = if free > 0 { free } else { bits_for(x - s.from.x, y - s.from.y) }
     let cost = apart(s.own, p, moved(s.at, s.row, x >> 2, y >> 2), s.row) + s.rate * bits
@@ -323,7 +323,7 @@ priv fn Search.look(mut s: Search, p: [u8], x: i32, y: i32, free: u32) {
 
 /// A motion has to fit into 10 bits however it is told.
 @inline(always)
-priv fn Search.may(s: Search, x: i32, y: i32) -> bool {
+fn Search.may(s: Search, x: i32, y: i32) -> bool {
     x >= s.reach[0] && x <= s.reach[1] && y >= s.reach[2] && y <= s.reach[3] && x <= 504 && x >= -504 && y <= 504 && y >= -504
 }
 
@@ -404,35 +404,35 @@ fn apart_between(s: Source, p: [u8], at: u64, row: u64, fx: u64, fy: u64) -> u32
     sum(std.simd.i16x16.madd(d, all(1)))
 }
 
-/// How far most of a picture moved, if it did: up to two guesses, from a few
-/// squares all over it.
+/// How far most of a picture of `w` by `h` moved since `p`, if it did: up to two
+/// guesses, from a few squares all over it.
 @overflow(wrap)
-fn Video.drift(v: Video, px: [u8], base: u64, stride: u64, colours: Colours, rate: u32) -> [Motion; 2] {
+fn drift(p: [u8], row: u64, w: u64, h: u64, px: [u8], base: u64, stride: u64, colours: Colours, rate: u32) -> [Motion; 2] {
+    let (across, down) = ((w + 15) / 16, (h + 15) / 16)
     let s = Source { luma: [0; 256], chroma: [0; 128] }
     let found: [Motion; 16] = [Motion {}; 16]
     let n: u64 = 0
     let hard: u64 = 0
     for k in 0..16u64 {
-        let x = (k % 4 * 2 + 1) * v.across / 8
-        let y = (k / 4 * 2 + 1) * v.down / 8
-        if (x + 1) * 16 > v.w || (y + 1) * 16 > v.h { continue }
-        s.take(px, base, stride, v.w, v.h, x, y, colours)
-        let (at, _) = v.places(x, y)
-        let f = Search.new(s, at, v.row, v.reach(x, y), Motion {}, rate)
-        f.look(v.last.luma, 0, 0, 1)
+        let x = (k % 4 * 2 + 1) * across / 8
+        let y = (k / 4 * 2 + 1) * down / 8
+        if (x + 1) * 16 > w || (y + 1) * 16 > h { continue }
+        s.take(px, base, stride, w, h, x, y, colours)
+        let f = Search.new(s, (y * 16 + MARGIN) * row + x * 16 + MARGIN, row, reach(across, down, x, y), Motion {}, rate)
+        f.look(p, 0, 0, 1)
         let was = f.cost
         if was < 1024 { continue }
         for d in 1..=126i32 {
-            f.look(v.last.luma, 0, d * 4, 1)
-            f.look(v.last.luma, 0, -d * 4, 1)
-            f.look(v.last.luma, d * 4, 0, 1)
-            f.look(v.last.luma, -d * 4, 0, 1)
+            f.look(p, 0, d * 4, 1)
+            f.look(p, 0, -d * 4, 1)
+            f.look(p, d * 4, 0, 1)
+            f.look(p, -d * 4, 0, 1)
         }
-        f.walk(v.last.luma, 4)
+        f.walk(p, 4)
         if f.cost > was / 3 && hard < 3 {
             // Across and down at once.
             hard += 1
-            for dy in -20..=20i32 { for dx in -20..=20i32 { f.look(v.last.luma, dx * 4, dy * 4, 1) } }
+            for dy in -20..=20i32 { for dx in -20..=20i32 { f.look(p, dx * 4, dy * 4, 1) } }
         }
         if f.cost < was / 2 && (f.x | f.y) != 0 {
             found[n] = Motion { x: f.x, y: f.y, inter: true }
@@ -617,7 +617,7 @@ fn Video.squares(mut v: Video, px: [u8], base: u64, stride: u64, colours: Colour
     let pieced: [u8; 576] = [0; 576]
     let had: Vec<u32> = Vec.filled(across, 0u32)
     let rate = std.num.max(AC_STEPS[p.index.to_u64()].to_u32() / 8, 1)
-    let drift = if key { [Motion {}; 2] } else { v.drift(px, base, stride, colours, rate) }
+    let drift = if key { [Motion {}; 2] } else { drift(v.last.luma, row, v.w, v.h, px, base, stride, colours, rate) }
     // What a square may be off by and still count as it was.
     let still = p.smooth / 2
     let calm = p.smooth / 3
@@ -657,7 +657,7 @@ fn Video.squares(mut v: Video, px: [u8], base: u64, stride: u64, colours: Colour
                 made.same = false
                 is_again = is_same
                 let near = v.near(x, y)
-                let f = Search.new(s, at, row, v.reach(x, y), near.best, rate)
+                let f = Search.new(s, at, row, reach(across, down, x, y), near.best, rate)
                 motion = f.find(s, v.last, near, [v.motions[i], drift[0], drift[1]])
                 luma_from(v.last, row, at, motion.x, motion.y, mut g)
                 error = luma_error(s, g)
@@ -974,7 +974,7 @@ priv fn dealt(r: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
 
 /// Four columns of 16 rows, 8 from `a` and 8 from `b` on.
 @inline(always) @overflow(wrap)
-priv fn columns(p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) -> [simd<i16, 16>; 4] {
+fn columns(p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) -> [simd<i16, 16>; 4] {
     let c = dealt([std.simd.u8x16.swizzle(fours(p, a, row), turn), std.simd.u8x16.swizzle(fours(p, a + 4 * row, row), turn), std.simd.u8x16.swizzle(fours(p, b, row), turn), std.simd.u8x16.swizzle(fours(p, b + 4 * row, row), turn)])
     [std.simd.i16x16.widen_u8(c[0]), std.simd.i16x16.widen_u8(c[1]), std.simd.i16x16.widen_u8(c[2]), std.simd.i16x16.widen_u8(c[3])]
 }
@@ -987,7 +987,7 @@ priv fn fours(p: [u8], at: u64, row: u64) -> simd<u8, 16> {
 }
 
 @inline(always) @overflow(wrap)
-priv fn put_columns(c: [simd<i16, 16>; 4], mut p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) {
+fn put_columns(c: [simd<i16, 16>; 4], mut p: [u8], a: u64, b: u64, row: u64, turn: simd<u8, 16>) {
     let blocks = dealt([bytes(c[0]), bytes(c[1]), bytes(c[2]), bytes(c[3])])
     for k in 0..4u64 {
         let at = (if k < 2 { a } else { b }) + (k & 1) * 4 * row

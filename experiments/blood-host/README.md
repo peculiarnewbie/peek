@@ -38,8 +38,8 @@ app/desktop import cycle. The other client files revalidate with ETags.
 `../../client/dist`. Disk overrides have unversioned URLs, ETags and
 startup compression. The binary links only `libc.so.6` on Linux and loads
 optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
-for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, both for H.264 alone) — zero vendored C codec
-libraries, zero hard codec `.so` dependencies and zero GPL code. VP8 video, WebP, JPEG and Brotli are pure Blood. It
+for hardware H.264 by VA-API `h264_vaapi`, and nothing else) — zero vendored C codec
+libraries, zero hard codec `.so` dependencies and zero GPL code. Software H.264, VP8 video, WebP, JPEG and Brotli are pure Blood. It
 listens on `0.0.0.0:9182`, as the Rust host does (or IPv6 such as `--bind ::1` / `--bind ::`),
 and answers only private, loopback and Tailscale addresses. It
 handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
@@ -93,8 +93,9 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
   canvas copies (`FLAG_COPY`), tiles seen before recalled from the viewer's
   cache, the JPEG header sent once, viewport hints (`viewport: 2`) sharpening
   the visible zoomed area first on slower links, and hybrid hot-region
-  inter-frame video (`FMT_VIDEO = 4`: hardware VA-API `h264_vaapi` first with
-  automatic BSD `libopenh264` fallback for H.264 Constrained Baseline `vid=2`,
+  inter-frame video (`FMT_VIDEO = 4`: for H.264 Constrained Baseline `vid=2`
+  hardware first, VA-API `h264_vaapi` or Media Foundation, and the encoder in
+  pure Blood where there is none or it fails,
   or VP8 `vid=1` in pure Blood + browser WebCodecs / Android `MediaCodec`) with
   live `link.bps` bitrate capping and hot-box resize hysteresis while static
   UI stays lossless/cached.
@@ -202,7 +203,8 @@ rotated monitor orientation, 1D scrolls and 2D window-drag copies), `frame`
 (encoding on a thread pool, single-rect warm previews), `jpeg` (the encoder
 for motion), `webp` + `vp8_enc` + `vp8_tables` (lossy VP8 WebP for motion in pure Blood with SIMD, no `libwebp`), `vp8_video` (VP8 inter-frame video
 on the same parts: motion search, rate control and the decoder's own picture, no `libvpx`; `vp8_check` is the plain decoder its tests compare with),
-`video` (the streams: VP8 by `vp8_video`, H.264 by VA-API / OpenH264 loaded via `dlopen`, with live `link.bps` capping), `wayland` + `wire` (the compositor, with no libwayland),
+`video` (the streams: VP8 by `vp8_video`, H.264 by hardware, VA-API loaded via `dlopen` or Media Foundation, and otherwise by `h264_enc`, with live `link.bps` capping), `h264_enc` + `h264_tables` (software H.264 Constrained Baseline with CAVLC
+in pure Blood with SIMD, on the parts of `vp8_video`; `h264_check` is the plain decoder its tests compare with), `wayland` + `wire` (the compositor, with no libwayland),
 `seat` (its clipboard and virtual keyboard), `clipboard`, `keys` (uinput),
 `win` + `c/win_platform.c` (Windows DXGI/SendInput/clipboard/install layer),
 `pairing`, `tailscale` (Tailscale Serve and LAN discovery), `install` (systemd
@@ -219,12 +221,12 @@ package, which touches no socket here), `plugins` (catalogue, fetching, staging,
 ## Tests
 
 ```
-nice blood check && nice blood lint && nice blood test    # 194 tests
+nice blood check && nice blood lint && nice blood test    # 215 tests, and 3 more on Windows
 nice bun tests/start.ts [OLD_BINARY]  # ten interleaved starts per build
 nice bun tests/e2e.ts [PART...]       # serial, parts named at the end
 bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
 bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin fetching
-bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
+bun tests/bandwidth.ts        # H.264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
 bun tests/compare.ts          # beside target/release/peek, a minute
 python3 tests/twins.py        # vitals and power, beside Rust's
 bun ../../bench/plugin-dev.ts ./peek  # plugin dev, the same test as Rust's
@@ -278,7 +280,7 @@ On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
 - **JPEG (`webp=0, vid=0`)**: 520.0 KB/frame (11.2 ms CPU)
 - **Lossy WebP (`webp=1`)**: 278.5 KB/frame (64.0 ms CPU), measured with the former `libwebp` encoder
 - **Hybrid VP8 (`vid=1`)**: 53.1 KB/frame (31.2 ms CPU) — 9.8× smaller than JPEG, measured with the former `libvpx` encoder
-- **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
+- **Hybrid H.264 (`vid=2`, software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG, measured with the former `libopenh264` encoder
 - **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors
 
 Before the exact-only file cache change, a return visit in Chromium with tiles kept on disk, a page of text with a photo

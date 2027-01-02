@@ -184,7 +184,7 @@ priv fn high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
 
 /// As bytes, 0 to 255. Lane by lane, the compiler moves each on its own.
 @inline(always)
-priv fn bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+fn bytes(v: simd<i16, 16>) -> simd<u8, 16> {
     let halves = std.simd.u64x4.from_u8_bits(std.simd.i16x16.to_u8_bits(clip(v))).to_array()
     let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255])
     let later = std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14])
@@ -196,14 +196,14 @@ priv fn bytes(v: simd<i16, 16>) -> simd<u8, 16> {
 priv fn clip(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, all(0)), all(255)) }
 
 @inline(always)
-priv fn low_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+fn low_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
     let x = a.to_array()
     let y = b.to_array()
     std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
 }
 
 @inline(always)
-priv fn high_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+fn high_ones(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
     let x = a.to_array()
     let y = b.to_array()
     std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
@@ -253,7 +253,7 @@ priv fn high_halves(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
 
 /// Four rows of four blocks side by side, each block turned over its diagonal.
 @inline(always)
-priv fn transpose(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+fn transpose(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
     let a = low_ones(r[0], r[1])
     let b = high_ones(r[0], r[1])
     let c = low_ones(r[2], r[3])
@@ -268,7 +268,7 @@ priv fn transpose(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
 /// From four rows of four blocks side by side to one block in each vector, or
 /// back.
 @inline(always)
-priv fn regroup(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+fn regroup(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
     let a = low_fours(r[0], r[1])
     let b = high_fours(r[0], r[1])
     let c = low_fours(r[2], r[3])
@@ -278,7 +278,7 @@ priv fn regroup(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
 
 /// The rows of one block, each in the first four lanes.
 @inline(always)
-priv fn rows(v: simd<i16, 16>) -> [simd<i16, 16>; 4] {
+fn rows(v: simd<i16, 16>) -> [simd<i16, 16>; 4] {
     let x = v.to_array()
     [
         v,

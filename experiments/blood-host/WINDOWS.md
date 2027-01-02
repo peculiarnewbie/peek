@@ -59,8 +59,9 @@ If the native build fails, there is a second way. On Linux, after the embed step
 Copy that folder over and run its `bootstrap.ps1`, which needs only
 `clang.exe` and the Build Tools. It names the result `blood0.exe`.
 
-There are zero vendored C codec libraries: VP8, WebP, JPEG and Brotli are
-written in Blood, and H.264 is Windows' own Media Foundation. No codec build,
+There are zero vendored C codec libraries: VP8, WebP, JPEG, Brotli and
+software H.264 are written in Blood, and hardware H.264 is reached through
+Windows' own Media Foundation. No codec build,
 notices, DLLs or separate installs are needed on the viewer or host.
 
 ## Run
@@ -90,12 +91,13 @@ that link is a secret: leave it out of reports.
 8. Last, and only if agreed: `install`, `restart`, `uninstall`.
 
 Ask for `webp=1` for moving WebP, `vid=1` for sustained VP8 motion, or
-`vid=2` for H.264. The host tries hardware Media Foundation transforms
-then Microsoft's software encoder. It requires low-latency Annex B output
-with Constrained Baseline SPS, PPS and IDR. If unavailable, it uses VP8.
-A worker opens and primes an H.264 encoder while the server sends ordinary
-tiles; VP8 starts with the first frame. An encode failure returns to tiles
-and discards the reference chain.
+`vid=2` for H.264. The host tries hardware Media Foundation transforms, and
+requires low-latency Annex B output with Constrained Baseline SPS, PPS and
+IDR. If there is none, it uses its own H.264 encoder (`h264_enc.blood`).
+A worker opens and primes a hardware encoder while the server sends ordinary
+tiles; the host's own encoders start with the first frame. If the hardware
+fails later, one frame goes as tiles and the host's own H.264 encoder takes
+over with a new stream and a key frame.
 
 ## Measure
 

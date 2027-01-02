@@ -3,7 +3,6 @@
 // - Optional codec libraries loaded lazily at runtime via dlopen (Linux) so the
 //   binary has zero hard codec .so dependencies and zero GPL code:
 //   * libavcodec + libavutil h264_vaapi (hardware VA-API H.264 Constrained Baseline)
-//   * libopenh264 (BSD-2-Clause software H.264 Constrained Baseline fallback)
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -29,7 +28,6 @@
 
 // Headers are used only for ABI constants and struct layouts; all functions are
 // resolved dynamically via dlopen/dlsym so none of these libraries are linked.
-#include <wels/codec_api.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
@@ -206,64 +204,11 @@ static void *try_dlopen(const char *const *names) {
 
 #endif
 
-// ---- Shared BT.601 studio-swing BGRX/RGBX -> I420 / NV12 converters ----
+// ---- Shared BT.601 studio-swing BGRX/RGBX -> NV12 converter ----
 
 static inline uint8_t clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
-
-#ifndef _WIN32 // OpenH264 takes I420, the others NV12
-static void convert_to_i420_planes(
-    const uint8_t *restrict src,
-    uint32_t w,
-    uint32_t h,
-    uint32_t stride,
-    uint32_t swap_rb,
-    uint8_t *restrict y_plane,
-    int y_stride,
-    uint8_t *restrict u_plane,
-    int u_stride,
-    uint8_t *restrict v_plane,
-    int v_stride
-) {
-    uint32_t w2 = w & ~1u;
-    uint32_t h2 = h & ~1u;
-    const int ri = swap_rb ? 0 : 2;
-    const int bi = swap_rb ? 2 : 0;
-
-    for (uint32_t y = 0; y < h2; y += 2) {
-        const uint8_t *restrict row0 = src + (size_t)y * stride;
-        const uint8_t *restrict row1 = row0 + stride;
-        uint8_t *restrict y0 = y_plane + (size_t)y * (size_t)y_stride;
-        uint8_t *restrict y1 = y0 + y_stride;
-        uint8_t *restrict up = u_plane + (size_t)(y >> 1) * (size_t)u_stride;
-        uint8_t *restrict vp = v_plane + (size_t)(y >> 1) * (size_t)v_stride;
-
-        for (uint32_t x = 0; x < w2; x += 2) {
-            const uint8_t *p00 = row0 + (size_t)x * 4u;
-            const uint8_t *p01 = p00 + 4;
-            const uint8_t *p10 = row1 + (size_t)x * 4u;
-            const uint8_t *p11 = p10 + 4;
-
-            int r00 = p00[ri], g00 = p00[1], b00 = p00[bi];
-            int r01 = p01[ri], g01 = p01[1], b01 = p01[bi];
-            int r10 = p10[ri], g10 = p10[1], b10 = p10[bi];
-            int r11 = p11[ri], g11 = p11[1], b11 = p11[bi];
-
-            y0[x]     = (uint8_t)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y0[x + 1] = (uint8_t)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y1[x]     = (uint8_t)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y1[x + 1] = (uint8_t)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
-
-            int r = (r00 + r01 + r10 + r11 + 2) >> 2;
-            int g = (g00 + g01 + g10 + g11 + 2) >> 2;
-            int b = (b00 + b01 + b10 + b11 + 2) >> 2;
-            up[x >> 1] = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            vp[x >> 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-        }
-    }
-}
-#endif
 
 static void convert_to_nv12_planes(
     const uint8_t *restrict src,
@@ -316,16 +261,7 @@ static void convert_to_nv12_planes(
 #ifdef _WIN32
 #include "win_video.h"
 #else
-// ---- Tagged H.264 encoder handles (VA-API hardware primary, OpenH264 BSD fallback) ----
-
-#define H264_KIND_VAAPI    1u
-#define H264_KIND_OPENH264 2u
-
-typedef struct {
-    uint32_t kind;
-} PeekH264Header;
-
-// ---- Backend 1: Hardware VA-API H.264 via dlopen libavcodec + libavutil ----
+// ---- Hardware VA-API H.264 via dlopen libavcodec + libavutil ----
 
 typedef void (*fn_av_log_set_level)(int);
 typedef int (*fn_av_hwdevice_ctx_create)(AVBufferRef **, enum AVHWDeviceType, const char *, AVDictionary *, int);
@@ -467,7 +403,6 @@ static int load_vaapi(void) {
 }
 
 typedef struct {
-    PeekH264Header hdr;
     AVCodecContext *ctx;
     AVBufferRef *hw_frames_ctx;
     AVFrame *sw_frame;
@@ -494,7 +429,6 @@ static uint64_t vaapi_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t k
     if (!load_vaapi()) return 0;
     PeekH264Vaapi *s = (PeekH264Vaapi *)calloc(1, sizeof(PeekH264Vaapi));
     if (!s) return 0;
-    s->hdr.kind = H264_KIND_VAAPI;
 
     s->hw_frames_ctx = g_vaapi.hwframe_ctx_alloc(g_vaapi.dev_ctx);
     if (!s->hw_frames_ctx) { vaapi_h264_close(s); return 0; }
@@ -622,228 +556,11 @@ static int64_t vaapi_h264_encode(
     return (sz << 1) | kf;
 }
 
-// ---- Backend 2: BSD-2-Clause software H.264 via dlopen libopenh264 ----
-
-typedef int (*fn_WelsCreateSVCEncoder)(ISVCEncoder **);
-typedef void (*fn_WelsDestroySVCEncoder)(ISVCEncoder *);
-
-static struct {
-    int tried;
-    int ok;
-    fn_WelsCreateSVCEncoder create;
-    fn_WelsDestroySVCEncoder destroy;
-} g_openh264;
-
-static int load_openh264(void) {
-    if (g_openh264.tried) return g_openh264.ok;
-    g_openh264.tried = 1;
-    static const char *const names[] = {
-        "libopenh264.so.8", "libopenh264.so.7", "libopenh264.so.6", "libopenh264.so", NULL
-    };
-    void *h = try_dlopen(names);
-    if (!h) return 0;
-    g_openh264.create  = (fn_WelsCreateSVCEncoder)dlsym(h, "WelsCreateSVCEncoder");
-    g_openh264.destroy = (fn_WelsDestroySVCEncoder)dlsym(h, "WelsDestroySVCEncoder");
-    g_openh264.ok = (g_openh264.create && g_openh264.destroy);
-    return g_openh264.ok;
-}
-
-typedef struct {
-    PeekH264Header hdr;
-    ISVCEncoder *enc;
-    uint8_t *i420;
-    uint32_t w;
-    uint32_t h;
-    uint32_t crf;
-    uint32_t kbps;
-    int64_t pts;
-} PeekH264Open;
-
-static void openh264_close(PeekH264Open *s) {
-    if (!s) return;
-    if (s->enc) {
-        (*s->enc)->Uninitialize(s->enc);
-        g_openh264.destroy(s->enc);
-    }
-    free(s->i420);
-    free(s);
-}
-
-static uint64_t openh264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
-    if (!load_openh264()) return 0;
-    PeekH264Open *s = (PeekH264Open *)calloc(1, sizeof(PeekH264Open));
-    if (!s) return 0;
-    s->hdr.kind = H264_KIND_OPENH264;
-
-    if (g_openh264.create(&s->enc) != 0 || !s->enc) {
-        free(s);
-        return 0;
-    }
-
-    int quiet = WELS_LOG_QUIET;
-    (*s->enc)->SetOption(s->enc, ENCODER_OPTION_TRACE_LEVEL, &quiet);
-
-    SEncParamExt param;
-    memset(&param, 0, sizeof(param));
-    (*s->enc)->GetDefaultParams(s->enc, &param);
-
-    uint32_t target = kbps > 0 ? kbps : 4000u;
-    int target_bps = (int)(target * 1000u);
-    int min_qp = (int)crf - 4;
-    if (min_qp < 12) min_qp = 12;
-    if (min_qp > 44) min_qp = 44;
-    int max_qp = (int)crf + 10;
-    if (max_qp < 22) max_qp = 22;
-    if (max_qp > 51) max_qp = 51;
-
-    param.iUsageType = CAMERA_VIDEO_REAL_TIME;
-    param.iPicWidth = (int)w;
-    param.iPicHeight = (int)h;
-    param.iTargetBitrate = target_bps;
-    param.iMaxBitrate = target_bps;
-    param.iRCMode = RC_QUALITY_MODE;
-    param.fMaxFrameRate = 60.0f;
-    param.iTemporalLayerNum = 1;
-    param.iSpatialLayerNum = 1;
-    param.iComplexityMode = LOW_COMPLEXITY;
-    param.uiIntraPeriod = 0;
-    param.iNumRefFrame = 1;
-    param.eSpsPpsIdStrategy = CONSTANT_ID;
-    param.bPrefixNalAddingCtrl = false;
-    param.bEnableSSEI = false;
-    param.iEntropyCodingModeFlag = 0; // CAVLC (Constrained Baseline)
-    param.bEnableFrameSkip = false;
-    param.iMinQp = min_qp;
-    param.iMaxQp = max_qp;
-    param.iMultipleThreadIdc = ((uint64_t)w * h >= 640u * 360u) ? 4 : 2;
-    param.bEnableDenoise = false;
-    param.bEnableBackgroundDetection = false;
-    param.bEnableAdaptiveQuant = false;
-    param.bEnableSceneChangeDetect = false;
-
-    param.sSpatialLayers[0].iVideoWidth = (int)w;
-    param.sSpatialLayers[0].iVideoHeight = (int)h;
-    param.sSpatialLayers[0].fFrameRate = 60.0f;
-    param.sSpatialLayers[0].iSpatialBitrate = target_bps;
-    param.sSpatialLayers[0].iMaxSpatialBitrate = target_bps;
-    param.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;
-    param.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_SINGLE_SLICE;
-
-    if ((*s->enc)->InitializeExt(s->enc, &param) != 0) {
-        g_openh264.destroy(s->enc);
-        s->enc = NULL;
-        free(s);
-        return 0;
-    }
-
-    size_t y_sz = (size_t)w * (size_t)h;
-    size_t uv_sz = (size_t)(w >> 1) * (size_t)(h >> 1);
-    s->i420 = (uint8_t *)malloc(y_sz + uv_sz * 2u);
-    if (!s->i420) {
-        openh264_close(s);
-        return 0;
-    }
-
-    s->w = w;
-    s->h = h;
-    s->crf = crf;
-    s->kbps = target;
-    s->pts = 0;
-    return (uint64_t)(uintptr_t)s;
-}
-
-static int64_t openh264_encode(
-    PeekH264Open *s,
-    const uint8_t *px,
-    size_t px_len,
-    uint64_t base,
-    uint32_t stride,
-    uint32_t swap_rb,
-    uint32_t crf,
-    uint32_t kbps,
-    uint32_t force_kf,
-    uint8_t *out,
-    size_t out_cap
-) {
-    (void)crf;
-    if (stride < s->w * 4u) return -1;
-    uint64_t need = base + (uint64_t)(s->h - 1u) * (uint64_t)stride + (uint64_t)s->w * 4u;
-    if (need > px_len) return -1;
-
-    if (kbps > 0) {
-        uint32_t diff = kbps > s->kbps ? (kbps - s->kbps) : (s->kbps - kbps);
-        if (diff * 5u >= s->kbps) {
-            SBitrateInfo bi;
-            bi.iLayer = SPATIAL_LAYER_0;
-            bi.iBitrate = (int)(kbps * 1000u);
-            (*s->enc)->SetOption(s->enc, ENCODER_OPTION_BITRATE, &bi);
-            (*s->enc)->SetOption(s->enc, ENCODER_OPTION_MAX_BITRATE, &bi);
-            s->kbps = kbps;
-        }
-    }
-
-    size_t y_sz = (size_t)s->w * (size_t)s->h;
-    size_t uv_sz = (size_t)(s->w >> 1) * (size_t)(s->h >> 1);
-    uint8_t *y_p = s->i420;
-    uint8_t *u_p = y_p + y_sz;
-    uint8_t *v_p = u_p + uv_sz;
-
-    convert_to_i420_planes(
-        px + base, s->w, s->h, stride, swap_rb,
-        y_p, (int)s->w,
-        u_p, (int)(s->w >> 1),
-        v_p, (int)(s->w >> 1)
-    );
-
-    if (force_kf || s->pts == 0) {
-        (*s->enc)->ForceIntraFrame(s->enc, true);
-    }
-
-    SSourcePicture pic;
-    memset(&pic, 0, sizeof(pic));
-    pic.iColorFormat = videoFormatI420;
-    pic.iPicWidth = (int)s->w;
-    pic.iPicHeight = (int)s->h;
-    pic.iStride[0] = (int)s->w;
-    pic.iStride[1] = (int)(s->w >> 1);
-    pic.iStride[2] = (int)(s->w >> 1);
-    pic.pData[0] = y_p;
-    pic.pData[1] = u_p;
-    pic.pData[2] = v_p;
-    pic.uiTimeStamp = s->pts * 16;
-    s->pts++;
-
-    SFrameBSInfo info;
-    memset(&info, 0, sizeof(info));
-    if ((*s->enc)->EncodeFrame(s->enc, &pic, &info) != 0) return -1;
-    if (info.eFrameType == videoFrameTypeSkip || info.iLayerNum <= 0) return -1;
-
-    size_t total = 0;
-    for (int l = 0; l < info.iLayerNum; l++) {
-        const SLayerBSInfo *layer = &info.sLayerInfo[l];
-        size_t layer_sz = 0;
-        for (int n = 0; n < layer->iNalCount; n++) {
-            if (layer->pNalLengthInByte[n] > 0) {
-                layer_sz += (size_t)layer->pNalLengthInByte[n];
-            }
-        }
-        if (layer_sz == 0) continue;
-        if (total + layer_sz > out_cap) return -1;
-        memcpy(out + total, layer->pBsBuf, layer_sz);
-        total += layer_sz;
-    }
-    if (total == 0) return -1;
-    int64_t kf = (info.eFrameType == videoFrameTypeIDR) ? 1 : 0;
-    return ((int64_t)total << 1) | kf;
-}
-
-// ---- Public H.264 entry points (try VA-API hardware first, then OpenH264 BSD) ----
+// ---- Public H.264 entry points. Without VA-API, h264_enc.blood encodes instead. ----
 
 uint64_t peek_h264_open(uint32_t w, uint32_t h, uint32_t crf, uint32_t kbps) {
     if (w < 16 || h < 16 || (w & 1) || (h & 1)) return 0;
-    uint64_t hw = vaapi_h264_open(w, h, crf, kbps);
-    if (hw) return hw;
-    return openh264_open(w, h, crf, kbps);
+    return vaapi_h264_open(w, h, crf, kbps);
 }
 
 int64_t peek_h264_encode(
@@ -860,24 +577,11 @@ int64_t peek_h264_encode(
     size_t out_cap
 ) {
     if (!handle || !px || !out) return -1;
-    PeekH264Header *hdr = (PeekH264Header *)(uintptr_t)handle;
-    if (hdr->kind == H264_KIND_VAAPI) {
-        return vaapi_h264_encode((PeekH264Vaapi *)hdr, px, px_len, base, stride, swap_rb, crf, kbps, force_kf, out, out_cap);
-    }
-    if (hdr->kind == H264_KIND_OPENH264) {
-        return openh264_encode((PeekH264Open *)hdr, px, px_len, base, stride, swap_rb, crf, kbps, force_kf, out, out_cap);
-    }
-    return -1;
+    return vaapi_h264_encode((PeekH264Vaapi *)(uintptr_t)handle, px, px_len, base, stride, swap_rb, crf, kbps, force_kf, out, out_cap);
 }
 
 void peek_h264_close(uint64_t handle) {
-    if (!handle) return;
-    PeekH264Header *hdr = (PeekH264Header *)(uintptr_t)handle;
-    if (hdr->kind == H264_KIND_VAAPI) {
-        vaapi_h264_close((PeekH264Vaapi *)hdr);
-    } else if (hdr->kind == H264_KIND_OPENH264) {
-        openh264_close((PeekH264Open *)hdr);
-    }
+    vaapi_h264_close((PeekH264Vaapi *)(uintptr_t)handle);
 }
 
 #endif // !_WIN32
