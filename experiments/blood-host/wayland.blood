@@ -196,7 +196,7 @@ fn Wayland.event(mut w: Wayland, e: peek.wire.Event) needs { std.os.Libc, peek.s
         if e.opcode == 0 {
             let interface = a.string(w.rx)
             let version = a.u32(w.rx)
-            if interface == "wl_output" && w.monitors.len() > 0 { w.changed = true }
+            if interface == "wl_output" { w.changed = true }
             w.globals.push(Global { name, interface: move interface, version })
         } else {
             for m in w.monitors { if m.global == name { w.changed = true } }
@@ -309,6 +309,8 @@ pub fn Wayland.connect(path: str, clipboard: bool) -> Wayland needs { std.sys.Un
     }
     peek.wire.request(mut w.out, DISPLAY, 1, [REGISTRY])
     w.roundtrip()?
+    // Initial wl_output globals are bound below; only later additions trigger a reconnect.
+    w.changed = false
     if w.find("wl_shm", 1) is .Some(g) { w.shm = w.bind(g.0, "wl_shm", g.1) }
     peek.seat.start(mut w, clipboard)
     let found: Vec<(u32, u32)> = []
@@ -511,4 +513,30 @@ test "small wheel movements add up to notches" {
 test "a position stays on its monitor" {
     assert within(0.0, 1920) == 0 && within(0.5, 1920) == 960
     assert within(1.0, 1920) == 1919 && within(7.0, 1920) == 1919 && within(-1.0, 1920) == 0
+}
+
+test "a wl_output appearing after connecting with zero monitors marks changed" {
+    provide { std.os.Libc, peek.sys.C } {
+        let w = Wayland {
+            fd: -1,
+            scratch: peek.sys.Scratch.new() ?? fail Error.Lost { why: "scratch" },
+            out: std.bytes.Bytes.new(),
+            rx: std.bytes.Bytes.new(),
+            free: [],
+            globals: [],
+            monitors: [],
+            fds: [],
+            seat: peek.seat.Seat.new(),
+            wheel_rest: [0, 0],
+        }
+        let at = peek.wire.begin(mut w.rx, REGISTRY, 0)
+        w.rx.push_u32_le(42)
+        peek.wire.push_string(mut w.rx, "wl_output")
+        w.rx.push_u32_le(4)
+        peek.wire.end(mut w.rx, at)
+        let .Event(e) = peek.wire.next(w.rx, 0) else { assert false; return }
+        assert !w.changed
+        w.event(e)?
+        assert w.changed
+    }
 }
