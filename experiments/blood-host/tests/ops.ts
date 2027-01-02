@@ -267,7 +267,7 @@ async function testUpdateAndRestart(check: Check) {
   try {
     // --version flag
     const ver = await s.run(bloodBin, ['--version']);
-    check('--version prints peek 0.6.0-blood.4', ver.code === 0 && ver.out.trim() === 'peek 0.6.0-blood.4', ver);
+    check('--version prints peek 0.6.0-blood.5', ver.code === 0 && ver.out.trim() === 'peek 0.6.0-blood.5', ver);
 
     // Prepare mock release artifacts: v2.0.0 wrapper script (for CLI offline tests)
     // and a real v9.9.9 wrapper script that prints `peek 9.9.9` on --version
@@ -405,7 +405,7 @@ async function testUpdateAndRestart(check: Check) {
 
     // Live self-update via CLI updates installedExe to v9.9.9 and restarts in-place!
     const liveUpd = await s.run(bloodBin, ['update', '--port', String(livePort)], { PEEK_UPDATE_URL: updateUrl });
-    check('live update asks running host and succeeds', liveUpd.code === 0 && liveUpd.out.includes('updated from 0.6.0-blood.4 to 9.9.9'), liveUpd);
+    check('live update asks running host and succeeds', liveUpd.code === 0 && liveUpd.out.includes('updated from 0.6.0-blood.5 to 9.9.9'), liveUpd);
     const about3: any = await until('updated instance', async () => {
       const r = await fetch(`${base}/.well-known/peek`);
       const j: any = await r.json();
