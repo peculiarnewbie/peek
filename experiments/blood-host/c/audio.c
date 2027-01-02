@@ -46,6 +46,8 @@ typedef void (*fn_opus_destroy)(OpusEncoder *st);
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <wtsapi32.h>
+#include <stdio.h>
 
 #ifdef PEEK_HAVE_OPUS
 extern OpusEncoder *opus_encoder_create(int32_t fs, int ch, int app, int *err);
@@ -137,6 +139,16 @@ static void win_ring_push(PeekWinAudio *a, const uint8_t *data, uint16_t len) {
 
 static DWORD WINAPI win_audio_thread(LPVOID arg) {
     PeekWinAudio *a = (PeekWinAudio *)arg;
+    // When running as the Windows SYSTEM service screen child in Session 1,
+    // impersonate the active console user so WASAPI resolves their default
+    // audio playback endpoint instead of LocalSystem's.
+    HANDLE user_tok = NULL;
+    int impersonated = 0;
+    DWORD sid = WTSGetActiveConsoleSessionId();
+    if (sid != 0xFFFFFFFFu && WTSQueryUserToken(sid, &user_tok)) {
+        if (ImpersonateLoggedOnUser(user_tok)) impersonated = 1;
+    }
+
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int com_init = SUCCEEDED(hr);
 
@@ -146,6 +158,8 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
     if (!enc || oerr != 0) {
         InterlockedExchange(&a->failed, 1);
         if (com_init) CoUninitialize();
+        if (impersonated) RevertToSelf();
+        if (user_tok) CloseHandle(user_tok);
         return 0;
     }
     g_opus.ctl(enc, PEEK_OPUS_SET_BITRATE, 96000);
@@ -185,6 +199,8 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
         hr = IAudioClient_Start(client);
 
     if (FAILED(hr) || !capture) {
+        fprintf(stderr, "peek: audio wasapi init failed (hr=0x%08lx)\n", (unsigned long)hr);
+        fflush(stderr);
         InterlockedExchange(&a->failed, 1);
     } else {
         int16_t accum[PEEK_AUDIO_SAMPLES * PEEK_AUDIO_CHANNELS];
@@ -242,6 +258,8 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
     if (enumerator) IMMDeviceEnumerator_Release(enumerator);
     g_opus.destroy(enc);
     if (com_init) CoUninitialize();
+    if (impersonated) RevertToSelf();
+    if (user_tok) CloseHandle(user_tok);
     return 0;
 }
 
