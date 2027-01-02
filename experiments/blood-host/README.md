@@ -240,7 +240,7 @@ saved flags against the task. Use `install --defaults` to discard them.
 Uninstall leaves the profile and log intact. If an install fails, what ran
 before is started again.
 
-On a disposable Windows machine, use `peek-blood install --service` to
+On Windows, use `peek-blood install --service` to
 switch to the LocalSystem service, or `peek-blood install --task` to switch
 back to logon. Use the same administrator account for elevation. With no
 new flags either switch preserves the saved flags. A bare install keeps

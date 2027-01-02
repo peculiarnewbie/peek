@@ -25,6 +25,8 @@ Assert-Order @('Protect $program', 'Protect $machine', 'FreshCopy $p.source $new
     'failure $name', 'Start-Service $name', '$done = $true', 'Unregister-ScheduledTask', 'DropIdentity $profileDir $machine')
 Assert-Order @('Stop-Service -Name $name', 'WaitForStatus', 'Identity $machine $profileDir',
     'Register-ScheduledTask -TaskName', 'RemoveService', 'Start-ScheduledTask')
+# A lookup that finds nothing must not turn a finished uninstall into a failure.
+Assert-Order @('New-ScheduledTaskAction', 'exit 0', '$why = $_.Exception.Message')
 Assert-Order @('Cannot verify service flags', 'Cannot verify saved flags', 'Stop-Service -Name $name')
 Assert-Order @('CreateDirectory($path,$acl)', 'Plain $path', 'AreAccessRulesProtected', 'Unsafe permissions')
 Assert-Order @('"{0}" --service --log "{1}\peek-blood.log"', 'PathName=$bin', '-BinaryPathName $bin')

@@ -538,6 +538,8 @@ try {
             Start-ScheduledTask -TaskName $name -TaskPath '\'
         }
     }
+    # Else PowerShell exits with 1 when the last lookup found nothing.
+    exit 0
 } catch {
     $why = $_.Exception.Message
     if (!$done -and !$p.remove -and ($svcWas -or $taskWas -or $newSvc -or $newTask)) {
