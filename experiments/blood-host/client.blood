@@ -609,7 +609,7 @@ fn smooth_hot_region(
 /// Build the next frame owed to this viewer, if one is due: what changed, or
 /// failing that a sharp pass over what has settled. `known_at` is when the
 /// picture, `px`, may be taken for what the screen still shows.
-pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_at: u64, now: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock, peek.webp.Codec, peek.video.Codec } {
+pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_at: u64, now: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock, peek.video.Codec } {
     if !c.watching() || s.w == 0 || c.out.len() > 0 { return false }
     if c.files {
         c.files = false
@@ -877,7 +877,7 @@ test "Windows forwards every key down and releases a held key once" {
 }
 
 test "what moved goes at once, then sharp when still" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         let s = peek.screen.Screen.new(128, 64)
         photo(mut s, 1, 1)
         s.generation = 1
@@ -906,7 +906,7 @@ test "what moved goes at once, then sharp when still" {
 }
 
 test "a scroll goes as a copy when the canvas is known, else as tiles" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         let s = peek.screen.Screen.new(128, 192)
         s.generation = 1
         let c = test_client()
@@ -940,7 +940,7 @@ test "a scroll goes as a copy when the canvas is known, else as tiles" {
 }
 
 test "half resolution copies only what lands on whole pixels" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         let s = peek.screen.Screen.new(128, 192)
         let c = test_client()
         c.link.view.scale = 2
@@ -958,7 +958,7 @@ test "half resolution copies only what lands on whole pixels" {
 }
 
 test "a dense first picture starts as a preview" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         let s = peek.screen.Screen.new(1280, 1024)
         let c = test_client()
         c.offers = true
@@ -1005,7 +1005,7 @@ test "viewport hint sharpens visible tiles before off-screen ones on slow links"
 }
 
 test "sustained moving photo region switches to VP8/H.264 video with hysteresis then sharpens" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         for pref in [1u8, 2u8] {
             let t0 = std.sys.Clock.now() - 2_000 * MS
             let s = peek.screen.Screen.new(320, 256) // 5x4 = 20 tiles
@@ -1065,7 +1065,7 @@ test "sustained moving photo region switches to VP8/H.264 video with hysteresis 
 }
 
 test "file puts and late offers exclude JPEG tiles but retain exact pixels" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, peek.video.Codec } {
         let s = peek.screen.Screen.new(128, 64)
         photo(mut s, 1, 1)
         s.generation = 1

@@ -11,7 +11,7 @@ Package {
             "pipe2", "ioctl", "malloc", "memcpy", "statvfs", "pidfd_open", "fchmod",
             "peek_signal_fd", "peek_embedded_size", "peek_embedded_copy",
             "peek_proc_info", "peek_path_uid", "peek_path_mtime_ms", "peek_signal_process",
-            "peek_peer_ip", "peek_local_ip", "peek_webp_encode",
+            "peek_peer_ip", "peek_local_ip",
             "peek_vp8_open", "peek_vp8_encode", "peek_vp8_close",
             "peek_h264_open", "peek_h264_encode", "peek_h264_close",
             "peek_win_*",
@@ -26,7 +26,7 @@ Package {
             c_flags: ["-O3"]
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]
-            libs: ["peek_vpx", "peek_webp", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
+            libs: ["peek_vpx", "ole32", "mfuuid", "wmcodecdspuuid", "strmiids", "d3d11", "dxgi", "user32", "gdi32", "winmm", "ws2_32", "wtsapi32", "advapi32", "shell32", "powrprof", "iphlpapi"]
         }
     }
 }

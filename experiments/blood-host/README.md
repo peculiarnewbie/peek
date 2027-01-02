@@ -33,8 +33,7 @@ app/desktop import cycle. The other client files revalidate with ETags.
 `../../client/dist`. Disk overrides have unversioned URLs, ETags and
 startup compression. The binary links only `libc.so.6` on Linux and loads
 optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
-for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`,
-`libwebp`) — zero hard codec `.so` dependencies and zero GPL code. It
+for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`) — zero hard codec `.so` dependencies and zero GPL code. It
 listens on `127.0.0.1:9320` (or IPv6 such as `--bind ::1` / `--bind ::`),
 handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
 all providers), and stores its token in `~/.config/peek-blood` or
@@ -72,7 +71,7 @@ and optional saved provider announcement without running it.
 
 - Picture: capture with damage, 64-pixel tiles, rotated/flipped monitors
   (`wl_output::transform` 0..=7 + `y_invert`), JPEG and lossy VP8 WebP
-  (`webp=1` via `libwebp`) for motion, exact palettes (deflate level 4) and
+  (`webp=1`, encoded in pure Blood) for motion, exact palettes (deflate level 4) and
   lossless WebP for text and flat areas, a sharp pass once a tile is still,
   and warm pre-encoded single-rect previews (`seq=1`, compatible with the
   client's speculative instant boot) kept ready when idle.
@@ -145,7 +144,7 @@ quality), `cache` (tiles the viewer has, in memory and on disk), `film` (the
 capture buffers, mapped once and read in place), `screen` (changed tiles,
 rotated monitor orientation, 1D scrolls and 2D window-drag copies), `frame`
 (encoding on a thread pool, single-rect warm previews), `jpeg` (the encoder
-for motion), `webp` (lossy VP8 WebP via `c/codecs.c` + `libwebp`), `video` (stateful H.264 VA-API / OpenH264 and VP8 `libvpx` inter-frame streams
+for motion), `webp` + `vp8_enc` + `vp8_tables` (lossy VP8 WebP for motion in pure Blood with SIMD, no `libwebp`), `video` (stateful H.264 VA-API / OpenH264 and VP8 `libvpx` inter-frame streams
 loaded via `dlopen` with live `link.bps` capping), `wayland` + `wire` (the compositor, with no libwayland),
 `seat` (its clipboard and virtual keyboard), `clipboard`, `keys` (uinput),
 `win` + `c/win_platform.c` (Windows DXGI/SendInput/clipboard/install layer),
@@ -216,7 +215,7 @@ each frame sent.
 
 On a 1920×1080 non-translational animated video scene (`tests/bandwidth.ts`):
 - **JPEG (`webp=0, vid=0`)**: 520.0 KB/frame (11.2 ms CPU)
-- **Lossy WebP (`webp=1`)**: 278.5 KB/frame (64.0 ms CPU)
+- **Lossy WebP (`webp=1`)**: 278.5 KB/frame (64.0 ms CPU), measured with the former `libwebp` encoder
 - **Hybrid VP8 (`vid=1`, `libvpx`)**: 53.1 KB/frame (31.2 ms CPU) — 9.8× smaller than JPEG
 - **Hybrid H.264 (`vid=2`, BSD `libopenh264` software)**: 86.9 KB/frame (34.4 ms CPU) — 6.0× smaller than JPEG
 - **Hybrid H.264 (`vid=2`, VA-API `h264_vaapi` hardware)**: **43.3 KB/frame (8.8 ms CPU)** — **12.0× smaller and lower CPU than JPEG**, decoded live in Chromium WebCodecs (`avc1.42E01F`) with zero errors

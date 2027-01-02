@@ -1570,7 +1570,7 @@ fn Server.warm_previews(mut s: Server, film: peek.film.Film, now: u64) {
 }
 
 /// Serve until SIGINT/SIGTERM, a restart is scheduled, or waiting fails.
-pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
     let sig_fd = peek.sys.signal_fd()
     let film = peek.film.Film.new()
     let ended = try s.turn(mut film, listener, sig_fd)
@@ -1610,7 +1610,7 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
     }
 }
 
-fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i32) -> bool needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.webp.Codec, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
+fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i32) -> bool needs { std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Poll.register(mut s.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     if sig_fd >= 0 {
         std.sys.Poll.register(mut s.poll, sig_fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) ?? ()
@@ -1723,7 +1723,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
     false
 }
 
-fn Server.queue_frame(mut s: Server, i: u64, film: peek.film.Film, now: u64) needs { std.tasks.Tasks, std.sys.Clock, peek.webp.Codec, peek.video.Codec } {
+fn Server.queue_frame(mut s: Server, i: u64, film: peek.film.Film, now: u64) needs { std.tasks.Tasks, std.sys.Clock, peek.video.Codec } {
     let mon = s.clients[i].link.view.mon
     let known = if mon < s.screens.len() {
         if std.os.target() is .Windows {
@@ -1801,7 +1801,7 @@ fn screen_server(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: boo
 }
 
 /// Windows screen plugin. No listener, token, pairing store or nested providers.
-pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, peek.webp.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+pub fn screen_provider(fps: u64, keep: bool, view: bool, clipboard: bool, verbose: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let s = screen_server(fps, keep, view, clipboard, verbose)?
     let _ = peek.win.Win.watch_desktop()
     let host = peek.pipe.Host.new()

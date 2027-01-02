@@ -236,7 +236,7 @@ pub fn merge_spans(on: Vec<bool>, cols: u64, rows: u64, do_coalesce: bool, split
 }
 
 /// Build the message that does `work`.
-pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v: peek.link.View, mut shared: Shared, mut video: peek.video.Stream, seq: u32) -> Built needs { std.tasks.Tasks, peek.webp.Codec, peek.video.Codec } {
+pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v: peek.link.View, mut shared: Shared, mut video: peek.video.Stream, seq: u32) -> Built needs { std.tasks.Tasks, peek.video.Codec } {
     let whole = p.factor == v.scale
     let lossy = work.tiles.clone()
     let video_part: Option<(u64, u64, u64, u64, Vec<u8>)> = .None
@@ -286,7 +286,7 @@ pub fn build(s: peek.screen.Screen, px: [u8], work: Work, p: peek.link.Params, v
     let quick = if p.refine || p.webp_lossy { Option<u64>.None } else { shared.for_quality(p.quality) }
     let tables = table_key(p)
     // Like Rust, split large Windows WebP rectangles across the pool.
-    // Each libwebp encoder uses one thread, even on a screen-sized job.
+    // Each rectangle is encoded on one thread, even a screen-sized one.
     let do_coalesce = !v.strip || p.webp_lossy || !flat.contains(true)
     let parallel = if p.webp_lossy { std.os.target() is .Windows } else { v.strip }
     let split_tall: u64 = if parallel { CHUNK_TILES * ((p.factor + 1) / 2) } else { 0 }
@@ -499,7 +499,7 @@ priv fn pixels(s: peek.screen.Screen, r: Span) -> (u64, u64, u64, u64) {
     (x, y, std.num.min(r.w * TILE, s.w - x), std.num.min(r.h * TILE, s.h - y))
 }
 
-fn piece(s: peek.screen.Screen, px: [u8], j: Job, p: peek.link.Params, v: peek.link.View, fast: Vec<peek.jpeg.Tables>, quick: Option<u64>) -> Part needs { peek.webp.Codec } {
+fn piece(s: peek.screen.Screen, px: [u8], j: Job, p: peek.link.Params, v: peek.link.View, fast: Vec<peek.jpeg.Tables>, quick: Option<u64>) -> Part {
     let (x, y, w, h) = pixels(s, j.at)
     let factor = if j.exact { v.scale } else { p.factor }
     if !j.exact && p.webp_lossy {
@@ -788,7 +788,7 @@ priv fn sample() -> peek.screen.Screen {
 const LOSSLESS: peek.link.Params = peek.link.Params { quality: 70, full_chroma: false, refine: false, soft: false, lossless: true, factor: 1 }
 
 test "text goes without loss, photos as JPEG, and each says which it is" {
-    provide { std.tasks.PoolTasks, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
         let s = sample()
         let shared = Shared.new()
         let video = peek.video.Stream.new()
@@ -811,7 +811,7 @@ test "text goes without loss, photos as JPEG, and each says which it is" {
 }
 
 test "a second JPEG goes without its tables, and they fit back on" {
-    provide { std.tasks.PoolTasks, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
         let s = sample()
         let shared = Shared.new()
         let video = peek.video.Stream.new()
@@ -837,7 +837,7 @@ test "a second JPEG goes without its tables, and they fit back on" {
 }
 
 test "copies and recalls come before what is drawn" {
-    provide { std.tasks.PoolTasks, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
         let s = sample()
         let shared = Shared.new()
         let video = peek.video.Stream.new()
@@ -857,7 +857,7 @@ test "copies and recalls come before what is drawn" {
 }
 
 test "a reduced frame says so, and covers the same canvas" {
-    provide { std.tasks.PoolTasks, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
         let s = sample()
         let shared = Shared.new()
         let video = peek.video.Stream.new()
@@ -875,7 +875,7 @@ test "a reduced frame says so, and covers the same canvas" {
 }
 
 test "moving photos use lossy WebP when the viewer asks for it" {
-    provide { std.tasks.PoolTasks, peek.webp.Codec, peek.video.Codec } {
+    provide { std.tasks.PoolTasks, peek.video.Codec } {
         let s = sample()
         let shared = Shared.new()
         let video = peek.video.Stream.new()

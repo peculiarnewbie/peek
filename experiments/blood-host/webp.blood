@@ -1,68 +1,167 @@
-/// Fast lossy WebP (VP8, method = 0, WEBP_PRESET_TEXT) via libwebp, matching
-/// src/webp_lossy.rs: roughly half the wire size of moving JPEG at equal or
-/// higher visual quality, encoded straight from captured pixels.
+/// Fast lossy WebP for moving rectangles, by `peek.vp8_enc`: roughly half the
+/// wire size of moving JPEG at equal or higher visual quality, encoded straight
+/// from captured pixels.
 namespace peek.webp
 
-pub shareable extern service Codec {
-    fn encode_lossy(
-        px: [u8],
-        base: u64,
-        w: u32,
-        h: u32,
-        stride: u32,
-        swap_rb: u32,
-        quality: f32,
-        mut out: [u8],
-    ) -> i64 = "peek_webp_encode";
-}
-
-/// Map peek's moving JPEG quality (20..=85) to calibrated VP8 lossy WebP
-/// quality, matching src/webp_lossy.rs::quality_for_moving.
-pub fn quality_for_moving(jpeg_q: u32) -> f32 {
-    if jpeg_q <= 20 { 20.0 }
-    else if jpeg_q <= 30 { 25.0 }
-    else if jpeg_q <= 45 { 30.0 }
-    else if jpeg_q <= 70 { 35.0 }
-    else { 55.0 }
+/// Map peek's moving JPEG quality (20..=85) to a VP8 quantizer index. Chosen so
+/// that pictures are as good as, and smaller than, those of libwebp's method 0
+/// at what src/webp_lossy.rs::quality_for_moving asks of it.
+pub fn index_for_moving(jpeg_q: u32) -> u32 {
+    if jpeg_q <= 20 { 59 }
+    else if jpeg_q <= 30 { 54 }
+    else if jpeg_q <= 45 { 50 }
+    else if jpeg_q <= 70 { 47 }
+    else { 33 }
 }
 
 /// Encode a `w x h` rectangle at `px[base..]` (row stride `stride`, BGRX when
 /// `!red_first`, RGBX when `red_first`) as lossy VP8 WebP.
-pub fn encode_moving(px: [u8], base: u64, stride: u64, w: u64, h: u64, red_first: bool, jpeg_q: u32) -> Option<Vec<u8>> needs { Codec } {
-    if w == 0 || h == 0 || stride < w * 4 { return .None }
-    let cap = w * h * 2 + 4096
-    let buf: Vec<u8> = Vec.zeroed_u8(cap)
-    let n = Codec.encode_lossy(
-        px,
-        base,
-        w.to_u32(),
-        h.to_u32(),
-        stride.to_u32(),
-        if red_first { 1u32 } else { 0u32 },
-        quality_for_moving(jpeg_q),
-        mut buf,
-    )
-    if n <= 0 { return .None }
-    .Some(buf.view_of()[..n.to_u64()].to_vec())
+pub fn encode_moving(px: [u8], base: u64, stride: u64, w: u64, h: u64, red_first: bool, jpeg_q: u32) -> Option<Vec<u8>> {
+    peek.vp8_enc.encode(px, base, stride, w, h, red_first, index_for_moving(jpeg_q))
 }
 
-test "lossy WebP encodes a moving rectangle and decodes cleanly" {
-    provide { Codec } {
-        let (w, h) = (128u64, 128u64)
-        let px: Vec<u8> = Vec.zeroed_u8(w * h * 4)
-        for y in 0..h {
-            for x in 0..w {
-                let off = (y * w + x) * 4
-                px[off] = ((x * 3) & 255).to_u8()
-                px[off + 1] = ((y * 5) & 255).to_u8()
-                px[off + 2] = (((x + y) * 2) & 255).to_u8()
-                px[off + 3] = 255
+// ----------------------------------------------------------------------- tests
+
+/// Pictures to try, as red, green and blue at a place.
+@derive(Copy)
+priv enum Look { Flat, Slope, Photo, Text, Noise }
+
+priv fn colour_at(look: Look, x: u64, y: u64) -> [u8; 3] {
+    match look {
+        .Flat => [200, 40, 90],
+        .Slope => [(20 + (x + y) / 4 % 200).to_u8(), (40 + y / 2 % 200).to_u8(), (60 + x / 2 % 190).to_u8()],
+        .Photo => {
+            // Soft shapes, with a little grain over them.
+            let a = std.f64.sin(x.to_f64() / 23.0) * 50.0 + std.f64.cos(y.to_f64() / 17.0) * 40.0
+            let grain = ((x * 7919 + y * 104_729) % 97 % 5).to_f64()
+            [(128.0 + a + grain).to_u8(), (118.0 + a * 0.8 + grain).to_u8(), (100.0 - a * 0.5 + grain).to_u8()]
+        },
+        .Text => if (x / 2 * 7 + y / 3 * 5) % 11 < 4 && y % 16 < 11 { [20, 20, 20] } else { [250, 250, 250] },
+        .Noise => {
+            let n = (x * 73_856 + y * 19_349 + x * y * 31) % 65_521 * 40_503 >> 7 & 255
+            [n.to_u8(), n.to_u8(), n.to_u8()]
+        },
+    }
+}
+
+/// The picture from `base` on, with something else wherever it is not.
+priv fn picture(look: Look, base: u64, stride: u64, w: u64, h: u64, red_first: bool) -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled(base + stride * (h - 1) + w * 4, 0xa5u8)
+    for y in 0..h {
+        for x in 0..w {
+            let c = colour_at(look, x, y)
+            let at = base + y * stride + x * 4
+            px[at] = if red_first { c[0] } else { c[2] }
+            px[at + 1] = c[1]
+            px[at + 2] = if red_first { c[2] } else { c[0] }
+        }
+    }
+    px
+}
+
+/// What a file is worth: its signal to noise, in decibels, and the most that
+/// any one byte is off by. Checks the file's own sizes on the way.
+priv fn worth(got: Vec<u8>, look: Look, w: u64, h: u64) -> (f64, u64) fails { image.Error } {
+    assert got.view_of()[0..4] == b"RIFF" && got.view_of()[8..16] == b"WEBPVP8 "
+    assert got.len() % 2 == 0
+    assert std.bytes.load_u32_le(got, 4).to_u64() == got.len() - 8
+    let size = std.bytes.load_u32_le(got, 16).to_u64()
+    assert size + 20 == got.len() || size + 21 == got.len()
+    let back = image.decode(got, image.Caps {})?
+    assert back.w.to_u64() == w && back.h.to_u64() == h
+    let sum: u64 = 0
+    let most: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let c = colour_at(look, x, y)
+            for k in 0..3u64 {
+                let a = back.pixels[(y * w + x) * 4 + k].to_u64()
+                let b = c[k].to_u64()
+                let off = if a > b { a - b } else { b - a }
+                sum += off * off
+                most = std.num.max(most, off)
             }
         }
-        let got = encode_moving(px, 0, w * 4, w, h, false, 70) ?? { assert false; return }
-        assert got.len() > 20 && got[0] == 82 && got[1] == 73 && got[2] == 70 && got[3] == 70 // "RIFF"
-        assert got[8] == 87 && got[9] == 69 && got[10] == 66 && got[11] == 80 // "WEBP"
-        let decoded = image.decode(got, image.Caps {})?
-        assert decoded.w == 128 && decoded.h == 128
     }
+    (if sum == 0 { 99.0 } else { 10.0 * std.f64.log10(65025.0 * (w * h * 3).to_f64() / sum.to_f64()) }, most)
+}
+
+const SIZES: [(u64, u64); 9] = [(1, 1), (2, 1), (7, 13), (15, 17), (16, 16), (33, 16), (64, 64), (128, 128), (320, 240)]
+
+test "lossy WebP keeps smooth and photo-like pictures at every size" {
+    for (w, h) in SIZES {
+        for look in [Look.Slope, Look.Photo] {
+            let (db, _) = worth(encode_moving(picture(look, 0, w * 4, w, h, false), 0, w * 4, w, h, false, 70) ?? [], look, w, h)?
+            assert db > 32.0
+        }
+    }
+}
+
+test "lossy WebP keeps one flat colour all but exactly" {
+    for (w, h) in SIZES {
+        for quality in [20u32, 45, 70, 85] {
+            for red_first in [false, true] {
+                let px = picture(.Flat, 0, w * 4, w, h, red_first)
+                let (_, most) = worth(encode_moving(px, 0, w * 4, w, h, red_first, quality) ?? [], .Flat, w, h)?
+                // Two levels are lost to the colours themselves.
+                assert most <= 6
+            }
+        }
+    }
+}
+
+test "lossy WebP reads only the rectangle, in either order of colours" {
+    for (w, h) in [(1u64, 1u64), (15, 17), (64, 64), (130, 70)] {
+        for look in [Look.Slope, Look.Photo, Look.Text] {
+            for quality in [20u32, 85] {
+                let plain = encode_moving(picture(look, 0, w * 4, w, h, false), 0, w * 4, w, h, false, quality) ?? []
+                let inside = encode_moving(picture(look, 1236, w * 4 + 148, w, h, true), 1236, w * 4 + 148, w, h, true, quality) ?? []
+                assert plain.len() > 20 && plain == inside
+            }
+        }
+    }
+}
+
+test "lossy WebP is better and larger with each step of quality" {
+    for look in [Look.Photo, Look.Text, Look.Noise] {
+        let px = picture(look, 0, 1280, 320, 240, false)
+        let (size, before) = (0u64, 0.0f64)
+        for quality in [20u32, 30, 45, 70, 85] {
+            let got = encode_moving(px, 0, 1280, 320, 240, false, quality) ?? []
+            let (db, _) = worth(got, look, 320, 240)?
+            // Steps close to each other may round to much the same.
+            assert got.len() > size && db > before - 0.1
+            size = got.len()
+            before = db
+        }
+        assert before > 30.0
+    }
+}
+
+test "the finest and coarsest steps stay in range without drift" {
+    // Noise at the finest step has the largest values and the most tokens, and
+    // any difference from what a decoder makes would add up across the picture.
+    for (w, h) in [(16u64, 16u64), (250, 130)] {
+        let px = picture(.Noise, 0, w * 4, w, h, false)
+        let (db, _) = worth(peek.vp8_enc.encode(px, 0, w * 4, w, h, false, 0) ?? [], .Noise, w, h)?
+        assert db > 44.0
+        let (_, _) = worth(peek.vp8_enc.encode(px, 0, w * 4, w, h, false, 127) ?? [], .Noise, w, h)?
+    }
+    // Black and white, edge to edge.
+    for index in [0u32, 33, 59, 127] {
+        let px = picture(.Text, 0, 800, 200, 120, false)
+        let (db, _) = worth(peek.vp8_enc.encode(px, 0, 800, 200, 120, false, index) ?? [], .Text, 200, 120)?
+        assert db > (if index == 0 { 44.0 } else if index < 60 { 28.0 } else { 14.0 })
+    }
+}
+
+test "lossy WebP refuses what is not there" {
+    let px: Vec<u8> = Vec.zeroed_u8(64 * 64 * 4)
+    assert encode_moving(px, 0, 256, 0, 64, false, 70) is .None
+    assert encode_moving(px, 0, 256, 64, 0, false, 70) is .None
+    assert encode_moving(px, 0, 252, 64, 64, false, 70) is .None
+    assert encode_moving(px, 4, 256, 64, 64, false, 70) is .None
+    assert encode_moving(px, 0, 256, 64, 65, false, 70) is .None
+    assert encode_moving(px, 0, 256, 64, 64, false, 70) is .Some(_)
+    assert encode_moving(px, 0, 256, 20_000, 1, false, 70) is .None
 }

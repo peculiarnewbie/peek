@@ -1,9 +1,8 @@
 // Thin C shims for Linux/Windows:
 // - signalfd & peer/local IP lookup
-// - Static Windows WebP and VP8 (scripts/win-codecs.py).
+// - Static Windows VP8 (scripts/win-codecs.py).
 // - Optional codec libraries loaded lazily at runtime via dlopen (Linux) so the
 //   binary has zero hard codec .so dependencies and zero GPL code:
-//   * libwebp (lossy VP8 moving rectangles, matching src/webp_lossy.rs)
 //   * libvpx (stateful real-time VP8 inter-frame video for hot regions)
 //   * libavcodec + libavutil h264_vaapi (hardware VA-API H.264 Constrained Baseline)
 //   * libopenh264 (BSD-2-Clause software H.264 Constrained Baseline fallback)
@@ -19,7 +18,6 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
-#include <webp/encode.h>
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
 #else
@@ -35,7 +33,6 @@
 
 // Headers are used only for ABI constants and struct layouts; all functions are
 // resolved dynamically via dlopen/dlsym so none of these libraries are linked.
-#include <webp/encode.h>
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
 #include <wels/codec_api.h>
@@ -318,137 +315,6 @@ static void convert_to_nv12_planes(
             uv[x + 1] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
         }
     }
-}
-
-// ---- Lossy WebP (dlopen libwebp) ----
-
-typedef int (*fn_WebPConfigInitInternal)(WebPConfig *, WebPPreset, float, int);
-typedef int (*fn_WebPValidateConfig)(const WebPConfig *);
-typedef int (*fn_WebPPictureInitInternal)(WebPPicture *, int);
-typedef int (*fn_WebPPictureImportRGBX)(WebPPicture *, const uint8_t *, int);
-typedef int (*fn_WebPPictureImportBGRX)(WebPPicture *, const uint8_t *, int);
-typedef void (*fn_WebPPictureFree)(WebPPicture *);
-typedef void (*fn_WebPMemoryWriterInit)(WebPMemoryWriter *);
-typedef int (*fn_WebPMemoryWrite)(const uint8_t *, size_t, const WebPPicture *);
-typedef void (*fn_WebPMemoryWriterClear)(WebPMemoryWriter *);
-typedef int (*fn_WebPEncode)(const WebPConfig *, WebPPicture *);
-
-typedef struct {
-    int tried;
-    int ok;
-    fn_WebPConfigInitInternal config_init;
-    fn_WebPValidateConfig validate_config;
-    fn_WebPPictureInitInternal pic_init;
-    fn_WebPPictureImportRGBX import_rgbx;
-    fn_WebPPictureImportBGRX import_bgrx;
-    fn_WebPPictureFree pic_free;
-    fn_WebPMemoryWriterInit writer_init;
-    fn_WebPMemoryWrite writer_write;
-    fn_WebPMemoryWriterClear writer_clear;
-    fn_WebPEncode encode;
-} PeekWebpApi;
-#ifdef _WIN32
-static const PeekWebpApi g_webp = {
-    .config_init = WebPConfigInitInternal,
-    .validate_config = WebPValidateConfig,
-    .pic_init = WebPPictureInitInternal,
-    .import_rgbx = WebPPictureImportRGBX,
-    .import_bgrx = WebPPictureImportBGRX,
-    .pic_free = WebPPictureFree,
-    .writer_init = WebPMemoryWriterInit,
-    .writer_write = WebPMemoryWrite,
-    .writer_clear = WebPMemoryWriterClear,
-    .encode = WebPEncode,
-};
-#else
-static PeekWebpApi g_webp;
-
-static int load_webp(void) {
-    if (g_webp.tried) return g_webp.ok;
-    g_webp.tried = 1;
-    static const char *const names[] = { "libwebp.so.7", "libwebp.so", NULL };
-    void *h = try_dlopen(names);
-    if (!h) return 0;
-    g_webp.config_init     = (fn_WebPConfigInitInternal)dlsym(h, "WebPConfigInitInternal");
-    g_webp.validate_config = (fn_WebPValidateConfig)dlsym(h, "WebPValidateConfig");
-    g_webp.pic_init        = (fn_WebPPictureInitInternal)dlsym(h, "WebPPictureInitInternal");
-    g_webp.import_rgbx     = (fn_WebPPictureImportRGBX)dlsym(h, "WebPPictureImportRGBX");
-    g_webp.import_bgrx     = (fn_WebPPictureImportBGRX)dlsym(h, "WebPPictureImportBGRX");
-    g_webp.pic_free        = (fn_WebPPictureFree)dlsym(h, "WebPPictureFree");
-    g_webp.writer_init     = (fn_WebPMemoryWriterInit)dlsym(h, "WebPMemoryWriterInit");
-    g_webp.writer_write    = (fn_WebPMemoryWrite)dlsym(h, "WebPMemoryWrite");
-    g_webp.writer_clear    = (fn_WebPMemoryWriterClear)dlsym(h, "WebPMemoryWriterClear");
-    g_webp.encode          = (fn_WebPEncode)dlsym(h, "WebPEncode");
-    g_webp.ok = (g_webp.config_init && g_webp.validate_config && g_webp.pic_init &&
-                 g_webp.import_rgbx && g_webp.import_bgrx && g_webp.pic_free &&
-                 g_webp.writer_init && g_webp.writer_write && g_webp.writer_clear &&
-                 g_webp.encode);
-    return g_webp.ok;
-}
-
-#endif
-
-int64_t peek_webp_encode(
-    const uint8_t *px,
-    size_t px_len,
-    uint64_t base,
-    uint32_t w,
-    uint32_t h,
-    uint32_t stride,
-    uint32_t swap_rb,
-    float quality,
-    uint8_t *out,
-    size_t out_cap
-) {
-    if (!px || !out || w == 0 || h == 0 || stride < w * 4u) return -1;
-#ifdef _WIN32
-    if (w > WEBP_MAX_DIMENSION || h > WEBP_MAX_DIMENSION || stride > INT32_MAX || base > px_len) return -1;
-#endif
-    uint64_t need = base + (uint64_t)(h - 1u) * (uint64_t)stride + (uint64_t)w * 4u;
-    if (need > px_len) return -1;
-#ifndef _WIN32
-    if (!load_webp()) return -1;
-#endif
-
-    WebPConfig cfg;
-    if (!g_webp.config_init(&cfg, WEBP_PRESET_TEXT, quality, WEBP_ENCODER_ABI_VERSION)) return -1;
-    cfg.method = 0;
-    cfg.thread_level = 0;
-    cfg.sns_strength = 30;
-    cfg.filter_strength = 25;
-    if (!g_webp.validate_config(&cfg)) return -1;
-
-    WebPPicture pic;
-    if (!g_webp.pic_init(&pic, WEBP_ENCODER_ABI_VERSION)) return -1;
-    pic.width = (int)w;
-    pic.height = (int)h;
-    pic.use_argb = 0;
-
-    const uint8_t *src = px + base;
-    int imported = swap_rb
-        ? g_webp.import_rgbx(&pic, src, (int)stride)
-        : g_webp.import_bgrx(&pic, src, (int)stride);
-    if (!imported) {
-        g_webp.pic_free(&pic);
-        return -1;
-    }
-
-    WebPMemoryWriter writer;
-    g_webp.writer_init(&writer);
-    pic.writer = g_webp.writer_write;
-    pic.custom_ptr = &writer;
-
-    int ok = g_webp.encode(&cfg, &pic);
-    g_webp.pic_free(&pic);
-    if (!ok || !writer.mem || writer.size > out_cap) {
-        g_webp.writer_clear(&writer);
-        return -1;
-    }
-
-    memcpy(out, writer.mem, writer.size);
-    int64_t n = (int64_t)writer.size;
-    g_webp.writer_clear(&writer);
-    return n;
 }
 
 // ---- Stateful real-time VP8 inter-frame encoder (dlopen libvpx) ----
