@@ -11,7 +11,7 @@ const root = resolve(host, '../..');
 const site = resolve(host, '../blood-app/.out/site');
 const read = (name:string) => readFileSync(resolve(site,name));
 const data = new Map<string,Buffer>();
-const modules = ['desktop.js','app.js','tiles.js','desktop.wasm','app.wasm','tiles.wasm'];
+const modules = ['desktop.js','app.js','tiles.js','audio.js','desktop.wasm','app.wasm','tiles.wasm'];
 const hash = (body:Buffer) => createHash('sha256').update(body).digest('hex');
 const version = hash(Buffer.from(modules.map(name=>hash(read(name))).join(''))).slice(0,24);
 const prefix = '/assets/'+version+'/';
