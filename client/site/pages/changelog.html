@@ -7,6 +7,14 @@
 <p class="lead">What changed in each version of peek. To update a machine, run
 <code>npm update -g @peculiarnewbie/peek</code> there, then <code>peek install</code> again.</p>
 
+<h2 id="unreleased"><a href="#unreleased">Unreleased</a></h2>
+<h3>Changed</h3>
+<ul>
+  <li>Opening a machine’s own page again no longer downloads it again: the browser
+    asks whether it changed, and gets a short “no” instead of about 80 KB. This helps
+    most on slow connections.</li>
+</ul>
+
 <h2 id="0.6.0"><a href="#0.6.0">0.6.0</a><span class="date">18 December 2026</span><span class="latest">Latest</span></h2>
 <h3>New</h3>
 <ul>
