@@ -108,6 +108,11 @@ pub fn toolbar_view(s:State, m:Machine) -> Toolbar {
     bar.actions.push(Button { kind:.Quiet,icon:if d.sleeping { .Play } else { .Pause },
         title:if d.sleeping { "Resume the picture" } else { "Pause the picture in this browser, keeping the connection" },
         ..button("sleep",if d.sleeping { "Resume" } else { "Pause" },.Control(.Sleep(!d.sleeping))) })
+    if d.audio_available {
+        bar.actions.push(Button { kind:.Quiet,icon:if d.audio { .Volume } else { .Mute },selected:d.audio,
+            title:if d.audio { "Mute desktop audio" } else { "Stream desktop audio" },
+            ..button("audio",if d.audio { "Mute" } else { "Audio" },.Control(.Audio)) })
+    }
     let section = if s.section.is_empty() { "stream" } else { "" }
     bar.actions.push(Button { kind:.Quiet,icon:.Sliders,selected:!s.section.is_empty(),
         ..button("settings","Settings",.Settings(section,if s.direct { "" } else { s.current.clone() })) })

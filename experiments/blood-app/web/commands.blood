@@ -61,7 +61,7 @@ priv fn dispatch(mut d:Desktop,raw:str) needs { Browser, Canvas, Input } fails {
                 d.watching.push(move name)
             }
         },
-        "paircode" | "to" => send(mut d,.Input(raw.clone())),
+        "paircode" | "to" | "audio" => send(mut d,.Input(raw.clone())),
         _ => {
             if d.s.phase != .Open || !d.s.active || d.s.view_only || d.s.blocked { return }
             let actions = if kind == "combo" { peek_stream.combo(stroke_combo(m.field("combo")?)?) }

@@ -111,7 +111,7 @@ runtime = runtime.replace('import("./blood-motion.js")',"Promise.reject()").repl
 (OUT / "runtime.js").write_text(runtime)
 for name in ["app","bus"]:
     shutil.copy2(HERE / (name+".js"),OUT)
-for name in ["app","desktop","tiles"]:
+for name in ["app","desktop","tiles","audio"]:
     run("bun", "build", (OUT if name == "app" else HERE) / (name+".js"), "--minify", "--target=browser",
         "--external", "./app.js", "--external", "./desktop.js",
         "--external", "./blood-motion.js", "--external", "./blood-net.js", "--outfile", SITE / (name+".js"))
@@ -175,7 +175,7 @@ manifest["shortcuts"] = [dict(name=name,url="/?"+query,icons=manifest["shortcuts
     for name,query in [("Favorite","favorite"),("Shortcut A","shortcut=a"),("Shortcut B","shortcut=b")]]
 (HOSTED / "manifest.webmanifest").write_text(json.dumps(manifest))
 names = {}
-for file in ["tiles.wasm","tiles.js","desktop.wasm","desktop.js","list.wasm","app.wasm","app.js"]:
+for file in ["tiles.wasm","tiles.js","audio.js","desktop.wasm","desktop.js","list.wasm","app.wasm","app.js"]:
     source = {"app.wasm":OUT/"hosted.wasm", "list.wasm":OUT/"list.wasm"}.get(file,SITE/file)
     body = source.read_bytes()
     if file.endswith(".js"):
@@ -212,7 +212,7 @@ worker = worker.replace("(js|css)", "(js|css|wasm)").replace("javascript(?:;", "
 plugin = OUT / "plugin"
 plugin.mkdir(exist_ok=True)
 shutil.copy2(SITE / "plugin.html", plugin / "index.html")
-for name in ["app.js","app.wasm","desktop.js","desktop.wasm","icon.svg"]:
+for name in ["app.js","app.wasm","desktop.js","desktop.wasm","audio.js","icon.svg"]:
     shutil.copy2(SITE / name,plugin)
 # Match the hosted site's Tailscale origins and immutable asset policy.
 # All production scripts are external, including the entry point.
