@@ -1,3 +1,4 @@
+import {codecs,mark,place} from './codecs.js';
 // Imported slices are borrowed until the call returns. No JS exception may
 // escape an import and no wasm export may re-enter a borrowed Desktop.
 const canvas = document.querySelector('#screen'), stage = canvas.parentNode;
@@ -246,7 +247,10 @@ const browser = {
   },
   peek_layout(x,y,w,h) {
     Object.assign(canvas.style,{width:w+'px',height:h+'px',transform:'translate('+x+'px,'+y+'px)'});
+    place(x,y,w,h);
   },
+  peek_codecs(on) { codecs(canvas,!!on); },
+  peek_mark(x,y,w,h,codec) { mark(x,y,w,h,codec); },
   peek_point(x,y,on) {
     pointer.style.visibility = on ? 'visible' : 'hidden';
     if (on) pointer.style.transform = 'translate('+x+'px,'+y+'px)';

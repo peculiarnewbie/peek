@@ -31,6 +31,8 @@ pub struct StatsView {
     pub pin:Button
     pub close:Button
     pub download:Button
+    /// Outlines what each codec painted. Only the web client draws it.
+    pub codecs:Option<Button> = .None
     pub summary:str
     pub figures:Vec<Figure>
     pub details:Vec<(str,str)>
@@ -218,6 +220,11 @@ pub fn stats_view(s:State) -> StatsView {
         details:[("Host",milliseconds(s.stats.host)),("Round trip",milliseconds(s.stats.rtt)),("Client",milliseconds(s.stats.client)),
             ("Received",bytes_label(s.stats.total_in)),("Sent",bytes_label(s.stats.total_out)),("First frame",milliseconds(s.stats.first)),
             ("Sending",per_sec(t.bytes_out.to_f64()/1024.0))] }
+    if !s.android {
+        let on = s.pref("codec-overlay") == "1"
+        view.codecs = .Some(Button { selected:on,title:"Outline each region by the codec that painted it",
+            ..button("codec-overlay","Codec overlay",.Preference("codec-overlay",if on { "0" } else { "1" })) })
+    }
     let sum = 0.0f64
     let peak = 0.0f64
     for kb in s.stats.rate { sum += kb; if kb > peak { peak = kb } }

@@ -553,7 +553,10 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                 v.table(id:"details") { v => v.tbody { v =>
                     for (k,t) in p.details { v.tr { v => v.th { v => v.text(k) }; v.td { v => v.text(t) } } }
                 } }
-                v.div(class:"stats-foot") { v => action(mut v,p.download,"btn alt small") }
+                v.div(class:"stats-foot") { v =>
+                    action(mut v,p.download,"btn alt small")
+                    if p.codecs is .Some(b) { action(mut v,b,"btn alt small") }
+                }
             }
         }
     }

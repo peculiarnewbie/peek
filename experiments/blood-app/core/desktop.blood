@@ -89,6 +89,7 @@ pub fn config(s: State) -> std.json.Value {
     put(mut cfg, "mon", number(std.num.parse_u64(s.pref("mon")) ?? 0))
     put(mut cfg,"stats",boolean(s.pref("stats") == "open"))
     put(mut cfg,"record",boolean(s.pref("stats-record") != "0"))
+    put(mut cfg,"codecs",boolean(!s.android && s.pref("codec-overlay") == "1"))
     put(mut cfg, "autoSleep", boolean(s.pref("pause") != "0"))
     cfg
 }

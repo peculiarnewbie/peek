@@ -11,7 +11,7 @@ priv fn stroke_combo(v:std.json.Cursor) -> peek_stream.Combo fails { std.json.Ba
     result
 }
 
-priv fn apply_config(mut d:Desktop,c:std.json.Cursor) -> peek_stream.Config fails { std.json.Bad } {
+priv fn apply_config(mut d:Desktop,c:std.json.Cursor) -> peek_stream.Config needs { Canvas } fails { std.json.Bad } {
     let cfg = peek_stream.Config {
         quality: match c.str_or("quality","med")? { "lowest" => .Lowest,"low" => .Low,"high" => .High,_ => .Med },
         resolution: match c.u64_or("scale",0) ?? 0 { 1 => 1,2 => 2,_ => 0 },
@@ -21,6 +21,9 @@ priv fn apply_config(mut d:Desktop,c:std.json.Cursor) -> peek_stream.Config fail
     }
     d.pause = c.bool_or("autoSleep",true)?
     d.meta = c.str_or("metaKey","fullscreen")?
+    // Kept out of the stream's settings: the host has no part in it.
+    d.codecs = c.bool_or("codecs",false)?
+    Canvas.codecs(d.codecs)
     let keys = c.field("keyMap")?
     let shortcuts = c.field("shortcuts")?
     d.keys.rules.keys.clear()

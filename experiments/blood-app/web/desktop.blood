@@ -49,6 +49,7 @@ struct Desktop {
     watching: Vec<str> = []
     watch: bool = false
     touch: bool = false
+    codecs: bool = false
     paste_until: u64 = 0
     pause: bool = true
     now: u64 = 0
@@ -139,7 +140,7 @@ priv fn run(mut d: Desktop, move effects: Vec<peek_stream.Effect>, packet: [u8])
             .Paint(seq) => {
                 for f in d.pending {
                     if f.head.seq == seq {
-                        if f.file_hits { Canvas.recall(seq) } else { paint(f) }
+                        if f.file_hits { Canvas.recall(seq) } else { paint(f, d.codecs) }
                         break
                     }
                 }
@@ -366,7 +367,7 @@ pub fn event(handle: u64, id: u64, now: f64, kind: u32, n: u32, data: [u8]) need
         12 => send(mut d, .Saved),
         13 => send(mut d, .Committed),
         14 => send(mut d, .StorageLost { corrupt: n != 0 }),
-        15 => { if d.pending.len() > 0 && d.pending[0].head.seq == n { paint(d.pending[0]) } },
+        15 => { if d.pending.len() > 0 && d.pending[0].head.seq == n { paint(d.pending[0], d.codecs) } },
         16 => send(mut d, .Copied(owned(data))),
         17 => send(mut d, .Stop),
         18 => send(mut d, .Start),

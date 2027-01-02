@@ -196,7 +196,7 @@ priv fn restore(mut s: State, values: [(str, str)], path: str, search: str, hash
     let raw = storage.finish()
     s.settings = settings_from(raw)
     s.prefs = object([])
-    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","mon","machines-view",
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","mon","machines-view",
               "plugins-layout","plugins-picked","favorite","shortcut-a","shortcut-b"] {
         if has(raw, "peek-$k") { put(mut s.prefs, k, field(raw, "peek-$k")) }
     }
@@ -486,10 +486,10 @@ pub fn update(mut s: State, move m: Msg) -> Vec<Effect> {
             if index < presets.len() { change(mut s, s.scope.clone(), field(presets[index], "values"), mut out) }
         },
         .Preference(key, v) => {
-            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
+            if one_of(key, ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"]) {
                 preference(mut s, key, v, mut out)
                 if key == "stats-record" { set_recording(mut s.stats,v != "0") }
-                if one_of(key,["pause","stats","stats-record"]) && s.desktop.session != 0 {
+                if one_of(key,["pause","stats","stats-record","codec-overlay"]) && s.desktop.session != 0 {
                     out.push(.Stream(s.desktop.session,.Configure(config(s))))
                 }
             }

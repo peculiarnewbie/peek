@@ -77,7 +77,7 @@ test "editing a preset keeps cleaned partial presets and other machine settings"
 }
 
 test "raw preferences keep the exact key, casing and unrelated values" {
-    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","scroll-strip","machines-view","plugins-layout","plugins-picked"] {
+    for k in ["pause","pin","stats","stats-pos","stats-pin","touch","stats-record","codec-overlay","scroll-strip","machines-view","plugins-layout","plugins-picked"] {
         let s = restored([("peek-$k","Existing"),("peek-shortcut-a","b1")])
         assert s.pref(k) == "Existing"
         let effects = update(mut s,.Preference(k.clone(),"New"))

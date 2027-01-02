@@ -27,7 +27,7 @@ to the root. The native blood-web Site build reproduces `/docs/`,
 The welcome form is in the HTML before scripts run.
 
 Run any part separately with `./test.sh NAME`. The default runs input,
-pixels, cache, preview, selection, flows, provider, controls and screen.
+pixels, cache, preview, selection, flows, provider, controls, screen and codecs.
 Use this checkout’s Blood binary. Set `PEEK_BUILD_ROOT` to a checkout
 with the Rust release binary, built shipping client and site, and Vite
 dependencies. Tests need bwrap, OpenSSL, Python, Chromium, Firefox, zbar
@@ -53,6 +53,9 @@ includes only the DOM kernel from blood-web.
 - `app.js` connects DOM events, browser storage, history, HTTP, timers,
   files, focus, camera, fullscreen, keyboard lock and sandboxed frames.
   `bus.js` carries blood-web broadcasts privately between wasm and JS.
+- `codecs.js` draws the codec overlay, switched on in Stats: green H.264,
+  cyan VP8, orange moving WebP, blue JPEG, refine and lossless. It draws on
+  a canvas of its own, never on `#screen`, and runs nothing while off.
 - `tiles.js` owns worker-only synchronous OPFS handles and snapshots.
   `sw.js` uses the shipping service worker for each mode with the hosted
   shell and integrity hashes added at build time. The remaining runtime
