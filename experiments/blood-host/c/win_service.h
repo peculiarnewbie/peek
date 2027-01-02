@@ -3,7 +3,7 @@
 #include <wtsapi32.h>
 #include <shlobj.h>
 
-static const wchar_t service_name[] = L"peek-blood";
+static const wchar_t service_name[] = L"peek";
 static SERVICE_STATUS_HANDLE scm;
 static HANDLE registered, finished, dispatcher;
 static SRWLOCK status_lock = SRWLOCK_INIT;
@@ -75,10 +75,10 @@ static BOOL service_environment(void) {
     if (!GetSystemDirectoryW(sys, MAX_PATH) ||
         FAILED(SHGetFolderPathW(NULL, CSIDL_PROGRAM_FILES, NULL, 0, program)) ||
         FAILED(SHGetFolderPathW(NULL, CSIDL_COMMON_APPDATA, NULL, 0, data)) ||
-        wcscat_s(program, MAX_PATH, L"\\peek-blood\\peek-blood.exe") ||
+        wcscat_s(program, MAX_PATH, L"\\peek\\peek.exe") ||
         !GetModuleFileNameW(NULL, exe, MAX_PATH) || _wcsicmp(program, exe)) return FALSE;
     if (!SetEnvironmentVariableW(L"ProgramData", data) ||
-        wcscat_s(data, MAX_PATH, L"\\peek-blood")) return FALSE;
+        wcscat_s(data, MAX_PATH, L"\\peek")) return FALSE;
     SetEnvironmentVariableW(L"PEEK_CONFIG_DIR", NULL);
     return SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR) &&
            SetCurrentDirectoryW(sys) && SetEnvironmentVariableW(L"PATH", sys) &&
@@ -188,7 +188,7 @@ static void CALLBACK switched(HWINEVENTHOOK hook, DWORD ev, HWND w, LONG obj, LO
 static DWORD WINAPI notifications(void *unused) {
     WNDCLASSW cls = {0};
     cls.lpfnWndProc = notify_window;
-    cls.lpszClassName = L"peek-blood-notifications";
+    cls.lpszClassName = L"peek-notifications";
     cls.hInstance = GetModuleHandleW(NULL);
     if (!RegisterClassW(&cls)) return 1;
     HWND w = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0,0,0,0,NULL,NULL,cls.hInstance,NULL);

@@ -76,7 +76,7 @@ pub fn plugin_dev(dir: str, port: u16, view_only: bool) -> Result<(), str>
     needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec } {
     let root = std.sys.Fs.resolve(dir) ?? return .Err("cannot find $dir")
     if !peek.plugins.regular("$root/${peek.plugins.MANIFEST}") {
-        return .Err("Expected ${peek.plugins.MANIFEST} in $root. Run `peek-blood plugin init` to create a plugin.")
+        return .Err("Expected ${peek.plugins.MANIFEST} in $root. Run `peek plugin init` to create a plugin.")
     }
     let preview = unpacked("plugin_dev.html") ?? return .Err("missing preview page: run bun scripts/embed.ts and rebuild")
     let sdk = unpacked("page_sdk.js") ?? return .Err("missing page SDK: run bun scripts/embed.ts and rebuild")

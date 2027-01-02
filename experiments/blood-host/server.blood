@@ -344,7 +344,7 @@ fn Server.respond(mut s: Server, i: u64, r: peek.http.Request, now: u64) needs {
                 .None => "null",
             }
         }
-        let about = "{${s.config.about}${sas_field(s.console.len() > 0)},\"update_check\":${s.updater.feed},\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
+        let about = "{${s.config.about}${sas_field(s.console.len() > 0)},\"update_check\":true,\"update\":$upd,\"providers\":${s.plugins.about(s.config.manager.len() > 0)}}"
         s.answer(i, r, "200 OK", "application/json", about)
         return
     }
@@ -491,7 +491,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
     if local {
         let ch = (try c.str_or("channel", "")).ok() ?? ""
         if ch.len() > 0 {
-            if ch != "stable" && ch != "next" {
+            if !peek.update.is_channel(ch) {
                 s.answer(i, r, "400 Bad Request", JSON, refusal("no such channel"))
                 return
             }
@@ -499,7 +499,7 @@ fn Server.handle_update(mut s: Server, i: u64, r: peek.http.Request, now: u64) n
         }
     }
     let back = local && ((try c.bool_or("rollback", false)).ok() ?? false)
-    let who = if local { "peek-blood update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
+    let who = if local { "peek update on this machine" } else { peek.http.client_ip(s.clients[i].ip, r) }
     s.log.note("update: asked by $who")
     if std.os.target() is .Windows {
         let action = if do_check { "check" } else if back { "rollback" } else { channel ?? peek.update.CHANNEL }
@@ -552,7 +552,7 @@ fn Server.finish_update(mut s: Server, code: i32, value: str, now: u64) needs { 
         w.field_str("version", c.version)
         w.field_str("latest", c.latest)
         match c.update {
-            .Some(v) => { w.field_str("update", v); s.log.note("update: peek-blood $v is available") },
+            .Some(v) => { w.field_str("update", v); s.log.note("update: peek $v is available") },
             .None => w.field_null("update"),
         }
     } else if code == 0 && value == VERSION {
@@ -1603,10 +1603,10 @@ pub fn Server.run(mut s: Server, listener: i32) needs { std.sys.ProcSys, std.sys
     s.log.flush()
     let restart = ended?
     if restart && !(std.os.target() is .Windows) {
-        s.log.note("restarting peek-blood")
+        s.log.note("restarting peek")
         s.log.flush()
         let why = s.updater.exec_restart()
-        if why.len() > 0 { s.log.note("cannot restart peek-blood: $why"); s.log.flush() }
+        if why.len() > 0 { s.log.note("cannot restart peek: $why"); s.log.flush() }
     }
 }
 
@@ -1702,8 +1702,8 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
             // Spawn while the listener, viewers and providers are still intact.
             // The replacement waits for our exit before opening the port.
             let why = s.updater.exec_restart()
-            if s.updater.handoff_succeeded(why) { s.log.note("restarting peek-blood"); return true }
-            s.log.note("cannot restart peek-blood: $why")
+            if s.updater.handoff_succeeded(why) { s.log.note("restarting peek"); return true }
+            s.log.note("cannot restart peek: $why")
             s.log.flush()
         }
         let due = s.updater.own is .Some(_) && s.updater.next_check_at > 0 && now >= s.updater.next_check_at
@@ -1715,7 +1715,7 @@ fn Server.turn(mut s: Server, mut film: peek.film.Film, listener: i32, sig_fd: i
         } else if s.clients.len() == 0 && due {
             s.updater.next_check_at = now + peek.update.CHECK_EVERY_NS
             match s.updater.check_self() {
-                .Ok(checked) => if checked.update is .Some(v) { s.log.note("update: peek-blood $v is available") },
+                .Ok(checked) => if checked.update is .Some(v) { s.log.note("update: peek $v is available") },
                 .Err(e) => s.log.note("update: cannot check for a new version: $e"),
             }
         }
@@ -1849,24 +1849,25 @@ test "provider transport keeps text and long binary payloads on the same channel
     assert peek.pipe.next(frames, mut at) is .Message(m) && m.kind == peek.pipe.BINARY && m.payload.len() == 66000
 }
 
-test "POST /api/update says self-update is disabled and discovery offers none" {
+test "POST /api/update is refused by a host that is not installed, and discovery offers the check" {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win } {
         let s = screen_server(60, false, false, false, false)?
         s.pairing.local_secret = "secret"
         s.config.about = "\"id\":\"x\""
-        // Installed, so only the missing feed stands in the way.
-        s.updater.own = .Some("/app/peek-blood.exe")
         s.clients.push(peek.client.Client.new(-1, s.config.ip, 0))
-        for body in ["{}", "{\"check\":true}", "{\"channel\":\"stable\"}"] {
+        for body in ["{}", "{\"check\":true}", "{\"channel\":\"stable\"}", "{\"channel\":\"blood\"}"] {
             s.respond(0, peek.http.Request { method: "POST", path: "/api/update", query: "", bearer: "secret", body: std.bytes.of_str(body) }, 10)
             let said = std.text.from_utf8_lossy(s.clients[0].out)
-            assert said.contains("409 Conflict") && said.contains("self-update is disabled in peek-blood")
+            assert said.contains("409 Conflict") && said.contains("does not run from its installed file")
             assert s.updater.worker == 0 && !s.updater.restarting
             s.clients[0].out.clear()
         }
+        s.respond(0, peek.http.Request { method: "POST", path: "/api/update", query: "", bearer: "secret", body: std.bytes.of_str("{\"channel\":\"beta\"}") }, 10)
+        assert std.text.from_utf8_lossy(s.clients[0].out).contains("no such channel")
+        s.clients[0].out.clear()
         s.respond(0, peek.http.Request { method: "GET", path: "/.well-known/peek", query: "", body: [] }, 10)
         let about = std.text.from_utf8_lossy(s.clients[0].out)
-        assert about.contains("\"update_check\":false,\"update\":null")
+        assert about.contains("\"update_check\":true,\"update\":null")
     }
 }
 
@@ -1901,7 +1902,7 @@ test "fake update responses release the right HTTP request and retry a failed ha
 
 fn sas_refusal(view: bool, state: i32, last: Option<u64>, now: u64) -> str {
     if view { return "This host is view-only." }
-    if state == 1 { return "Install peek-blood as a Windows service to send Ctrl+Alt+Del." }
+    if state == 1 { return "Install peek as a Windows service to send Ctrl+Alt+Del." }
     if state != 0 { return "Enable SoftwareSASGeneration policy for services." }
     if last is .Some(at) && now < at + 2000 * MS { return "Sent a moment ago." }
     ""

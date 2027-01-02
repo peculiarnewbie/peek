@@ -249,7 +249,7 @@ pub fn ensure_serve(ip: std.sys.IpAddr, port: u16, tailscale: str, host: str, wa
             let why = "Tailscale Serve already uses HTTPS port $chosen on this machine (for $what), so peek leaves it alone."
             if free.len() > 0 {
                 let sep = if free.len() == 2 { " or " } else { ", " }
-                why = "$why\nTo use port ${join_words(free, sep)} instead: peek-blood pair --serve-port ${free[0]}"
+                why = "$why\nTo use port ${join_words(free, sep)} instead: peek pair --serve-port ${free[0]}"
             }
             why = "$why\nTo give port $chosen to peek: tailscale ${join_words(serve_args(chosen, target), " ")}"
             return .Err(why)
@@ -272,9 +272,9 @@ pub fn ensure_serve(ip: std.sys.IpAddr, port: u16, tailscale: str, host: str, wa
     }
     if !ok {
         let why = if std.os.target() is .Windows {
-            "`tailscale serve` failed (see above).\nMake sure Tailscale is running and this user can configure Tailscale Serve, then run `peek-blood pair` again."
+            "`tailscale serve` failed (see above).\nMake sure Tailscale is running and this user can configure Tailscale Serve, then run `peek pair` again."
         } else {
-            "`tailscale serve` failed (see above).\nIf it was refused, allow this user to change Tailscale once, then run `peek-blood pair` again:\n  sudo tailscale set --operator=$$USER"
+            "`tailscale serve` failed (see above).\nIf it was refused, allow this user to change Tailscale once, then run `peek pair` again:\n  sudo tailscale set --operator=$$USER"
         }
         return .Err(why)
     }
@@ -282,7 +282,7 @@ pub fn ensure_serve(ip: std.sys.IpAddr, port: u16, tailscale: str, host: str, wa
     .Ok(())
 }
 
-/// After `peek-blood uninstall`: remind the user if Tailscale Serve still
+/// After `peek uninstall`: remind the user if Tailscale Serve still
 /// forwards HTTPS to this peek's port.
 pub fn serve_left(ip: std.sys.IpAddr, port: u16) needs { std.sys.Process, std.sys.Stdio } {
     let ts = tailscale_cmd() ?? return

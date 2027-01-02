@@ -1,19 +1,20 @@
-/// Updating peek-blood from a release channel (version.json + SHA256SUMS +
+/// Updating peek from a release channel (version.json + SHA256SUMS +
 /// binary), atomic swap with rollback, and in-place restart via execve.
-/// Matches the Linux half of src/update.rs, except that there is no default
-/// channel address: peek-blood has no releases yet, and must never fetch Rust's.
+/// Matches src/update.rs, with a channel of its own: `blood`, a rolling
+/// GitHub prerelease. `stable` and `next` are the Rust host's, and only
+/// `--channel` picks them.
 namespace peek.update
 
-pub const VERSION: str = "0.1.0-blood"
-pub const CHANNEL: str = "next"
+pub const VERSION: str = "0.6.0-blood.1"
+pub const CHANNEL: str = "blood"
+const RELEASES: str = "https://github.com/peculiarnewbie/peek/releases"
 
 pub const MISMATCH: str = "the download does not match SHA256SUMS; nothing was changed"
-pub const NOT_INSTALLED: str = "peek-blood is not installed here; peek-blood update updates an installed peek-blood (see peek-blood install)"
-pub const NOT_SELF: str = "this peek-blood does not run from its installed file, so it cannot update itself; run `peek-blood install` from the new version instead"
-pub const DISABLED: str = "self-update is disabled in peek-blood until it has its own release feed; install a newer build with `peek-blood install`, or set PEEK_UPDATE_URL to a peek-blood release directory"
+pub const NOT_INSTALLED: str = "peek is not installed here; peek update updates an installed peek (see peek install)"
+pub const NOT_SELF: str = "this peek does not run from its installed file, so it cannot update itself; run `peek install` from the new version instead"
 
 const SECOND: u64 = 1_000_000_000
-/// How often a running peek-blood looks for a new version, and how soon after it starts.
+/// How often a running peek looks for a new version, and how soon after it starts.
 pub const CHECK_EVERY_NS: u64 = 6 * 60 * 60 * SECOND
 pub const FIRST_CHECK_NS: u64 = 30 * SECOND
 /// Wait briefly before execve so the HTTP response finishes flushing.
@@ -75,16 +76,16 @@ pub fn base_url(s: str) -> Result<str, str> {
     .Ok("${s[..end]}/")
 }
 
-/// Whether someone named a release directory with `PEEK_UPDATE_URL`.
-pub fn has_feed() -> bool needs { std.sys.Env } {
-    (std.sys.Env.var("PEEK_UPDATE_URL") ?? "").len() > 0
-}
+pub fn is_channel(name: str) -> bool { name == "blood" || name == "stable" || name == "next" }
 
-/// The release directory to update from. Only ever the one in
-/// `PEEK_UPDATE_URL`: without it, updating is disabled.
-pub fn feed_url() -> Result<str, str> needs { std.sys.Env } {
-    if !has_feed() { return .Err(DISABLED) }
-    base_url(std.sys.Env.var("PEEK_UPDATE_URL") ?? "")
+/// The release directory of a channel, or the one in `PEEK_UPDATE_URL`.
+pub fn feed_url(channel: str) -> Result<str, str> needs { std.sys.Env } {
+    let given = std.sys.Env.var("PEEK_UPDATE_URL") ?? ""
+    if given.len() > 0 { return base_url(given) }
+    if channel == "blood" { return .Ok("$RELEASES/download/blood/") }
+    if channel == "next" { return .Ok("$RELEASES/download/nightly/") }
+    if channel == "stable" { return .Ok("$RELEASES/latest/download/") }
+    .Err("there is no release channel called $channel")
 }
 
 fn is_hex_byte(b: u8) -> bool {
@@ -144,16 +145,22 @@ pub fn temp_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.P
     .Err("cannot create a temporary folder")
 }
 
-fn tool(words: Vec<str>, timeout: u32) -> Result<str, str> needs { peek.win.Win } {
+/// What a Windows command line prints, if it succeeds.
+pub fn tool_output(cmdline: str, timeout: u32) -> Result<str, str> needs { peek.win.Win } {
+    let name = peek.win.split_cmdline(cmdline)[0].clone()
     let buf = Vec.zeroed_u8(8192)
-    let code = peek.win.Win.tool(peek.win.format_cmdline(words), timeout, mut buf)
+    let code = peek.win.Win.tool(cmdline, timeout, mut buf)
     let n = 0u64
     while n < buf.len() && buf[n] != 0 { n += 1 }
     let output = std.text.from_utf8_lossy(buf.view_of()[..n]).trim().clone()
     if code == 0 { return .Ok(output) }
-    if code == -1 { return .Err("cannot start ${words[0]}") }
-    if code == -2 { return .Err("${words[0]} timed out") }
-    .Err("${words[0]} exit code $code: $output")
+    if code == -1 { return .Err("cannot start $name") }
+    if code == -2 { return .Err("$name timed out") }
+    .Err("$name exit code $code: $output")
+}
+
+fn tool(words: Vec<str>, timeout: u32) -> Result<str, str> needs { peek.win.Win } {
+    tool_output(peek.win.format_cmdline(words), timeout)
 }
 
 fn download(url: str, dest: str) -> Result<(), str> needs { peek.win.Win, std.sys.Process, std.sys.Env } {
@@ -198,7 +205,6 @@ pub fn binary_version(path: str) -> Option<str> needs { peek.win.Win, std.sys.Pr
 }
 
 pub fn strip_version(v: str) -> str {
-    if v.starts_with("peek-blood ") { return v[11..].clone() }
     if v.starts_with("peek ") { return v[5..].clone() }
     v.clone()
 }
@@ -318,8 +324,9 @@ pub fn rollback(target: str) -> Result<(), str> needs { peek.win.Win, std.sys.Fs
 /// The installed executable, or `PEEK_UPDATE_TARGET` in tests.
 pub fn target() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, peek.win.Win } {
     if std.sys.Env.var("PEEK_UPDATE_TARGET") is .Some(p) && p.len() > 0 {
-        if std.os.target() is .Windows && !std.text.ascii_lower_str(p).ends_with("peek-blood.exe") {
-            return .Err("Windows update targets must be named peek-blood.exe")
+        let name = std.text.replace(std.text.ascii_lower_str(p), "\\", "/")
+        if std.os.target() is .Windows && name != "peek.exe" && !name.ends_with("/peek.exe") {
+            return .Err("Windows update targets must be named peek.exe")
         }
         return .Ok(p)
     }
@@ -353,7 +360,7 @@ pub fn fetch_published(channel: str) -> Result<Published, str> needs { peek.win.
         .Ok(n) => n,
         .Err(e) => return .Err(e),
     }
-    let url = match feed_url() {
+    let url = match feed_url(channel) {
         .Ok(u) => u,
         .Err(e) => return .Err(e),
     }
@@ -437,8 +444,7 @@ pub fn Published.install(p: Published, target_path: str, say: (str) -> ()) -> Re
     }
     if std.os.target() is .Linux { let _ = try peek.sys.chmod(file, 0o755) }
     let output = binary_version(file) ?? "unknown"
-    // A Rust release would switch the task to Rust config and port 9182.
-    if output != "peek-blood ${p.version}" && (std.os.target() is .Windows || output != "peek ${p.version}") {
+    if output != "peek ${p.version}" {
         return .Err("the downloaded peek says \"$output\", not ${p.version}; nothing was changed")
     }
     say("replacing $target_path")
@@ -447,7 +453,7 @@ pub fn Published.install(p: Published, target_path: str, say: (str) -> ()) -> Re
 
 // ---- running host self-update and restart ----
 
-/// Keep host flags when restarting a host started by `peek-blood pair`.
+/// Keep host flags when restarting a host started by `peek pair`.
 pub fn restart_args(args: Vec<str>, pair_here: bool) -> Vec<str> {
     let out = args.clone()
     if !pair_here { return out }
@@ -486,8 +492,6 @@ pub enum Outcome {
 }
 
 pub struct Updater {
-    /// Whether there is a release feed. Without one, only rollback works.
-    feed: bool = false
     /// The installed file, if this process runs it.
     own: Option<str> = .None
     exe: str = ""
@@ -523,9 +527,8 @@ pub fn Updater.init(args: Vec<str>, pair_here: bool, instance: str, now: u64) ->
             if eq { own = .Some(t) }
         }
     }
-    let feed = has_feed()
-    let next = if feed && own is .Some(_) { now + FIRST_CHECK_NS } else { 0 }
-    Updater { feed, own, exe, args: restart_args(args, pair_here), instance: instance.clone(), next_check_at: next }
+    let next = if own is .Some(_) { now + FIRST_CHECK_NS } else { 0 }
+    Updater { own, exe, args: restart_args(args, pair_here), instance: instance.clone(), next_check_at: next }
 }
 
 fn update_to(latest: str) -> Option<str> {
@@ -555,7 +558,6 @@ pub fn Updater.restart_exe(u: Updater) -> Option<str> needs { std.sys.Fs } {
 }
 
 pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !u.feed { return .Err(DISABLED) }
     if u.own is .None { return .Err(NOT_SELF) }
     let p = match fetch_published(CHANNEL) {
         .Ok(pub_rel) => pub_rel,
@@ -568,16 +570,15 @@ pub fn Updater.check_self(mut u: Updater) -> Result<Checked, str> needs { peek.w
 
 pub fn Updater.restart_soon(mut u: Updater, now: u64) -> Result<(), str> needs { std.sys.Fs } {
     if u.worker != 0 && u.action != "check" { return .Err("an update is under way") }
-    if u.restarting { return .Err("peek-blood is already restarting") }
-    if u.restart_exe() is .None { return .Err("cannot find the running peek-blood executable") }
+    if u.restarting { return .Err("peek is already restarting") }
+    if u.restart_exe() is .None { return .Err("cannot find the running peek executable") }
     u.restarting = true
     u.restart_at = .Some(now + RESTART_DELAY_NS)
     .Ok(())
 }
 
 pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Result<Outcome, str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
-    if !u.feed { return .Err(DISABLED) }
-    if u.restarting { return .Err("peek-blood is already restarting") }
+    if u.restarting { return .Err("peek is already restarting") }
     let t = u.own ?? return .Err(NOT_SELF)
     let ch = channel ?? CHANNEL
     let p = match fetch_published(ch) {
@@ -605,7 +606,7 @@ pub fn Updater.update_self(mut u: Updater, channel: Option<str>, now: u64) -> Re
 }
 
 pub fn Updater.rollback_self(mut u: Updater, now: u64) -> Result<Outcome, str> needs { peek.win.Win, std.sys.Fs, std.sys.Process } {
-    if u.restarting { return .Err("peek-blood is already restarting") }
+    if u.restarting { return .Err("peek is already restarting") }
     let t = u.own ?? return .Err(NOT_SELF)
     if rollback(t) is .Err(e) { return .Err(e) }
     let to = match binary_version(t) {
@@ -633,7 +634,7 @@ pub fn worker(action: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             .Err(e) => { let _ = peek.win.Win.stdio_write(e); return 1 },
         }
     }
-    if action != "stable" && action != "next" && action != "rollback" { return 1 }
+    if !is_channel(action) && action != "rollback" { return 1 }
     let result = if action == "rollback" { u.rollback_self(0) } else { u.update_self(.Some(action.clone()), 0) }
     match result {
         .Ok(.Current { version }) => { let _ = peek.win.Win.stdio_write(version); 0 },
@@ -650,9 +651,8 @@ pub fn Updater.stop_worker(mut u: Updater) needs { peek.win.Win } {
 }
 
 pub fn Updater.begin(mut u: Updater, action: str, requester: u64, now: u64) -> Result<(), str> needs { peek.win.Win } {
-    if !u.feed && action != "rollback" { return .Err(DISABLED) }
     if u.own is .None { return .Err(NOT_SELF) }
-    if u.restarting { return .Err("peek-blood is already restarting") }
+    if u.restarting { return .Err("peek is already restarting") }
     if u.worker != 0 {
         if u.requester != 0 || action != "check" { return .Err("an update or check is under way") }
         u.requester = requester
@@ -698,7 +698,7 @@ test "failed Windows handoff clears both restart guards without losing update st
 /// Returns `""` on Windows when the detached replacement was spawned cleanly
 /// (the caller then exits), or an error message if restarting failed.
 pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcSys, peek.win.Win } {
-    let exe = u.restart_exe() ?? return "cannot find the running peek-blood executable"
+    let exe = u.restart_exe() ?? return "cannot find the running peek executable"
     let argv: Vec<str> = [exe.clone()]
     for a in u.args { argv.push(a.clone()) }
     if std.os.target() is .Windows {
@@ -718,11 +718,10 @@ pub fn Updater.exec_restart(u: Updater) -> str needs { std.sys.Fs, std.sys.ProcS
     "unsupported platform"
 }
 
-// ---- CLI helpers (`peek-blood update`) ----
+// ---- CLI helpers (`peek update`) ----
 
-/// `peek-blood update --check`.
+/// `peek update --check`.
 pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if feed_url() is .Err(e) { return .Err(e) }
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -742,10 +741,8 @@ pub fn check_cli(channel: Option<str>) -> Result<(), str> needs { peek.win.Win, 
     .Ok(())
 }
 
-/// `peek-blood update` with no peek-blood running (or `--no-restart`).
+/// `peek update` with no peek running (or `--no-restart`).
 pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { peek.win.Win, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C } {
-    // Going back needs no feed: the previous version is already here.
-    if !back && feed_url() is .Err(e) { return .Err(e) }
     let t = match target() {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
@@ -754,7 +751,7 @@ pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { pee
         let old = binary_version(t) ?? "unknown"
         if rollback(t) is .Err(e) { return .Err(e) }
         let newer = binary_version(t) ?? "unknown"
-        println("rolled back $t from $old to $newer; it takes effect when peek-blood next starts")
+        println("rolled back $t from $old to $newer; it takes effect when peek next starts")
         return .Ok(())
     }
     let ch = channel ?? CHANNEL
@@ -764,7 +761,7 @@ pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { pee
         .Err(e) => return .Err(e),
     }
     if p.installed_at(t) {
-        println("peek-blood ${p.version} is already the latest on $ch")
+        println("peek ${p.version} is already the latest on $ch")
         p.cleanup()
         return .Ok(())
     }
@@ -776,7 +773,7 @@ pub fn run_here(channel: Option<str>, back: bool) -> Result<(), str> needs { pee
     let to = p.version.clone()
     p.cleanup()
     if done is .Err(e) { return .Err(e) }
-    println("updated $t from $old to $to; it takes effect when peek-blood next starts. peek-blood update --rollback goes back")
+    println("updated $t from $old to $to; it takes effect when peek next starts. peek update --rollback goes back")
     .Ok(())
 }
 
@@ -796,9 +793,9 @@ test "SHA256SUMS, assets, URLs and sibling names match Rust rules" {
     for ok in ["https://example.com/", "http://localhost:1234/", "http://127.0.0.1:3"] { assert base_url(ok) is .Ok(_) }
     for bad in ["http://example.com/", "http://localhost/", "http://localhost:3@evil/", "file:///x"] { assert base_url(bad) is .Err(_) }
 
-    assert sibling("/tmp/a.b/peek-blood", "prev") == "/tmp/a.b/peek-blood.prev"
+    assert sibling("/tmp/a.b/peek", "prev") == "/tmp/a.b/peek.prev"
     assert sibling("/tmp/a.b/peek.exe", "prev") == "/tmp/a.b/peek.prev.exe"
-    assert sibling("C:\\Users\\a.b\\peek-blood.exe", "prev") == "C:\\Users\\a.b\\peek-blood.prev.exe"
+    assert sibling("C:\\Users\\a.b\\peek.exe", "prev") == "C:\\Users\\a.b\\peek.prev.exe"
 }
 
 test "replace and rollback swap files atomically" {
@@ -806,7 +803,7 @@ test "replace and rollback swap files atomically" {
         let dir = std.r#test.TempDir.with_prefix("peek-upd-test-")?
         let base = dir.path()
         let ok: Option<bool> = try {
-            let p = "$base/peek-blood"
+            let p = "$base/peek"
             let d = "$base/download"
             std.sys.write_text(p, "old")?
             std.sys.write_text(d, "new")?
@@ -850,41 +847,55 @@ test "restart_args drops pair and serve-port flags, and Updater tracks available
     assert c2.update is .None && u.available() is .None
 }
 
-test "without a feed every update path refuses before it touches the network or disk" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.os.Libc, peek.sys.C, peek.win.Win } {
+test "a channel has one address, and PEEK_UPDATE_URL stands in for all of them" {
+    provide { std.sys.Env.Test } {
         for empty in [false, true] {
             if empty { std.sys.Env.Test.set("PEEK_UPDATE_URL", "") }
-            assert !has_feed() && feed_url() == .Err(DISABLED)
-            for ch in ["stable", "next"] {
-                assert fetch_published(ch) is .Err(e) && e == DISABLED
-                assert check_cli(.Some(ch.clone())) == .Err(DISABLED)
-                assert run_here(.Some(ch.clone()), false) == .Err(DISABLED)
-            }
-            // Even an installed host neither schedules a check nor starts a worker.
-            let u = Updater.init([], false, "abc", 5)
-            assert !u.feed && u.next_check_at == 0
-            u.own = .Some("/app/peek-blood.exe")
-            assert u.check_self() is .Err(e) && e == DISABLED
-            assert u.update_self(.None, 5) is .Err(f) && f == DISABLED
-            for action in ["check", "next", "stable"] { assert u.begin(action, 1, 5) == .Err(DISABLED) }
-            assert u.worker == 0 && u.available() is .None && !u.restarting
+            assert feed_url(CHANNEL) == .Ok("https://github.com/peculiarnewbie/peek/releases/download/blood/")
+            assert feed_url("next") == .Ok("https://github.com/peculiarnewbie/peek/releases/download/nightly/")
+            assert feed_url("stable") == .Ok("https://github.com/peculiarnewbie/peek/releases/latest/download/")
+            assert feed_url("rollback") is .Err(_) && feed_url("") is .Err(_)
         }
+        for ch in ["blood", "next", "stable"] {
+            assert is_channel(ch)
+            std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://127.0.0.1:3")
+            assert feed_url(ch) == .Ok("http://127.0.0.1:3/")
+            std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://example.com/")
+            assert feed_url(ch) is .Err(_)
+        }
+        assert !is_channel("rollback") && !is_channel("check")
+    }
+}
+
+test "a host that is not the installed one refuses before it touches the network or disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.os.Libc, peek.sys.C, peek.win.Win } {
+        let u = Updater.init([], false, "abc", 5)
+        assert u.own is .None && u.next_check_at == 0
+        assert u.check_self() is .Err(e) && e == NOT_SELF
+        assert u.update_self(.None, 5) is .Err(f) && f == NOT_SELF
+        for action in ["check", "blood", "next", "stable", "rollback"] { assert u.begin(action, 1, 5) == .Err(NOT_SELF) }
+        assert u.worker == 0 && u.available() is .None && !u.restarting
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }
 
-test "an explicit feed is used, and rollback needs none" {
+test "the update target keeps the installed name, and rollback needs an old file" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.os.Libc, peek.sys.C, peek.win.Win } {
-        // Gets past the gate to the rollback itself, which finds no old file.
-        std.sys.Env.Test.set("PEEK_UPDATE_TARGET", "/peek-blood.exe")
+        std.sys.Env.Test.set("PEEK_UPDATE_TARGET", "/peek.exe")
         assert run_here(.None, true) == .Err("there is no previous version to go back to")
-        let u = Updater { args: [], instance: "abc" }
-        assert u.begin("rollback", 1, 5) == .Err(NOT_SELF)
-
-        std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://127.0.0.1:3")
-        assert feed_url() == .Ok("http://127.0.0.1:3/")
-        assert Updater.init([], false, "abc", 5).feed
-        std.sys.Env.Test.set("PEEK_UPDATE_URL", "http://example.com/")
-        assert feed_url() is .Err(e) && e != DISABLED
+        if std.os.target() is .Windows {
+            for ok in ["C:\\Program Files\\peek\\Peek.exe", "D:/x/peek.exe", "peek.exe"] {
+                std.sys.Env.Test.set("PEEK_UPDATE_TARGET", ok)
+                assert target() is .Ok(_)
+            }
+            for bad in ["C:\\x\\notpeek.exe", "C:\\peek.exe\\other.exe", "peek"] {
+                std.sys.Env.Test.set("PEEK_UPDATE_TARGET", bad)
+                assert target() is .Err(_)
+            }
+        }
     }
+}
+
+test "versions are read from what either host prints" {
+    assert strip_version("peek $VERSION") == VERSION && strip_version("peek 0.6.0") == "0.6.0"
 }

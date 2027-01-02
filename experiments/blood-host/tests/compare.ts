@@ -1,4 +1,4 @@
-// peek-blood beside the Rust host, on the same made-up screen and with what
+// peek beside the Rust host, on the same made-up screen and with what
 // peek's client asks for: time to the first frame, and what still, moving,
 // scrolling and typing pictures cost.
 //
@@ -13,7 +13,7 @@ import { here, link, rig, root, sleep, view, AS_CLIENT, type Rig } from './rig';
 const arg = (name: string) => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const HOSTS: Record<string, string[]> = {
   rust: [resolve(arg('--rust') ?? join(root, 'target/release/peek')), '--view-only', '--no-clipboard', '--bind', '127.0.0.1'],
-  blood: [join(here, '../peek-blood'), '--view-only', '--no-clipboard', '--client', join(root, 'client/dist')],
+  blood: [join(here, '../peek'), '--view-only', '--no-clipboard', '--bind', '127.0.0.1', '--client', join(root, 'client/dist')],
 };
 const QUERY: Record<string, string> = process.argv.includes('--jpeg') ? { q: 'med', scale: '1', fps: '60', soft: '0', lossless: '0', mon: '0', vis: '1' } : { ...AS_CLIENT, auto: '1' };
 const TICKS = 100;

@@ -1,7 +1,9 @@
 # peek's host in Blood
 
-An experimental protocol 4 host written in [Blood](https://github.com/anomalyco/blood)
-0.0.30. It embeds the [Blood browser client](../blood-app/web/README.md).
+A protocol 4 host written in [Blood](https://github.com/anomalyco/blood)
+0.0.30. It is `peek 0.6.0-blood.1`: installed, it takes the place of the Rust
+host, with the same names, folders and port
+([below](#in-place-of-the-rust-host)). It embeds the [Blood browser client](../blood-app/web/README.md).
 It supports Linux (Wayland `wlr-screencopy` on niri, sway and others)
 and has a Windows implementation (DXGI Desktop Duplication + GDI fallback, `SendInput`,
 Win32 clipboard, native vitals/power/files/processes, logon task + firewall
@@ -15,9 +17,9 @@ cd ../../../client
 bun install && nice bun run build:plugin-dev
 cd ../experiments/blood-host
 nice bun scripts/embed.ts
-nice blood build peek.main -o ./peek-blood --lto=thin
+nice blood build peek.main -o ./peek --lto=thin
 
-# Cross-emit Windows MSVC LLVM IR + turnkey bootstrap.ps1 (builds peek-blood.exe with clang.exe):
+# Cross-emit Windows MSVC LLVM IR + turnkey bootstrap.ps1 (builds peek.exe with clang.exe):
 blood build peek.main --target x86_64-pc-windows-msvc --emit ir -o /tmp/peek-win-ir
 ```
 
@@ -37,36 +39,33 @@ app/desktop import cycle. The other client files revalidate with ETags.
 startup compression. The binary links only `libc.so.6` on Linux and loads
 optional codec libraries lazily via `dlopen` (`libavcodec`/`libavutil`
 for VA-API `h264_vaapi`, BSD-2-Clause `libopenh264`, `libvpx`) — zero hard codec `.so` dependencies and zero GPL code. It
-listens on `127.0.0.1:9320` (or IPv6 such as `--bind ::1` / `--bind ::`),
+listens on `0.0.0.0:9182`, as the Rust host does (or IPv6 such as `--bind ::1` / `--bind ::`),
+and answers only private, loopback and Tailscale addresses. It
 handles `SIGINT`/`SIGTERM` cleanly (releasing held keys/buttons and stopping
-all providers), and stores its token in `~/.config/peek-blood` or
-`PEEK_CONFIG_DIR`.
+all providers), and stores its token in `$XDG_CONFIG_HOME/peek`, `~/.config/peek` or
+`PEEK_CONFIG_DIR`. Give a test host a `PEEK_CONFIG_DIR`, a `--bind 127.0.0.1` and a `--port` of its own.
 
 `--fps N` caps capture at 1–240 frames per second (default 60). `--verbose`
 logs input events and throughput. `--log FILE` appends host diagnostics to a
-file. Use `peek-blood logs [-n LINES] [-f]` for the latest messages on the
+file. Use `peek logs [-n LINES] [-f]` for the latest messages on the
 running host (50 by default, up to 1,000) and to follow new ones.
 
 `--web ORIGIN` lets a page from elsewhere pair and connect (`--web none`
 refuses them all). By default stable and next are allowed, with the build’s
 channel first. Next builds also allow the dev site. `--no-clipboard` leaves the clipboard alone, `--version`
-prints the version. `./peek-blood pair [--serve-port 443|8443|10000]` sets up
+prints the version. `./peek pair [--serve-port 443|8443|10000]` sets up
 Tailscale Serve when Tailscale is up and prints a code and link for a new
 browser (starting the host in place if none is running yet), `clients` lists
 the paired ones, `unpair ID` removes one.
 `install [--defaults] [FLAGS...]` copies the binary to
-`$XDG_DATA_HOME/peek-blood/peek-blood` and installs a `peek-blood.service`
+`$XDG_DATA_HOME/peek/peek` and installs a `peek.service`
 systemd user unit (keeping prior flags unless new ones or `--defaults` are
 given), `uninstall` removes both and reminds if Tailscale Serve still forwards
-to its port. `update [--channel stable|next] [--check] [--no-restart]
-[--rollback]` is disabled by default: there are no Blood releases yet, and it
-never fetches Rust `peek`'s. Without `PEEK_UPDATE_URL`, the periodic check is
-off, `POST /api/update` and `update` refuse and say so, and discovery reports
-`update_check: false`; only `--rollback` works. With it set, for the running
-host as well as the command, `update` checks, downloads and verifies releases
-(`version.json` + `SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
-a running installed host to update and `execve`-restart in place; `restart`
-restarts a running host in place.
+to its port. `update [--channel blood|stable|next] [--check] [--no-restart]
+[--rollback]` downloads and verifies a release (`version.json` +
+`SHA256SUMS` + `--version`), swaps atomically with `.prev` rollback, and asks
+a running installed host to update and restart in place; `restart`
+restarts a running host in place. See [updates](#updates).
 Use `plugin init NAME [--dir FOLDER] [--lang js|ts|py]` to create a sample
 plugin. `plugin check [FOLDER] [--about FILE] [--json]` checks its manifest
 and optional saved provider announcement without running it.
@@ -127,10 +126,10 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
   private-address rules of `src/server.rs`, plus Tailscale Serve discovery,
   automatic `tailscale serve --bg` setup (`--serve-port`), hosted/own/LAN
   pairing links, and `X-Forwarded-For` client IP logging behind Serve.
-- Autostart install/uninstall (`peek-blood install` / `uninstall`) via a
-  `peek-blood.service` systemd user unit, preserving flags across reinstalls.
-- Self-update (only from an explicit `PEEK_UPDATE_URL`), rollback and in-place `execve` restart (`peek-blood update`,
-  `peek-blood restart`, `POST /api/update`, `POST /api/restart`), verifying
+- Autostart install/uninstall (`peek install` / `uninstall`) on Linux via a
+  `peek.service` systemd user unit, preserving flags across reinstalls.
+- Self-update from the `blood` channel, rollback and in-place `execve` restart (`peek update`,
+  `peek restart`, `POST /api/update`, `POST /api/restart`), verifying
   `SHA256SUMS` and `--version` before swapping.
 - Windows support (`win.blood` + `c/win_platform.c`, wired under
   `Ffi.windows` in `package.blood` and across `server`, `film`, `pipe`,
@@ -148,6 +147,48 @@ temporary folder, removed on Ctrl+C, and nothing installed is touched.
   Built and run natively too: see [Windows](#windows) for what does not work yet.
 - Lets go of the capture 5 s after the last viewer, and finds the compositor
   again after it restarts.
+
+## In place of the Rust host
+
+`peek install` over a Rust `peek` takes that install over: same executable,
+unit, service or task, firewall rule, config folder and log. With no flags it
+keeps the ones of the last install, read from the unit, the service or the
+task itself. Everything in the config folder stays: `token`, `host-id`,
+`local-secret`, `clients.json`, `plugins.json`, `providers.json`, `plugins/`
+and `plugin-data/`. Browsers stay paired and the machine keeps its place in
+their lists. Only open provider pages need loading again.
+
+| | Linux | Windows, service | Windows, logon task |
+|---|---|---|---|
+| executable | `$XDG_DATA_HOME/peek/peek` (`~/.local/share`) | `%ProgramFiles%\peek\peek.exe` | `%LOCALAPPDATA%\Programs\peek\peek.exe` |
+| config | `$XDG_CONFIG_HOME/peek` (`~/.config`) | `%ProgramData%\peek` | `%APPDATA%\peek` |
+| started by | `peek.service`, a user unit | service `peek` | task `peek` |
+
+On Windows, run the new `peek.exe install` from where it was downloaded. It
+keeps the kind that is installed: `--service` and `--task` choose one, and
+also keep the flags. The installer takes over the service's folders only if none but
+administrators could have written there. It then closes `%ProgramData%\peek`
+to everyone else, so unlike with the Rust host, `peek pair` and the other
+commands for the service need an elevated terminal.
+
+To go back, run `peek install` from a Rust build, or
+`peek update --channel stable` with a release that is published there.
+
+## Updates
+
+An installed host looks for a new version 30 seconds after it starts and
+every 6 hours, and a browser can ask it to update, as with the Rust host. All
+of that, and `peek update` with no `--channel`, uses the `blood` channel: the
+rolling GitHub prerelease tagged `blood`, at
+`https://github.com/peculiarnewbie/peek/releases/download/blood/`. It holds
+what a nightly does: `version.json`, `SHA256SUMS`, and `peek-win32-x64.exe`,
+`peek-linux-x64` and `peek-linux-arm64` as far as they are built. Each
+binary's `--version` must print `peek ` and the version in `version.json`, so
+change `VERSION` in `update.blood` for each one.
+
+`--channel stable` and `--channel next` install the Rust host's releases, which then
+follow their own channel. `PEEK_UPDATE_URL` (HTTPS, or a local test server)
+stands in for every channel, and `PEEK_UPDATE_TARGET` for the installed file.
 
 ## The files
 
@@ -176,7 +217,7 @@ package, which touches no socket here), `plugins` (catalogue, fetching, staging,
 ## Tests
 
 ```
-nice blood check && nice blood lint && nice blood test    # 188 tests
+nice blood check && nice blood lint && nice blood test    # 194 tests
 nice bun tests/start.ts [OLD_BINARY]  # ten interleaved starts per build
 nice bun tests/e2e.ts [PART...]       # serial, parts named at the end
 bun tests/ops.ts [PART...]    # install, tailscale, update (isolated fakes)
@@ -184,7 +225,7 @@ bun tests/features.ts         # IPv6, Brotli, cross-machine operations, plugin f
 bun tests/bandwidth.ts        # OpenH264 vs VP8 vs WebP vs JPEG (PEEK_TEST_VAAPI=1 for VA-API)
 bun tests/compare.ts          # beside target/release/peek, a minute
 python3 tests/twins.py        # vitals and power, beside Rust's
-bun ../../bench/plugin-dev.ts ./peek-blood  # plugin dev, the same test as Rust's
+bun ../../bench/plugin-dev.ts ./peek  # plugin dev, the same test as Rust's
 ```
 
 `e2e.ts` uses the real client in headless Chromium and a socket of its own,
@@ -248,21 +289,20 @@ on it. The times are from opening the page, over loopback, where bytes are free:
 
 ## Windows
 
-The Windows logon task and firewall rule are both named `peek-blood`.
-The task runs `%LOCALAPPDATA%\Programs\peek-blood\peek-blood.exe` at the
+The Windows logon task and firewall rule are both named `peek`.
+The task runs `%LOCALAPPDATA%\Programs\peek\peek.exe` at the
 user's highest available level with `--detach` and a log under
-`%APPDATA%\peek-blood`. Port 9320 is the default and 9182 is reserved for
-the Rust host. Give host flags after `install`. Reinstalling checks the
-saved flags against the task. Use `install --defaults` to discard them.
+`%APPDATA%\peek`. Give host flags after `install`. Reinstalling keeps the
+flags on the task's command line. Use `install --defaults` to discard them.
 Uninstall leaves the profile and log intact. If an install fails, what ran
 before is started again.
 
-On Windows, use `peek-blood install --service` to
-switch to the LocalSystem service, or `peek-blood install --task` to switch
+On Windows, use `peek install --service` to
+switch to the LocalSystem service, or `peek install --task` to switch
 back to logon. Use the same administrator account for elevation. With no
 new flags either switch preserves the saved flags. A bare install keeps
-the existing mode. The service runs from `%ProgramFiles%\peek-blood` and
-uses `%ProgramData%\peek-blood`. Only the token, host ID and paired browsers
+the existing mode. The service runs from `%ProgramFiles%\peek` and
+uses `%ProgramData%\peek`. Only the token, host ID and paired browsers
 follow a switch or an uninstall, and they move: no old copy is left behind
 for an unpaired browser to return with. Run management commands from an elevated terminal.
 
@@ -272,12 +312,6 @@ the Windows software SAS policy for services. Installation leaves policy
 alone. Providers and plugins also run as SYSTEM. Browser plugin installation
 defaults to off in service mode. Use only administrator-controlled programs
 and plugin directories. This experimental mode still needs live VM testing.
-
-The Windows updater requires a Blood build identifying itself as
-`peek-blood VERSION`. A Rust release cannot safely take over this task.
-Self-update, also in the service, is off unless `PEEK_UPDATE_URL` names a
-Blood release directory (HTTPS, or a local test server) containing
-`version.json`, `SHA256SUMS` and `peek-win32-x64.exe`.
 
 Build the static VP8 encoder once with `python scripts/win-codecs.py` before
 running Blood on Windows. [WINDOWS.md](WINDOWS.md) covers the tools,

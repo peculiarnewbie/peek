@@ -27,9 +27,11 @@ Assert-Order @('Stop-Service -Name $name', 'WaitForStatus', 'Identity $machine $
     'Register-ScheduledTask -TaskName', 'RemoveService', 'Start-ScheduledTask')
 # A lookup that finds nothing must not turn a finished uninstall into a failure.
 Assert-Order @('New-ScheduledTaskAction', 'exit 0', '$why = $_.Exception.Message')
+Assert-Order @('$svc.PathName -cne $p.live', 'Cannot verify service flags', 'Arguments -cne $p.live', 'Cannot verify saved flags')
 Assert-Order @('Cannot verify service flags', 'Cannot verify saved flags', 'Stop-Service -Name $name')
-Assert-Order @('CreateDirectory($path,$acl)', 'Plain $path', 'AreAccessRulesProtected', 'Unsafe permissions')
-Assert-Order @('"{0}" --service --log "{1}\peek-blood.log"', 'PathName=$bin', '-BinaryPathName $bin')
+# Unnamed sections would include the audit rules, which need a privilege more.
+Assert-Order @("'Access,Owner')", 'CreateDirectory($path,$acl)', 'Plain $path', 'AdminOnly', 'SetAccessControl($path,$acl)', 'AreAccessRulesProtected', 'Unsafe permissions')
+Assert-Order @('"{0}" --service --log "{1}\peek.log"', 'PathName=$bin', '-BinaryPathName $bin')
 if ($ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and
     $node.GetCommandName() -in 'Invoke-Expression','cmd','cmd.exe' }, $true)) { throw 'Unsafe evaluation' }
 
@@ -38,7 +40,27 @@ if ($ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAs
 function Get-Part($name) {
     $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
 }
-foreach ($part in 'Plain','FreshCopy','Identity','DropIdentity') { . ([scriptblock]::Create((Get-Part $part).Extent.Text)) }
+foreach ($part in 'Plain','AdminOnly','FreshCopy','Identity','DropIdentity') { . ([scriptblock]::Create((Get-Part $part).Extent.Text)) }
+# Folders an earlier host left are taken over only if none but administrators
+# could have put anything in them.
+$trusted = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+foreach ($case in @(
+    @($true, 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'),
+    # As Rust leaves %ProgramData%\peek, readable by who installed it.
+    @($true, 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1001)'),
+    # As a folder under Program Files inherits it.
+    @($true, "O:BAD:AI(A;ID;FA;;;$trusted)(A;CIIOID;GA;;;$trusted)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)(A;ID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)"),
+    # Made by a user, who may always change its rights.
+    @($false, 'O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'),
+    # As a new folder under ProgramData inherits it: users may add files.
+    @($false, 'O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;DCLCRPCR;;;BU)'),
+    @($false, 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;GW;;;BU)'),
+    @($false, 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;AU)')
+)) {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm($case[1])
+    if ((AdminOnly $acl) -ne $case[0]) { throw "AdminOnly is not $($case[0]) for $($case[1])" }
+}
 $root = Join-Path ([IO.Path]::GetTempPath()) "peek-plan-$PID"
 $a = "$root\profile"
 $b = "$root\machine"
@@ -84,4 +106,4 @@ Case $true $false $false $true $null $true 'Get-Service Unregister-ScheduledTask
 Case $true $false $false $true $null $null 'Get-Service Enable-ScheduledTask Start-ScheduledTask'
 Case $false $true $true $false @{LocalPort=1} $null 'Stop-Service Get-CimInstance Invoke-CimMethod Enable-ScheduledTask Start-ScheduledTask Remove-NetFirewallRule New-NetFirewallRule'
 Case $false $false $true $false $null $null 'Stop-Service Get-CimInstance Invoke-CimMethod'
-'ok: parsed installer, checked its order, identity moves and recovery without installing'
+'ok: parsed installer, checked its order, folder takeover, identity moves and recovery without installing'

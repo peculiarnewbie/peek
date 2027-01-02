@@ -5,9 +5,10 @@ try it in, and what to write down. A coding agent can follow it.
 
 ## Leave alone
 
-- The installed `peek` and its port 9182. Everything here uses port 9320
-  and a config folder of its own.
-- `peek-blood install`, `uninstall`, `update` and `pair`: they change the
+- The installed `peek` and its port 9182, which this host would take by
+  default. Everything here uses port 9320 and a config folder of its own:
+  always give both.
+- `peek install`, `uninstall`, `update` and `pair`: they change the
   real logon task, firewall rule, binary or Tailscale Serve. Ask first.
 - Mouse, keys, clipboard and Ctrl+Alt+Del act on the real desktop. Start
   with `--view-only`, and ask before running without it.
@@ -46,7 +47,7 @@ cd ..\experiments\blood-host
 bun scripts/embed.ts       # writes c\embedded_data.inc
 blood check
 blood test
-blood build peek.main -o peek-blood.exe --lto=thin
+blood build peek.main -o peek.exe --lto=thin
 ```
 
 If `build.py` does not work on Windows, note why and go on. The client is
@@ -68,9 +69,9 @@ No codec DLLs or separate installs are needed on the viewer or host.
 ## Run
 
 ```powershell
-$env:PEEK_CONFIG_DIR = Join-Path $env:TEMP "peek-blood-test"
+$env:PEEK_CONFIG_DIR = Join-Path $env:TEMP "peek-test"
 New-Item -ItemType Directory -Force $env:PEEK_CONFIG_DIR | Out-Null
-.\peek-blood.exe --view-only --no-clipboard --bind 127.0.0.1 --port 9320
+.\peek.exe --view-only --no-clipboard --bind 127.0.0.1 --port 9320
 ```
 
 Open the link it prints in a browser on the same machine. The token in

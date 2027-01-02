@@ -8,9 +8,9 @@ import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
 import { here, rig, isolateCli, sleep, until } from './rig';
 
-const bin = join(here, '../peek-blood');
+const bin = join(here, '../peek');
 await isolateCli();
-const blood = [bin];
+const blood = [bin, '--bind', '127.0.0.1'];
 
 let bad = 0;
 const check = (what: string, ok: boolean, detail: unknown = '') => {
@@ -270,7 +270,7 @@ console.log('4) Zero-flag standalone binary (embedded assets), Connection: close
 {
   const dir = mkdtempSync(join(tmpdir(), 'peek-feat-embed-'));
   // Run from /tmp with NO --client flag at all!
-  const proc = Bun.spawn([bin, '--view-only', '--no-clipboard', '--port', '9376'], {
+  const proc = Bun.spawn([bin, '--view-only', '--no-clipboard', '--bind', '127.0.0.1', '--port', '9376'], {
     cwd: tmpdir(),
     env: { ...process.env, PEEK_CONFIG_DIR: dir },
     stdout: 'ignore', stderr: 'ignore',

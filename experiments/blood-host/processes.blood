@@ -1,4 +1,4 @@
-/// Built-in processes provider (`peek-blood --provider processes`), matching
+/// Built-in processes provider (`peek --provider processes`), matching
 /// apps/processes/src/{lib,linux}.rs: live process list from /proc, card
 /// summary when CPU or memory is high, and pidfd-verified ending.
 namespace peek.processes

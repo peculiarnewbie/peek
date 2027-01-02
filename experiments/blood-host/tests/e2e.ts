@@ -1,4 +1,4 @@
-// peek-blood end to end: is what peek's own client draws, in headless
+// peek end to end: is what peek's own client draws, in headless
 // Chromium, what the screen shows, and does what a viewer does arrive?
 //
 //   bun tests/e2e.ts [part ...]     parts run serially
@@ -12,7 +12,7 @@ import { here, link, rig, root, sleep, until, view, AS_CLIENT, type Rig } from '
 
 const COPIES = 16, RECALLS = 32;
 const CDP = 9330;
-const blood = [join(here, '../peek-blood')];
+const blood = [join(here, '../peek'), '--bind', '127.0.0.1'];
 let failures = 0;
 type Check = (what: string, ok: boolean, detail?: unknown) => void;
 

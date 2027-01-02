@@ -103,24 +103,3 @@ done:
     CloseHandle(h);
     return (int32_t)error;
 }
-
-// Compare normalized paths without opening the Rust installation.
-int32_t peek_win_config_safe(const uint8_t *path, size_t len) {
-    wchar_t full[32768], root[32768];
-    wchar_t *w = wide(path, len);
-    if (!w) return 0;
-    DWORD n = GetFullPathNameW(w, 32768, full, NULL);
-    free(w);
-    if (!n || n >= 32768) return 0;
-    const wchar_t *bases[] = { L"APPDATA", L"PROGRAMDATA" };
-    for (int i = 0; i < 2; i++) {
-        DWORD r = GetEnvironmentVariableW(bases[i], root, 32768);
-        if (!r) continue;
-        if (r >= 32760) return 0;
-        while (r && root[r - 1] == L'\\') root[--r] = 0;
-        wcscat_s(root, 32768, L"\\peek");
-        r += 5;
-        if (!_wcsnicmp(full, root, r) && (!full[r] || full[r] == L'\\')) return 0;
-    }
-    return 1;
-}

@@ -1,4 +1,4 @@
-/// Built-in files provider (`peek-blood --provider files`), matching
+/// Built-in files provider (`peek --provider files`), matching
 /// apps/files/src/lib.rs: browse shared folders and offer files for download.
 /// Read-only; symlinks leading outside a shared folder and hidden files are
 /// refused.

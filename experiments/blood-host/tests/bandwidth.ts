@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { here, rig, root, sleep, until, view, AS_CLIENT } from './rig';
 
-const blood = [join(here, '../peek-blood'), '--client', join(root, 'client/dist')];
+const blood = [join(here, '../peek'), '--bind', '127.0.0.1', '--client', join(root, 'client/dist')];
 const COPIES = 16;
 const FMT_VIDEO = 4;
 

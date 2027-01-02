@@ -1,7 +1,7 @@
 // Spawn to first discovery response, including bwrap. Optional baseline binary.
 import {rig,here} from './rig';
 import {join} from 'node:path';
-const bins=[...Bun.argv.slice(2),join(here,'../peek-blood')];
+const bins=[...Bun.argv.slice(2),join(here,'../peek')];
 const times = bins.map(()=>[] as number[]);
 for(let i=0;i<10;i++) for(const [j,bin] of bins.entries()) {
   const r=await rig(19681,[bin,'--bind','127.0.0.1','--view-only','--no-clipboard']);

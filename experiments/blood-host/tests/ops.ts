@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { here, isolateCli, sleep, until } from './rig';
 
-const bloodBin = resolve(here, '../peek-blood');
+const bloodBin = resolve(here, '../peek');
 await isolateCli();
 const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
 const assetName = arch === 'aarch64' ? 'peek-linux-arm64' : 'peek-linux-x64';
@@ -16,7 +16,7 @@ const assetName = arch === 'aarch64' ? 'peek-linux-arm64' : 'peek-linux-x64';
 type Check = (what: string, ok: boolean, detail?: unknown) => void;
 
 function makeSandbox() {
-  const dir = mkdtempSync(join(tmpdir(), 'peek-blood-ops-'));
+  const dir = mkdtempSync(join(tmpdir(), 'peek-ops-'));
   const bin = join(dir, 'bin');
   const home = join(dir, 'home');
   const xdgConfig = join(dir, 'xdg-config');
@@ -117,8 +117,8 @@ function sha256(path: string) {
 async function testInstall(check: Check) {
   const s = makeSandbox();
   try {
-    const unitFile = join(s.xdgConfig, 'systemd/user/peek-blood.service');
-    const exeFile = join(s.xdgData, 'peek-blood/peek-blood');
+    const unitFile = join(s.xdgConfig, 'systemd/user/peek.service');
+    const exeFile = join(s.xdgData, 'peek/peek');
 
     // Uninstall when nothing is installed.
     const empty = await s.run(bloodBin, ['uninstall']);
@@ -137,7 +137,7 @@ async function testInstall(check: Check) {
     check('unit file written with flags', existsSync(unitFile) && readFileSync(unitFile, 'utf8').includes(`ExecStart=${exeFile} --view-only --port 9341 --web https://peek.example`), readFileSync(unitFile, 'utf8'));
     const calls = s.readLog(s.sysLog);
     check('systemctl daemon-reload, enable, restart called in order',
-      calls.length === 3 && calls[0] === '--user daemon-reload' && calls[1] === '--user enable peek-blood' && calls[2] === '--user restart peek-blood', calls);
+      calls.length === 3 && calls[0] === '--user daemon-reload' && calls[1] === '--user enable peek' && calls[2] === '--user restart peek', calls);
 
     // Re-install with no flags keeps previous flags.
     const reinst = await s.run(bloodBin, ['install']);
@@ -147,7 +147,19 @@ async function testInstall(check: Check) {
     const defs = await s.run(bloodBin, ['install', '--defaults']);
     check('install --defaults drops flags', defs.code === 0 && readFileSync(unitFile, 'utf8').includes(`ExecStart=${exeFile}\n`), { defs, unit: readFileSync(unitFile, 'utf8') });
 
-    // Uninstall with Tailscale Serve still pointing at peek-blood's port prints reminder.
+    // Installing over the Rust host: the unit its `peek install` wrote is
+    // taken over, its flags kept, and its config folder left as it is.
+    writeFileSync(exeFile, '#!/bin/sh\necho "peek 0.6.0"\n');
+    writeFileSync(unitFile, `# Written by \`peek install\`; run it again to change, \`peek uninstall\` to remove.\n[Unit]\nDescription=peek remote desktop host\n\n[Service]\nExecStart=${exeFile} --port 9341 --log "${s.dir}/a b.log"\nRestart=on-failure\n`);
+    const rustFiles = { token: 'rust-token\n', 'host-id': '0123456789abcdef\n', 'local-secret': 'ab\n', 'clients.json': '[]' };
+    for (const [name, text] of Object.entries(rustFiles)) writeFileSync(join(s.peekConfig, name), text);
+    const over = await s.run(bloodBin, ['install']);
+    check('install over the Rust host keeps its flags, pairings and identity',
+      over.code === 0 && sha256(exeFile) === sha256(bloodBin)
+      && readFileSync(unitFile, 'utf8').includes(`ExecStart=${exeFile} --port 9341 --log "${s.dir}/a b.log"\n`)
+      && Object.entries(rustFiles).every(([name, text]) => readFileSync(join(s.peekConfig, name), 'utf8') === text), { over, unit: readFileSync(unitFile, 'utf8') });
+
+    // Uninstall with Tailscale Serve still pointing at peek's port prints reminder.
     s.setTs({
       installed: true, up: true, dns: 'box.tail1.ts.net.',
       serve: { Web: { 'box.tail1.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:9341' } } } } },
@@ -157,7 +169,7 @@ async function testInstall(check: Check) {
       un.code === 0 && !existsSync(unitFile) && !existsSync(exeFile) && un.out.includes('tailscale serve --https=8443 off'), un);
     const allCalls = s.readLog(s.sysLog);
     check('uninstall disabled service and reloaded systemd',
-      allCalls.includes('--user disable --now peek-blood'), allCalls);
+      allCalls.includes('--user disable --now peek'), allCalls);
   } finally {
     s.cleanup();
   }
@@ -173,7 +185,7 @@ async function testTailscaleServe(check: Check) {
     check('--serve-port without Tailscale fails cleanly', noTs.code !== 0 && noTs.err.includes('Tailscale is not running'), noTs);
 
     // Start host with --web https://peek.example
-    host = Bun.spawn([bloodBin, '--view-only', '--port', String(port), '--web', 'https://peek.example'],
+    host = Bun.spawn([bloodBin, '--view-only', '--bind', '127.0.0.1', '--port', String(port), '--web', 'https://peek.example'],
       { env: s.env, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'host.log')) });
     const base = `http://127.0.0.1:${port}`;
     await until('host up', () => fetch(`${base}/.well-known/peek`));
@@ -229,7 +241,7 @@ async function testTailscaleServe(check: Check) {
     host = null;
     const port2 = 9352;
     s.setTs(null);
-    const pairHost = Bun.spawn([bloodBin, 'pair', '--view-only', '--port', String(port2)],
+    const pairHost = Bun.spawn([bloodBin, 'pair', '--view-only', '--bind', '127.0.0.1', '--port', String(port2)],
       { env: s.env, stdout: 'pipe', stderr: 'ignore' });
     try {
       let pairOut = '';
@@ -255,17 +267,17 @@ async function testUpdateAndRestart(check: Check) {
   try {
     // --version flag
     const ver = await s.run(bloodBin, ['--version']);
-    check('--version prints peek-blood 0.1.0-blood', ver.code === 0 && ver.out.trim() === 'peek-blood 0.1.0-blood', ver);
+    check('--version prints peek 0.6.0-blood.1', ver.code === 0 && ver.out.trim() === 'peek 0.6.0-blood.1', ver);
 
     // Prepare mock release artifacts: v2.0.0 wrapper script (for CLI offline tests)
-    // and a real v9.9.9 wrapper script that prints `peek-blood 9.9.9` on --version
-    // and execs the real peek-blood binary for everything else (so live execve restart works!).
+    // and a real v9.9.9 wrapper script that prints `peek 9.9.9` on --version
+    // and execs the real peek binary for everything else (so live execve restart works!).
     const fakeV1 = join(s.dir, 'fake-v1');
     const fakeV2 = join(s.dir, 'fake-v2');
     const fakeBadVer = join(s.dir, 'fake-badver');
-    writeFileSync(fakeV1, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek-blood 1.0.0"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
-    writeFileSync(fakeV2, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek-blood 2.0.0"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
-    writeFileSync(fakeBadVer, `#!/bin/sh\necho "peek-blood wrong"\n`);
+    writeFileSync(fakeV1, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek 1.0.0"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
+    writeFileSync(fakeV2, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek 2.0.0"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
+    writeFileSync(fakeBadVer, `#!/bin/sh\necho "peek wrong"\n`);
     chmodSync(fakeV1, 0o755);
     chmodSync(fakeV2, 0o755);
     chmodSync(fakeBadVer, 0o755);
@@ -300,16 +312,8 @@ async function testUpdateAndRestart(check: Check) {
     chmodSync(targetFile, 0o755);
     const updEnv = { PEEK_UPDATE_URL: updateUrl, PEEK_UPDATE_TARGET: targetFile };
 
-    // Without PEEK_UPDATE_URL there is no feed: nothing is fetched or changed.
-    for (const args of [['--check'], ['--no-restart'], ['--channel', 'stable', '--no-restart']]) {
-      const off = await s.run(bloodBin, ['update', ...args], { PEEK_UPDATE_TARGET: targetFile });
-      check(`update ${args.join(' ')} without a feed is disabled`,
-        off.code !== 0 && off.err.includes('self-update is disabled in peek-blood')
-        && readFileSync(targetFile, 'utf8').includes('1.0.0') && !existsSync(`${targetFile}.prev`), off);
-    }
-
     const chk = await s.run(bloodBin, ['update', '--check'], updEnv);
-    check('update --check reports installed and channel version', chk.code === 0 && chk.out.includes('installed: 1.0.0; next: 2.0.0'), chk);
+    check('update --check reports installed and channel version', chk.code === 0 && chk.out.includes('installed: 1.0.0; blood: 2.0.0'), chk);
 
     // Mismatched checksum refused, target untouched.
     servedSumOverride = '0'.repeat(64);
@@ -334,48 +338,39 @@ async function testUpdateAndRestart(check: Check) {
     check('second update sees target is already latest', again.code === 0 && again.out.includes('already the latest'), again);
 
     const rb1 = await s.run(bloodBin, ['update', '--rollback', '--no-restart'], { PEEK_UPDATE_TARGET: targetFile });
-    check('rollback restores previous version without a feed', rb1.code === 0 && readFileSync(targetFile, 'utf8').includes('1.0.0'), rb1);
+    check('rollback restores previous version without the release server', rb1.code === 0 && readFileSync(targetFile, 'utf8').includes('1.0.0'), rb1);
 
     const rb2 = await s.run(bloodBin, ['update', '--rollback', '--no-restart'], updEnv);
     check('second rollback swaps back to 2.0.0', rb2.code === 0 && readFileSync(targetFile, 'utf8').includes('2.0.0'), rb2);
 
     // Live self-update & in-place execve restart on an installed binary!
     const livePort = 9353;
-    const installedExe = join(s.xdgData, 'peek-blood/peek-blood');
-    mkdirSync(join(s.xdgData, 'peek-blood'), { recursive: true });
+    const installedExe = join(s.xdgData, 'peek/peek');
+    mkdirSync(join(s.xdgData, 'peek'), { recursive: true });
     copyFileSync(bloodBin, installedExe);
     chmodSync(installedExe, 0o755);
 
     // Prepare a real ELF copy of bloodBin (Wait: let's also test with a wrapper that prints 9.9.9
     // AND delegates to bloodBin so `--version` matches 9.9.9 AND `execve` brings the server back up!).
     const fakeV9 = join(s.dir, 'fake-v9');
-    writeFileSync(fakeV9, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek-blood 9.9.9"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
+    writeFileSync(fakeV9, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "peek 9.9.9"; exit 0; fi\nexec "${bloodBin}" "$@"\n`);
     chmodSync(fakeV9, 0o755);
     servedVersion = '9.9.9';
     servedFile = fakeV9;
 
-    // An installed host without a feed: no check offered, and updating refused.
-    const offPort = 9354;
-    host = Bun.spawn([installedExe, '--view-only', '--port', String(offPort)],
-      { env: s.env, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'off.log')) });
-    await until('host without a feed up', () => fetch(`http://127.0.0.1:${offPort}/.well-known/peek`));
-    const aboutOff: any = await (await fetch(`http://127.0.0.1:${offPort}/.well-known/peek`)).json();
-    check('without a feed discovery offers no update check', aboutOff.update_check === false && aboutOff.update === null, aboutOff);
-    const offSecret = readFileSync(join(s.peekConfig, 'local-secret'), 'utf8').trim();
-    for (const body of [{ check: true }, {}]) {
-      const r = await fetch(`http://127.0.0.1:${offPort}/api/update`, {
-        method: 'POST', headers: { Authorization: `Bearer ${offSecret}` }, body: JSON.stringify(body),
-      });
-      const said: any = await r.json();
-      check(`/api/update ${JSON.stringify(body)} without a feed is disabled`,
-        r.status === 409 && String(said.why).includes('self-update is disabled in peek-blood'), said);
-    }
-    const offUpd = await s.run(bloodBin, ['update', '--port', String(offPort)]);
-    check('live update without a feed is refused', offUpd.code !== 0 && offUpd.err.includes('self-update is disabled in peek-blood'), offUpd);
+    // A host that is not the installed file offers the check but updates nothing.
+    const loosePort = 9354;
+    host = Bun.spawn([bloodBin, '--view-only', '--bind', '127.0.0.1', '--port', String(loosePort)],
+      { env: { ...s.env, PEEK_UPDATE_URL: updateUrl }, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'loose.log')) });
+    await until('host that is not installed up', () => fetch(`http://127.0.0.1:${loosePort}/.well-known/peek`));
+    const aboutLoose: any = await (await fetch(`http://127.0.0.1:${loosePort}/.well-known/peek`)).json();
+    check('discovery offers the update check', aboutLoose.update_check === true && aboutLoose.update === null, aboutLoose);
+    const looseUpd = await s.run(bloodBin, ['update', '--port', String(loosePort)], { PEEK_UPDATE_URL: updateUrl });
+    check('a host that is not installed refuses to update itself', looseUpd.code !== 0 && looseUpd.err.includes('does not run from its installed file'), looseUpd);
     host.kill();
     await host.exited;
 
-    host = Bun.spawn([installedExe, '--view-only', '--port', String(livePort)],
+    host = Bun.spawn([installedExe, '--view-only', '--bind', '127.0.0.1', '--port', String(livePort)],
       { env: { ...s.env, PEEK_UPDATE_URL: updateUrl }, stdout: 'ignore', stderr: Bun.file(join(s.dir, 'live.log')) });
     const base = `http://127.0.0.1:${livePort}`;
     await until('live host up', () => fetch(`${base}/.well-known/peek`));
@@ -400,7 +395,7 @@ async function testUpdateAndRestart(check: Check) {
     // Live restart via CLI preserves PID and yields a new instance id!
     const pidBefore = host.pid;
     const rst = await s.run(bloodBin, ['restart', '--port', String(livePort)]);
-    check('peek-blood restart succeeds', rst.code === 0 && rst.out.includes('restarting'), rst);
+    check('peek restart succeeds', rst.code === 0 && rst.out.includes('restarting'), rst);
     const about2: any = await until('restarted instance', async () => {
       const r = await fetch(`${base}/.well-known/peek`);
       const j: any = await r.json();
@@ -410,7 +405,7 @@ async function testUpdateAndRestart(check: Check) {
 
     // Live self-update via CLI updates installedExe to v9.9.9 and restarts in-place!
     const liveUpd = await s.run(bloodBin, ['update', '--port', String(livePort)], { PEEK_UPDATE_URL: updateUrl });
-    check('live update asks running host and succeeds', liveUpd.code === 0 && liveUpd.out.includes('updated from 0.1.0-blood to 9.9.9'), liveUpd);
+    check('live update asks running host and succeeds', liveUpd.code === 0 && liveUpd.out.includes('updated from 0.6.0-blood.1 to 9.9.9'), liveUpd);
     const about3: any = await until('updated instance', async () => {
       const r = await fetch(`${base}/.well-known/peek`);
       const j: any = await r.json();

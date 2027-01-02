@@ -7,7 +7,7 @@
 import json, os, re, socket, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BLOOD = os.path.join(HERE, '../peek-blood')
+BLOOD = os.path.join(HERE, '../peek')
 RUST = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '../../../target/release/peek')
 MAC, OTHER = '0a:1b:2c:3d:4e:5f', '0a:1b:2c:3d:4e:60'
 

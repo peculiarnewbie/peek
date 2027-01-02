@@ -1,5 +1,8 @@
-/// `peek-blood`: peek's host, as an experiment in Blood. See README.md.
+/// `peek`: peek's host, as an experiment in Blood. See README.md.
 namespace peek
+
+/// The installed host's. Test hosts take another.
+const DEFAULT_PORT: u16 = 9182
 
 const STABLE_WEB: str = "https://peek.peculiarnewbie.com"
 const NEXT_WEB: str = "https://next.peek.peculiarnewbie.com"
@@ -9,42 +12,43 @@ fn default_web(channel: str) -> Vec<str> {
     if channel == "next" { [NEXT_WEB, STABLE_WEB, DEV_WEB] } else { [STABLE_WEB, NEXT_WEB] }
 }
 
-const HELP: str = "peek-blood: serve this machine's screen to a browser
+const HELP: str = "peek: serve this machine's screen to a browser
 
-  peek-blood                            serve
-  peek-blood pair [--serve-port PORT]   make a one-time code for another browser
-  peek-blood clients                    list the paired browsers
-  peek-blood logs [-f] [-n LINES]       show recent log lines, optionally following
-  peek-blood unpair ID                  disconnect one for good
-  peek-blood install [--defaults] [FLAGS...]
-                                        start peek-blood in the background at logon
-  peek-blood uninstall                  undo `peek-blood install`
-  peek-blood update [--channel stable|next] [--check] [--no-restart] [--rollback]
-                                        update from PEEK_UPDATE_URL (there is no default
-                                        release feed yet), or go back
-  peek-blood restart                    restart the running peek-blood
-  peek-blood plugin init NAME [--dir FOLDER] [--lang js|ts|py]
+  peek                                  serve
+  peek pair [--serve-port PORT]         make a one-time code for another browser
+  peek clients                          list the paired browsers
+  peek logs [-f] [-n LINES]             show recent log lines, optionally following
+  peek unpair ID                        disconnect one for good
+  peek install [--defaults] [FLAGS...]
+                                        start peek in the background at logon
+  peek uninstall                        undo `peek install`
+  peek update [--channel blood|stable|next] [--check] [--no-restart] [--rollback]
+                                        update from the blood channel, or go back; stable
+                                        and next are the Rust host's releases
+  peek restart                          restart the running peek
+  peek plugin init NAME [--dir FOLDER] [--lang js|ts|py]
                                         create a sample plugin with local SDKs
-  peek-blood plugin check [FOLDER] [--about FILE] [--json]
+  peek plugin check [FOLDER] [--about FILE] [--json]
                                         check a local plugin without running it
-  peek-blood plugin dev [FOLDER] [--view-only]
+  peek plugin dev [FOLDER] [--view-only]
                                         run one trusted plugin with a live preview
                                         on 127.0.0.1, and reload it on edits
-  peek-blood plugin list                what runs beside the screen, on and off
-  peek-blood plugin on|off NAME         start or stop one
-  peek-blood plugin add SOURCE          install a plugin from a folder, git URL or npm
-  peek-blood plugin update NAME [SOURCE]  use the saved source or a new one
-  peek-blood plugin link FOLDER         run a plugin from its folder
-  peek-blood plugin remove NAME [--purge]  keep data unless --purge is given
-  peek-blood plugin remote-install on|off
+  peek plugin list                      what runs beside the screen, on and off
+  peek plugin on|off NAME               start or stop one
+  peek plugin add SOURCE                install a plugin from a folder, git URL or npm
+  peek plugin update NAME [SOURCE]      use the saved source or a new one
+  peek plugin link FOLDER               run a plugin from its folder
+  peek plugin remove NAME [--purge]     keep data unless --purge is given
+  peek plugin remote-install on|off
                                         allow or forbid browser plugin installs
-  peek-blood provider add NAME -- COMMAND...
+  peek provider add NAME -- COMMAND...
                                         run a program as a provider
-  peek-blood provider remove NAME
-  peek-blood provider list              list added commands
+  peek provider remove NAME
+  peek provider list                    list added commands
 
-  --bind ADDRESS   where to listen (127.0.0.1)
-  --port PORT      (9320; `plugin dev` takes any that is free)
+  --bind ADDRESS   where to listen (0.0.0.0; only private and Tailscale
+                   addresses may connect)
+  --port PORT      (9182; `plugin dev` takes any that is free)
   --fps FPS        maximum capture rate, 1 to 240 (60)
   --client DIR     override the embedded browser client
   --web ORIGIN     hosted client origin (repeatable; \"none\" for none)
@@ -56,15 +60,15 @@ const HELP: str = "peek-blood: serve this machine's screen to a browser
   --version, -V    print the version
   --help
 
-Commands reach the running peek-blood by --bind and --port."
+Commands reach the running peek by --bind and --port."
 
 enum Error {
     Usage { why: str }
 }
 
 struct Flags {
-    ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
-    port: u16 = 9320
+    ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    port: u16 = DEFAULT_PORT
     fps: u64 = 60
     verbose: bool = false
     service: bool = false
@@ -265,14 +269,14 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
             }
             if name == "--channel" || name.starts_with("--channel=") {
                 let val = if name == "--channel" {
-                    if i >= args.len() { return wrong("--channel needs stable or next")? }
+                    if i >= args.len() { return wrong("--channel needs blood, stable or next")? }
                     let v = args[i].clone()
                     i += 1
                     v
                 } else {
                     name[10..].clone()
                 }
-                if val != "stable" && val != "next" { return wrong("--channel takes stable or next")? }
+                if !peek.update.is_channel(val) { return wrong("--channel takes blood, stable or next")? }
                 f.channel = .Some(val)
                 continue
             }
@@ -346,7 +350,6 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
     if f.purge && f.words.len() != 2 { return wrong("plugin remove --purge needs one name")? }
     // Any free one: only a preview says which it got.
     if f.port == 0 && f.command != "plugin" { return wrong("0 is not a port")? }
-    if std.os.target() is .Windows && f.port == 9182 { return wrong("port 9182 is reserved for the Rust host")? }
     if f.service && (f.task || f.detach || (f.command != "" && f.command != "install")) { return wrong("invalid --service combination")? }
     if f.provider_page != "" && f.command != "--provider" { return wrong("--provider-page requires --provider")? }
     if f.detach && f.command != "" { return wrong("--detach accepts host flags only")? }
@@ -357,15 +360,15 @@ fn flags(args: Vec<str>) -> Flags fails { Error } {
     f
 }
 
-/// Validate flags meant for a background installed peek-blood.
+/// Validate flags meant for a background installed peek.
 fn check_service_args(args: Vec<str>) -> Result<(u16, bool, bool), str> {
     match try flags(args) {
-        .Err(Error.Usage { why }) => .Err("not a valid flag for peek-blood: $why"),
+        .Err(Error.Usage { why }) => .Err("not a valid flag for peek: $why"),
         .Ok(parsed) => {
-            if parsed.command != "" { return .Err("`peek-blood install` takes flags for peek-blood, not another command") }
-            if parsed.help || parsed.version { return .Err("`peek-blood install` does not take --help or --version") }
+            if parsed.command != "" { return .Err("`peek install` takes flags for peek, not another command") }
+            if parsed.help || parsed.version { return .Err("`peek install` does not take --help or --version") }
             if std.os.target() is .Windows {
-                if parsed.service || parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek-blood install") }
+                if parsed.service || parsed.detach || parsed.log.len() > 0 { return .Err("--detach and --log are set by peek install") }
             }
             .Ok((parsed.port, parsed.no_token, parsed.client_set))
         },
@@ -381,22 +384,25 @@ fn socket_path() -> str needs { std.sys.Env } {
     "$dir/$display"
 }
 
-/// Where the token and the paired browsers are kept, readable only by this user.
+/// Where the token, the paired browsers and the plugins are kept, the same
+/// folders as the Rust host's. Readable only by this user.
 fn config_dir() -> str needs { std.sys.Env, peek.win.Win } {
     if std.os.target() is .Windows && peek.win.Win.is_system() != 0 {
         let pd = std.sys.Env.var("PROGRAMDATA") ?? "C:\\ProgramData"
-        return "$pd\\peek-blood"
+        return "$pd\\peek"
     }
     if std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(d) && d.len() > 0 { return d }
     if std.os.target() is .Windows {
         if peek.win.Win.has_service() == 1 && peek.win.Win.is_elevated() != 0 {
             let pd = std.sys.Env.var("PROGRAMDATA") ?? "C:\\ProgramData"
-            return "$pd\\peek-blood"
+            return "$pd\\peek"
         }
         let ad = std.sys.Env.var("APPDATA") ?? "."
-        return "$ad\\peek-blood"
+        return "$ad\\peek"
     }
-    "${std.sys.Env.var("HOME") ?? "."}/.config/peek-blood"
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base == "" { base = "${std.sys.Env.var("HOME") ?? "."}/.config" }
+    "$base/peek"
 }
 
 // Do not change the ACL of an existing caller-supplied parent directory.
@@ -405,7 +411,7 @@ fn prepare_private(dir: str) needs { std.sys.Env, std.sys.Fs, peek.win.Win } fai
     let custom = (std.sys.Env.var("PEEK_CONFIG_DIR") ?? "") != ""
     let existed = std.sys.Fs.exists(dir)?
     std.sys.Fs.make_dir_all(dir)?
-    let stage = "$dir/.peek-blood-private"
+    let stage = "$dir/.peek-private"
     if peek.win.Win.is_system() == 0 && (!custom || !existed) {
         let code = peek.win.Win.restrict_path(dir, 1)
         if code != 0 { return wrong("cannot protect $dir (Windows error $code)")? }
@@ -513,7 +519,7 @@ fn start(f: Flags, raw_args: Vec<str>, pair_here: bool) needs { std.sys.Host, st
     plugs.service = f.service
     plugs.clear_staging()
     if std.os.target() is .Windows {
-        plugs.self_exe = peek.win.self_exe_path() ?? "peek-blood.exe"
+        plugs.self_exe = peek.win.self_exe_path() ?? "peek.exe"
     }
     let s = peek.server.Server {
         config: peek.server.Config {
@@ -598,14 +604,14 @@ fn host_running(f: Flags) -> bool needs { std.sys.Net } {
     }
 }
 
-/// Ask the peek-blood running here, which shares the config folder.
+/// Ask the peek running here, which shares the config folder.
 fn ask(f: Flags, method: str, path: str, body: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, peek.win.Win } fails { Error, std.sys.IoError, std.Malformed } {
     let secret = std.sys.Fs.read_text("${config_dir()}/local-secret")?.trim().clone()
     let ip = local_ip(f.ip)
-    let sock = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, f.port), .None) ?? return wrong("no peek-blood answers at ${peek.http.host_url(ip)}:${f.port}")?
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, f.port), .None) ?? return wrong("no peek answers at ${peek.http.host_url(ip)}:${f.port}")?
     let answer = try exchange(sock, "$method $path HTTP/1.1\r\nHost: peek\r\nAuthorization: Bearer $secret\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
     std.sys.Net.close_quiet(move sock)
-    let got = answer.ok() ?? return wrong("peek-blood closed the connection")?
+    let got = answer.ok() ?? return wrong("peek closed the connection")?
     got.clone()
 }
 
@@ -626,7 +632,7 @@ fn exchange(sock: std.os.Fd, request: str) -> (str, str) needs { std.sys.Net } f
     fail std.sys.IoError { kind: .UnexpectedEof, path: "" }
 }
 
-/// Print a pairing offer from `/api/pair-code` (or an in-process `peek-blood pair`).
+/// Print a pairing offer from `/api/pair-code` (or an in-process `peek pair`).
 fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio } fails { Error, std.json.Bad } {
     let m = std.json.Cursor.new(body)
     let err = m.str_or("error", "")?
@@ -647,8 +653,8 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
     let primary = if link.len() > 0 { link.clone() } else if own.len() > 0 { own.clone() } else if lan.len() > 0 { lan[0].clone() } else { "" }
     if own.len() == 0 {
         if serve_unset {
-            print("Tailscale Serve is not forwarding to this peek-blood yet, so this pairs a browser on this network with $name's own page.")
-            print("Run `peek-blood pair` with the same --bind/--port flags as peek-blood to set up Tailscale Serve for the hosted client.\n")
+            print("Tailscale Serve is not forwarding to this peek yet, so this pairs a browser on this network with $name's own page.")
+            print("Run `peek pair` with the same --bind/--port flags as peek to set up Tailscale Serve for the hosted client.\n")
         }
     }
     if primary.len() > 0 {
@@ -668,7 +674,7 @@ fn print_offer(body: str, ip: std.sys.IpAddr, port: u16) needs { std.sys.Stdio }
     } else {
         print("The code is $code. It works once, within 5 minutes.")
         if peek.http.is_loopback(ip) {
-            print("This peek-blood listens on ${ip.text()} only: open http://${peek.http.host_url(ip)}:$port/#code=$code in a browser here.")
+            print("This peek listens on ${ip.text()} only: open http://${peek.http.host_url(ip)}:$port/#code=$code in a browser here.")
         }
     }
 }
@@ -681,7 +687,7 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
         let dest = if f.init_dir.is_empty() { name } else { f.init_dir }
         if peek.plugins.scaffold(name, dest, f.lang) is .Err(why) { return wrong(why)? }
         print("Created $name in $dest.")
-        print("Preview it with `peek-blood plugin dev \"$dest\"`.")
+        print("Preview it with `peek plugin dev \"$dest\"`.")
         return
     }
     let dir = config_dir()
@@ -740,7 +746,7 @@ fn plugin_command(f: Flags) needs { std.sys.Host, std.os.Libc, peek.sys.C, peek.
     }
     let told: Option<(str, str)> = try ask(f, "POST", "/api/plugins/reload", "")
     if why.len() > 0 { return wrong(why)? }
-    print(if told is .Some(t) && t.0 == "204" { "The running peek-blood has it now." } else { "peek-blood reads this when it starts." })
+    print(if told is .Some(t) && t.0 == "204" { "The running peek has it now." } else { "peek reads this when it starts." })
 }
 
 /// Be one of our own providers, for the host that started this.
@@ -770,7 +776,7 @@ fn install_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
         service_flags.push("${f.port}")
     }
     if f.defaults && service_flags.len() > 0 {
-        return wrong("--defaults starts peek-blood with no flags, so it takes no others")?
+        return wrong("--defaults starts peek with no flags, so it takes no others")?
     }
     if service_flags.len() == 0 && !f.defaults {
         if peek.install.install(mode, .None, { list => check_service_args(list) }) is .Err(e) { return wrong(e)? }
@@ -782,7 +788,7 @@ fn install_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 
 fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.os.Libc, peek.sys.C, peek.win.Win } fails { Error, std.sys.IoError, std.Malformed } {
     if std.os.target() is .Windows && f.restart_service {
-        if peek.win.Win.service_restart() == 0 { return wrong("could not restart the peek-blood service")? }
+        if peek.win.Win.service_restart() == 0 { return wrong("could not restart the peek service")? }
         return
     }
     if f.check {
@@ -794,7 +800,7 @@ fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sy
         if peek.update.run_here(f.channel, f.rollback) is .Err(e) { return wrong(e)? }
         return
     }
-    print("asking the running peek-blood to ${if f.rollback { "go back to its previous version" } else { "update itself" }}")
+    print("asking the running peek to ${if f.rollback { "go back to its previous version" } else { "update itself" }}")
     let w = std.json.Writer.new()
     w.begin_object()
     match f.channel {
@@ -805,7 +811,7 @@ fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sy
     w.end_object()
     let (status, reply) = ask(f, "POST", "/api/update", w.finish())?
     if status == "404" {
-        print("the running peek-blood cannot update itself; replacing the installed file instead")
+        print("the running peek cannot update itself; replacing the installed file instead")
         if peek.update.run_here(f.channel, f.rollback) is .Err(e) { return wrong(e)? }
         return
     }
@@ -813,14 +819,14 @@ fn update_command(f: Flags) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sy
     let t = (try c.str_or("t", "")).ok() ?? ""
     if status == "200" && t == "current" {
         let ver = (try c.str_or("version", "?")).ok() ?? "?"
-        print("peek-blood $ver is already the latest")
+        print("peek $ver is already the latest")
     } else if status == "200" && t == "updated" {
         let from = (try c.str_or("from", "?")).ok() ?? "?"
         let to = (try c.str_or("to", "?")).ok() ?? "?"
-        print("updated from $from to $to; peek-blood is restarting on it. peek-blood update --rollback goes back")
+        print("updated from $from to $to; peek is restarting on it. peek update --rollback goes back")
     } else {
         let why = (try c.str_or("why", "")).ok() ?? ""
-        return wrong(if why.len() > 0 { why } else { "the running peek-blood answered $status" })?
+        return wrong(if why.len() > 0 { why } else { "the running peek answered $status" })?
     }
 }
 
@@ -859,8 +865,8 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
         let limit = f.lines
         loop {
             let (status, body) = ask(f, "GET", "/api/logs?after=$after&limit=$limit", "")?
-            if status == "404" { return wrong("the running peek-blood is too old for logs")? }
-            if status != "200" { return wrong("cannot read logs: the running peek-blood answered $status")? }
+            if status == "404" { return wrong("the running peek is too old for logs")? }
+            if status != "200" { return wrong("cannot read logs: the running peek answered $status")? }
             let reply = std.json.Cursor.new(body)
             let lines = reply.field("lines")?
             while lines.next_elem()? is .Some(line) { print(line.as_str()?) }
@@ -887,32 +893,32 @@ fn command(f: Flags, raw_args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, 
             let seen = client_time(c.u64_or("last_seen", 0)?)
             print("${c.str_or("id", "")?}  $label  paired $paired  last seen $seen")
         }
-        if !any { print("No browsers are paired. `peek-blood pair` pairs one.") }
+        if !any { print("No browsers are paired. `peek pair` pairs one.") }
     } else if f.command == "unpair" {
         let (status, _) = ask(f, "POST", "/api/clients/revoke", f.id)?
-        if status != "204" { return wrong("no paired browser has the id ${f.id} (see `peek-blood clients`)")? }
+        if status != "204" { return wrong("no paired browser has the id ${f.id} (see `peek clients`)")? }
         print("Unpaired ${f.id}.")
     } else if f.command == "install" {
         install_command(f)?
     } else if f.command == "uninstall" {
         match peek.install.uninstall() {
             .Err(e) => return wrong(e)?,
-            .Ok(removed) => if !removed { print("peek-blood was not installed here, so there was nothing to remove.") },
+            .Ok(removed) => if !removed { print("peek was not installed here, so there was nothing to remove.") },
         }
         peek.tailscale.serve_left(f.ip, f.port)
     } else if f.command == "update" {
         update_command(f)?
     } else if f.command == "restart" {
-        if !host_running(f) { return wrong("peek-blood is not running on port ${f.port}. Start it first.")? }
+        if !host_running(f) { return wrong("peek is not running on port ${f.port}. Start it first.")? }
         let (status, body) = ask(f, "POST", "/api/restart", "{}")?
-        if status == "404" { return wrong("the running peek-blood does not support restart")? }
+        if status == "404" { return wrong("the running peek does not support restart")? }
         let c = std.json.Cursor.new(body)
         let t = (try c.str_or("t", "")).ok() ?? ""
         if status == "200" && t == "restarting" {
-            print("peek-blood is restarting.")
+            print("peek is restarting.")
         } else {
             let why = (try c.str_or("why", "")).ok() ?? ""
-            return wrong(if why.len() > 0 { why } else { "the running peek-blood answered $status" })?
+            return wrong(if why.len() > 0 { why } else { "the running peek answered $status" })?
         }
     }
 }
@@ -921,9 +927,6 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, peek.sys.C, peek.win.Win, peek.video.Codec, std.tasks.PoolTasks } {
         try {
             let raw_args = std.os.args()
-            if std.os.target() is .Windows && std.sys.Env.var("PEEK_CONFIG_DIR") is .Some(dir) && dir != "" {
-                if peek.win.Win.config_safe(dir) == 0 { return wrong("choose a separate Blood config directory")? }
-            }
             if std.os.target() is .Windows {
                 if raw_args.len() == 2 && raw_args[0] == "--blood-update-worker" { return peek.update.worker(raw_args[1]) }
                 peek.win.Win.wait_previous()
@@ -942,7 +945,9 @@ pub fn main() -> u8 {
             if f.command == "plugin" && f.words.len() > 0 && f.words[0] == "dev" && !f.help && !f.version {
                 if f.words.len() > 2 { return wrong("plugin dev takes one folder")? }
                 let dir = if f.words.len() == 2 { f.words[1] } else { "." }
-                if peek.server.plugin_dev(dir, if f.port_set { f.port } else { 0 }, f.view_only) is .Err(why) {
+                // The installed host's port is never the preview's, as in Rust.
+                let port = if f.port == DEFAULT_PORT { 0u16 } else { f.port }
+                if peek.server.plugin_dev(dir, port, f.view_only) is .Err(why) {
                     std.sys.Stdio.eprintln("peek: $why")
                     return 1
                 }
@@ -952,7 +957,7 @@ pub fn main() -> u8 {
                 let exe = peek.win.self_exe_path() ?? return wrong("cannot find the running executable")?
                 let words: Vec<str> = [exe]
                 for i in 0..raw_args.len() { if i != f.detach_at { words.push(raw_args[i].clone()) } }
-                if peek.win.Win.spawn_detached(peek.win.format_cmdline(words)) == 0 { return wrong("cannot start hidden peek-blood")? }
+                if peek.win.Win.spawn_detached(peek.win.format_cmdline(words)) == 0 { return wrong("cannot start hidden peek")? }
                 return 0
             }
             if f.command == "--provider" {
@@ -971,7 +976,7 @@ pub fn main() -> u8 {
                 // Ends when the host does.
                 return (try provide_one(if f.words.len() > 0 { f.words[0] } else { "" })).ok() ?? 0
             }
-            if f.version { print("peek-blood ${peek.update.VERSION}") }
+            if f.version { print("peek ${peek.update.VERSION}") }
             else if f.help {
                 print(HELP)
                 if std.os.target() is .Windows {
@@ -1007,6 +1012,9 @@ test "flags are read, and wrong ones refused" {
     let f6 = flags(["--bind", "::1", "--port", "9322"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
     assert f6.port == 9322 && f6.ip == .V6(std.sys.Ipv6Addr.LOCALHOST) && f6.bind_set
     assert f.view_only
+    // As the Rust host: a bare install keeps answering where it did.
+    assert (try flags([])) is .Ok(d) && d.port == 9182 && peek.http.is_unspecified(d.ip) && !d.port_set && !d.bind_set
+    assert (try flags(["--port", "9182"])) is .Ok(d) && d.port == 9182
     assert !(flags([]) ?? Flags { web: [], words: [], program: [], install_args: [], view_only: true }).view_only
     let g = flags(["unpair", "ab12", "--port", "9", "--web", "https://a.example", "--no-clipboard"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
     assert g.command == "unpair" && g.id == "ab12" && g.port == 9 && g.web == ["https://a.example"] && !g.clipboard
@@ -1021,7 +1029,7 @@ test "flags are read, and wrong ones refused" {
     let up = flags(["update", "--channel", "stable", "--check", "--no-restart"]) ?? Flags { web: [], words: [], program: [], install_args: [] }
     assert up.command == "update" && up.channel == .Some("stable") && up.check && up.no_restart && !up.rollback
     assert check_service_args(["--view-only", "--port", "9321"]) == .Ok((9321, false, false))
-    assert check_service_args([]) == .Ok((9320, false, false))
+    assert check_service_args([]) == .Ok((9182, false, false))
     // However it is written, the service installer sees that it is there.
     assert check_service_args(["--client=D:\\a b"]) is .Ok(v) && v.2
     assert check_service_args(["--client", "D:\\a b"]) is .Ok(v) && v.2
@@ -1031,6 +1039,7 @@ test "flags are read, and wrong ones refused" {
     assert (try flags(["--port"])) is .Err(_) && (try flags(["--port", "70000"])) is .Err(_) && (try flags(["--veiw-only"])) is .Err(_)
     assert (try flags(["pair", "--serve-port", "8080"])) is .Err(_)
     assert (try flags(["update", "--channel", "beta"])) is .Err(_)
+    assert (try flags(["update", "--channel=blood"])) is .Ok(b) && b.channel == .Some("blood")
     assert (try flags(["update", "--rollback", "--channel", "next"])) is .Err(_)
     assert (try flags(["--web", "http://evil.example"])) is .Err(_)
 }
@@ -1076,6 +1085,19 @@ test "purge applies only to a single plugin remove" {
     assert (try flags(["plugin", "remove", "a", "b", "--purge"])) is .Err(_)
 }
 
+test "the config folder is the Rust host's, unless PEEK_CONFIG_DIR names another" {
+    provide { std.sys.Env.Test, peek.win.Win } {
+        if std.os.target() is .Linux {
+            std.sys.Env.Test.set("HOME", "/home/u")
+            assert config_dir() == "/home/u/.config/peek"
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "/x y")
+            assert config_dir() == "/x y/peek"
+        }
+        std.sys.Env.Test.set("PEEK_CONFIG_DIR", "/tmp/one")
+        assert config_dir() == "/tmp/one"
+    }
+}
+
 test "hosted sites prefer the build channel and web none wins in either order" {
     assert default_web("next") == [NEXT_WEB, STABLE_WEB, DEV_WEB]
     assert default_web("stable") == [STABLE_WEB, NEXT_WEB]
@@ -1091,7 +1113,7 @@ test "Windows launch options and install-owned arguments" {
         assert (try flags(["--provider", "screen", "--provider-page=a b"])) is .Ok(f) && f.provider_page == "a b"
         assert (try flags(["pair", "--detach"])) is .Err(_)
         assert check_service_args(["--detach"]) is .Err(_) && check_service_args(["--log=x"]) is .Err(_)
-        assert check_service_args(["--port=9182"]) is .Err(_)
+        assert check_service_args(["--port=9182"]) == .Ok((9182, false, false))
     }
 }
 
@@ -1100,11 +1122,6 @@ test "Windows restricts a scratch directory and existing ordinary files" {
         provide { std.sys.Host, peek.win.Win } {
             let dir = std.r#test.TempDir.with_prefix("peek-acl-")?
             let path = "${dir.path()}/普通 file"
-            assert peek.win.Win.config_safe(path) == 1
-            if std.sys.Env.var("APPDATA") is .Some(base) {
-                assert peek.win.Win.config_safe("$base\\unused\\..\\peek\\") == 0
-                assert peek.win.Win.config_safe("$base\\peek-blood") == 1
-            }
             assert (try std.sys.write_text(path, "fixture")) is .Ok(_)
             assert peek.win.Win.restrict_path(dir.path(), 1) == 0
             assert peek.win.Win.restrict_path(path, 0) == 0

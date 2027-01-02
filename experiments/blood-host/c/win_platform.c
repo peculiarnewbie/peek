@@ -1,4 +1,4 @@
-// Windows platform shim for peek-blood:
+// Windows platform shim for peek:
 //   - DPI awareness, 1 ms multimedia timer, console Ctrl handler
 //   - Input desktop following (lock screen / Winlogon / UAC) & elevation / SAS
 //   - DXGI Desktop Duplication screen capture with GDI still-frame fallback
@@ -752,7 +752,7 @@ static int32_t spawn_hidden(const uint8_t *cmdline, size_t cmd_len, int replace)
     wchar_t *env = NULL;
     if (replace) {
         char marker[64];
-        int n = snprintf(marker, sizeof(marker), "PEEK_BLOOD_REPLACES=%lu", GetCurrentProcessId());
+        int n = snprintf(marker, sizeof(marker), "PEEK_REPLACES=%lu", GetCurrentProcessId());
         env = provider_env((const uint8_t *)marker, n + 1);
         if (!env) { free(wcmd); return ERROR_OUTOFMEMORY; }
     }
@@ -778,9 +778,9 @@ int32_t peek_win_replace_process(const uint8_t *cmdline, size_t cmd_len) {
 
 void peek_win_wait_previous(void) {
     wchar_t value[32];
-    DWORD size = GetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", value, 32);
+    DWORD size = GetEnvironmentVariableW(L"PEEK_REPLACES", value, 32);
     if (!size || size >= 32) return;
-    SetEnvironmentVariableW(L"PEEK_BLOOD_REPLACES", NULL);
+    SetEnvironmentVariableW(L"PEEK_REPLACES", NULL);
     DWORD pid = wcstoul(value, NULL, 10);
     if (!pid || pid == GetCurrentProcessId()) return;
     HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);

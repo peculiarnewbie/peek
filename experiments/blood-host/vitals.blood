@@ -1,4 +1,4 @@
-/// The vitals provider (`peek-blood --provider vitals`), as src/vitals.rs:
+/// The vitals provider (`peek --provider vitals`), as src/vitals.rs:
 /// processor, memory and storage. Nothing is read while nobody asks.
 namespace peek.vitals
 

@@ -1,4 +1,6 @@
 .blood/
+/peek
+/peek.exe
 peek-blood
 peek-blood.exe
 *.png

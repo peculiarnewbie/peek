@@ -43,7 +43,7 @@ export async function isolateCli() {
 export type Rig = Awaited<ReturnType<typeof rig>>;
 /** Start both. `command` is the host's program and flags, less the port. */
 export async function rig(port: number, command: string[]) {
-  const dir = mkdtempSync(join(tmpdir(), 'peek-blood-'));
+  const dir = mkdtempSync(join(tmpdir(), 'peek-'));
   const log: string[] = [];
   const startFake = () => {
     const p = Bun.spawn(['python3', join(here, 'fake_compositor.py'), join(dir, 'wl')], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });

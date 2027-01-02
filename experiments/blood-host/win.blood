@@ -1,4 +1,4 @@
-/// Windows platform layer for peek-blood:
+/// Windows platform layer for peek:
 ///   - Browser `KeyboardEvent.code` -> Windows Set-1 scancode / VK table
 ///   - UTF-8 -> UTF-16 code units (including surrogate pairs) for Unicode typing
 ///   - Virtual-desktop pointer normalization (0..65535)
@@ -216,11 +216,10 @@ pub fn normalize_virtual_desktop(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: 
 pub fn install_binary_path(local_app_data: str) -> str {
     let base = local_app_data.clone()
     while base.ends_with("\\") || base.ends_with("/") { base = base[..base.len() - 1].clone() }
-    "$base\\Programs\\peek-blood\\peek-blood.exe"
+    "$base\\Programs\\peek\\peek.exe"
 }
 
 pub shareable extern service Win {
-    @target(os: "windows") fn config_safe(path: [u8]) -> i32 = "peek_win_config_safe";
     @target(os: "windows") fn restrict_path(path: [u8], directory: i32) -> i32 = "peek_win_private";
     @target(os: "windows") fn replace_process(cmd: [u8]) -> i32 = "peek_win_replace_process";
     @target(os: "windows") fn wait_previous() = "peek_win_wait_previous";
@@ -336,6 +335,43 @@ pub fn format_cmdline(words: Vec<str>) -> str {
     out
 }
 
+/// The words of a command line, as a program started with it sees them.
+pub fn split_cmdline(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quoted = false
+    let any = false
+    let bs: u64 = 0
+    for c in line.chars() {
+        if c == 92 { bs += 1; any = true; continue }
+        if c == 34 {
+            for _ in 0..(bs / 2) { word.push("\\") }
+            if bs % 2 == 1 { word.push("\"") } else { quoted = !quoted }
+            bs = 0
+            any = true
+            continue
+        }
+        for _ in 0..bs { word.push("\\") }
+        bs = 0
+        if !quoted && (c == 32 || c == 9) {
+            if any { words.push(word.clone()); word = "" }
+            any = false
+        } else {
+            word.push_scalar(c)
+            any = true
+        }
+    }
+    for _ in 0..bs { word.push("\\") }
+    if any { words.push(word) }
+    words
+}
+
+test "a command line splits back into the words it was made of" {
+    let words: Vec<str> = ["C:\\Program Files\\peek\\peek.exe", "--log", "D:\\a b\\é\\", "a\"b", "", "c\\\"d", "\\\\server\\share\\", "--port=9", "x\ty"]
+    assert split_cmdline(format_cmdline(words)) == words
+    assert split_cmdline("").is_empty() && split_cmdline("  a\t b ") == ["a", "b"]
+}
+
 pub fn send_key(code: str, down: bool) needs { Win } {
     if !(std.os.target() is .Windows) { return }
     let d = if down { 1u32 } else { 0u32 }
@@ -398,7 +434,7 @@ test "Windows scancodes, UTF-16 surrogates, virtual desktop and install helpers"
     assert normalize_virtual_desktop(1919, 1079, -1920, 0, 3840, 1080) == (65535, 65535)
     assert normalize_virtual_desktop(0, 540, -1920, 0, 3840, 1080) == (32776, 32798)
 
-    assert install_binary_path("C:\\Users\\Me\\AppData\\Local\\") == "C:\\Users\\Me\\AppData\\Local\\Programs\\peek-blood\\peek-blood.exe"
+    assert install_binary_path("C:\\Users\\Me\\AppData\\Local\\") == "C:\\Users\\Me\\AppData\\Local\\Programs\\peek\\peek.exe"
     assert format_cmdline(["--client", "D:\\a b\\é\\", "a\"b", ""]) == "--client \"D:\\a b\\é\\\\\" \"a\\\"b\" \"\""
 }
 

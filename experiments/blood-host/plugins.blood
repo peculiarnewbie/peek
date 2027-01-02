@@ -345,7 +345,7 @@ fn Plugins.specs(p: Plugins, s: State) -> Vec<Spec> needs { std.sys.Env, std.sys
         let vals = own_values(own.3, find(s.settings, own.0) ?? "{}")
         let env: Vec<(str, str)> = [("PEEK_SETTINGS", vals.clone()), ("PEEK_DATA_DIR", "${p.dir}/plugin-data/${own.0}")]
         all.push(Spec {
-            name: own.0.clone(), kind: "peek's own", description: own.1.clone(), runs: "peek-blood --provider ${own.0}", needs: [], version: peek.server.VERSION,
+            name: own.0.clone(), kind: "peek's own", description: own.1.clone(), runs: "peek --provider ${own.0}", needs: [], version: peek.server.VERSION,
             settings: own.3.clone(), values: vals,
             on: if own.2 { !s.off.contains(own.0) } else { s.on.contains(own.0) },
             // Not its path on Linux: that may hold a newer version by now.
@@ -790,7 +790,7 @@ fn Plugins.update_from_staged(p: Plugins, st: Staged, now: u64, prepared: bool) 
     if err.len() > 0 { .Err(err) } else { .Ok(st.name.clone()) }
 }
 
-/// CLI `peek-blood plugin add SOURCE`: fetch and install a plugin immediately.
+/// CLI `peek plugin add SOURCE`: fetch and install a plugin immediately.
 pub fn Plugins.add(p: Plugins, source: str, now: u64) -> Result<str, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, peek.sys.C } {
     match p.fetch(source, now) {
@@ -886,7 +886,7 @@ pub fn Plugins.commands(p: Plugins) -> Vec<str> needs { std.sys.Fs } {
         while name.len() < 16 { name.push(" ") }
         lines.push("$name  ${spaced(entry.1)}")
     }
-    if lines.is_empty() { lines.push("No providers are added. `peek-blood provider add <name> -- <command>` adds one.") }
+    if lines.is_empty() { lines.push("No providers are added. `peek provider add <name> -- <command>` adds one.") }
     lines
 }
 
@@ -986,7 +986,7 @@ fn Plugins.list(p: Plugins, summary: bool) -> str needs { std.sys.Env, std.sys.F
     w.field_str("t", "list")
     w.key("items")
     w.begin_array()
-    if !summary { let _ = try w.raw("{\"name\":\"screen\",\"kind\":\"peek's own\",\"on\":true,\"fixed\":true,\"linked\":false,\"description\":\"The screen, keyboard and mouse.\",\"runs\":\"peek-blood\"}") }
+    if !summary { let _ = try w.raw("{\"name\":\"screen\",\"kind\":\"peek's own\",\"on\":true,\"fixed\":true,\"linked\":false,\"description\":\"The screen, keyboard and mouse.\",\"runs\":\"peek\"}") }
     let s = p.state()
     let specs = p.specs(s)
     for o in specs {
