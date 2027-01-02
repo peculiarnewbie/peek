@@ -30,16 +30,14 @@ pub fn chart_scale(peak: f64) -> (f64,str) {
 
 priv fn step_reason(why: str) -> str {
     match why {
-        "moderate" => "replies slow (50–100 ms), four in a row",
-        "congested" => "replies late (over 100 ms)",
-        "severe" => "a reply very late (over 250 ms)",
-        "stall" => "no reply for 8 s",
-        "recover" => "replies prompt again, so a step back up",
-        _ => "quality adjusted",
+        "moderate" => "slow replies",
+        "congested" => "late replies",
+        "severe" => "very late reply",
+        "stall" => "stalled (8s)",
+        "recover" => "recovered",
+        _ => "adjusted",
     }
 }
-
-priv fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
 
 /// How motion is being sent, or none after a minute without video or moving
 /// WebP. The frames drawn here decide; the host's reports only fill in.
@@ -59,14 +57,14 @@ priv fn motion_codec(stats: Stats, reports: [std.json.Value]) -> Option<str> {
     let out = reported
     if stats.coded is .Some(f) && now-f.at < 60000.0 {
         out = match f.video { 2 => "H.264",1 => "VP8",_ => "WebP" }
-        if f.video != 0 && f.webp { out.push(" and WebP") }
-        if now-f.at >= 5000.0 { out.push(", ${duration((now-f.at).to_u64())} ago") }
+        if f.video != 0 && f.webp { out.push(" + WebP") }
+        if now-f.at >= 5000.0 { out.push(" (${duration((now-f.at).to_u64())} ago)") }
     }
     if out.is_empty() { return .None }
     let counts: Vec<str> = []
-    if keys > 0.0 { counts.push(counted(keys.to_u64(),"key frame")) }
-    if reopens > 0.0 { counts.push(counted(reopens.to_u64(),"reopen")) }
-    if !counts.is_empty() { out.push(" (${std.text.join(counts,", ")} in the last minute)") }
+    if keys > 0.0 { counts.push("${keys.to_u64()} kf") }
+    if reopens > 0.0 { counts.push("${reopens.to_u64()} reopen") }
+    if !counts.is_empty() { out.push(" · ${std.text.join(counts,", ")}") }
     .Some(out)
 }
 
@@ -77,34 +75,35 @@ pub fn host_details(stats: Stats) -> Vec<(str,str)> {
     let reports = host_since(stats,now-60000.0)
     let codec = motion_codec(stats,reports)
     if !stats.latest.is_object() {
-        if codec is .Some(name) { rows.push(("Motion codec",name)) }
-        rows.push(("Host figures","none yet (an older peek, or nothing sent)"))
+        if codec is .Some(name) { rows.push(("Codec",name)) }
+        rows.push(("Host stats","none yet"))
         return rows
     }
     let bo = field(stats.latest,"bo").as_u64() ?? 0
     let max = field(stats.latest,"max").as_u64() ?? 0
-    let motion = if bo > 0 { "$bo of $max steps down" } else { "not stepped down" }
+    let qparts: Vec<str> = []
     if stats.moving is .Some(f) {
-        motion.push(", last moving frame q${f.q}")
-        if f.stretch == 2 { motion.push(", half size") }
-        else if f.stretch > 2 { motion.push(", 1/${f.stretch} size") }
+        qparts.push("q${f.q}")
+        if f.stretch == 2 { qparts.push("half") }
+        else if f.stretch > 2 { qparts.push("1/${f.stretch}") }
     }
-    rows.push(("Motion quality",motion))
-    if codec is .Some(name) { rows.push(("Motion codec",name)) }
+    if bo > 0 { qparts.push("step $bo/$max") }
+    else if qparts.is_empty() { qparts.push("full") }
+    rows.push(("Quality",std.text.join(qparts," · ")))
+    if codec is .Some(name) { rows.push(("Codec",name)) }
     if stats.step.is_object() {
         let age = (now-(field(stats.step,"at").as_f64() ?? now)).to_u64()
-        rows.push(("Last step","${step_reason(text(stats.step,"why"))}, ${duration(age)} ago"))
+        rows.push(("Backoff","${step_reason(text(stats.step,"why"))} · ${duration(age)} ago"))
     }
-    let link = "speed not measured yet"
-    if field(stats.latest,"bw").as_f64() is .Some(bw) { link = "${std.text.fmt_f64_fixed(bw/125000.0,1)} Mbit/s" }
-    if field(stats.latest,"rtt0").as_f64() is .Some(rtt) { link.push(", ${milliseconds(.Some(rtt))} round trip at best") }
-    if yes(stats.latest,"cong") { link.push(", congested") }
-    rows.push(("Link, as the host sees it",link))
+    let lparts: Vec<str> = []
+    if field(stats.latest,"bw").as_f64() is .Some(bw) { lparts.push("${std.text.fmt_f64_fixed(bw/125000.0,1)} Mbit/s") }
+    if field(stats.latest,"rtt0").as_f64() is .Some(rtt) { lparts.push("${milliseconds(.Some(rtt))} min RTT") }
+    if yes(stats.latest,"cong") { lparts.push("congested") }
+    rows.push(("Host link",if lparts.is_empty() { "measuring…" } else { std.text.join(lparts," · ") }))
     let acks: [f64;4] = [0.0,0.0,0.0,0.0]
     let counts: [f64;9] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
     let names = ["found","copied","superseded","behind","pending","scale","off","missed","small"]
-    let labels = ["found","sent as copies","overtaken by the next","canvas behind","tiles still to send",
-        "odd distance at half resolution","copies off","large changes matched no scroll","too small to copy"]
+    let labels = ["found","copied","superseded","behind","pending","odd-scale","off","missed","small"]
     let worst = 0.0f64
     for h in reports {
         let delays = field(h,"acks")
@@ -115,20 +114,20 @@ pub fn host_details(stats: Stats) -> Vec<(str,str)> {
         for i in 0u64..9u64 { counts[i] += field(scroll,names[i]).as_f64() ?? 0.0 }
     }
     if acks[0]+acks[1]+acks[2]+acks[3] > 0.0 {
-        rows.push(("Replies, last minute","${acks[0].to_u64()} prompt, ${acks[1].to_u64()} slow, ${(acks[2]+acks[3]).to_u64()} late, slowest ${milliseconds(.Some(worst))} over the best"))
+        rows.push(("ACKs (1m)","${acks[0].to_u64()} ok · ${acks[1].to_u64()} slow · ${(acks[2]+acks[3]).to_u64()} late (+${milliseconds(.Some(worst))})"))
     }
     if counts[0]+counts[7]+counts[8] > 0.0 {
-        let parts: Vec<str> = []
-        for i in 0u64..9u64 {
-            if i < 2 || counts[i] > 0.0 { parts.push("${counts[i].to_u64()} ${labels[i]}") }
+        let parts: Vec<str> = ["${counts[1].to_u64()}/${counts[0].to_u64()} copied"]
+        for i in 2u64..9u64 {
+            if counts[i] > 0.0 { parts.push("${counts[i].to_u64()} ${labels[i]}") }
         }
-        rows.push(("Scrolls, last minute",std.text.join(parts,", ")))
+        rows.push(("Scrolls (1m)",std.text.join(parts," · ")))
     }
     rows
 }
 
 priv fn codec_row(stats: Stats) -> str {
-    for row in host_details(stats) { if row.0 == "Motion codec" { return row.1.clone() } }
+    for row in host_details(stats) { if row.0 == "Codec" { return row.1.clone() } }
     ""
 }
 
@@ -142,12 +141,12 @@ test "the motion codec shows while in use, with the host's counts, and goes when
     record_frame(mut stats,FrameSample { at:99100.0,webp:true,..sample(3,0) })
     assert codec_row(stats) == "WebP"
     record_frame(mut stats,FrameSample { at:99200.0,video:2,webp:true,..sample(4,0) })
-    assert codec_row(stats) == "H.264 and WebP"
+    assert codec_row(stats) == "H.264 + WebP"
     record_host(mut stats,99300.0,json(r#"{"bo":0,"video":{"codec":"h264","frames":30,"keys":2,"reopens":1,"bytes":9000,"webp":0}}"#))
     record_frame(mut stats,FrameSample { at:99400.0,video:2,..sample(5,0) })
-    assert codec_row(stats) == "H.264 (2 key frames, 1 reopen in the last minute)"
+    assert codec_row(stats) == "H.264 · 2 kf, 1 reopen"
     tick(mut stats,Tick { at:111400 })
-    assert codec_row(stats) == "H.264, 12s ago (2 key frames, 1 reopen in the last minute)"
+    assert codec_row(stats) == "H.264 (12s ago) · 2 kf, 1 reopen"
     tick(mut stats,Tick { at:170000 })
     record_host(mut stats,169000.0,json(r#"{"bo":0,"video":{"codec":null,"frames":0,"keys":0,"reopens":0,"bytes":0,"webp":0}}"#))
     assert codec_row(stats).is_empty()
@@ -159,8 +158,8 @@ test "stat details use the last minute, decimal link speed and binary transfer s
     record_host(mut stats,1.0,json(r#"{"acks":[20,0,0,0]}"#))
     record_host(mut stats,69999.0,json(r#"{"acks":[5,1,1,1],"xmax":120,"scroll":{"found":3,"copied":2,"scale":1},"bw":2000000}"#))
     let rows = host_details(stats)
-    assert rows[1].1.contains("16.0 Mbit/s") && rows[2].1.contains("5 prompt, 1 slow, 2 late")
-    assert rows[3].1.contains("odd distance")
+    assert rows[1].1.contains("16.0 Mbit/s") && rows[2].1.contains("5 ok · 1 slow · 2 late")
+    assert rows[3].1.contains("1 odd-scale")
     assert chart_scale(1100.0) == (1228.8,"MB/s") && chart_scale(0.0) == (10.0,"KB/s")
     assert duration(3600000) == "1h 0m" && bytes_label(1048576) == "1.0 MB"
 }

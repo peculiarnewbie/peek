@@ -227,13 +227,58 @@ function placeKeys() {
 }
 function resize() {
   placeKeys();
+  if (tipShown) placeTip(tipShown);
   document.body.style.setProperty('--bottom-inset',($('#kbd')?.offsetHeight??0)+'px');
   if ($('#stats')) dispatch('resize',{x:innerWidth,y:innerHeight,panel:$('#stats').offsetWidth});
 }
 let drag, dock, panel, dialog, settings;
+const TIP_OPEN_MS=450, TIP_SKIP_MS=350;
+let tipEl, tipTarget, tipShown, tipWarm=false, tipOpenTimer, tipCoolTimer;
+function ensureTip() {
+  if (!tipEl) {
+    tipEl=document.createElement('div');
+    tipEl.id='btn-tip'; tipEl.setAttribute('role','tooltip'); tipEl.setAttribute('aria-hidden','true');
+    document.body.append(tipEl);
+  }
+  return tipEl;
+}
+function placeTip(el) {
+  if (!tipEl || !el?.isConnected) return;
+  const r=el.getBoundingClientRect(), w=tipEl.offsetWidth, h=tipEl.offsetHeight, gap=8;
+  const left=Math.max(8,Math.min(innerWidth-w-8,r.left+r.width/2-w/2));
+  const below=r.bottom+gap+h<=innerHeight-8;
+  const top=below?r.bottom+gap:Math.max(8,r.top-gap-h);
+  tipEl.style.left=Math.round(left)+'px';
+  tipEl.style.top=Math.round(top)+'px';
+}
+function showTip(el,instant) {
+  clearTimeout(tipOpenTimer); clearTimeout(tipCoolTimer);
+  const text=el?.dataset?.tip;
+  if (!el?.isConnected || !text) { hideTip(false); return; }
+  const t=ensureTip();
+  if (tipShown && tipShown!==el) tipShown.removeAttribute('aria-describedby');
+  t.textContent=text;
+  if (instant) t.dataset.instant=''; else delete t.dataset.instant;
+  t.dataset.open='';
+  t.setAttribute('aria-hidden','false');
+  el.setAttribute('aria-describedby','btn-tip');
+  tipShown=el; tipWarm=true;
+  placeTip(el);
+}
+function hideTip(keepWarm) {
+  clearTimeout(tipOpenTimer); clearTimeout(tipCoolTimer);
+  if (tipShown) { tipShown.removeAttribute('aria-describedby'); tipShown=null; }
+  if (tipEl) { delete tipEl.dataset.open; delete tipEl.dataset.instant; tipEl.setAttribute('aria-hidden','true'); }
+  if (keepWarm && tipWarm) tipCoolTimer=setTimeout(()=>{ tipWarm=false; },TIP_SKIP_MS);
+  else tipWarm=false;
+}
 const observer=new ResizeObserver(resize);
 function reconcile() {
   placeKeys();
+  if (tipShown) {
+    if (!tipShown.isConnected || !tipShown.dataset.tip) hideTip(false);
+    else { if (tipEl && tipEl.textContent!==tipShown.dataset.tip) tipEl.textContent=tipShown.dataset.tip; placeTip(tipShown); }
+  }
   const home=!!$('#devices');
   for (const img of document.querySelectorAll("img[data-jpeg]")) { const url="data:image/jpeg;base64,"+img.dataset.jpeg; if (img.src!==url) img.src=url; }
   document.body.classList.toggle('home',home);
@@ -266,7 +311,7 @@ function events() {
     if (storageArea===localStorage && key?.startsWith('peek-') && !plugin)
       dispatch('storage',{key,before:oldValue,value:newValue});
   });
-  for (const type of ['focus','blur']) addEventListener(type,()=>dispatch('focused',{on:document.hasFocus()}));
+  for (const type of ['focus','blur']) addEventListener(type,()=>{ if (type==='blur') hideTip(false); dispatch('focused',{on:document.hasFocus()}); });
   document.addEventListener('visibilitychange',()=>dispatch('hidden',{on:document.hidden}));
   document.addEventListener('fullscreenchange',()=>dispatch('full',{on:!!document.fullscreenElement}));
   document.addEventListener('submit',e=>e.preventDefault());
@@ -289,6 +334,8 @@ function events() {
       e.preventDefault(); e.stopImmediatePropagation();
       const {id,key}=capture;
       dispatch('capture',{id,key,code:e.code,ctrl:e.ctrlKey,alt:e.altKey,shift:e.shiftKey,meta:e.metaKey,cancel:e.key==='Escape'});
+    } else if (e.key==='Escape' && tipShown) {
+      hideTip(false);
     } else if (e.key==='Escape' && $('#settings,dialog,#keys-menu,#apps-menu,#qrscan,#ppage,#frame')) {
       e.preventDefault(); e.stopImmediatePropagation(); dispatch('escape');
     } else if (e.code==='Space' && $('#sleep')) { e.preventDefault(); dispatch('resume'); }
@@ -298,7 +345,29 @@ function events() {
   },true);
   let strip;
   const held=new Map();
+  document.addEventListener('pointerover',e=>{
+    if (e.pointerType==='touch') return;
+    const el=e.target.closest?.('[data-tip]');
+    if (el===tipTarget) return;
+    tipTarget=el;
+    clearTimeout(tipOpenTimer); clearTimeout(tipCoolTimer);
+    if (!el || !el.dataset.tip) { hideTip(true); return; }
+    if (tipWarm) showTip(el,true);
+    else tipOpenTimer=setTimeout(()=>{ if (tipTarget===el) showTip(el,false); },TIP_OPEN_MS);
+  });
+  document.addEventListener('pointerout',e=>{
+    if (e.pointerType==='touch') return;
+    if (!e.relatedTarget) { tipTarget=null; hideTip(true); }
+  });
+  document.addEventListener('focusin',e=>{
+    const el=e.target.closest?.('[data-tip]');
+    if (el && el.matches(':focus-visible')) { tipTarget=el; showTip(el,tipWarm); }
+  });
+  document.addEventListener('focusout',e=>{
+    if (tipShown && e.target===tipShown) { tipTarget=null; hideTip(true); }
+  });
   document.addEventListener('pointerdown',e=>{
+    hideTip(false);
     if ($('#keys-menu') && !e.target.closest('#keys-menu,#bar [data-action=keys]')) dispatch('escape');
     if ($('#apps-menu') && !e.target.closest('#apps-menu,#bar [data-action=apps]')) dispatch('escape');
     if (e.target.id==='scroll-strip' && !strip) {
@@ -336,7 +405,7 @@ function events() {
     const key=e.target.closest?.('[data-code]');
     if (key) desktop?.stream(session,{t:'key',code:key.dataset.code,down:false});
   });
-  new MutationObserver(reconcile).observe($('#app'),{subtree:true,childList:true,attributes:true,attributeFilter:['class','data-jpeg']});
+  new MutationObserver(reconcile).observe($('#app'),{subtree:true,childList:true,attributes:true,attributeFilter:['class','data-jpeg','data-tip']});
 }
 
 export async function mount(live,hash,ex) {

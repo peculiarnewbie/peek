@@ -429,7 +429,7 @@ const VIDEO_REFINE_AFTER: u64 = 250 * MS
 
 fn Client.refine_delay(c: Client) -> u64 {
     let base = c.link.refine_after()
-    if c.video.active() { std.num.max(base, VIDEO_REFINE_AFTER) } else { base }
+    if c.video.active() || c.link.backoff > 0 { std.num.max(base, VIDEO_REFINE_AFTER) } else { base }
 }
 
 /// Tiles of a sharp frame: those still for long enough, whole rows from the
@@ -742,8 +742,8 @@ pub fn Client.next_frame(mut c: Client, s: peek.screen.Screen, px: [u8], known_a
             if c.lossy[t] && pass == .Moving { c.moved_at[t] = now }
         }
     }
-    // The video is drawn over what was recalled under it.
-    for op in work.hits { if !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
+    // Video and coalesced lossy rectangles are drawn over recalled tiles.
+    for op in work.hits { if !built.lossy[op.tile] && !(over is .Some(vr) && vr.has(op.tile, s.cols)) { c.lossy[op.tile] = false } }
     if pass != .Refine {
         for d in mut c.dirty { d = false }
         c.canvas = .Some(s.generation)

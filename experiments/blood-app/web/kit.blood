@@ -7,9 +7,10 @@ priv fn icon(mut v:web.View<peek_core.Msg>, i:peek_core.Icon) {
 }
 priv fn action(mut v:web.View<peek_core.Msg>, b:peek_core.Button, cls:str) {
     let tag = if b.kind == .Link { "a" } else { "button" }
-    let title = if b.title.is_empty() { b.label.clone() } else { b.title.clone() }
-    v.el(tag,class:cls,key:b.key,title:title,disabled:!b.enabled) { v =>
+    let tip = if !b.title.is_empty() { b.title.clone() } else if b.kind == .Icon { b.label.clone() } else { "" }
+    v.el(tag,class:cls,key:b.key,disabled:!b.enabled) { v =>
         v.attr("data-action",b.key)
+        if !tip.is_empty() { v.attr("data-tip",tip) }
         if b.kind == .Link { v.attr("href",b.href) }
         else if b.enabled { v.on_click(b.msg.clone()) }
         if b.kind != .Link && b.kind != .Primary { v.aria(.Pressed(b.selected)) }
@@ -274,7 +275,8 @@ priv fn rules(mut v:web.View<peek_core.Msg>, rules:peek_core.Rules) {
         v.div(class:"rule-add") { v =>
             for b in rules.additions { action(mut v,b,if b.kind == .Tag { "chip" } else { "btn small alt" }) }
             for entry in rules.built_in {
-                v.el("button",class:"modchip",title:entry.action.label) { v =>
+                v.el("button",class:"modchip") { v =>
+                    v.attr("data-tip",entry.action.label)
                     v.aria(.Pressed(entry.action.selected)); v.on_click(entry.action.msg.clone())
                     v.text(label(entry.combo))
                     if entry.windows { v.cls_text("span","only"," · Windows") }
@@ -542,6 +544,20 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                         }
                     }
                 }
+                let avg = "–"
+                let peak = "–"
+                let rx = "–"
+                let tx = "–"
+                let sending = "–"
+                let first = "–"
+                for (k,val) in p.details {
+                    if k == "Average" { avg = val.clone() }
+                    else if k == "Peak" { peak = val.clone() }
+                    else if k == "Received" { rx = val.clone() }
+                    else if k == "Sent" { tx = val.clone() }
+                    else if k == "Sending" { sending = val.clone() }
+                    else if k == "First frame" { first = val.clone() }
+                }
                 let chart = p.chart
                 v.div(class:"section") { v =>
                     v.div(class:"section-title") { v => v.text("Received per second, ${chart.unit}"); v.cls_text("span","aside","last 60 s") }
@@ -574,10 +590,23 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                             }
                         }
                     }
+                    v.div(class:"chart-foot") { v =>
+                        v.span { v => v.text("Average "); v.el("b") { v => v.text(avg) } }
+                        v.span { v => v.text("Peak "); v.el("b") { v => v.text(peak) } }
+                    }
+                }
+                v.div(class:"section") { v =>
+                    v.div(class:"section-title") { v => v.text("This session"); v.cls_text("span","aside","resets on reload") }
+                    v.div(class:"session") { v =>
+                        v.div { v => v.cls_text("div","k","Received"); v.cls_text("div","v",rx) }
+                        v.div { v => v.cls_text("div","k","Sent"); v.cls_text("div","v",tx) }
+                        v.div { v => v.cls_text("div","k","Sending"); v.cls_text("div","v",sending) }
+                        v.div { v => v.cls_text("div","k","First frame"); v.cls_text("div","v",first) }
+                    }
                 }
                 v.div(class:"section") { v =>
                     let dt = p.details_toggle
-                    v.el("button",class:"section-title stats-toggle",key:dt.key) { v =>
+                    v.el("button",class:"stats-toggle",key:dt.key) { v =>
                         v.attr("type","button"); v.attr("data-action",dt.key)
                         v.attr("aria-expanded",if dt.selected { "true" } else { "false" })
                         v.on_click(dt.msg.clone())
@@ -586,14 +615,14 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                     }
                     if dt.selected {
                         v.table(id:"details") { v => v.tbody { v =>
-                            for (k,t) in p.details { v.tr { v => v.th { v => v.text(k) }; v.td { v => v.text(t) } } }
+                            for (k,t) in p.details { v.tr { v => v.td { v => v.text(k) }; v.td { v => v.text(t) } } }
                         } }
                     }
                 }
                 if !p.providers.is_empty() {
                     v.div(class:"section") { v =>
                         let pt = p.plugins_toggle
-                        v.el("button",class:"section-title stats-toggle",key:pt.key) { v =>
+                        v.el("button",class:"stats-toggle",key:pt.key) { v =>
                             v.attr("type","button"); v.attr("data-action",pt.key)
                             v.attr("aria-expanded",if pt.selected { "true" } else { "false" })
                             v.on_click(pt.msg.clone())
@@ -674,7 +703,7 @@ impl peek_core.Kit<web.View<peek_core.Msg>> for Adapter {
                 v.div(id:"frame-head") { v =>
                     v.span(id:"frame-title") { v => v.text(close.title) }
                     v.span(id:"frame-from") { v => v.text(p.title) }
-                    v.el("button",class:"tb icon",title:close.label) { v => icon(mut v,.X);v.on_click(close.msg.clone()) }
+                    v.el("button",class:"tb icon") { v => v.attr("data-tip",close.label);v.aria(.Label(close.label.clone()));icon(mut v,.X);v.on_click(close.msg.clone()) }
                 }
                 frame_status(mut v,p)
             }

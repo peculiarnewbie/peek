@@ -198,6 +198,25 @@ pub fn orient(px: [u8], w: u64, h: u64, stride: u64, transform: i32, y_invert: b
     out
 }
 
+/// Ignore tiny per-channel video-codec dither/quantization jitter (±4/255)
+/// that is invisible on screen but would otherwise thrash still-UI frames.
+const NOISE_TOL: i32 = 4
+
+fn row_changed(a: [u8], b: [u8], off: u64, len: u64) -> bool {
+    let i: u64 = 0
+    while i + 3 < len {
+        let p = off + i
+        let d0 = a[p].to_i32() - b[p].to_i32()
+        if d0 > NOISE_TOL || d0 < -NOISE_TOL { return true }
+        let d1 = a[p + 1].to_i32() - b[p + 1].to_i32()
+        if d1 > NOISE_TOL || d1 < -NOISE_TOL { return true }
+        let d2 = a[p + 2].to_i32() - b[p + 2].to_i32()
+        if d2 > NOISE_TOL || d2 < -NOISE_TOL { return true }
+        i += 4
+    }
+    false
+}
+
 /// Compare the part `area` (two corners) of the new picture with the old.
 fn Screen.take(mut s: Screen, old: [u8], px: [u8], fresh: bool, area: (u64, u64, u64, u64), scrolls: bool) -> bool {
     s.moves.clear()
@@ -226,7 +245,7 @@ fn Screen.take(mut s: Screen, old: [u8], px: [u8], fresh: bool, area: (u64, u64,
                 if s.changed[ty * s.cols + tx] { continue }
                 let l = tx * TILE * 4
                 let r = std.num.min((tx + 1) * TILE, s.w) * 4
-                if !same(px, row + l, old, row + l, r - l) {
+                if !same(px, row + l, old, row + l, r - l) && row_changed(px, old, row + l, r - l) {
                     s.changed[ty * s.cols + tx] = true
                     count += 1
                     left -= 1

@@ -975,7 +975,7 @@ fn Server.message(mut s: Server, i: u64, m: std.json.Cursor, now: u64) needs { s
         let seq = m.u64_or("s", 0)?
         if seq <= 0xffff_ffff { s.clients[i].link.ack(seq.to_u32(), now) }
     } else if t == "ping" {
-        let n = m.f64_or("n", 0.0)?
+        let n = m.u64_or("n", 0)?
         s.clients[i].text("{\"t\":\"pong\",\"n\":$n}")
     } else if t == "vis" {
         s.clients[i].visible = m.bool_or("v", true)?
