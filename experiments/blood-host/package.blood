@@ -4,7 +4,14 @@ Package {
     version: "0.1.0"
     entry: "peek.main"
     toolchain: "0.0.30"
-    deps: [Dep { name: "image", source: .Blood }, Dep { name: "brotli", source: .Blood }]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "brotli", source: .Blood }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    // http is used only for its pure parsing and framing functions. It and its
+    // dependencies do not load without these grants.
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
     ffi: Ffi {
         symbols: [
             "memfd_create", "ftruncate", "pread", "sendmsg", "recvmsg", "bcopy",

@@ -1,69 +1,24 @@
-/// Incremental HTTP/1.1 chunk framing for ordinary requests and streamed uploads.
+/// Chunked bodies, for ordinary requests and streamed uploads.
 namespace peek.http
 
 pub struct Chunks {
-    remaining: u64 = 0
-    delimiter: bool = false
-    trailers: bool = false
-    metadata: u64 = 0
+    wire: http.ChunkedDecoder = http.ChunkedDecoder.new()
 }
 
 @derive(Eq, Copy)
 pub enum ChunkError { Bad, TooLarge }
 
-/// Consume only complete framing lines and available payload. Leave any
-/// following request in the inbox. The budget counts decoded bytes only.
+/// Decode what has arrived. Leave any following request in the inbox. The
+/// budget counts decoded bytes only, and an oversized chunk is refused from
+/// its size line, before any of it is kept.
 pub fn Chunks.read(mut c: Chunks, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes, budget: u64) -> Result<bool, ChunkError> {
-    let at = 0u64
-    let left = budget
-    let done = false
-    while at < inbox.len() {
-        if c.remaining > 0 {
-            let n = std.num.min(inbox.len() - at, c.remaining)
-            if n > left { return .Err(.TooLarge) }
-            out.push_bytes(inbox.view_range(at, at + n))
-            c.remaining -= n
-            at += n
-            left -= n
-            if c.remaining == 0 { c.delimiter = true }
-            continue
-        }
-        if c.delimiter {
-            if inbox.len() - at < 2 { break }
-            if inbox.view_range(at, at + 2) != b"\r\n" { return .Err(.Bad) }
-            at += 2
-            c.delimiter = false
-            continue
-        }
-        let end = std.bytes.find(inbox, at, inbox.len(), b"\r\n")
-        if end - at + c.metadata > MAX_HEAD { return .Err(.Bad) }
-        if end == inbox.len() { break }
-        let line = inbox.view_range(at, end)
-        for b in line { if (b < 32 && b != 9) || b == 127 { return .Err(.Bad) } }
-        at = end + 2
-        if c.trailers {
-            if line.is_empty() { done = true; break }
-            // Trailers never change routing, credentials or framing.
-            let colon = std.bytes.find(line, 0, line.len(), b":")
-            if colon == 0 || colon == line.len() { return .Err(.Bad) }
-            c.metadata += line.len() + 2
-            continue
-        }
-        let digits = std.bytes.find(line, 0, line.len(), b";")
-        if digits == 0 || digits > 16 { return .Err(.Bad) }
-        let n = 0u64
-        for b in line[..digits] {
-            let d = if b >= 48 && b <= 57 { b - 48 }
-                else if b >= 65 && b <= 70 { b - 55 }
-                else if b >= 97 && b <= 102 { b - 87 }
-                else { return .Err(.Bad) }
-            n = n * 16 + d.to_u64()
-        }
-        if n > left { return .Err(.TooLarge) }
-        if n == 0 { c.trailers = true } else { c.remaining = n }
+    let max = out.len() + budget
+    let used = try { c.wire.feed_bounded(inbox, mut out, max)? } catch {
+        http.BadReply { .. } => return .Err(.Bad),
+        http.BodyTooLarge { .. } => return .Err(.TooLarge),
     }
-    inbox.consume(at)
-    .Ok(done)
+    inbox.consume(used)
+    .Ok(c.wire.is_done())
 }
 
 /// For uploads, the one-use grant fixes the exact decoded length. Reaching
@@ -145,7 +100,7 @@ test "ambiguous lengths, malformed chunks and oversized bodies fail closed" {
     for headers in ["$te$cl", "$cl$te", "$cl$cl", "$te$te", "Transfer-Encoding: gzip, chunked\r\n", "Content-Length : 1\r\n"] {
         assert parse("POST / HTTP/1.1\r\n$headers\r\n") is .Bad
     }
-    for body in ["\r\n", "-1\r\n", "1\r\nx!!", "Z\r\n", "0\r\nwrong\r\n", "12345678901234567\r\n"] {
+    for body in ["\r\n", "-1\r\n", "1\r\nx!!", "Z\r\n", "0\r\nwrong\r\n", "12345678901234567\r\n", "1;\r\n", "0\r\nAuthorization: Bearer x\r\n\r\n", "0\r\nContent-Length: 1\r\n\r\n"] {
         let inbox = std.bytes.Bytes.new()
         inbox.push_str(body)
         let out = std.bytes.Bytes.new()

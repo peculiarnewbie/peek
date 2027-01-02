@@ -1,5 +1,6 @@
 /// Just enough HTTP/1.1 to serve the client and open its socket, and the
-/// rules on who may: the same ones as src/server.rs.
+/// rules on who may: the same ones as src/server.rs. Blood's http package
+/// checks a request's head; what peek makes of it is here.
 namespace peek.http
 
 /// Longest request head read.
@@ -40,76 +41,100 @@ pub enum Parsed {
     Bad
 }
 
+/// Every value of a header, in order: the package's own lookup stops at the first.
+fn values(rx: [u8], head: http.RequestHead, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let rest = head.headers
+    let stop = rest.off.to_u64() + rest.len.to_u64()
+    while (try http.header_in(rx, rest, name)).ok() is .Some(v) {
+        let end = v.off.to_u64() + v.len.to_u64()
+        found.push(std.bytes.to_str(rx[v.off.to_u64()..end]) ?? "")
+        let next = http.line_end_of(rx, end, stop) + 2
+        rest = std.bytes.Span { off: next.to_u32(), len: (stop - next).to_u32() }
+    }
+    found
+}
+
+/// A header's last value, or "".
+fn value(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let all = values(rx, head, name)
+    all.pop() ?? ""
+}
+
+/// The package refuses an HTTP/1.1 request without a Host. peek answers one:
+/// with no host, no Origin matches. So have the package check it with a Host
+/// added, which `parse` then leaves out.
+fn with_host(buf: [u8]) -> Option<(std.bytes.Bytes, u64)> {
+    let scan = 0u64
+    let end = http.scan_head(buf[..std.num.min(buf.len(), MAX_HEAD + 4)], mut scan) ?? return .None
+    let first = http.line_end_of(buf, 0, end) + 2
+    if first > end - 2 { return .None }
+    let lines = std.bytes.Span { off: first.to_u32(), len: (end - 2 - first).to_u32() }
+    if (try http.header_in(buf, lines, "host")) is .Ok(_) { return .None }
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(buf[..end - 2])
+    whole.push_str("Host: none\r\n\r\n")
+    .Some((move whole, end))
+}
+
 pub fn parse(buf: [u8]) -> Parsed {
-    let end = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
-    if end == buf.len() { return if buf.len() > MAX_HEAD { .Bad } else { .Partial } }
-    if end > MAX_HEAD { return .Bad }
-    let text = std.bytes.to_str(buf[0..end]) ?? return .Bad
-    let lines = text.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad }
-    let body: u64 = 0
-    let has_length = false
-    let r = Request { method: first[0].clone(), path: first[1].clone(), query: "", body: [] }
-    if (try r.path.split_once("?")).ok() is .Some(p) {
-        r.query = p.after.clone()
-        r.path = p.before.clone()
+    // The size bounds the number of headers too.
+    let limits = http.ConnLimits { max_head: MAX_HEAD + 4, max_headers: MAX_HEAD }
+    let scan = 0u64
+    match http.next_head(buf, mut scan, limits) {
+        .More => .Partial,
+        .Whole { head, end } => take(buf, buf, head, end, value(buf, head, "host")),
+        .Refused { .. } => {
+            let .Some(p) = with_host(buf) else { return .Bad }
+            limits.max_head += 12
+            let head = http.parse_head(p.0, p.0.len(), limits) ?? return .Bad
+            take(buf, p.0, head, p.1, "")
+        },
     }
-    for i in 1..lines.len() {
-        let .Ok(p) = (try lines[i].split_once(":")) else { return .Bad }
-        if p.before.is_empty() || p.before.trim() != p.before { return .Bad }
-        let name = std.text.ascii_lower_str(p.before)
-        let value = p.after.trim()
-        if name == "host" {
-            if value.is_empty() || !r.host.is_empty() { return .Bad }
-            r.host = value.clone()
-        } else if name == "if-none-match" {
-            r.if_none_match = value.clone()
-        } else if name == "origin" {
-            // Only a missing header represents a non-browser request.
-            if value.is_empty() || !r.origin.is_empty() { return .Bad }
-            r.origin = value.clone()
-        } else if name == "sec-websocket-key" {
-            r.key = value.clone()
-        } else if name == "upgrade" {
-            r.upgrade = std.text.ascii_lower_str(value) == "websocket"
-        } else if name == "accept-encoding" {
-            r.encodings.add(value)
-        } else if name == "connection" {
-            for tok in value.split(",") {
-                if std.text.ascii_lower_str(tok.trim()) == "close" { r.close = true }
-            }
-        } else if name == "content-length" {
-            if has_length || r.chunked || value.is_empty() { return .Bad }
-            for j in 0..value.len() { if value.byte(j) < 48 || value.byte(j) > 57 { return .Bad } }
-            has_length = true
-            body = std.num.parse_u64(value) ?? return .Bad
-        } else if name == "content-type" {
-            r.content_type = value.clone()
-        } else if name == "x-peek-grant" {
-            r.peek_grant = value.clone()
-        } else if name == "x-peek-source" {
-            r.peek_source = value.clone()
-        } else if name == "authorization" {
-            if std.text.ascii_lower_str(value).starts_with("bearer ") { r.bearer = value[7..].trim().clone() }
-        } else if name == "x-forwarded-for" {
-            r.forwarded_for = value.clone()
-        } else if name == "access-control-request-private-network" {
-            r.private_network = true
-        } else if name == "transfer-encoding" {
-            if has_length || r.chunked || first[2] != "HTTP/1.1" || std.text.ascii_lower_str(value) != "chunked" { return .Bad }
-            r.chunked = true
-        }
+}
+
+/// What peek wants of a request whose `head`, in `rx`, the package accepts.
+/// It took `end` bytes of `buf`.
+fn take(buf: [u8], rx: [u8], head: http.RequestHead, end: u64, host: str) -> Parsed {
+    // Stricter than the package: text only, a path of our own rather than a
+    // whole URL, and one length even if a second would say the same.
+    let origins = values(rx, head, "origin")
+    if !std.bytes.is_valid_utf8(buf[..end]) || rx[head.target.off.to_u64()] != 47
+        || (head.chunked && head.minor != 1) || values(rx, head, "content-length").len() > 1
+        // Only a missing header represents a non-browser request.
+        || origins.len() > 1 || origins.contains("") { return .Bad }
+    let r = Request {
+        method: http.method_name(head.method),
+        path: http.path(rx, head),
+        query: http.query_text(rx, head),
+        host: host.clone(),
+        if_none_match: value(rx, head, "if-none-match"),
+        origin: origins.pop() ?? "",
+        key: value(rx, head, "sec-websocket-key"),
+        upgrade: std.text.ascii_lower_str(value(rx, head, "upgrade")) == "websocket",
+        chunked: head.chunked,
+        close: !head.keep_alive,
+        forwarded_for: value(rx, head, "x-forwarded-for"),
+        content_type: value(rx, head, "content-type"),
+        peek_grant: value(rx, head, "x-peek-grant"),
+        peek_source: value(rx, head, "x-peek-source"),
+        private_network: values(rx, head, "access-control-request-private-network").len() > 0,
+        body: [],
     }
+    for v in values(rx, head, "accept-encoding") { r.encodings.add(v) }
+    for v in values(rx, head, "authorization") {
+        if std.text.ascii_lower_str(v).starts_with("bearer ") { r.bearer = v[7..].trim().clone() }
+    }
+    let body = head.content_length
     if r.method == "POST" && r.path.starts_with("/api/operations/") && r.path.ends_with("/file") {
         if body > peek.operations.MAX_FILE_SIZE { return .TooLarge }
-        return .StreamUpload { request: move r, head_size: end + 4, content_length: body }
+        return .StreamUpload { request: move r, head_size: end, content_length: body }
     }
-    if r.chunked { return .Chunked { request: move r, head_size: end + 4 } }
+    if r.chunked { return .Chunked { request: move r, head_size: end } }
     if body > MAX_BODY { return .TooLarge }
-    if buf.len() - end - 4 < body { return .Partial }
-    r.body = buf[end + 4..end + 4 + body].to_vec()
-    .Request { request: move r, size: end + 4 + body }
+    if buf.len() - end < body { return .Partial }
+    r.body = buf[end..end + body].to_vec()
+    .Request { request: move r, size: end + body }
 }
 
 /// A query's value for `key`, as sent: peek's own values need no decoding.
@@ -321,6 +346,42 @@ test "empty or repeated Origin and Host headers are never treated as local" {
         assert parse("POST /api/pair HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
         assert parse("GET /api/frame/jobs/ws HTTP/1.1\r\n$fields\r\n\r\n") is .Bad
     }
+}
+
+test "a request without a Host is read, and its host stays empty" {
+    let raw = "GET /a?b=c HTTP/1.1\r\nOrigin: http://none\r\n\r\nrest"
+    match parse(raw) {
+        .Request { request, size } => {
+            assert request.host == "" && request.path == "/a" && request.query == "b=c" && size == raw.len() - 4
+            assert !origin_ok(request.host, request.origin)
+        },
+        _ => assert false,
+    }
+}
+
+test "heads that other parsers read differently are refused" {
+    for host in ["", "Host: a\r\n"] {
+        for fields in ["Origin: http://a\nHost: b", "A: b\rC: d", "A: b\0", " folded: a", "A b: c", "no colon", ": none",
+            "Transfer-Encoding: chunked\r\nContent-Length: 1", "Content-Length: 1\r\nContent-Length: 1", "Content-Length: +1",
+            "Content-Length: 1, 1", "Transfer-Encoding: chunked, chunked", "Connection: host", "Host: a b", "Host: a,b"] {
+            assert parse("POST / HTTP/1.1\r\n$host$fields\r\n\r\n") is .Bad
+        }
+        for line in ["GET http://a/ HTTP/1.1", "GET * HTTP/1.1", "OPTIONS * HTTP/1.1", "CONNECT a:1 HTTP/1.1", "GET / HTTP/2.0", "GET / HTTP/1.x",
+            "GET  / HTTP/1.1", "GET /a b HTTP/1.1", "GET / HTTP/1.0\r\nTransfer-Encoding: chunked", "GET / HTTP/1.2\r\nTransfer-Encoding: chunked"] {
+            assert parse("$line\r\n$host\r\n") is .Bad
+        }
+    }
+}
+
+test "a browser's many headers fit, up to the longest head read" {
+    let raw = "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n"
+    for i in 0..100u64 { raw.push("X-Header-$i: $i\r\n") }
+    raw.push("Accept-Encoding: br\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n")
+    assert parse("$raw\r\n") is .Request { request, .. } && request.encodings.choose(true, true) == .Brotli && request.forwarded_for == "10.0.0.2"
+    let pad = "a".repeat(MAX_HEAD - raw.len() - 3)
+    assert parse("${raw}P: $pad\r\n\r\n") is .Request { .. }
+    assert parse("${raw}P: a$pad\r\n\r\n") is .Bad
+    assert parse("${raw}P: $pad") is .Partial && parse("${raw}P: aaaa$pad") is .Bad
 }
 
 test "a tokenless host refuses a rebound name even when Host matches Origin" {

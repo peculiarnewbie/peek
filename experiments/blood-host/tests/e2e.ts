@@ -452,7 +452,7 @@ async function abuse(r: Rig, check: Check) {
     v.ws.close();
   }
   // Frames no browser would send, after a good start.
-  const open = `GET /ws?v=4&token=${r.token} HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\nOrigin: ${r.base}\r\nUpgrade: websocket\r\nSec-WebSocket-Key: a\r\n\r\n`;
+  const open = `GET /ws?v=4&token=${r.token} HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\nOrigin: ${r.base}\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`;
   for (const f of [[0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], [0x80, 0x80, 1, 2, 3, 4], [0x01, 0x80, 0, 0, 0, 0, 0x01, 0x80, 0, 0, 0, 0], [0x88, 0xfe, 0, 200], [0x81, 0x05, 1, 2, 3, 4, 5], [0xf1, 0x80], [0x82, 0x80, 0, 0, 0, 0]])
     await raw(Buffer.concat([Buffer.from(open), Buffer.from(f)]));
   const v = view(r.base, r.token);
